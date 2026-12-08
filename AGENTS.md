@@ -603,7 +603,9 @@ in `tools/blorg`. Guest code runs in Windows PowerShell 5.1: no PowerShell
 
 `snapshot` and `revert` wait at most `GUEST_SNAPSHOT_TIMEOUT` seconds
 (default 180) per attempt, retry once if the monitor still answers, and on
-failure print `info status` and `info snapshots`. A `loadvm` once hung the
+failure print `info status` and `info snapshots` plus the QEMU process's
+CPU delta, per-thread state and wait channel, host load and log tail (a
+spinning main loop and one parked in a lock look different there). A `loadvm` once hung the
 monitor for the old 600 s limit in CI (`qmp: hmp: timed out`) while every
 other channel and the whole test run passed; a monitor that answers
 nothing is a stuck QEMU, so rerun the job rather than raising the limit.
