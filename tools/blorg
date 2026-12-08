@@ -587,7 +587,9 @@ guest_qemu_process_report() {
 # queries run under a short timeout; a monitor that does not answer is a
 # finding, and the process report beside it says whether QEMU was spinning
 # or parked. dmesg is where KVM faults, the OOM killer and I/O errors on the
-# runner's disk would show.
+# runner's disk would show; the filter keeps failures only, since the runner's
+# own boot prints a dozen kvm_amd feature lines that would crowd them out of
+# the tail.
 guest_host_report() {
     local out="${1:-/dev/stdout}"
     (
@@ -616,7 +618,7 @@ guest_host_report() {
         ps -eo pid,stat,pcpu,pmem,etime,comm --sort=-pcpu 2>&1 | head -n 8
         echo "== kernel log (kvm, oom, i/o, hung tasks)"
         { sudo -n dmesg -T 2>/dev/null || dmesg -T 2>/dev/null; } \
-            | grep -iE 'kvm|oom|out of memory|i/o error|blocked for more than|hung task|qemu|tap|blorg' | tail -n 40
+            | grep -iE 'out of memory|oom-kill|oom_reaper|i/o error|blocked for more than|hung task|soft lockup|rcu.*stall|kvm.*(fail|error|unhandled|emulation|bug)|qemu|blorg0|segfault' | tail -n 40
         echo "== serial log tail"
         tail -n 20 "$GUEST_SERIAL" 2>&1
     ) >"$out" 2>&1 || true
