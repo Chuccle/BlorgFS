@@ -601,6 +601,13 @@ in `tools/blorg`. Guest code runs in Windows PowerShell 5.1: no PowerShell
 | A bash script of the above, with a transcript | `blorg guest run script.sh` |
 | Power off | `blorg guest down` |
 
+`snapshot` and `revert` wait at most `GUEST_SNAPSHOT_TIMEOUT` seconds
+(default 180) per attempt, retry once if the monitor still answers, and on
+failure print `info status` and `info snapshots`. A `loadvm` once hung the
+monitor for the old 600 s limit in CI (`qmp: hmp: timed out`) while every
+other channel and the whole test run passed; a monitor that answers
+nothing is a stuck QEMU, so rerun the job rather than raising the limit.
+
 SSH listens only on the host's loopback (127.0.0.1:2222, key-only,
 Administrator, PowerShell as the shell); the key lives next to the golden
 image. Inline `ssh` commands lose double quotes to Windows argv parsing:
