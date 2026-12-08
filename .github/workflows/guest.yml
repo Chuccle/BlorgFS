@@ -196,6 +196,15 @@ jobs:
         mkdir -p guest-results/host
         tools/blorg guest host-report guest-results/host/host-report-final.txt || true
         cat guest-results/host/host-report-final.txt || true
+        # The job summary is served by the API when artifacts and logs are
+        # blocked by the egress proxy, so the diagnosis is readable there.
+        {
+          echo '## Host report'
+          echo
+          echo '```'
+          head -n 150 guest-results/host/host-report-final.txt
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY" || true
         cp -f "$GUEST_HOME"/run/qemu.log "$GUEST_HOME"/run/serial.log guest-results/host/ 2>/dev/null || true
 
     - name: Power off the guest
