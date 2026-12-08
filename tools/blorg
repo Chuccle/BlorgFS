@@ -553,15 +553,45 @@ guest_ps() {
     ssh_guest "powershell -NoProfile -ExecutionPolicy Bypass -File '$GUEST_STAGE/$name' ${quoted[*]:-}; exit \$LASTEXITCODE"
 }
 
+# What the hypervisor says about itself, for a snapshot command that hung.
+# Short timeout: a monitor stuck in loadvm answers nothing, and that silence
+# is itself the finding.
+guest_snapshot_diagnose() {
+    note "snapshot command failed; hypervisor state follows"
+    local q
+    for q in "info status" "info snapshots"; do
+        note "> $q"
+        BLORG_QMP_TIMEOUT=10 guest_qmp hmp "$q" >&2 || note "(no answer)"
+    done
+}
+
+# savevm/loadvm with a bounded wait (GUEST_SNAPSHOT_TIMEOUT, default 180 s;
+# savevm took 1 s and loadvm 10 min in the run that hung). A second attempt
+# is made only when the monitor still answered "info status" after the
+# first: loadvm is synchronous in QEMU's main loop, so a hung one cannot be
+# retried through the same monitor and a retry would only wait again.
+guest_snapshot_cmd() {
+    local verb="$1" name="$2" attempt
+    for attempt in 1 2; do
+        if BLORG_QMP_TIMEOUT="${GUEST_SNAPSHOT_TIMEOUT:-180}" guest_qmp hmp "$verb $name"; then
+            return 0
+        fi
+        BLORG_QMP_TIMEOUT=10 guest_qmp hmp "info status" >/dev/null 2>&1 || break
+        note "$verb $name failed (attempt $attempt); monitor is alive"
+    done
+    guest_snapshot_diagnose
+    return 1
+}
+
 guest_snapshot() {
     local name="${1:?usage: blorg guest snapshot <name>}"
-    guest_qmp hmp "savevm $name"
+    guest_snapshot_cmd savevm "$name" || die "savevm '$name' failed"
     note "saved snapshot '$name'"
 }
 
 guest_revert() {
     local name="${1:?usage: blorg guest revert <name>}"
-    guest_qmp hmp "loadvm $name"
+    guest_snapshot_cmd loadvm "$name" || die "loadvm '$name' failed"
     note "reverted to '$name'"
 }
 
@@ -1335,6 +1365,7 @@ e.g. after a driver bug has taken the network stack down with it.
 
 import base64
 import json
+import os
 import socket
 import sys
 import time
@@ -1378,7 +1409,10 @@ class Channel:
 
 
 def open_qmp(path):
-    ch = Channel(path, timeout=600)  # savevm of a busy guest can take a while
+    # savevm of a busy guest can take a while, but a monitor silent for
+    # minutes is stuck, not slow: the caller sets BLORG_QMP_TIMEOUT to fail
+    # sooner and say why instead of burning ten minutes of a CI runner.
+    ch = Channel(path, timeout=int(os.environ.get("BLORG_QMP_TIMEOUT", "600")))
     ch.recv()  # greeting
     ch.call("qmp_capabilities")
     return ch
