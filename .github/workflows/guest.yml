@@ -177,6 +177,7 @@ jobs:
     # from whether the driver does.
     - name: Self-test the guest channels
       if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
+      timeout-minutes: 20
       run: tools/blorg guest selftest --out guest-results
 
     - name: Run the dispatched script
