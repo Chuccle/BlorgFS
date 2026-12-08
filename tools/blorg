@@ -553,11 +553,37 @@ guest_ps() {
     ssh_guest "powershell -NoProfile -ExecutionPolicy Bypass -File '$GUEST_STAGE/$name' ${quoted[*]:-}; exit \$LASTEXITCODE"
 }
 
+# What the QEMU process is doing on the host, which tells a main loop spinning
+# (CPU climbing, threads running) from one parked in a lock or in I/O (CPU
+# flat, threads in D or futex wait). Two samples a second apart give the CPU
+# delta; per-thread state and kernel wait channel say where each is parked.
+# Written to the log because CI artifacts may not be readable.
+guest_qemu_process_report() {
+    local pid
+    pid="$(cat "$GUEST_PIDFILE" 2>/dev/null)" || { echo "blorg: no qemu pidfile"; return 0; }
+    kill -0 "$pid" 2>/dev/null || { echo "blorg: qemu pid $pid is gone"; return 0; }
+    echo "blorg: qemu pid $pid, cpu time (utime stime ticks) now and 1 s later:"
+    awk '{print $14, $15}' "/proc/$pid/stat"
+    sleep 1
+    awk '{print $14, $15}' "/proc/$pid/stat"
+    echo "blorg: qemu threads (tid state wchan name):"
+    local t
+    for t in /proc/"$pid"/task/*; do
+        echo "$(basename "$t") $(awk '{print $3}' "$t/stat") $(cat "$t/wchan" 2>/dev/null) $(cat "$t/comm" 2>/dev/null)"
+    done
+    echo "blorg: host load and memory:"
+    cat /proc/loadavg
+    free -m
+    echo "blorg: qemu log tail:"
+    tail -n 20 "$GUEST_QEMU_LOG" 2>/dev/null
+}
+
 # What the hypervisor says about itself, for a snapshot command that hung.
 # Short timeout: a monitor stuck in loadvm answers nothing, and that silence
 # is itself the finding.
 guest_snapshot_diagnose() {
     note "snapshot command failed; hypervisor state follows"
+    guest_qemu_process_report >&2
     local q
     for q in "info status" "info snapshots"; do
         note "> $q"
