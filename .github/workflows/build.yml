@@ -26,6 +26,15 @@ on:
 
 run-name: ${{ github.event_name == 'workflow_dispatch' && format('Build BlorgFS {0} {1}', github.ref_name, inputs.correlation_id) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
+# A newer push to a pull request supersedes the run in flight on it: nobody
+# reads the older commit's verdict, and its guest would run to the end. Only
+# pull requests share a group; every other run (master, a tag, a dispatch)
+# gets its own, because a group also drops a queued run for a newer one and
+# a release or master run must never be dropped.
+concurrency:
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   packages: read
