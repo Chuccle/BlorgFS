@@ -777,6 +777,11 @@ blorg guest revert selftest
 blorg guest wait 300
 [[ "$(blorg guest ssh 'Test-Path C:/blorgfs-ci/probe/after-snapshot.txt' | tr -d '\r')" == "False" ]]
 
+# The report CI relies on after a failure: it must come out of a real
+# QEMU, with the monitor answering, or it is rotting unseen.
+blorg guest host-report "$SESSION_OUT/host-report.txt"
+grep -q 'VM status: running' "$SESSION_OUT/host-report.txt"
+
 echo "selftest: every channel works"
 SH
     guest_session selftest "$@" "$script"
