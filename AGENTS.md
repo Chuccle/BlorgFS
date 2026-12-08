@@ -599,6 +599,7 @@ in `tools/blorg`. Guest code runs in Windows PowerShell 5.1: no PowerShell
 | See the screen (bugcheck?) | `blorg guest screenshot screen.png` |
 | SSH is down, Windows is not | `blorg guest qga-exec 'Get-NetAdapter'` |
 | A bash script of the above, with a transcript | `blorg guest run script.sh` |
+| Host's view of a failure (QEMU, monitor, kernel log) | `blorg guest host-report [file]` |
 | Power off | `blorg guest down` |
 
 `snapshot` and `revert` wait at most `GUEST_SNAPSHOT_TIMEOUT` seconds
@@ -609,6 +610,18 @@ spinning main loop and one parked in a lock look different there). A `loadvm` on
 monitor for the old 600 s limit in CI (`qmp: hmp: timed out`) while every
 other channel and the whole test run passed; a monitor that answers
 nothing is a stuck QEMU, so rerun the job rather than raising the limit.
+
+**What a failed run leaves behind.** `blorg guest host-report` writes the
+host's side in one file: QEMU's CPU time and per-thread state, the
+monitor's `info status/snapshots/block/migrate`, memory and I/O pressure,
+disk, the tap, the busiest processes, and the runner's kernel log filtered
+for KVM, OOM and I/O errors. Each section is best effort, so a dead QEMU
+costs one section. It runs on a failed `guest test` (`host/host-report.txt`),
+a failed `guest run`/`selftest` (`<name>/host-report.txt`), a failed
+snapshot command, and in `guest.yml`'s "Collect host diagnostics" step
+(`host/host-report-final.txt`, also in the log), all in the `guest-results`
+artifact. A silent monitor beside flat QEMU CPU is a deadlock; a monitor
+silent with QEMU spinning is a busy loop.
 
 SSH listens only on the host's loopback (127.0.0.1:2222, key-only,
 Administrator, PowerShell as the shell); the key lives next to the golden

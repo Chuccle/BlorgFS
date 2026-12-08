@@ -57,6 +57,9 @@
 #                                   agent, for when SSH is down but Windows is
 #                                   not
 #   guest qmp <command> [json]      raw QMP, for anything else
+#   guest host-report [out-file]    the host's side of a failure: QEMU's state
+#                                   and monitor, kernel log, load, disk, tap
+#                                   (CI runs it on every failed guest job)
 #
 # Exit codes: 0 pass, 1 checks/tests failed, 2 the tool or environment broke.
 
@@ -578,17 +581,57 @@ guest_qemu_process_report() {
     tail -n 20 "$GUEST_QEMU_LOG" 2>/dev/null
 }
 
+# Everything the host can say about a guest that went wrong, in one text
+# file (or stdout): each section is its own best-effort command, so a dead
+# QEMU or a stuck monitor costs that section and nothing else. The monitor
+# queries run under a short timeout; a monitor that does not answer is a
+# finding, and the process report beside it says whether QEMU was spinning
+# or parked. dmesg is where KVM faults, the OOM killer and I/O errors on the
+# runner's disk would show.
+guest_host_report() {
+    local out="${1:-/dev/stdout}"
+    (
+        set +e
+        echo "== when: $(date -u +%FT%TZ), uptime: $(uptime -p 2>/dev/null)"
+        echo "== host: $(uname -srm), $(nproc) cpus, qemu $(qemu-system-x86_64 --version 2>/dev/null | head -n1)"
+        echo "== guest: cpus=$GUEST_CPUS mem=${GUEST_MEM_MB}MiB run dir $GUEST_RUN_DIR"
+        echo "== qemu process"
+        guest_qemu_process_report 2>&1
+        echo "== monitor"
+        local q
+        for q in "info status" "info snapshots" "info block" "info migrate" "info blockstats"; do
+            echo "> $q"
+            BLORG_QMP_TIMEOUT=10 guest_qmp hmp "$q" 2>&1 || echo "(no answer)"
+        done
+        echo "== memory pressure"
+        grep -E 'MemAvailable|SwapFree|Dirty|Writeback:' /proc/meminfo 2>/dev/null
+        cat /proc/pressure/memory /proc/pressure/io /proc/pressure/cpu 2>/dev/null
+        echo "== disk"
+        df -h "$GUEST_RUN_DIR" "$GUEST_IMAGE_DIR" 2>&1
+        ls -lh "$GUEST_RUN_DIR" 2>&1
+        echo "== tap and listeners"
+        ip -brief addr show "$GUEST_TAP" 2>&1
+        ss -ltnp 2>&1 | grep -E ':(2222|18080|18443)\b'
+        echo "== busiest processes"
+        ps -eo pid,stat,pcpu,pmem,etime,comm --sort=-pcpu 2>&1 | head -n 8
+        echo "== kernel log (kvm, oom, i/o, hung tasks)"
+        { sudo -n dmesg -T 2>/dev/null || dmesg -T 2>/dev/null; } \
+            | grep -iE 'kvm|oom|out of memory|i/o error|blocked for more than|hung task|qemu|tap|blorg' | tail -n 40
+        echo "== serial log tail"
+        tail -n 20 "$GUEST_SERIAL" 2>&1
+    ) >"$out" 2>&1 || true
+    return 0
+}
+
 # What the hypervisor says about itself, for a snapshot command that hung.
 # Short timeout: a monitor stuck in loadvm answers nothing, and that silence
 # is itself the finding.
 guest_snapshot_diagnose() {
-    note "snapshot command failed; hypervisor state follows"
-    guest_qemu_process_report >&2
-    local q
-    for q in "info status" "info snapshots"; do
-        note "> $q"
-        BLORG_QMP_TIMEOUT=10 guest_qmp hmp "$q" >&2 || note "(no answer)"
-    done
+    note "snapshot command failed; host report follows"
+    guest_host_report >&2
+    if [[ -n "${SESSION_OUT:-}" ]]; then
+        guest_host_report "$SESSION_OUT/host-report.txt"
+    fi
 }
 
 # savevm/loadvm with a bounded wait (GUEST_SNAPSHOT_TIMEOUT, default 180 s;
@@ -685,6 +728,7 @@ guest_session() (
     bash -x "$script" 2>&1 | tee "$SESSION_OUT/transcript.txt"
     rc=${PIPESTATUS[0]}
     echo "exit=$rc" >> "$SESSION_OUT/transcript.txt"
+    (( rc == 0 )) || "$BLORG" guest host-report "$SESSION_OUT/host-report.txt"
 
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         {
@@ -760,6 +804,7 @@ cmd_guest() {
                     note "wrote $1" ;;
         qga-exec)   guest_qga exec 600 "$@" ;;
         qmp)        guest_qmp "$@" ;;
+        host-report) guest_host_report "$@" ;;
         host-setup) guest_host_setup ;;
         image)      guest_image "$@" ;;
         image-key)  guest_image_key ;;
@@ -1142,6 +1187,7 @@ guest_test() (
         mkdir -p "$out/host"
         cp -f "$GUEST_SERIAL" "$GUEST_QEMU_LOG" "$out/host/" 2>/dev/null || true
         "$BLORG" guest screenshot "$out/host/screen.png" >/dev/null 2>&1 || true
+        (( code == 0 )) || "$BLORG" guest host-report "$out/host/host-report.txt" || true
         if (( keep )); then
             # The server and its corpus stay too: B: is only useful with both.
             echo "blorg guest test: guest left running (--keep); drive it with: blorg guest ..."
