@@ -185,6 +185,18 @@ jobs:
         printf '%s\n' "$SCRIPT" > "$RUNNER_TEMP/script.sh"
         tools/blorg guest run --out guest-results "$RUNNER_TEMP/script.sh"
 
+    # The host's side of a failure, taken while the guest is still up: QEMU's
+    # state and monitor, the runner's kernel log, memory and disk. Anything
+    # the steps above already wrote stays; this adds what only the host can
+    # see, which is all there is when QEMU itself is the thing that broke.
+    - name: Collect host diagnostics
+      if: failure() || cancelled()
+      run: |
+        mkdir -p guest-results/host
+        tools/blorg guest host-report guest-results/host/host-report-final.txt || true
+        cat guest-results/host/host-report-final.txt || true
+        cp -f "$GUEST_HOME"/run/qemu.log "$GUEST_HOME"/run/serial.log guest-results/host/ 2>/dev/null || true
+
     - name: Power off the guest
       if: always()
       run: tools/blorg guest down || true
