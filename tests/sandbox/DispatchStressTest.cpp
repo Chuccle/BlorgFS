@@ -26,6 +26,7 @@ extern "C" {
 }
 
 #include "DeviceKindScope.h"
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -177,7 +178,7 @@ TEST_F(DispatchStressTest, ManyThreadsOpenAndCloseWithoutLosingCounts)
     meta.Size = 4096;
 
     PCOMMON_CONTEXT node = nullptr;
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(root, &path, &meta, volume, &node));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(root, &path, &meta, volume, &node));
     BlorgPathCacheTakeTicket(&((PFCB)node)->MetaTicket);
     BlorgNodeTablePublish(node);
 

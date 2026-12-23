@@ -151,7 +151,7 @@ static NTSTATUS DriverCreateDiskDeviceObject(PDRIVER_OBJECT DriverObject, PDEVIC
 // descend to a leaf-most node (an FCB, or a DCB with no children), free it
 // (BlorgFreeFileContext unlinks it from its parent's ChildrenList), and
 // restart from the root until the tree is empty. Runs only at volume
-// teardown, after the FSP queue is drained and no handles remain, so no
+// teardown, when no handle or request remains, so no
 // locking is needed. Without this walk, any nodes still cached in the
 // tree would outlive the lookaside lists they were allocated from.
 //
@@ -259,15 +259,6 @@ NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJE
         return result;
     }
 
-    result = BlorgCreateWorkQueue();
-
-    if (!NT_SUCCESS(result))
-    {
-        BlorgNodeTableTeardown();
-        DriverDeleteVolumeNodes(volumeDeviceObject);
-        return result;
-    }
-
     FsRtlNotifyInitializeSync(&devExt->NotifySync);
     InitializeListHead(&devExt->NotifyList);
 
@@ -282,7 +273,7 @@ NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJE
 //
 // Tears down the volume device object: stops the change feed, which
 // reports into the notify package, completes/frees the notify sync
-// object, destroys the work queue, retires the node table and its reap
+// object, retires the node table and its reap
 // worker (before the tree walk, so no work item can race the frees),
 // releases the VCB, the remaining node tree, and the root DCB, deletes
 // the lookaside lists, and deletes the device -- mirrors the init order
@@ -290,15 +281,9 @@ NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJE
 // completes any still-pending NOTIFY_CHANGE_DIRECTORY IRPs and frees the
 // notify sync object; safe even if no notifies were ever registered.
 //
-// The work queue is destroyed before the node frees below, and that order
-// is not free: freeing a node runs FsRtlUninitializeOplock, which hands
-// every IRP the oplock package still holds to BlorgOplockComplete -- after
-// the queue has been stopped and drained. BlorgOplockComplete checks the
-// ThreadsActive gate for that reason and completes those IRPs rather than
-// queueing them where nothing would ever pick them up. Reversing the order
-// here instead would run oplock-released IRPs through live workers against
-// a volume already mid-teardown, which is worse; the gate keeps the
-// teardown sequence as it is and makes the late completions safe.
+// Freeing a node completes every IRP its oplock still parks through
+// BlorgOplockComplete, so the caller clears global.VolumeDeviceObject first:
+// that is how the callback knows to fail them rather than post them.
 //
 static VOID DriverDeleteVolumeDeviceObject(PDEVICE_OBJECT VolumeDeviceObject)
 {
@@ -307,7 +292,6 @@ static VOID DriverDeleteVolumeDeviceObject(PDEVICE_OBJECT VolumeDeviceObject)
         BlorgChangeFeedStop();
         FsRtlNotifyUninitializeSync(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NotifySync);
 
-        BlorgDestroyWorkQueue();
         BlorgNodeTableTeardown();
         DriverDeleteVolumeNodes(VolumeDeviceObject);
     }
@@ -381,9 +365,9 @@ static VOID DriverDeleteFileSystemDeviceObject(PDEVICE_OBJECT FileSystemDeviceOb
 
         if (volumeDeviceObject)
         {
+            global.VolumeDeviceObject = NULL;
             ObDereferenceObject(volumeDeviceObject);
             DriverDeleteVolumeDeviceObject(volumeDeviceObject);
-            global.VolumeDeviceObject = NULL;
         }
 
         IoUnregisterFileSystem(FileSystemDeviceObject);
@@ -616,6 +600,7 @@ static NTSTATUS DriverConfigure(PUNICODE_STRING RegistryPath, PUNICODE_STRING Di
     global.ReadAheadAdapt = TRUE;
     global.ReadAheadMaxGranularity = READ_AHEAD_MAX_GRANULARITY;
     global.ReadFairBudget = READ_FAIR_BUDGET;
+    global.ReadFairFetches = READ_FAIR_FETCHES;
     global.ChangeFeed = TRUE;
     global.SubtreeEntries = SUBTREE_ENTRIES;
     global.DiskCacheMb = 0;
@@ -769,6 +754,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_CLOSE] = BlorgClose;
     DriverObject->MajorFunction[IRP_MJ_READ] = BlorgRead;
     DriverObject->MajorFunction[IRP_MJ_QUERY_INFORMATION] = BlorgQueryInformation;
+    DriverObject->MajorFunction[IRP_MJ_SET_INFORMATION] = BlorgSetInformation;
     DriverObject->MajorFunction[IRP_MJ_QUERY_EA] = BlorgQueryEa;
     DriverObject->MajorFunction[IRP_MJ_FLUSH_BUFFERS] = BlorgFlushBuffers;
     DriverObject->MajorFunction[IRP_MJ_QUERY_VOLUME_INFORMATION] = BlorgQueryVolumeInformation;

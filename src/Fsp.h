@@ -1,8 +1,8 @@
 ﻿#pragma once
 
 //
-//  IRP context flags and the FSP work-queue posting/requeue/oplock-completion
-//  declarations used to hand IRPs off to worker threads.
+//  IRP context flags, and running a request's later passes at PASSIVE_LEVEL
+//  (Fsp.c).
 //
 
 #define IRP_CONTEXT_FLAG_WAIT                       0x00000002
@@ -10,9 +10,8 @@
 #define IRP_CONTEXT_FLAG_IN_FSP                     0x00000200
 
 //
-//  Set by the async-HTTP completion routine when the network result for a
-//  posted IRP is ready, so the second FSP worker pass knows to skip the
-//  network call and run only the PASSIVE_LEVEL post-processing.
+//  Set by the completion of a lookup the IRP waited for, just before it runs
+//  the IRP's next pass, so that pass uses the answer rather than asking again.
 //
 #define IRP_CONTEXT_FLAG_NET_DONE                   0x00004000
 
@@ -25,8 +24,8 @@
 //
 //  It has to be captured at dispatch and carried, not re-derived later:
 //  BlorgIsIrpTopLevel overwrites the top-level IRP a few lines further on,
-//  and a posted request re-enters on an FSP worker whose top-level is
-//  FSRTL_FSP_TOP_LEVEL_IRP, by which point the distinction is gone.
+//  and a posted request re-enters on a worker whose top-level is the IRP
+//  itself or FSRTL_FSP_TOP_LEVEL_IRP, by which point the distinction is gone.
 //
 //  The distinction matters because the two are not the same request. A
 //  demand read has an application waiting inside CcCopyRead and its
@@ -68,14 +67,10 @@ inline VOID BlorgSetupIrpContext(PIRP Irp, BOOLEAN Wait)
 
 NTSTATUS BlorgFsdPostRequest(PIRP Irp);
 
-NTSTATUS BlorgFsdRequeueRequest(PIRP Irp);
+VOID BlorgFspDispatch(PIRP Irp);
 
 NTSTATUS BlorgPrePostIrp(PVOID Context, PIRP Irp);
 
 VOID BlorgOplockPrePostIrp(PVOID Context, PIRP Irp);
 
 VOID BlorgOplockComplete(PVOID Context, PIRP Irp);
-
-NTSTATUS BlorgCreateWorkQueue(VOID);
-
-VOID BlorgDestroyWorkQueue(VOID);

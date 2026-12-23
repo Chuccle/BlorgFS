@@ -1,11 +1,8 @@
 //
 // Driver load, mount and unload through the real Driver.c: DriverEntry, the
 // dispatch table it fills, and the teardown an unload and every failed load
-// share.
-//
-// The leak checks are the point. A step added to DriverEntry or to the
-// volume's creation without its undo shows up here as a device, a pool
-// block or a work item still live, at whichever failure strands it.
+// share. A step added without its undo shows up as a device, a pool block
+// or a work item still live at the failure that strands it.
 //
 
 #include <gtest/gtest.h>
@@ -13,6 +10,8 @@
 extern "C" {
 #include "SandboxSocket.h"
 }
+
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -150,7 +149,7 @@ TEST_F(DriverTest, UnloadFreesTheNodesStillInTheTree)
     DIRECTORY_ENTRY_METADATA meta = {};
     PCOMMON_CONTEXT node = nullptr;
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(BlorgGetVolumeDeviceExtension(global.VolumeDeviceObject)->RootDcb,
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(BlorgGetVolumeDeviceExtension(global.VolumeDeviceObject)->RootDcb,
         &path, &meta, global.VolumeDeviceObject, &node));
 
     Driver.DriverUnload(&Driver);
@@ -171,7 +170,7 @@ TEST_F(DriverTest, ConfigurationIsSettledBeforeTheFilesystemIsRegistered)
     DriverModelOnRegister([]
     {
         settled = global.RemoteAddressInfo && global.RemoteHostAnsi && global.ChangeFeed &&
-            0 != global.ReadAheadGranularity && 0 != global.SubtreeEntries;
+            0 != global.ReadAheadGranularity && 0 != global.ReadFairFetches && 0 != global.SubtreeEntries;
     });
 
     ASSERT_EQ(STATUS_SUCCESS, Load());

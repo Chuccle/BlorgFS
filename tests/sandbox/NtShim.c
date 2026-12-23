@@ -27,12 +27,60 @@
 
 BOOLEAN ShimTraceEnabled = FALSE;
 
+//
+// Kernel APCs are disabled by the driver's own entry points, and a test that
+// calls past them is standing in for one, so a lock taken with APCs enabled
+// is reported only where nothing can have disabled them for the driver: on
+// the thread of a work item or a network completion.
+//
 VOID KeEnterCriticalRegion(VOID)
 {
     KmRequireIrqlAtMost(APC_LEVEL, "KeEnterCriticalRegion");
+    KmApcState()->Disabled++;
 }
 
-VOID KeLeaveCriticalRegion(VOID) {}
+VOID KeLeaveCriticalRegion(VOID)
+{
+    KmApcState()->Disabled--;
+}
+
+BOOLEAN KeAreApcsDisabled(VOID)
+{
+    const KM_APC_STATE* apc = KmApcState();
+
+    return !apc->OnBareThread || apc->Disabled > 0;
+}
+
+VOID ShimRequireApcsDisabled(const char* Api)
+{
+    if (!KeAreApcsDisabled())
+    {
+        KmReportViolation(KmViolationIrql, "%s called with kernel APCs enabled", Api);
+    }
+}
+
+KM_APC_STATE ShimEnterBareThread(VOID)
+{
+    KM_APC_STATE* apc = KmApcState();
+    const KM_APC_STATE outer = *apc;
+
+    apc->Disabled = 0;
+    apc->OnBareThread = TRUE;
+
+    return outer;
+}
+
+VOID ShimLeaveBareThread(KM_APC_STATE Outer)
+{
+    KM_APC_STATE* apc = KmApcState();
+
+    if (0 != apc->Disabled)
+    {
+        KmReportViolation(KmViolationIrql, "a routine returned %ld critical regions off balance", apc->Disabled);
+    }
+
+    *apc = Outer;
+}
 
 ///////////////////////////////////////////////////////////////////////////
 // Pool
@@ -738,13 +786,18 @@ BOOLEAN IoCancelIrp(PIRP Irp)
 
 //
 // In the kernel this ORs SL_PENDING_RETURNED into the current stack
-// location. Here it just records the fact, so a test can assert that
+// location. Here it also records the fact on the IRP, so a test can assert that
 // every asynchronously-completed request was marked -- the contract whose
 // violation is invisible until a filter sits above the driver.
 //
 VOID IoMarkIrpPending(PIRP Irp)
 {
     Irp->PendingReturned = TRUE;
+
+    if (Irp->StackLocation)
+    {
+        Irp->StackLocation->Control |= SL_PENDING_RETURNED;
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -1079,8 +1132,11 @@ ULONG ShimDrainWorkItems(VOID)
         unsigned char saved = KmGetIrql();
         KmSetIrql(PASSIVE_LEVEL);
 
+        const KM_APC_STATE outer = ShimEnterBareThread();
+
         item->Routine(item->DeviceObject, item->Context);
 
+        ShimLeaveBareThread(outer);
         KmSetIrql(saved);
         ran++;
     }
@@ -1231,71 +1287,6 @@ NTSTATUS KeExpandKernelStackAndCalloutEx(
     return STATUS_SUCCESS;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Cancel-safe queue
-///////////////////////////////////////////////////////////////////////////
-
-NTSTATUS IoCsqInitialize(
-    PIO_CSQ Csq,
-    IO_CSQ_INSERT_IRP* CsqInsertIrp,
-    IO_CSQ_REMOVE_IRP* CsqRemoveIrp,
-    IO_CSQ_PEEK_NEXT_IRP* CsqPeekNextIrp,
-    IO_CSQ_ACQUIRE_LOCK* CsqAcquireLock,
-    IO_CSQ_RELEASE_LOCK* CsqReleaseLock,
-    IO_CSQ_COMPLETE_CANCELED_IRP* CsqCompleteCanceledIrp)
-{
-    Csq->CsqInsertIrp = CsqInsertIrp;
-    Csq->CsqRemoveIrp = CsqRemoveIrp;
-    Csq->CsqPeekNextIrp = CsqPeekNextIrp;
-    Csq->CsqAcquireLock = CsqAcquireLock;
-    Csq->CsqReleaseLock = CsqReleaseLock;
-    Csq->CsqCompleteCanceledIrp = CsqCompleteCanceledIrp;
-
-    return STATUS_SUCCESS;
-}
-
-//
-// The kernel marks the IRP pending here, inside the queue lock, before the
-// driver's insert callback runs. A driver that additionally calls
-// IoMarkIrpPending around this is double-marking -- which is why the model
-// does it rather than leaving it to the caller to imitate.
-//
-// DriverContext[3] is the queue's while the IRP is in it, as the kernel's
-// is: it holds the context, or the queue itself, and removal clears it.
-// Anything a driver keeps there is gone by the time a worker dequeues it.
-//
-VOID IoCsqInsertIrp(PIO_CSQ Csq, PIRP Irp, PIO_CSQ_IRP_CONTEXT Context)
-{
-    KIRQL irql = 0;
-
-    Csq->CsqAcquireLock(Csq, &irql);
-
-    IoMarkIrpPending(Irp);
-    Irp->Tail.Overlay.DriverContext[3] = Context ? (PVOID)Context : (PVOID)Csq;
-    Csq->CsqInsertIrp(Csq, Irp);
-
-    Csq->CsqReleaseLock(Csq, irql);
-}
-
-PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext)
-{
-    KIRQL irql = 0;
-
-    Csq->CsqAcquireLock(Csq, &irql);
-
-    PIRP irp = Csq->CsqPeekNextIrp(Csq, NULL, PeekContext);
-
-    if (irp)
-    {
-        Csq->CsqRemoveIrp(Csq, irp);
-        irp->Tail.Overlay.DriverContext[3] = NULL;
-    }
-
-    Csq->CsqReleaseLock(Csq, irql);
-
-    return irp;
-}
-
 PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP Irp)
 {
     return Irp->StackLocation;
@@ -1308,7 +1299,6 @@ static OBJECT_TYPE* IoFileObjectTypeObject = (OBJECT_TYPE*)&IoFileObjectTypeObje
 POBJECT_TYPE* IoFileObjectType = &IoFileObjectTypeObject;
 
 ULONG KeGetCurrentProcessorIndex(VOID) { return 0; }
-ULONG KeQueryActiveProcessorCountEx(USHORT G) { (void)G; return 1; }
 ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return 1; }
 
 //
@@ -1350,7 +1340,7 @@ PEPROCESS PsGetCurrentProcess(VOID)
 
 //
 // Top-level IRP is per-thread in the kernel and must be per-thread here:
-// the recursion guards in Util.h and FspWorkQueue.h exist to tell a
+// the recursion guards in Util.h and Fsp.h exist to tell a
 // re-entrant call apart from a fresh request, and a shared global would
 // make two sandbox threads see each other's re-entrancy.
 //

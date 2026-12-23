@@ -132,16 +132,11 @@ BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS Sections, MMFLUSH_TYPE Flus
 }
 
 //
-// A cache miss at PASSIVE with Wait=FALSE is what Cc uses to tell the
-// caller "this would block, come back on a thread that can wait" -- Read.c
-// answers by reposting to the FSP worker pool, which is the entire reason
-// that pool exists (see FspWorkQueue.c's header comment). An always-TRUE
-// stub makes that branch structurally unreachable: no dispatch test could
-// ever exercise it, whatever it wrote, because the driver would never see
-// the FALSE that triggers it. ShimForceNextCcCopyReadMiss makes it
-// reachable on demand instead of leaving it permanently dead. It answers
-// the next Wait=TRUE copy, the one a synchronous file object's read makes,
-// since that is the call a test can drive without a worker thread.
+// A FALSE from CcCopyReadEx is Cc telling a caller that would not wait that
+// the pages are not there, which Read.c answers with CcAsyncCopyRead. An
+// always-TRUE stub would make that branch unreachable from any test;
+// ShimForceNextCcCopyReadMiss makes it reachable on demand. As in the
+// kernel, a copy that may wait never misses.
 //
 static volatile LONG CcCopyReadForceMiss = 0;
 
@@ -177,7 +172,7 @@ BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID
 {
     (void)F; (void)O; (void)L; (void)B; (void)T;
 
-    if (W && InterlockedCompareExchange(&CcCopyReadForceMiss, 0, 1))
+    if (!W && InterlockedCompareExchange(&CcCopyReadForceMiss, 0, 1))
     {
         return FALSE;
     }
@@ -190,6 +185,75 @@ BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID
 
     ShimAdvancePerformanceCounter(InterlockedCompareExchange64(&CcCopyReadTicks, 0, 0));
 
+    return TRUE;
+}
+
+//
+// Cc's asynchronous copy, as measured on the kernel: TRUE means taken, and
+// the callback runs later at PASSIVE_LEVEL on another thread, with the MDL
+// still locked. The work item stands in for that thread; the IoStatus is written before the callback, as Cc writes it, so a
+// completion that ignores a failure is caught.
+//
+static SHIM_CC_ASYNC CcAsyncNext = ShimCcAsyncPends;
+static NTSTATUS CcAsyncStatus = STATUS_SUCCESS;
+
+typedef struct _CC_ASYNC_PENDED
+{
+    PIO_WORKITEM WorkItem;
+    PCC_ASYNC_READ_CONTEXT Async;
+    PIO_STATUS_BLOCK IoStatus;
+    NTSTATUS Status;
+    ULONG Length;
+} CC_ASYNC_PENDED;
+
+VOID ShimForceNextCcAsyncCopyRead(SHIM_CC_ASYNC How, NTSTATUS Status)
+{
+    CcAsyncNext = How;
+    CcAsyncStatus = Status;
+}
+
+static VOID CcAsyncWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    (void)DeviceObject;
+
+    const CC_ASYNC_PENDED pended = *(CC_ASYNC_PENDED*)Context;
+
+    IoFreeWorkItem(pended.WorkItem);
+    free(Context);
+
+    pended.IoStatus->Status = pended.Status;
+    pended.IoStatus->Information = NT_SUCCESS(pended.Status) ? pended.Length : 0;
+    pended.Async->CompletionRoutine(pended.Async->Context);
+}
+
+BOOLEAN CcAsyncCopyRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T, PCC_ASYNC_READ_CONTEXT C)
+{
+    (void)O; (void)W; (void)B; (void)T;
+
+    const SHIM_CC_ASYNC how = CcAsyncNext;
+    const NTSTATUS status = CcAsyncStatus;
+
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncPends, STATUS_SUCCESS);
+
+    if (ShimCcAsyncRaises == how)
+    {
+        RaiseException((DWORD)status, 0, 0, NULL);
+    }
+
+    if (ShimCcAsyncRefuses == how)
+    {
+        return FALSE;
+    }
+
+    CC_ASYNC_PENDED* pended = malloc(sizeof(*pended));
+
+    pended->WorkItem = IoAllocateWorkItem(F->DeviceObject);
+    pended->Async = C;
+    pended->IoStatus = S;
+    pended->Status = status;
+    pended->Length = L;
+
+    IoQueueWorkItem(pended->WorkItem, CcAsyncWorker, DelayedWorkQueue, pended);
     return TRUE;
 }
 
@@ -510,13 +574,11 @@ PEPROCESS IoGetRequestorProcess(PIRP Irp) { (void)Irp; return PsGetCurrentProces
 VOID IoAcquireVpbSpinLock(PKIRQL Irql) { if (Irql) { *Irql = 0; } }
 VOID IoReleaseVpbSpinLock(KIRQL Irql) { (void)Irql; }
 
-BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE R) { return (BOOLEAN)(R->ExclusiveOwner == KmSchedThreadId()); }
-
 //
 // Exclusive becomes shared with no window between, as in the kernel. Under
 // the scheduler the shared holders it lets in are real, so a path that
 // converts and then still needs the resource exclusive fails the check
-// above. Outside it the SRW lock cannot convert, and the resource stays
+// in ExIsResourceAcquiredExclusiveLite. Outside it the SRW lock cannot convert, and the resource stays
 // exclusive, which only serialises.
 //
 VOID ExConvertExclusiveToSharedLite(PERESOURCE R)
@@ -550,8 +612,8 @@ NTSTATUS ObReferenceObjectByHandle(HANDLE H, ACCESS_MASK A, POBJECT_TYPE T, KPRO
 
     //
     // A NULL handle must fail, matching real Windows -- callers (e.g.
-    // FspWorkQueue.c's FspStopWorkQueueThreads, when PsCreateSystemThread's
-    // own no-op stub leaves ThreadHandle[i] NULL) rely on the failure to
+    // ChangeFeed.c's stop, when PsCreateSystemThread's own no-op stub
+    // leaves the thread handle NULL) rely on the failure to
     // skip a wait on an object that was never created. An unconditional
     // success here previously produced a NULL PVOID* that
     // KeWaitForSingleObject then dereferenced.
@@ -585,7 +647,6 @@ NTSTATUS PsCreateSystemThread(PHANDLE T, ULONG A, POBJECT_ATTRIBUTES Ob, HANDLE 
 NTSTATUS PsTerminateSystemThread(NTSTATUS S) { return S; }
 
 PVOID KeGetCurrentThread(VOID) { return PsGetCurrentThread(); }
-LONG KeSetBasePriorityThread(PVOID T, LONG P) { (void)T; (void)P; return 0; }
 
 //
 // KeQueryPerformanceCounter's backing counter ticks once per call, not
@@ -604,61 +665,6 @@ VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns)
 {
     InterlockedExchangeAdd64(&InterruptTimeOffset, (LONG64)Ticks100ns);
 }
-
-//
-// A real wait, same rationale as KeWaitForSingleObject's (NtShim.c): the
-// signal that satisfies FspWorkQueue.c's BlorgFspDispatch loop -- work posted,
-// or shutdown requested -- comes from a genuinely different thread, so a
-// stub that does not actually block cannot distinguish "no work yet" from
-// "terminating" and cannot be driven by a real producer/consumer test.
-// Object[] entries are PKEVENT, the same struct KeInitializeEvent/
-// KeSetEvent use, so this waits on their real Win32 handles directly.
-//
-// Bounded rather than INFINITE for the same reason KeWaitForSingleObject
-// is: a driver bug that never signals should fail the test with a
-// diagnostic, not hang the suite.
-//
-NTSTATUS KeWaitForMultipleObjects(
-    ULONG Count, PVOID Object[], WAIT_TYPE Type, KWAIT_REASON Reason,
-    KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlock)
-{
-    (void)Reason; (void)Mode; (void)Alertable; (void)Timeout; (void)WaitBlock;
-
-    KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeWaitForMultipleObjects");
-
-    if (KmSchedActive())
-    {
-        //
-        // Same hazard as KeWaitForSingleObject under the executor: a
-        // real wait parks the only host thread. Fail loudly rather than
-        // hang.
-        //
-        KmReportViolation(KmViolationLifetime,
-            "KeWaitForMultipleObjects under systematic exploration");
-        return STATUS_TIMEOUT;
-    }
-
-    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
-
-    for (ULONG i = 0; i < Count; ++i)
-    {
-        PKEVENT event = (PKEVENT)Object[i];
-        handles[i] = event->Handle;
-    }
-
-    DWORD result = WaitForMultipleObjects(Count, handles, (WaitAll == Type), 30000);
-
-    if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + Count)
-    {
-        return STATUS_WAIT_0 + (result - WAIT_OBJECT_0);
-    }
-
-    KmReportViolation(KmViolationLifetime,
-        "KeWaitForMultipleObjects timed out -- a signal never arrived");
-
-    return STATUS_TIMEOUT;
-}
-
 
 ///////////////////////////////////////////////////////////////////////////
 // Rtl

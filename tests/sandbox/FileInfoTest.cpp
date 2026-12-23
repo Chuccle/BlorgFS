@@ -126,6 +126,16 @@ protected:
         return req;
     }
 
+    QueryRequest* PrepareSet(FILE_INFORMATION_CLASS infoClass, PVOID buffer, ULONG length)
+    {
+        QueryRequest* req = PrepareFileQuery(Fcb, infoClass, buffer, 0);
+
+        req->Stack.MajorFunction = IRP_MJ_SET_INFORMATION;
+        req->Stack.Parameters.SetFile.FileInformationClass = infoClass;
+        req->Stack.Parameters.SetFile.Length = length;
+        return req;
+    }
+
     QueryRequest* PrepareVolumeQuery(FS_INFORMATION_CLASS infoClass, PVOID buffer, ULONG length)
     {
         Requests.push_back(std::make_unique<QueryRequest>());
@@ -194,6 +204,54 @@ TEST_F(FileInfoTest, PositionInformationTooSmallBufferIsRejected)
     QueryRequest* req = PrepareFileQuery(Fcb, FilePositionInformation, &buffer, 2);
 
     EXPECT_EQ(STATUS_BUFFER_TOO_SMALL, BlorgQueryInformation(Volume, &req->Irp));
+}
+
+//
+// Setting the position of a handle opened for overlapped I/O reaches the
+// driver; a synchronous handle's stops at the I/O manager. Refusing it
+// failed every .NET FileStream opened for asynchronous reads.
+//
+TEST_F(FileInfoTest, SettingThePositionMovesTheHandle)
+{
+    FILE_POSITION_INFORMATION buffer{};
+    buffer.CurrentByteOffset.QuadPart = 0x140000000;
+    QueryRequest* req = PrepareSet(FilePositionInformation, &buffer, sizeof(buffer));
+
+    EXPECT_EQ(STATUS_SUCCESS, BlorgSetInformation(Volume, &req->Irp));
+    EXPECT_EQ(0x140000000, req->FileObject.CurrentByteOffset.QuadPart);
+    EXPECT_EQ(1u, req->Irp.CompletionCount);
+}
+
+TEST_F(FileInfoTest, APositionTheHandleCannotHaveIsRefused)
+{
+    FILE_POSITION_INFORMATION buffer{};
+    buffer.CurrentByteOffset.QuadPart = -1;
+    QueryRequest* negative = PrepareSet(FilePositionInformation, &buffer, sizeof(buffer));
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgSetInformation(Volume, &negative->Irp));
+
+    const ULONG alignment = Volume->AlignmentRequirement;
+    Volume->AlignmentRequirement = 511;
+    buffer.CurrentByteOffset.QuadPart = 100;
+    QueryRequest* unaligned = PrepareSet(FilePositionInformation, &buffer, sizeof(buffer));
+    unaligned->FileObject.Flags = FO_NO_INTERMEDIATE_BUFFERING;
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgSetInformation(Volume, &unaligned->Irp));
+    EXPECT_EQ(0, unaligned->FileObject.CurrentByteOffset.QuadPart);
+
+    QueryRequest* buffered = PrepareSet(FilePositionInformation, &buffer, sizeof(buffer));
+    EXPECT_EQ(STATUS_SUCCESS, BlorgSetInformation(Volume, &buffered->Irp));
+    Volume->AlignmentRequirement = alignment;
+
+    QueryRequest* shortened = PrepareSet(FilePositionInformation, &buffer, 4);
+    EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, BlorgSetInformation(Volume, &shortened->Irp));
+}
+
+TEST_F(FileInfoTest, NothingElseCanBeSet)
+{
+    FILE_BASIC_INFORMATION buffer{};
+    QueryRequest* req = PrepareSet(FileBasicInformation, &buffer, sizeof(buffer));
+
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgSetInformation(Volume, &req->Irp));
+    EXPECT_EQ(1u, req->Irp.CompletionCount);
 }
 
 TEST_F(FileInfoTest, NameInformationCopiesTheFullPath)
@@ -621,9 +679,8 @@ TEST_F(FileInfoTest, VolumeInformationOnNonVolumeDeviceReturnsInvalidDeviceReque
 
 // The reply buffer is a pool block the I/O manager did not clear, and every
 // byte below IoStatus.Information is copied to the caller. Each class is
-// asked twice over blocks holding different bytes: any byte the handler left
-// alone, padding included, differs between the two answers. Asserting on
-// named fields cannot see padding at all.
+// asked twice over blocks holding different bytes, so a byte the handler
+// left alone, padding included, differs between the answers.
 template <typename Query>
 static void ExpectRepliesIndependentOfTheBuffer(const std::vector<int>& Classes, Query Ask)
 {

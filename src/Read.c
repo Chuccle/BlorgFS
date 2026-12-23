@@ -191,10 +191,11 @@ static ULONG64 ReadCurrentStreak(const FCB* Fcb)
 
 //
 // Transport load is not a reason to grow. There used to be a rule that said
-// it was, and it was wrong. The policy grew whenever the transport was busy, on the argument that a
-// saturated link makes a small granule's extra waits visible while a large
-// one makes fewer reads wait at all -- measured as 28.9% of reads over a
-// frame at 128 KB against 13.7% at 512 KB, eight streams.
+// it was, and it was wrong. The policy grew whenever the transport was busy,
+// on the argument that a saturated link makes a small granule's extra waits
+// visible while a large one makes fewer reads wait at all -- measured as
+// 28.9% of reads over a frame at 128 KB against 13.7% at 512 KB, eight
+// streams.
 //
 // Those numbers came from readers going flat out, which have no deadline
 // and sit permanently at the read-ahead frontier. Pinning the granule and
@@ -291,8 +292,11 @@ static BOOLEAN ReadIsGreedy(const FCB* Fcb)
 // counted in flight, so a file that faults does not also get extra
 // read-ahead.
 //
-// Every fetch, demand included, waits once READ_FAIR_MAX_FETCHES are in
-// flight, and demand waiting for that goes out ahead of any read-ahead.
+// A file with a fetch in flight sends no more, demand included, once
+// ReadFairFetches are, and what waits for that goes out in
+// the same fair order. One with none in flight still goes at once. Without
+// that, eight overlapped reads of one file held every slot, and the player
+// beside them on a 250 Mbit link missed every deadline.
 // Nothing else bounds demand: after a few buffered reads of a 40 MB file,
 // the guest's mapped read of it faulted a page at a time and issued
 // 10,100 4 KB fetches at once. Their connects overran the server's accept
@@ -302,14 +306,12 @@ static BOOLEAN ReadIsGreedy(const FCB* Fcb)
 // Held, not waited for: Cc issues read-ahead from its own worker threads,
 // which every file on the system shares, and blocking one there would
 // stall the player's read-ahead behind the copy's. A held IRP is already
-// marked pending and costs nothing until it is released. Release happens
-// at <= DISPATCH_LEVEL on a fetch completion, and a request can only be
-// built at PASSIVE_LEVEL (HttpBuildRequest), so each held IRP is issued
-// from a work item allocated when it was held.
+// marked pending and costs nothing until it is released. The fetch
+// completion that makes room for it sends it (ReadFairIssueHeld).
 //
 // Nothing is held for the budget unless its own file has something in
 // flight, so a completion on that file is always coming to release it,
-// and nothing waits for the fetch limit unless that many are in flight.
+// and nothing waits for the fetch limit unless something is in flight.
 // The budget alone cannot be what releases it: demand is never held for
 // it, and other files faulting can keep the link past the budget for as
 // long as they run. Beside two copies on the reference link that stranded
@@ -328,7 +330,7 @@ static struct
     ULONG64 VirtualTime;        // Start tag of the latest fetch admitted
     ULONG InFlightFetches;      // Admitted fetches not yet settled
     LIST_ENTRY Held;            // Held read-ahead IRPs, in arrival order
-    LIST_ENTRY Waiting;         // Demand held for READ_FAIR_MAX_FETCHES, in arrival order
+    LIST_ENTRY Waiting;         // Files with demand held for the fetch limit (NON_PAGED_NODE.ReadWaiting)
 } ReadFair;
 
 VOID BlorgReadInit(VOID)
@@ -343,6 +345,7 @@ VOID BlorgReadInit(VOID)
 
 static IO_WORKITEM_ROUTINE ReadFairWorker;
 static IO_WORKITEM_ROUTINE ReadRefetchWorker;
+static VOID ReadFairSend(PIRP Irp, ULONG Length);
 
 //
 // The nonpaged node of the file a read is for. A file object's
@@ -362,33 +365,52 @@ static PNON_PAGED_NODE ReadFairNode(PIRP Irp)
 //
 static BOOLEAN ReadFairMustHold(PNON_PAGED_NODE Node, BOOLEAN MayHold)
 {
-    const ULONG64 budget = global.ReadFairBudget;
-    const BOOLEAN overBudget = MayHold && (0 != budget) && (ReadFair.InFlightBytes >= budget) && (0 != Node->ReadFetchesInFlight);
+    if (ReadFair.InFlightFetches >= READ_FAIR_MAX_FETCHES)
+    {
+        return TRUE;
+    }
 
-    return overBudget || ReadFair.InFlightFetches >= READ_FAIR_MAX_FETCHES;
+    const ULONG64 budget = global.ReadFairBudget;
+    const BOOLEAN overBudget = MayHold && (0 != budget) && (ReadFair.InFlightBytes >= budget);
+
+    return (0 != Node->ReadFetchesInFlight) && (overBudget || ReadFair.InFlightFetches >= global.ReadFairFetches);
 }
 
 //
-// Charges a fetch to its file and admits it to the link, or holds it when
-// READ_FAIR_MAX_FETCHES are already in flight, or when MayHold, the link is
-// past its budget and the file already has a fetch in flight. Returns
+// Counts a fetch in flight for its file. Under the lock.
+//
+static VOID ReadFairCharge(PIRP Irp, PNON_PAGED_NODE Node)
+{
+    BlorgSetIrpContextFlag(Irp, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
+
+    ReadFair.InFlightBytes += IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length;
+    ReadFair.InFlightFetches++;
+    Node->ReadFetchesInFlight++;
+}
+
+//
+// Charges a fetch to its file and admits it to the link, or holds it
+// (ReadFairMustHold). MayHold is whether the budget can hold it. Returns
 // STATUS_SUCCESS when admitted and STATUS_PENDING when held.
 //
-// A held IRP is released from a work item, allocated outside the spin lock
-// so that no admission waits there on the pool. A read the lock finds must
+// A held IRP carries a work item for when its release cannot send it
+// (ReadFairIssueHeld), allocated outside the spin lock so that no admission
+// waits there on the pool. A read the lock finds must
 // be held drops it, allocates one and decides again: only the lock's
 // answer counts, so nothing is admitted past the limit for want of a work
 // item. One that cannot be allocated fails the read with
 // STATUS_INSUFFICIENT_RESOURCES. The work item lives in DriverContext[2]
 // until the read is released -- the slot ReadIssueFetch stamps with the
 // issue time, which a held IRP has not reached. Its start tag waits in
-// DriverContext[1], which a read otherwise uses only to carry its arrival
-// stamp across the FSP queue, before it gets here.
+// DriverContext[1], which a read otherwise leaves unused, and Valid, how
+// much of it lies before end of file, in IoStatus.Information.
 //
 // PASSIVE_LEVEL: BlorgVolumeRead's inline path.
 //
-static NTSTATUS ReadFairAdmit(PIRP Irp, BOOLEAN MayHold)
+static NTSTATUS ReadFairAdmit(PIRP Irp, ULONG Valid, BOOLEAN MayHold)
 {
+    NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql());
+
     PNON_PAGED_NODE node = ReadFairNode(Irp);
     const ULONG length = IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length;
 
@@ -422,15 +444,19 @@ static NTSTATUS ReadFairAdmit(PIRP Irp, BOOLEAN MayHold)
     {
         Irp->Tail.Overlay.DriverContext[1] = C_CAST(PVOID, C_CAST(ULONG_PTR, start));
         Irp->Tail.Overlay.DriverContext[2] = workItem;
-        InsertTailList(MayHold ? &ReadFair.Held : &ReadFair.Waiting, &Irp->Tail.Overlay.ListEntry);
+        Irp->IoStatus.Information = Valid;
+
+        if (!MayHold && IsListEmpty(&node->ReadWaiting))
+        {
+            InsertTailList(&ReadFair.Waiting, &node->ReadWaitingLink);
+        }
+
+        InsertTailList(MayHold ? &ReadFair.Held : &node->ReadWaiting, &Irp->Tail.Overlay.ListEntry);
     }
     else
     {
         ReadFair.VirtualTime = start;
-        ReadFair.InFlightBytes += length;
-        ReadFair.InFlightFetches++;
-        node->ReadFetchesInFlight++;
-        BlorgSetIrpContextFlag(Irp, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
+        ReadFairCharge(Irp, node);
     }
 
     KeReleaseSpinLock(&ReadFair.Lock, oldIrql);
@@ -454,39 +480,45 @@ static NTSTATUS ReadFairAdmit(PIRP Irp, BOOLEAN MayHold)
 }
 
 //
-// Admits held reads while fewer than READ_FAIR_MAX_FETCHES are in flight:
-// waiting demand first, in arrival order, then read-ahead, lowest start
-// tag first, while the link has room. A file with nothing in flight gets
-// its earliest held read admitted whether or not there is room. Called
-// under the lock; what it admits is moved to Released, for
+// Admits every held read that need wait no longer (ReadFairMustHold), lowest
+// start tag first. Only the first of a file's demand is looked at: it has the
+// lowest tag of them, and a mapped file can have thousands waiting. Every
+// file's first is, or a file with nothing in flight would wait out another's
+// faults. Called under the lock; what it admits is moved to Released, for
 // ReadFairIssueHeld once the lock is dropped.
 //
 static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
 {
-    while (ReadFair.InFlightFetches < READ_FAIR_MAX_FETCHES)
+    for (;;)
     {
         PIRP next = NULL;
+        PNON_PAGED_NODE nextWaiting = NULL;
         ULONG64 nextStart = MAXULONG64;
 
-        if (!IsListEmpty(&ReadFair.Waiting))
+        for (PLIST_ENTRY entry = ReadFair.Waiting.Flink; entry != &ReadFair.Waiting; entry = entry->Flink)
         {
-            next = CONTAINING_RECORD(ReadFair.Waiting.Flink, IRP, Tail.Overlay.ListEntry);
-            nextStart = C_CAST(ULONG64, C_CAST(ULONG_PTR, next->Tail.Overlay.DriverContext[1]));
-        }
-        else
-        {
-            const BOOLEAN room = ReadFair.InFlightBytes < global.ReadFairBudget;
+            PNON_PAGED_NODE node = CONTAINING_RECORD(entry, NON_PAGED_NODE, ReadWaitingLink);
+            PIRP waiting = CONTAINING_RECORD(node->ReadWaiting.Flink, IRP, Tail.Overlay.ListEntry);
+            const ULONG64 start = C_CAST(ULONG64, C_CAST(ULONG_PTR, waiting->Tail.Overlay.DriverContext[1]));
 
-            for (PLIST_ENTRY entry = ReadFair.Held.Flink; entry != &ReadFair.Held; entry = entry->Flink)
+            if (start < nextStart && !ReadFairMustHold(node, FALSE))
             {
-                PIRP held = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
-                const ULONG64 start = C_CAST(ULONG64, C_CAST(ULONG_PTR, held->Tail.Overlay.DriverContext[1]));
+                next = waiting;
+                nextWaiting = node;
+                nextStart = start;
+            }
+        }
 
-                if (start < nextStart && (room || 0 == ReadFairNode(held)->ReadFetchesInFlight))
-                {
-                    next = held;
-                    nextStart = start;
-                }
+        for (PLIST_ENTRY entry = ReadFair.Held.Flink; entry != &ReadFair.Held; entry = entry->Flink)
+        {
+            PIRP held = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+            const ULONG64 start = C_CAST(ULONG64, C_CAST(ULONG_PTR, held->Tail.Overlay.DriverContext[1]));
+
+            if (start < nextStart && !ReadFairMustHold(ReadFairNode(held), TRUE))
+            {
+                next = held;
+                nextWaiting = NULL;
+                nextStart = start;
             }
         }
 
@@ -497,26 +529,54 @@ static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
 
         RemoveEntryList(&next->Tail.Overlay.ListEntry);
 
+        if (nextWaiting && IsListEmpty(&nextWaiting->ReadWaiting))
+        {
+            RemoveEntryList(&nextWaiting->ReadWaitingLink);
+        }
+
         if (nextStart > ReadFair.VirtualTime)
         {
             ReadFair.VirtualTime = nextStart;
         }
-        ReadFair.InFlightBytes += IoGetCurrentIrpStackLocation(next)->Parameters.Read.Length;
-        ReadFair.InFlightFetches++;
-        ReadFairNode(next)->ReadFetchesInFlight++;
-        BlorgSetIrpContextFlag(next, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
+        ReadFairCharge(next, ReadFairNode(next));
 
         InsertTailList(Released, &next->Tail.Overlay.ListEntry);
     }
 }
+
+//
+// Sends the reads ReadFairAdmitHeld admitted, from the completion that made
+// room for them, so the link is given its next fetch without waiting for a
+// thread to be scheduled.
+//
+// Two go through a work item instead (ReadFairWorker). One is any read while
+// the disk cache is live, since it may hold some of the read by now and is
+// asked at PASSIVE_LEVEL. The other is one the stack has no room for: a send
+// that fails at once settles its own admission and comes back here, once for
+// every read held.
+//
+// <= DISPATCH_LEVEL.
+//
+#define READ_FAIR_SEND_STACK (PAGE_SIZE * 3)
 
 static VOID ReadFairIssueHeld(PLIST_ENTRY Released)
 {
     while (!IsListEmpty(Released))
     {
         PIRP held = CONTAINING_RECORD(RemoveHeadList(Released), IRP, Tail.Overlay.ListEntry);
+        PIO_WORKITEM workItem = C_CAST(PIO_WORKITEM, held->Tail.Overlay.DriverContext[2]);
 
-        IoQueueWorkItem(C_CAST(PIO_WORKITEM, held->Tail.Overlay.DriverContext[2]), ReadFairWorker, DelayedWorkQueue, held);
+        if (BlorgDiskCacheLive() || IoGetRemainingStackSize() < READ_FAIR_SEND_STACK)
+        {
+            IoQueueWorkItem(workItem, ReadFairWorker, DelayedWorkQueue, held);
+            continue;
+        }
+
+        const ULONG valid = C_CAST(ULONG, held->IoStatus.Information);
+
+        IoFreeWorkItem(workItem);
+        held->IoStatus.Information = 0;
+        ReadFairSend(held, valid);
     }
 }
 
@@ -524,7 +584,8 @@ static VOID ReadFairIssueHeld(PLIST_ENTRY Released)
 // Returns Fetches fetches of Bytes bytes in all to the link and admits held
 // reads into the room they leave (ReadFairAdmitHeld). Node is the file whose
 // in-flight count they held, or NULL for fetches reserved beside an
-// admission (ReadFairReserve). <= DISPATCH_LEVEL.
+// admission (ReadFairReserve).
+// <= DISPATCH_LEVEL.
 //
 static VOID ReadFairRelease(PNON_PAGED_NODE Node, ULONG Fetches, ULONG Bytes)
 {
@@ -566,7 +627,7 @@ static VOID ReadFairSettle(PIRP Irp)
 
 //
 // Reserves up to Fetches more fetches beside an admitted read's own, as
-// far as READ_FAIR_MAX_FETCHES leaves room, and returns how many. A read
+// far as ReadFairFetches leaves room, and returns how many. A read
 // the disk cache serves in part fetches each run it lacks with a request
 // of its own (ReadFromDiskCache), and every request counts against the
 // limit. The read's bytes were already charged with its admission, so the
@@ -578,7 +639,7 @@ static ULONG ReadFairReserve(ULONG Fetches)
     KIRQL oldIrql;
     KeAcquireSpinLock(&ReadFair.Lock, &oldIrql);
 
-    const ULONG room = (ReadFair.InFlightFetches < READ_FAIR_MAX_FETCHES) ? READ_FAIR_MAX_FETCHES - ReadFair.InFlightFetches : 0;
+    const ULONG room = (ReadFair.InFlightFetches < global.ReadFairFetches) ? global.ReadFairFetches - ReadFair.InFlightFetches : 0;
     const ULONG reserved = min(Fetches, room);
 
     ReadFair.InFlightFetches += reserved;
@@ -1060,7 +1121,7 @@ static VOID ReadComplete(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerC
 //  or with the blocks it lacked fetched, at <= DISPATCH_LEVEL like
 //  ReadComplete. Valid is the trimmed length the read was offered with. One
 //  the cache could not finish is fetched whole instead, when Refetch says
-//  to: a fetch can only be built at PASSIVE_LEVEL, so it goes through
+//  to: admitting and trimming it takes PASSIVE_LEVEL, so it goes through
 //  ReadRefetchWorker, which trims and issues it as it would a held read. A
 //  fetch of the read's that failed fails it, as it would a read not served
 //  from the cache. A partly held read was admitted to the fair share
@@ -1103,7 +1164,7 @@ static VOID ReadDiskComplete(PIRP Irp, NTSTATUS Status, ULONG Valid, ULONG Fetch
 // a disk cache key taken from fields read one at a time could name two
 // versions, and the cache would then serve one version's blocks to a read
 // bounded by the other's size. The resource is released before any cache
-// or network I/O.
+// or network I/O. The caller has disabled kernel APCs.
 //
 typedef struct _READ_FILE_VERSION
 {
@@ -1118,12 +1179,11 @@ static READ_FILE_VERSION ReadSnapshotFile(PFCB Fcb)
 {
     READ_FILE_VERSION version;
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquireResourceSharedLite(Fcb->Header.PagingIoResource, TRUE);
     version.Size = Fcb->Header.FileSize;
     version.ModifiedTime = Fcb->LastModifiedTime;
     ExReleaseResourceLite(Fcb->Header.PagingIoResource);
-    KeLeaveCriticalRegion();
 
     return version;
 }
@@ -1167,6 +1227,31 @@ static NTSTATUS ReadTrimToFileSize(LARGE_INTEGER FileSize, LARGE_INTEGER Startin
 }
 
 //
+// Builds the file's FileRequest if no read has yet. Two reads may both
+// build one; the first to publish it wins and the text is the same.
+// PASSIVE_LEVEL.
+//
+static NTSTATUS ReadPrepareFile(PFCB Fcb)
+{
+    PVOID volatile* published = C_CAST(PVOID volatile*, &Fcb->NonPaged->FileRequest);
+
+    if (ReadPointerAcquire(published))
+    {
+        return STATUS_SUCCESS;
+    }
+
+    PCHAR request;
+    const NTSTATUS result = BlorgHttpBuildFileRequest(&Fcb->FullPath, &request);
+
+    if (NT_SUCCESS(result) && InterlockedCompareExchangePointer(published, request, NULL))
+    {
+        ExFreePool(request);
+    }
+
+    return result;
+}
+
+//
 // Issues the direct fetch for a non-cached read whose IRP is already marked
 // pending, and does the issue-time accounting BlorgVolumeRead's header
 // describes. Shared by the inline path and by ReadIssueReleased, so a held
@@ -1178,11 +1263,14 @@ static NTSTATUS ReadTrimToFileSize(LARGE_INTEGER FileSize, LARGE_INTEGER Startin
 // the reason BlorgDiskCacheLive gives; ReadComplete copies it across. The
 // copy is memory bandwidth against a network transfer of the same bytes.
 //
-// PASSIVE_LEVEL: HttpBuildRequest is. A return other than STATUS_PENDING
-// means ReadComplete never ran and the IRP is still the caller's.
+// <= DISPATCH_LEVEL. A return other than STATUS_PENDING means ReadComplete
+// never ran and the IRP is still the caller's.
 //
-static NTSTATUS ReadIssueFetch(PIRP Irp, PFCB Fcb, LONGLONG StartingByte, ULONG Length)
+static NTSTATUS ReadIssueFetch(PIRP Irp, ULONG Length)
 {
+    PCSTR fileRequest = ReadFairNode(Irp)->FileRequest;
+    const LONGLONG startingByte = IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.ByteOffset.QuadPart;
+
     Irp->Tail.Overlay.DriverContext[2] =
         C_CAST(PVOID, C_CAST(ULONG_PTR, BlorgStatisticsNow()));
 
@@ -1192,14 +1280,14 @@ static NTSTATUS ReadIssueFetch(PIRP Irp, PFCB Fcb, LONGLONG StartingByte, ULONG 
 
     NTSTATUS fetchStatus = ((Length <= READ_BUFFERED_FETCH_MAX) && BlorgDiskCacheLive()) ?
         BlorgHttpGetFile(
-            &Fcb->FullPath,
-            StartingByte,
+            fileRequest,
+            startingByte,
             Length,
             ReadComplete,
             Irp) :
         BlorgHttpGetFileMdl(
-            &Fcb->FullPath,
-            StartingByte,
+            fileRequest,
+            startingByte,
             Length,
             Irp->MdlAddress,
             ReadComplete,
@@ -1229,7 +1317,7 @@ static BOOLEAN ReadFromDiskCache(PIRP Irp, PFCB Fcb, const DISK_CACHE_KEY* Key, 
     const ULONG reserved = ReadFairReserve(Runs - 1);
     ULONG fetches = 1 + reserved;
 
-    const BOOLEAN started = BlorgDiskCacheRead(Irp, Key, &Fcb->FullPath, Offset, Length, Valid, &fetches, ReadDiskComplete);
+    const BOOLEAN started = BlorgDiskCacheRead(Irp, Key, Fcb->NonPaged->FileRequest, Offset, Length, Valid, &fetches, ReadDiskComplete);
 
     if (started && (0 != fetches))
     {
@@ -1258,25 +1346,39 @@ static BOOLEAN ReadFromDiskCacheReleased(PIRP Irp, PFCB Fcb, const READ_FILE_VER
 
     BlorgDiskCacheNoteFile(Fcb->NonPaged, &Fcb->FullPath, C_CAST(ULONG64, Version->Size.QuadPart), Version->ModifiedTime, &key);
 
-    return BlorgDiskCacheRead(Irp, &key, &Fcb->FullPath, offset, irpSp->Parameters.Read.Length, Valid, &runs, ReadDiskComplete) ||
+    return BlorgDiskCacheRead(Irp, &key, Fcb->NonPaged->FileRequest, offset, irpSp->Parameters.Read.Length, Valid, &runs, ReadDiskComplete) ||
         ((0 != runs) && ReadFromDiskCache(Irp, Fcb, &key, offset, irpSp->Parameters.Read.Length, Valid, runs));
 }
 
 //
-// Issues a read ReadFairAdmit held, at PASSIVE_LEVEL, once ReadFairSettle
-// has admitted it, or one the disk cache could not finish
-// (ReadDiskComplete). The length is trimmed again rather than carried, from
-// a snapshot of its own: a refresh may have moved a closed FCB to a new
-// version while the read waited, and the IRP has no free slot to carry the
-// old one in. A held read is offered to the disk cache first, as it would have
-// been had it not been held, so the blocks the cache holds of it are not
-// fetched again; one the cache could not finish is fetched whole. A read
-// the cache was to serve whole was never admitted, and is admitted now,
-// before it fetches, which may hold it in turn.
+// Sends the fetch for an admitted read BlorgVolumeRead has already returned
+// STATUS_PENDING for, so one that cannot be sent is settled, as ReadComplete
+// would have, and completed here. <= DISPATCH_LEVEL.
+//
+static VOID ReadFairSend(PIRP Irp, ULONG Length)
+{
+    const NTSTATUS status = ReadIssueFetch(Irp, Length);
+
+    if (STATUS_PENDING != status)
+    {
+        ReadFairSettle(Irp);
+        BlorgCompleteRequest(Irp, status, IO_DISK_INCREMENT);
+    }
+}
+
+//
+// Issues a held read ReadFairIssueHeld could not send, or one the disk cache
+// could not finish (ReadDiskComplete), at PASSIVE_LEVEL. The length is
+// trimmed again, from a snapshot of its own: a refresh may have moved a
+// closed FCB to a new version while the read waited, and what the disk cache
+// is asked for must be of one version. A held read is offered to the disk
+// cache first, as it would have been had it not been held, so the blocks the
+// cache holds of it are not fetched again; one the cache could not finish is
+// fetched whole. A read the cache was to serve whole was never admitted, and
+// is admitted now, before it fetches, which may hold it in turn.
 //
 // Nothing else will complete this IRP: BlorgVolumeRead already returned
-// STATUS_PENDING for it. A failed issue settles its admission first, as
-// ReadComplete would have.
+// STATUS_PENDING for it.
 //
 static VOID ReadIssueReleased(PIRP Irp, BOOLEAN FromDiskCache)
 {
@@ -1284,9 +1386,13 @@ static VOID ReadIssueReleased(PIRP Irp, BOOLEAN FromDiskCache)
     PFCB fcb = irpSp->FileObject->FsContext;
 
     IoFreeWorkItem(C_CAST(PIO_WORKITEM, Irp->Tail.Overlay.DriverContext[2]));
+    Irp->IoStatus.Information = 0;
 
     ULONG realLength = 0;
+
+    FsRtlEnterFileSystem();
     const READ_FILE_VERSION version = ReadSnapshotFile(fcb);
+    FsRtlExitFileSystem();
 
     NTSTATUS status = ReadTrimToFileSize(
         version.Size, irpSp->Parameters.Read.ByteOffset, irpSp->Parameters.Read.Length, Irp, &realLength);
@@ -1294,7 +1400,7 @@ static VOID ReadIssueReleased(PIRP Irp, BOOLEAN FromDiskCache)
     if (NT_SUCCESS(status) &&
         !BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_FETCH_ADMITTED))
     {
-        status = ReadFairAdmit(Irp, FALSE);
+        status = ReadFairAdmit(Irp, realLength, FALSE);
 
         if (STATUS_PENDING == status)
         {
@@ -1309,14 +1415,12 @@ static VOID ReadIssueReleased(PIRP Irp, BOOLEAN FromDiskCache)
             return;
         }
 
-        status = ReadIssueFetch(Irp, fcb, irpSp->Parameters.Read.ByteOffset.QuadPart, realLength);
+        ReadFairSend(Irp, realLength);
+        return;
     }
 
-    if (STATUS_PENDING != status)
-    {
-        ReadFairSettle(Irp);
-        BlorgCompleteRequest(Irp, status, IO_DISK_INCREMENT);
-    }
+    ReadFairSettle(Irp);
+    BlorgCompleteRequest(Irp, status, IO_DISK_INCREMENT);
 }
 
 static VOID ReadFairWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
@@ -1333,6 +1437,193 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
     NT_ASSERT(NULL != Context);
 
     ReadIssueReleased(Context, FALSE);
+}
+
+//
+// Gets a read's bytes from the disk cache or the server into its locked
+// buffer, waiting for neither. Valid is its length trimmed by Version. Marks
+// the IRP pending, so STATUS_PENDING means a completion owns it, and any other
+// status that none will and the caller completes it. PASSIVE_LEVEL.
+//
+static NTSTATUS ReadUncached(PIRP Irp, PFCB Fcb, const READ_FILE_VERSION* Version, ULONG Valid, BOOLEAN Speculative)
+{
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    const ULONG64 offset = C_CAST(ULONG64, irpSp->Parameters.Read.ByteOffset.QuadPart);
+    const ULONG length = irpSp->Parameters.Read.Length;
+
+    const NTSTATUS requestStatus = ReadPrepareFile(Fcb);
+
+    if (!NT_SUCCESS(requestStatus))
+    {
+        return requestStatus;
+    }
+
+    DISK_CACHE_KEY cacheKey;
+
+    BlorgDiskCacheNoteFile(Fcb->NonPaged, &Fcb->FullPath, C_CAST(ULONG64, Version->Size.QuadPart), Version->ModifiedTime, &cacheKey);
+
+    IoMarkIrpPending(Irp);
+
+    ULONG runs = 0;
+
+    if (BlorgDiskCacheRead(Irp, &cacheKey, Fcb->NonPaged->FileRequest, offset, length, Valid, &runs, ReadDiskComplete))
+    {
+        return STATUS_PENDING;
+    }
+
+    const NTSTATUS admitStatus = ReadFairAdmit(Irp, Valid, Speculative);
+
+    if (STATUS_SUCCESS != admitStatus)
+    {
+        return admitStatus;
+    }
+
+    if (0 != runs && ReadFromDiskCache(Irp, Fcb, &cacheKey, offset, length, Valid, runs))
+    {
+        return STATUS_PENDING;
+    }
+
+    const NTSTATUS fetchStatus = ReadIssueFetch(Irp, Valid);
+
+    if (STATUS_PENDING != fetchStatus)
+    {
+        ReadFairSettle(Irp);
+    }
+
+    return fetchStatus;
+}
+
+//
+// Counts a cached read whose bytes have been copied, and has the read-ahead
+// policy look at them. PASSIVE_LEVEL, on a file object whose cache map is
+// initialised, which CcSetReadAheadGranularity needs.
+//
+static VOID ReadCachedSucceeded(PIRP Irp, PFCB Fcb, ULONG Length)
+{
+    BLORGFS_STAT_INC(ReadsCached);
+
+    Fcb->ReadAheadConsumedBytes += Length;
+    ReadAdaptGranularity(Fcb, IoGetCurrentIrpStackLocation(Irp)->FileObject);
+
+    if (!BooleanFlagOn(Irp->Flags, IRP_PAGING_IO))
+    {
+        ReadNoteUserRead(Irp);
+    }
+}
+
+//
+// A cached read the cache manager finishes after the caller has gone: what
+// it was given, and the read it belongs to.
+//
+#define READ_ASYNC_TAG 'sArB'
+
+typedef struct _READ_ASYNC
+{
+    CC_ASYNC_READ_CONTEXT Cc; // Context points back at this block
+    PIRP Irp;
+    ULONG Length;             // trimmed to the end of the file
+    ULONG Reserved;
+} READ_ASYNC, * PREAD_ASYNC;
+
+CHECK_PADDING_BETWEEN(READ_ASYNC, Cc, Irp);
+CHECK_PADDING_BETWEEN(READ_ASYNC, Irp, Length);
+CHECK_PADDING_END(READ_ASYNC, Reserved);
+
+//
+// The cache manager's completion of a read it pended (ReadCachedAsync), on
+// one of its own threads at PASSIVE_LEVEL: Irp->IoStatus is filled and the
+// bytes are in the buffer. Closes what BlorgVolumeRead and BlorgRead close
+// for a read they finish themselves.
+//
+static BOOLEAN ReadCachedComplete(PVOID Context)
+{
+    PREAD_ASYNC async = Context;
+    PIRP irp = async->Irp;
+    PFCB fcb = IoGetCurrentIrpStackLocation(irp)->FileObject->FsContext;
+    const NTSTATUS status = irp->IoStatus.Status;
+
+    if (NT_SUCCESS(status))
+    {
+        BLORGFS_STAT_INC(ReadsCachedAsync);
+        ReadCachedSucceeded(irp, fcb, async->Length);
+    }
+
+    ExFreePool(async);
+
+    ReadRecordUserLatency(fcb, C_CAST(LONG64, C_CAST(ULONG_PTR, irp->Tail.Overlay.DriverContext[3])));
+    BlorgCompleteRequest(irp, status, IO_DISK_INCREMENT);
+
+    return TRUE;
+}
+
+//
+// Has the cache manager finish a cached read that missed, so no thread
+// waits for the pages. STATUS_PENDING means a completion owns the IRP;
+// anything else, that none ever will, and the caller completes it.
+//
+// TRUE from CcAsyncCopyRead means it has taken the read, and the completion
+// runs on another thread, possibly before the call returns. FALSE means it
+// has not, and the read is fetched into its own buffer as an uncached one is,
+// since a copy here would wait for the network. It accepts a locked MDL
+// and leaves it locked (measured, not documented), so the buffer is locked
+// here, in the requester's context, and unlocked with the IRP. It copies to
+// the locked pages' system address.
+//
+static NTSTATUS ReadCachedAsync(PIRP Irp, PFCB Fcb, PFILE_OBJECT FileObject, PLARGE_INTEGER Offset, ULONG Length)
+{
+    NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql());
+
+    const NTSTATUS lockStatus = BlorgLockUserBuffer(Irp, IoWriteAccess, IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length);
+
+    if (!NT_SUCCESS(lockStatus))
+    {
+        return lockStatus;
+    }
+
+    PVOID buffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+    PREAD_ASYNC async = buffer ? ExAllocatePoolZero(NonPagedPoolNx, sizeof(READ_ASYNC), READ_ASYNC_TAG) : NULL;
+
+    if (!async)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    async->Cc.CompletionRoutine = ReadCachedComplete;
+    async->Cc.Context = async;
+    async->Cc.Mdl = Irp->MdlAddress;
+    async->Cc.RequestorMode = Irp->RequestorMode;
+    async->Irp = Irp;
+    async->Length = Length;
+
+    IoMarkIrpPending(Irp);
+
+    BOOLEAN taken = FALSE;
+    NTSTATUS result = STATUS_SUCCESS;
+
+    __try
+    {
+        taken = CcAsyncCopyRead(FileObject, Offset, Length, FALSE, buffer, &Irp->IoStatus, Irp->Tail.Overlay.Thread, &async->Cc);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        result = GetExceptionCode();
+    }
+
+    if (taken)
+    {
+        return STATUS_PENDING;
+    }
+
+    ExFreePool(async);
+
+    if (!NT_SUCCESS(result))
+    {
+        return result;
+    }
+
+    const READ_FILE_VERSION version = ReadSnapshotFile(Fcb);
+
+    return ReadUncached(Irp, Fcb, &version, Length, FALSE);
 }
 
 //
@@ -1366,30 +1657,29 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 // oplock, so IsFastIoPossible is refreshed from FsRtlOplockIsFastIoPossible
 // before the read-access lock check.
 //
-// Paging reads bypass the FSP queue and issue the async request inline --
-// this is load-bearing, not just an optimisation. A paging read is
-// frequently issued by an FSP worker already blocked in CcCopyReadEx
-// satisfying an asynchronous cached read-ahead miss; posting that paging
-// read back to the same FSP queue would make the blocked worker depend on
-// another worker to drain it, and with enough concurrent read-ahead the
-// whole pool blocks waiting on paging reads queued behind it -- deadlock,
-// independent of FSP_THREAD_COUNT. Issuing inline lets the WSK completion
-// (a DPC, not a worker) satisfy the paging read, so the blocked worker's
-// own read completes without needing a second worker; FSP_THREAD_COUNT
-// becomes a pure throughput knob. A non-paging non-cached read (e.g.
-// FILE_FLAG_NO_BUFFERING) is issued inline too: it arrives at PASSIVE_LEVEL
-// in the requester's own context, which is where its user buffer has to be
-// locked, and nothing after that lock blocks -- the fetch, the disk cache
-// and the fair share all complete or hold asynchronously. Posting it bought
-// a worker hop, an event and a context switch per read for nothing.
-// Inline issuance happens when already on a worker (IN_FSP -- the original
-// post locked the buffer) or at PASSIVE_LEVEL (MM supplied a paging read's
-// MDL, and a non-paging read's buffer is locked here); a read at raised
-// IRQL -- rare, but possible -- posts, which locks it in this context and
-// is safe for paging I/O because BlorgLockUserBuffer no-ops when
-// Irp->MdlAddress is already set. Only a non-paging read is locked here: a
-// paging read's MDL is MM's, and building one over its UserBuffer would
-// hand the client a buffer MM never described.
+// A non-cached read is issued inline, on the caller's thread, and never
+// waits: the fetch, the disk cache and the fair share all complete or hold
+// asynchronously. For a paging read that is load-bearing. It is often issued
+// by a thread that is itself waiting for the page, so handing it to another
+// thread would make that wait depend on one being free, and enough such reads
+// at once would leave none; issued inline, a network completion satisfies it
+// whatever the threads are doing.
+//
+// PASSIVE_LEVEL is where a read is issued, and where a non-paging one's
+// buffer is locked, in the requester's own context. A read at raised IRQL --
+// rare, but possible -- posts, which locks it in this context and is safe for
+// paging I/O because BlorgLockUserBuffer no-ops when Irp->MdlAddress is
+// already set. Only a non-paging read is locked here: a paging read's MDL is
+// MM's, and building one over its UserBuffer would hand the client a buffer
+// MM never described.
+//
+// A cached read waits only where the caller asked to: a synchronous one that
+// misses blocks in CcCopyReadEx on the caller's own thread. Any other, and
+// one on a system worker whoever asked, is finished by the cache manager when
+// its pages arrive (ReadCachedAsync), so no thread of anyone's is held for a
+// network round trip. An MDL read is the exception: CcMdlRead has no form that
+// does not wait, so it waits wherever it runs, and one an oplock break parked
+// runs on a system worker.
 //
 // Paging reads advance this reader's stream tracker and then go straight
 // to a direct fetch. Lookahead is Cc's alone: it reads ahead of the
@@ -1399,18 +1689,16 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 // post-read bookkeeping (file-position advance, fast-IO flag) that
 // non-paging reads get in ReadComplete.
 //
-// The direct fetch below returns STATUS_PENDING out of a dispatch
-// routine that nothing else has marked pending: a paging read bypasses
-// the FSP queue (so it never reaches IoCsqInsertIrp, which does the
-// marking for posted requests) and skips the oplock package (so
-// BlorgOplockPrePostIrp never runs either). The fetch is marked here,
-// before the issue rather than after,
-// because a synchronously-completing issue may already have freed the
-// IRP by the time the call returns. Marking an IRP whose issue then
-// fails synchronously is harmless -- BlorgRead completes it with that
-// error, and a set PendingReturned on a completed IRP costs nothing;
-// the damaging direction is returning STATUS_PENDING unmarked, which
-// silently breaks pending propagation in any filter layered above.
+// The direct fetch below returns STATUS_PENDING out of a dispatch routine
+// that nothing else has marked pending: a paging read is not posted (FspPost
+// marks what is) and skips the oplock package (so BlorgOplockPrePostIrp never
+// runs either). The fetch is marked here, before the issue rather than after,
+// because a synchronously-completing issue may already have freed the IRP by
+// the time the call returns. Marking an IRP whose issue then fails
+// synchronously is harmless -- BlorgRead completes it with that error, and a
+// set PendingReturned on a completed IRP costs nothing; the damaging
+// direction is returning STATUS_PENDING unmarked, which silently breaks
+// pending propagation in any filter layered above.
 //
 // The direct async HTTP read returns STATUS_PENDING on success; the client
 // receives the body straight into the locked user MDL (zero-copy -- both
@@ -1444,7 +1732,7 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 //
 // The NonCachedReads/NonCachedReadBytes pair is counted only on an IRP's
 // first pass through here, gated on IRP_CONTEXT_FLAG_IN_FSP. A read that
-// cannot issue inline is posted to the FSP, whose worker re-enters this
+// cannot issue inline is posted (Fsp.c), and the worker re-enters this
 // same function on the same IRP -- so counting unconditionally scored every
 // posted read twice, and when every non-paging non-cached read posted, both
 // counters read 2x reality for them. That matters beyond this driver's own
@@ -1461,11 +1749,12 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 //
 // UserDiskReads is raised alongside the driver's own FetchesIssued at the
 // direct-fetch site because it is the same event named by the standard:
-// FILESYSTEM_STATISTICS means by it a read that had to leave the cache to
-// be answered, and UserFileReadBytes over it is the average size the cache
-// manager asked this filesystem for. That is what makes this volume's
-// figures comparable with what NTFS answers to the same query; reporting zero made the standard surface useless and
-// sent the only comparison that needed it through the vendor IOCTL.
+// FILESYSTEM_STATISTICS means by it a read that had to leave the cache to be
+// answered, and UserFileReadBytes over it is the average size the cache
+// manager asked this filesystem for. That is what makes this volume's figures
+// comparable with what NTFS answers to the same query; reporting zero made
+// the standard surface useless and sent the only comparison that needed it
+// through the vendor IOCTL.
 //
 // The read-ahead granularity override is applied at cache-map time, where
 // zero means leave Cc's own default in place -- the one setting no override
@@ -1473,7 +1762,7 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 //
 // Read-ahead may be held rather than issued while the link is past its
 // budget (ReadFair). It is still marked pending and returns STATUS_PENDING;
-// ReadFairWorker issues it later, and the issue-time counters above are
+// ReadFairIssueHeld sends it later, and the issue-time counters above are
 // raised then, by ReadIssueFetch, so a held read is not in flight until it
 // is. Every fetch is counted in flight from its admission to ReadComplete
 // or a failed issue.
@@ -1600,7 +1889,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
         if (!alreadyInFsp && PASSIVE_LEVEL != KeGetCurrentIrql())
         {
-            BLORGFS_PRINT("BlorgVolumeRead: Enqueue to Fsp\n");
+            BLORGFS_PRINT("BlorgVolumeRead: posted, raised IRQL\n");
             BLORGFS_STAT_INC(ReadsPosted);
             return BlorgFsdPostRequest(Irp);
         }
@@ -1644,44 +1933,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             }
         }
 
-        DISK_CACHE_KEY cacheKey;
-
-        BlorgDiskCacheNoteFile(
-            fcb->NonPaged,
-            &fcb->FullPath,
-            C_CAST(ULONG64, version.Size.QuadPart),
-            version.ModifiedTime,
-            &cacheKey);
-
-        IoMarkIrpPending(Irp);
-
-        ULONG runs = 0;
-
-        if (BlorgDiskCacheRead(Irp, &cacheKey, &fcb->FullPath, C_CAST(ULONG64, startingByte.QuadPart), bytesLength, realLength, &runs, ReadDiskComplete))
-        {
-            return STATUS_PENDING;
-        }
-
-        NTSTATUS admitStatus = ReadFairAdmit(Irp, speculative);
-
-        if (STATUS_SUCCESS != admitStatus)
-        {
-            return admitStatus;
-        }
-
-        if (0 != runs && ReadFromDiskCache(Irp, fcb, &cacheKey, C_CAST(ULONG64, startingByte.QuadPart), bytesLength, realLength, runs))
-        {
-            return STATUS_PENDING;
-        }
-
-        NTSTATUS fetchStatus = ReadIssueFetch(Irp, fcb, startingByte.QuadPart, realLength);
-
-        if (STATUS_PENDING != fetchStatus)
-        {
-            ReadFairSettle(Irp);
-        }
-
-        return fetchStatus;
+        return ReadUncached(Irp, fcb, &version, realLength, speculative);
     }
 
     if (!IrpSp->FileObject->PrivateCacheMap)
@@ -1712,6 +1964,8 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
     if (!FlagOn(IrpSp->MinorFunction, IRP_MN_MDL))
     {
+        const ULONG_PTR context = C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]);
+        const BOOLEAN mayWait = BooleanFlagOn(context, IRP_CONTEXT_FLAG_WAIT) && !BooleanFlagOn(context, IRP_CONTEXT_FLAG_IN_FSP);
         PVOID systemBuffer = (!Irp->MdlAddress) ? Irp->UserBuffer : MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
 
         if (!systemBuffer)
@@ -1724,13 +1978,12 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             if (!CcCopyReadEx(IrpSp->FileObject,
                 &startingByte,
                 realLength,
-                BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_WAIT),
+                mayWait,
                 systemBuffer,
                 &Irp->IoStatus,
                 Irp->Tail.Overlay.Thread))
             {
-                BLORGFS_PRINT("Cached Read could not wait\n");
-                return BlorgFsdPostRequest(Irp);
+                return ReadCachedAsync(Irp, fcb, IrpSp->FileObject, &startingByte, realLength);
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
@@ -1761,25 +2014,15 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     result = Irp->IoStatus.Status;
     NT_ASSERT(NT_SUCCESS(result));
 
-    BLORGFS_STAT_INC(ReadsCached);
-
-    fcb->ReadAheadConsumedBytes += realLength;
-    ReadAdaptGranularity(fcb, IrpSp->FileObject);
-
-    if (!BooleanFlagOn(Irp->Flags, IRP_PAGING_IO))
-    {
-        ReadNoteUserRead(Irp);
-    }
+    ReadCachedSucceeded(Irp, fcb, realLength);
 
     return result;
 }
 
 //
-// A posted read's pass on an FSP worker. The worker has put the arrival
-// stamp BlorgRead took back in DriverContext[3] (see FspAddToWorkQueue), and
-// a read the worker finishes closes its span here, as BlorgRead does for one
-// it finishes: a cached read that could not wait in the FSD arrives here,
-// and its stall is the one the application felt.
+// A posted read's pass on a system worker. A read the worker finishes closes
+// its span here, from the stamp BlorgRead took on arrival, as BlorgRead does
+// for one it finishes.
 //
 NTSTATUS BlorgFspRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
@@ -1801,16 +2044,16 @@ NTSTATUS BlorgFspRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 // device object (disk/FS-control device objects have no read support yet).
 //
 // A non-paging read is stamped on arrival into DriverContext[3], which
-// READ IRPs otherwise leave unused outside the FSP queue. DriverContext[2]
+// READ IRPs otherwise leave unused. DriverContext[2]
 // already carries the fetch issue stamp and is a different span: that one
 // starts when the driver asks the network, this one when the application
 // asks the driver.
 //
 // The synchronous return is where that span is closed, rather than in
 // BlorgCompleteRequest, because it is the interesting case: a cached read
-// that misses blocks inside CcCopyReadEx and arrives back here having
-// waited, which is precisely the stall a viewer feels and the only place
-// it is visible.
+// that misses blocks inside CcCopyReadEx, if synchronous, and arrives back
+// here having waited, which is precisely the stall a viewer feels and the
+// only place it is visible.
 //
 // One switch body covers everything that is not the volume, unknown kinds
 // included: each completes with the initialised-invalid status. An unknown
@@ -1857,7 +2100,7 @@ NTSTATUS BlorgRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             if (STATUS_PENDING != result)
             {
                 ReadRecordUserLatency(ReadFileFcb(irpSp->FileObject), arrivedQpc);
-                BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+                result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             }
 
             break;

@@ -97,7 +97,8 @@ typedef struct _KSOCKET_ASYNC_CONTEXT
 {
     PIRP Irp;
 
-    // MDL built and locked for this operation; NULL when it borrows its caller's.
+    // MDL built and locked for this operation; NULL when it borrows its
+    // caller's.
     PMDL Mdl;
 
     // Socket a connect is bringing up; NULL for a send or receive.
@@ -119,11 +120,11 @@ typedef struct _KSOCKET_ASYNC_CONTEXT
 } KSOCKET_ASYNC_CONTEXT, * PKSOCKET_ASYNC_CONTEXT;
 
 //
-// Every async send, receive and connect takes a KSOCKET_ASYNC_CONTEXT; the TLS record
-// receive path in particular issues them at a high rate. A lookaside
-// keeps that per-op allocation off the general pool; entries are handed
-// out with every field explicitly initialized (SocketAllocateAsyncContext),
-// so no zeroing is needed on reuse.
+// Every async send, receive and connect takes a KSOCKET_ASYNC_CONTEXT; the
+// TLS record receive path in particular issues them at a high rate. A
+// lookaside keeps that per-op allocation off the general pool; entries are
+// handed out with every field explicitly initialized
+// (SocketAllocateAsyncContext), so no zeroing is needed on reuse.
 //
 static NPAGED_LOOKASIDE_LIST SocketAsyncContextLookaside;
 
@@ -141,10 +142,11 @@ static IO_WORKITEM_ROUTINE SocketPrewarmHandshakeWorker;
 // waits on it.
 //
 // Remaining is the steps still owed by a fill, the one in flight included.
-// InFlight counts connects issued but not yet settled by SocketPrewarmPump:
-// 0 or 1, since the pump keeps exactly one step outstanding. A step whose completion bounced to the work item stays in
-// flight until the work item has run, so teardown waits for that too.
-// ShuttingDown latches teardown. PumpRunning says an issue loop is live.
+// InFlight counts connects issued but not yet settled by SocketPrewarmPump: 0
+// or 1, since the pump keeps exactly one step outstanding. A step whose
+// completion bounced to the work item stays in flight until the work item has
+// run, so teardown waits for that too. ShuttingDown latches teardown.
+// PumpRunning says an issue loop is live.
 //
 // SocketPool.Lock is held for every access to all four, which is why they
 // are plain rather than interlocked. Whether to issue a step is one
@@ -795,11 +797,11 @@ static VOID SocketPrewarmHandshakeWorker(PDEVICE_OBJECT DeviceObject, PVOID Cont
 // the first reader to take one after that paid a failed handshake and a
 // fresh connect. The step stays in flight through the handshake.
 //
-// The socket handoff precedes the in-flight drop (SocketPrewarmPump) so that a teardown which
-// observes InFlight == 0 knows the step's socket is already in the pool its
-// drain loop is about to walk -- drop first and the poll could exit in the
-// gap, resurrecting exactly the post-teardown release this whole protocol
-// exists to prevent.
+// The socket handoff precedes the in-flight drop (SocketPrewarmPump) so that
+// a teardown which observes InFlight == 0 knows the step's socket is already
+// in the pool its drain loop is about to walk -- drop first and the poll
+// could exit in the gap, resurrecting exactly the post-teardown release this
+// whole protocol exists to prevent.
 //
 static VOID SocketPrewarmStepComplete(NTSTATUS Status, PKSOCKET Socket, BOOLEAN Reused, PVOID CompletionContext)
 {
@@ -829,28 +831,21 @@ static VOID SocketPrewarmStepComplete(NTSTATUS Status, PKSOCKET Socket, BOOLEAN 
 //
 // Settles StepsFinished steps, one for a completion and none for a fill
 // that is starting, then issues the next if one is owed and none is in
-// flight. One loop issues every step.
+// flight.
 //
-// Every path in BlorgAcquireReusableWskSocketAsync that starts an operation
-// returns STATUS_PENDING, including the ones that finish it synchronously
-// and call the completion routine inline. WskSocketConnect completes its
-// IRP inline whenever the connect fails immediately -- an unreachable host,
-// or a provider that is not ready -- so there the completion runs on the
-// issuing thread's own stack. A completion that issued the next step itself
-// would nest one WSK dispatch frame inside the previous one,
-// BLORGFS_SOCKET_PREWARM_COUNT deep, and driver load against an unreachable
-// backend is exactly the case where every step fails that way.
+// WskSocketConnect completes its IRP inline when a connect fails
+// immediately, so a completion that issued the next step itself would nest
+// one WSK dispatch frame per step, BLORGFS_SOCKET_PREWARM_COUNT deep.
+// Driver load against an unreachable backend fails every step that way.
 //
-// So a completion that finds a loop running -- on this stack or on another
-// processor -- only settles its step. The running loop decides again under
-// the lock before it exits, so it sees that step settled and issues the
-// next; a completion that arrives after it cleared PumpRunning becomes the
-// loop itself. Either way exactly one of them issues.
+// So one loop issues every step. A completion that finds it running only
+// settles its step, and the loop decides again under the lock before it
+// exits. A completion that arrives after PumpRunning is cleared becomes the
+// loop.
 //
 // Settling a step and raising the count for the next are one locked
-// section, so teardown never sees a fill between two steps as finished.
-//
-// A step that could not be issued at all ends the fill.
+// section, so teardown never takes a fill between two steps for finished. A
+// step that could not be issued ends the fill.
 //
 static VOID SocketPrewarmPump(LONG StepsFinished)
 {
@@ -1181,7 +1176,9 @@ static NTSTATUS SocketConnectAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject,
 // falls through to the slow path below; this is rare, hit only when the
 // configured remote address changes.
 //
-// Slow path: connects a brand-new socket, fully async. The connect
+// Slow path: connects a brand-new socket, fully async. WskSocketConnect
+// reaches pageable code in tcpip, so at DISPATCH_LEVEL this returns
+// STATUS_RETRY instead, for the caller to ask again from below it. The connect
 // watchdog is armed before WskSocketConnect is issued -- a dead/unreachable
 // peer is exactly the case where the connect would otherwise never
 // complete -- after which the context belongs to the completion routine and
@@ -1239,6 +1236,11 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
         {
             KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
         }
+    }
+
+    if (DISPATCH_LEVEL <= KeGetCurrentIrql())
+    {
+        return STATUS_RETRY;
     }
 
     PKSOCKET newSocket = ExAllocatePoolZero(NonPagedPoolNx, sizeof(KSOCKET), SOCKET_TAG);

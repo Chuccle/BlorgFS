@@ -203,8 +203,8 @@ typedef struct _BLORGFS_SLOW_FETCH
 // non-EX FSCTL: a media stream moves 4 GB in minutes, so 32-bit byte
 // counters wrap almost immediately, and clamping at the reporting
 // boundary keeps the wrap out of the source of truth. The first two
-// groups mirror FILESYSTEM_STATISTICS_EX and FAT_STATISTICS field for
-// field so the standard output can be built by straight assignment.
+// groups are the fields of FILESYSTEM_STATISTICS_EX and FAT_STATISTICS
+// this driver counts, under their names; a query reports the rest as zero.
 //
 typedef struct _BLORGFS_STATISTICS
 {
@@ -212,15 +212,9 @@ typedef struct _BLORGFS_STATISTICS
     ULONG64 UserFileReads;
     ULONG64 UserFileReadBytes;
     ULONG64 UserDiskReads;
-    ULONG64 UserFileWrites;
-    ULONG64 UserFileWriteBytes;
-    ULONG64 UserDiskWrites;
     ULONG64 MetaDataReads;               // create-time path resolutions: every lookup, cache hit or miss
     ULONG64 MetaDataReadBytes;
     ULONG64 MetaDataDiskReads;
-    ULONG64 MetaDataWrites;
-    ULONG64 MetaDataWriteBytes;
-    ULONG64 MetaDataDiskWrites;
 
     // --- FAT_STATISTICS ------------------------------------------------
     ULONG64 CreateHits;
@@ -228,46 +222,15 @@ typedef struct _BLORGFS_STATISTICS
     ULONG64 FailedCreates;
     ULONG64 NonCachedReads;
     ULONG64 NonCachedReadBytes;
-    ULONG64 NonCachedWrites;
-    ULONG64 NonCachedWriteBytes;
     ULONG64 NonCachedDiskReads;
-    ULONG64 NonCachedDiskWrites;
 
     // --- read dispatch, BlorgFS-specific -------------------------------
     ULONG64 ReadsCached;                 // served through Cc (copy or MDL)
     ULONG64 ReadsPagingInline;           // paging read issued on the calling thread
-    ULONG64 ReadsPosted;                 // non-cached read posted to the FSP queue
+    ULONG64 ReadsPosted;                 // non-cached read posted for arriving above PASSIVE_LEVEL
 
-    //
-    // Whether the FSP worker pool is big enough, which has never been
-    // measured.
-    //
-    // FSP_THREAD_COUNT is min(max(4 x cores, 8), 16), and the argument for it
-    // is that the pool absorbs blocking rather than CPU. That is the right
-    // axis, but the number came from reasoning and nothing here could have
-    // contradicted it: the only FSP counter was ReadsPosted, which reads zero
-    // in every read workload because the PASSIVE bypass keeps reads off the
-    // queue entirely. The pool is used by the metadata path -- Create and
-    // DirCtrl -- which no read benchmark exercises.
-    //
-    // SOCKET_MAX_POOL_SIZE was in this state once. A flat 32 justified by an
-    // internal notion of pipeline depth cost 35-47 fresh connects a run at
-    // 473-660 ms each, and was replaced by a number sized from measured peak
-    // concurrency. These are what let the same be done here: how deep the
-    // queue actually got, and how long a request waited before a worker took
-    // it.
-    //
-    // Two monotone counters, no gauge. Depth is their difference, which is
-    // exact wherever the halves land, and the reader computes it -- the same
-    // resolution this block already reached for fetches in flight.
-    //
-    // A high-water mark was written here first and it needed an interlocked
-    // global to maintain, which is precisely what the note above forbids. It
-    // is not needed: over a thirty-pass metadata storm the driver posted 30
-    // requests in total against a pool of eight, so the totals alone bound
-    // the depth without anything shared being written on the path.
-    ULONG64 FspPosts;
-    ULONG64 FspDispatches;
+    ULONG64 FspPosts;                    // requests handed to a system worker for another pass (Fsp.c)
+    ULONG64 ReadsCachedAsync;            // cached reads finished by the cache manager after the caller returned
     ULONG64 ReadsSequential;             // started exactly where a previous read ended
     ULONG64 ReadsEndOfFile;              // rejected at or past EOF
 
@@ -540,7 +503,7 @@ typedef struct _BLORGFS_STATISTICS
 //
 #define BLORGFS_STATS_FLAG_CHANGE_FEED_LIVE 0x00000002
 
-#define BLORGFS_STATISTICS_VERSION 21
+#define BLORGFS_STATISTICS_VERSION 22
 
 //
 // Wire format for IOCTL_BLORGFS_QUERY_STATISTICS: the summed per-CPU

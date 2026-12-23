@@ -40,8 +40,6 @@ typedef long NTSTATUS;
 #define NT_SUCCESS(Status) (C_CAST(NTSTATUS, Status) >= 0)
 #define NT_ERROR(Status)   ((C_CAST(ULONG, Status) >> 30) == 3)
 
-#define ARGUMENT_PRESENT(p) ((p) != NULL)
-
 //
 // Builds a UNICODE_STRING over a string literal without a runtime call.
 // The cast is what lets it initialise a const-qualified local, which is
@@ -89,7 +87,7 @@ typedef long NTSTATUS;
 #define STATUS_REVISION_MISMATCH         C_CAST(NTSTATUS, 0xC0000059L)
 #define STATUS_CONNECTION_REFUSED        C_CAST(NTSTATUS, 0xC0000236L)
 #define STATUS_INVALID_NETWORK_RESPONSE  C_CAST(NTSTATUS, 0xC00000C3L)
-#define STATUS_NOT_SUPPORTED             C_CAST(NTSTATUS, 0xC00000BBL)
+#define STATUS_RETRY                     C_CAST(NTSTATUS, 0xC000022DL)
 #define STATUS_TRUST_FAILURE             C_CAST(NTSTATUS, 0xC0000190L)
 
 typedef unsigned char  UCHAR;
@@ -172,6 +170,15 @@ typedef PSTRING PANSI_STRING;
 
 VOID KeEnterCriticalRegion(VOID);
 VOID KeLeaveCriticalRegion(VOID);
+BOOLEAN KeAreApcsDisabled(VOID);
+
+//
+// The model's side of the rule that a push lock or ERESOURCE is taken with
+// kernel APCs disabled; see NtShim.c for which threads it is checked on.
+//
+VOID ShimRequireApcsDisabled(const char* Api);
+KM_APC_STATE ShimEnterBareThread(VOID);
+VOID ShimLeaveBareThread(KM_APC_STATE Outer);
 
 ///////////////////////////////////////////////////////////////////////////
 // Pool
@@ -304,7 +311,6 @@ static __inline PLIST_ENTRY RemoveHeadList(PLIST_ENTRY Head)
 // needing to know.
 //
 #define KSPIN_LOCK  KM_LOCK
-#define PKSPIN_LOCK KM_LOCK*
 
 #define KeInitializeSpinLock(lock)          KmInitializeLock((lock), #lock)
 #define KeAcquireSpinLock(lock, oldIrql)    (*(oldIrql) = KmAcquireLock(lock))
@@ -380,6 +386,7 @@ NTSTATUS ExDeleteResourceLite(PERESOURCE Resource);
 BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait);
 BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait);
 VOID ExReleaseResourceLite(PERESOURCE Resource);
+BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource);
 
 typedef struct _FAST_MUTEX { SRWLOCK Lock; } FAST_MUTEX, * PFAST_MUTEX;
 
@@ -511,7 +518,6 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLA
 
 // One processor, always the current one.
 ULONG KeGetCurrentProcessorIndex(VOID);
-ULONG KeQueryActiveProcessorCountEx(USHORT Group);
 ULONG KeQueryMaximumProcessorCountEx(USHORT Group);
 
 #define IO_NO_INCREMENT   0
@@ -679,6 +685,7 @@ struct _DEVICE_OBJECT
     ULONG Characteristics;       // ditto -- read-only, remote, and so on
     struct _VPB* Vpb;
     CCHAR StackSize;             // stack locations an IRP sent to it needs (DiskCache.c)
+    ULONG AlignmentRequirement;
 };
 
 #define MAXIMUM_VOLUME_LABEL_LENGTH (32 * sizeof(WCHAR))
@@ -715,7 +722,7 @@ typedef struct _IO_STACK_LOCATION IO_STACK_LOCATION, * PIO_STACK_LOCATION;
 
 //
 // Top-level IRP is per-thread state in the kernel, and the recursion
-// guards in Util.h/FspWorkQueue.h depend on that -- a shared global would
+// guards in Util.h/Fsp.h depend on that -- a shared global would
 // make two sandbox threads see each other's re-entrancy.
 //
 PIRP IoGetTopLevelIrp(VOID);
@@ -732,49 +739,6 @@ typedef struct _CACHE_MANAGER_CALLBACKS
     CACHE_RELEASE_ROUTINE* ReleaseFromReadAhead;
 } CACHE_MANAGER_CALLBACKS, * PCACHE_MANAGER_CALLBACKS;
 
-///////////////////////////////////////////////////////////////////////////
-// Cancel-safe queue
-///////////////////////////////////////////////////////////////////////////
-
-//
-// The FSP work queue parks IRPs on an IO_CSQ. The one behaviour that
-// matters to anything testing it is the one that is easy to forget:
-// IoCsqInsertIrp marks the IRP pending itself, so a caller that also
-// calls IoMarkIrpPending is not being careful, it is double-marking. The
-// model therefore does the marking, exactly as the kernel does.
-//
-typedef struct _IO_CSQ IO_CSQ, * PIO_CSQ;
-typedef struct _IO_CSQ_IRP_CONTEXT IO_CSQ_IRP_CONTEXT, * PIO_CSQ_IRP_CONTEXT;
-
-typedef VOID IO_CSQ_INSERT_IRP(PIO_CSQ Csq, PIRP Irp);
-typedef VOID IO_CSQ_REMOVE_IRP(PIO_CSQ Csq, PIRP Irp);
-typedef PIRP IO_CSQ_PEEK_NEXT_IRP(PIO_CSQ Csq, PIRP Irp, PVOID PeekContext);
-typedef VOID IO_CSQ_ACQUIRE_LOCK(PIO_CSQ Csq, PKIRQL Irql);
-typedef VOID IO_CSQ_RELEASE_LOCK(PIO_CSQ Csq, KIRQL Irql);
-typedef VOID IO_CSQ_COMPLETE_CANCELED_IRP(PIO_CSQ Csq, PIRP Irp);
-
-struct _IO_CSQ
-{
-    IO_CSQ_INSERT_IRP* CsqInsertIrp;
-    IO_CSQ_REMOVE_IRP* CsqRemoveIrp;
-    IO_CSQ_PEEK_NEXT_IRP* CsqPeekNextIrp;
-    IO_CSQ_ACQUIRE_LOCK* CsqAcquireLock;
-    IO_CSQ_RELEASE_LOCK* CsqReleaseLock;
-    IO_CSQ_COMPLETE_CANCELED_IRP* CsqCompleteCanceledIrp;
-};
-
-NTSTATUS IoCsqInitialize(
-    PIO_CSQ Csq,
-    IO_CSQ_INSERT_IRP* CsqInsertIrp,
-    IO_CSQ_REMOVE_IRP* CsqRemoveIrp,
-    IO_CSQ_PEEK_NEXT_IRP* CsqPeekNextIrp,
-    IO_CSQ_ACQUIRE_LOCK* CsqAcquireLock,
-    IO_CSQ_RELEASE_LOCK* CsqReleaseLock,
-    IO_CSQ_COMPLETE_CANCELED_IRP* CsqCompleteCanceledIrp);
-
-VOID IoCsqInsertIrp(PIO_CSQ Csq, PIRP Irp, PIO_CSQ_IRP_CONTEXT Context);
-PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext);
-
 //
 // Top-level IRP sentinel values. FSRTL_CACHE_TOP_LEVEL_IRP is what a
 // filesystem sets while it is inside the Cache Manager, so a recursive
@@ -784,9 +748,6 @@ PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext);
 //
 #define FSRTL_FSP_TOP_LEVEL_IRP      C_CAST(PIRP, 0x01)
 #define FSRTL_CACHE_TOP_LEVEL_IRP    C_CAST(PIRP, 0x02)
-#define FSRTL_MOD_WRITE_TOP_LEVEL_IRP C_CAST(PIRP, 0x03)
-#define FSRTL_FAST_IO_TOP_LEVEL_IRP  C_CAST(PIRP, 0x04)
-#define FSRTL_MAX_TOP_LEVEL_IRP_FLAG C_CAST(PIRP, 0x05)
 
 typedef NTSTATUS DRIVER_DISPATCH(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 typedef DRIVER_DISPATCH* PDRIVER_DISPATCH;
@@ -809,7 +770,6 @@ typedef struct _DRIVER_OBJECT
 #define IRP_NOCACHE          0x00000001
 #define IRP_PAGING_IO        0x00000002
 #define IRP_SYNCHRONOUS_API  0x00000004
-#define IRP_BUFFERED_IO      0x00000010
 #define IRP_INPUT_OPERATION  0x00000040
 #define IRP_WRITE_OPERATION  0x00000400
 #define IRP_READ_OPERATION   0x00000800
@@ -901,16 +861,9 @@ struct _IRP
             // Distinct fields, NOT a union -- matching the real IRP, where
             // DriverContext[4] overlays KDEVICE_QUEUE_ENTRY and ListEntry
             // is a separate member further along Tail.Overlay. Modelling
-            // them as a union looks harmless (an IRP is either queued or in
-            // flight) but is wrong for exactly the case BlorgFS depends on:
-            // an IRP re-queued by an async completion is parked on the CSQ
-            // by ListEntry while still carrying IRP_CONTEXT_FLAG_NET_DONE
-            // in DriverContext[0] and that completion's result in
-            // DriverContext[1]. Overlaying them let the CSQ's list pointers
-            // scribble over both, so the flags BlorgFspDispatch read back were
-            // whatever RemoveEntryList had left there, and the NET_DONE
-            // re-drive -- the whole point of the requeue -- could not be
-            // tested at all.
+            // them as a union looks harmless but would let whatever queues
+            // the IRP by ListEntry scribble over the flags and stamps the
+            // driver keeps in DriverContext while it is parked.
             //
             PVOID DriverContext[4];
             LIST_ENTRY ListEntry;
@@ -1001,7 +954,6 @@ extern BOOLEAN ShimTraceEnabled;
 //
 #define DPFLTR_DEFAULT_ID 0
 #define DPFLTR_INFO_LEVEL 3
-#define DPFLTR_ERROR_LEVEL 0
 
 ULONG DbgPrintEx(ULONG ComponentId, ULONG Level, const char* Format, ...);
 

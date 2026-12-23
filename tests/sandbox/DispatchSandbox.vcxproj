@@ -117,7 +117,7 @@
     <ClCompile Include="FileInfoTest.cpp" />
     <ClCompile Include="DirCtrlTest.cpp" />
     <ClCompile Include="DevIoCtrlTest.cpp" />
-    <ClCompile Include="FspWorkQueueStressTest.cpp" />
+    <ClCompile Include="FspTest.cpp" />
     <ClCompile Include="DispatchSchedTest.cpp" />
     <ClCompile Include="DispatchStressTest.cpp" />
     <ClCompile Include="StatisticsTest.cpp" />
@@ -154,7 +154,7 @@
     <ClCompile Include="..\..\src\PathCache.c" />
     <ClCompile Include="..\..\src\ChangeFeed.c" />
     <ClCompile Include="..\..\src\DiskCacheIndex.c" />
-    <ClCompile Include="..\..\src\FspWorkQueue.c" />
+    <ClCompile Include="..\..\src\Fsp.c" />
     <ClCompile Include="..\..\src\CacheManager.c" />
     <ClCompile Include="..\..\src\Cleanup.c" />
     <ClCompile Include="..\..\src\Close.c" />
@@ -185,6 +185,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="SubtreeResponse.h" />
+    <ClInclude Include="InsertUnderVcb.h" />
     <ClInclude Include="KernelModel.h" />
     <ClInclude Include="NtShim.h" />
     <ClInclude Include="FsRtlShim.h" />

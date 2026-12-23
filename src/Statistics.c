@@ -465,12 +465,10 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
 }
 
 //
-// The three counters a fetch's life is told by are never zeroed, because the
-// depth derived from them is not only reported: the read-ahead policy takes
-// it for how quiet the transport is. Zeroing them would lose the fetches in
-// flight from it until the next reset, and another processor's increment
-// racing the zero would do as much. The settled ones are recorded instead,
-// and a query takes them off all three, so a fetch in flight here counts as
+// The three fetch counters are never zeroed: the read-ahead policy derives
+// the in-flight depth from them, and zeroing would lose the fetches in
+// flight until the next reset. The settled ones are recorded instead and a
+// query takes them off all three, so a fetch in flight here counts as
 // issued in the window it settles in.
 //
 VOID BlorgStatisticsReset(VOID)
@@ -578,10 +576,7 @@ static VOID StatisticsFillFat(PFAT_STATISTICS Fat, const BLORGFS_STATISTICS* Ent
     Fat->FailedCreates = StatisticsClampToUlong(Entry->FailedCreates);
     Fat->NonCachedReads = StatisticsClampToUlong(Entry->NonCachedReads);
     Fat->NonCachedReadBytes = StatisticsClampToUlong(Entry->NonCachedReadBytes);
-    Fat->NonCachedWrites = StatisticsClampToUlong(Entry->NonCachedWrites);
-    Fat->NonCachedWriteBytes = StatisticsClampToUlong(Entry->NonCachedWriteBytes);
     Fat->NonCachedDiskReads = StatisticsClampToUlong(Entry->NonCachedDiskReads);
-    Fat->NonCachedDiskWrites = StatisticsClampToUlong(Entry->NonCachedDiskWrites);
 }
 
 //
@@ -643,15 +638,9 @@ NTSTATUS BlorgStatisticsFillFsctlBuffer(
             header->UserFileReads = source->UserFileReads;
             header->UserFileReadBytes = source->UserFileReadBytes;
             header->UserDiskReads = source->UserDiskReads;
-            header->UserFileWrites = source->UserFileWrites;
-            header->UserFileWriteBytes = source->UserFileWriteBytes;
-            header->UserDiskWrites = source->UserDiskWrites;
             header->MetaDataReads = source->MetaDataReads;
             header->MetaDataReadBytes = source->MetaDataReadBytes;
             header->MetaDataDiskReads = source->MetaDataDiskReads;
-            header->MetaDataWrites = source->MetaDataWrites;
-            header->MetaDataWriteBytes = source->MetaDataWriteBytes;
-            header->MetaDataDiskWrites = source->MetaDataDiskWrites;
         }
         else
         {
@@ -664,15 +653,9 @@ NTSTATUS BlorgStatisticsFillFsctlBuffer(
             header->UserFileReads = StatisticsClampToUlong(source->UserFileReads);
             header->UserFileReadBytes = StatisticsClampToUlong(source->UserFileReadBytes);
             header->UserDiskReads = StatisticsClampToUlong(source->UserDiskReads);
-            header->UserFileWrites = StatisticsClampToUlong(source->UserFileWrites);
-            header->UserFileWriteBytes = StatisticsClampToUlong(source->UserFileWriteBytes);
-            header->UserDiskWrites = StatisticsClampToUlong(source->UserDiskWrites);
             header->MetaDataReads = StatisticsClampToUlong(source->MetaDataReads);
             header->MetaDataReadBytes = StatisticsClampToUlong(source->MetaDataReadBytes);
             header->MetaDataDiskReads = StatisticsClampToUlong(source->MetaDataDiskReads);
-            header->MetaDataWrites = StatisticsClampToUlong(source->MetaDataWrites);
-            header->MetaDataWriteBytes = StatisticsClampToUlong(source->MetaDataWriteBytes);
-            header->MetaDataDiskWrites = StatisticsClampToUlong(source->MetaDataDiskWrites);
         }
 
         StatisticsFillFat(C_CAST(PFAT_STATISTICS, entryBase + headerSize), source);

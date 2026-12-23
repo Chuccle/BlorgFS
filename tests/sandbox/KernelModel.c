@@ -39,6 +39,8 @@ typedef struct _KM_THREAD_STATE
     // is active -- see KmThreadState.
     //
     void* Scratch[2];
+
+    KM_APC_STATE Apc;
 } KM_THREAD_STATE;
 
 //
@@ -99,6 +101,11 @@ void* KmGetThreadScratch(int Slot)
 void KmSetThreadScratch(int Slot, void* Value)
 {
     KmThreadState()->Scratch[Slot] = Value;
+}
+
+KM_APC_STATE* KmApcState(void)
+{
+    return &KmThreadState()->Apc;
 }
 
 void KmResetPerThreadModelState(void)

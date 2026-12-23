@@ -207,9 +207,16 @@ extern "C" int BlorgFuzzOnce(const unsigned char* Data, size_t Size)
     //
     const bool fuzzDirectoryListing = (chunkMode & 0x04) != 0;
 
+    PCHAR fileRequest = nullptr;
+
+    if (!NT_SUCCESS(BlorgHttpBuildFileRequest(&pathString, &fileRequest)))
+    {
+        abort();
+    }
+
     NTSTATUS status = fuzzDirectoryListing
         ? BlorgHttpGetDirectoryInfo(&pathString, 64, OnDirInfo, nullptr)
-        : BlorgHttpGetFileMdl(&pathString, 0, sizeof(target), mdl, OnFileRead, nullptr);
+        : BlorgHttpGetFileMdl(fileRequest, 0, sizeof(target), mdl, OnFileRead, nullptr);
 
     SandboxDrainCompletions();
     ShimDrainWorkItems();
@@ -224,6 +231,7 @@ extern "C" int BlorgFuzzOnce(const unsigned char* Data, size_t Size)
     }
 
     ShimFreeMdl(mdl);
+    ExFreePool(fileRequest);
     BlorgCleanupWskClient();
     SandboxCleanup();
 
