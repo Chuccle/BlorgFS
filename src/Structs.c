@@ -24,6 +24,26 @@ static VOID NodeDeferReapIfIdleLocked(PCOMMON_CONTEXT Node);
 //
 static VOID NodeChildUnlink(PCOMMON_CONTEXT Node);
 
+VOID BlorgInitializeNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject)
+{
+    PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
+
+    ExInitializeNPagedLookasideList(&devExt->NonPagedNodeLookasideList, NULL, NULL, POOL_NX_ALLOCATION, sizeof(NON_PAGED_NODE), 'NPN', 0);
+    ExInitializePagedLookasideList(&devExt->FcbLookasideList, NULL, NULL, 0, sizeof(FCB), 'FCB', 0);
+    ExInitializePagedLookasideList(&devExt->DcbLookasideList, NULL, NULL, 0, sizeof(DCB), 'DCB', 0);
+    ExInitializePagedLookasideList(&devExt->CcbLookasideList, NULL, NULL, 0, sizeof(CCB), 'CCB', 0);
+}
+
+VOID BlorgDeleteNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject)
+{
+    PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
+
+    ExDeleteNPagedLookasideList(&devExt->NonPagedNodeLookasideList);
+    ExDeletePagedLookasideList(&devExt->FcbLookasideList);
+    ExDeletePagedLookasideList(&devExt->DcbLookasideList);
+    ExDeletePagedLookasideList(&devExt->CcbLookasideList);
+}
+
 //
 //  Initializes what every node has in common on Node, which is zeroed: its
 //  non-paged half from the volume's lookaside list, a copy of its path
@@ -32,7 +52,7 @@ static VOID NodeChildUnlink(PCOMMON_CONTEXT Node);
 //  caller to free. Zeroes exactly lookaside->L.Size bytes -- the same field
 //  ExAllocateFromNPagedLookasideList's own SAL contract already ties the
 //  returned buffer's writable size to -- instead of the separate (if by
-//  construction equal, see ExInitializeNPagedLookasideList in Driver.c)
+//  construction equal, see BlorgInitializeNodeLookasides)
 //  sizeof(NON_PAGED_NODE) literal, so PREfast can verify this directly
 //  rather than needing to trust that the two never drift apart.
 //

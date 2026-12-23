@@ -129,10 +129,11 @@
     </ClCompile>
     <ClCompile Include="WskModel.c" />
     <ClCompile Include="StructsModel.c" />
-    <ClCompile Include="NoStatisticsStub.c" />
-    <ClCompile Include="NoClientStub.c" />
     <ClCompile Include="..\..\src\Socket.c" />
     <ClCompile Include="..\..\src\Tls.c" />
+    <ClCompile Include="..\..\src\DirInfo.c" />
+    <ClCompile Include="..\..\src\Statistics.c" />
+    <ClCompile Include="NoDriverStub.c" />
     <ClCompile Include="..\..\src\TlsHandshake.c" />
     <ClCompile Include="..\..\src\Structs.c" />
     <ClCompile Include="..\..\third_party\googletest\googletest\src\gtest-all.cc" />

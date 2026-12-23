@@ -1,13 +1,10 @@
 //
 // Coverage for the real Statistics.c: the per-processor counter block, the
 // FSCTL_FILESYSTEM_GET_STATISTICS(_EX) / FAT_STATISTICS translation, and
-// the vendor IOCTL_BLORGFS_QUERY_STATISTICS response. DispatchSandbox is
-// the only sandbox target that links the real file -- every other target
-// links NoStatisticsStub.c instead, specifically so it does not collide
-// with this one -- so this is the only place any of it can be tested.
+// the vendor IOCTL_BLORGFS_QUERY_STATISTICS response.
 //
 // The kernel model fixes KeGetCurrentProcessorIndex() at 0 and
-// KeQueryMaximumProcessorCountEx() at 1 (DispatchModel.c), so every test
+// KeQueryMaximumProcessorCountEx() at 1 (NtShim.c), so every test
 // here runs against a single-processor table: BlorgStatisticsForCurrentProcessor()
 // always returns the same block, which is what makes direct field
 // inspection meaningful without summing across processors by hand.
@@ -20,44 +17,10 @@ extern "C" {
 #include "..\..\src\Driver.h"
 }
 
+#include "StatisticsEnvironment.h"
+
 namespace
 {
-
-//
-// BlorgStatisticsForCurrentProcessor() with no NULL check -- Statistics.h's
-// "every accessor tolerates that" promise covers the counter macros, not
-// call sites written that way. Bracketing the whole process with one
-// Initialize/Cleanup pair, the same way DriverEntry/DriverUnload bracket
-// the real driver's lifetime, is what makes the table live for every test
-// in this binary rather than only the ones that happen to run after this
-// file's.
-//
-class StatisticsEnvironment : public ::testing::Environment
-{
-public:
-    void SetUp() override
-    {
-        ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
-
-        //
-        // This table lives for the whole binary, not one test. Without
-        // this, the first test whose SetUp() calls ShimReset() would wipe
-        // it from the model's object ledger, and the first later free of
-        // it (StatisticsLifecycleTest.CleanupThenInitializeRoundTrips)
-        // would trip "destroyed more times than created" for an
-        // allocation the model no longer remembers creating.
-        //
-        KmAbsorbBaseline();
-    }
-
-    void TearDown() override
-    {
-        BlorgStatisticsCleanup();
-    }
-};
-
-::testing::Environment* const g_statisticsEnvironment =
-    ::testing::AddGlobalTestEnvironment(new StatisticsEnvironment());
 
 class StatisticsTest : public ::testing::Test
 {

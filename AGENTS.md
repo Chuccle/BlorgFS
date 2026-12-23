@@ -395,6 +395,21 @@ fence. verify.yml's Ordering mutants job runs the weak-memory proofs once
 per site and fails if they pass with any one weakened, so every ordering
 the proofs reach is one they show the driver needs.
 
+### What the tests link
+
+Every test target compiles the driver's own `.c` files; `tests/sandbox`
+stands in for the kernel and re-implements nothing the driver defines.
+DispatchSandbox links the whole driver except `Socket.c`, whose place
+`SandboxSocket.c` takes so a test can script each reply. SocketSandbox links
+the real one over `WskModel.c`. `DriverModel.c` is the I/O manager under
+`Driver.c`, and `DriverTest.cpp` fails each allocation, device and transport
+step of a load in turn, asserting nothing is left. Targets without
+`Driver.c` link `NoDriverStub.c`, which defines `global` and nothing else.
+
+When a target needs something from the driver, link the file rather than
+stubbing the function: a stub that freed a listing had stopped freeing the
+listings beneath it, and no test could notice.
+
 ### Registry configuration tests
 
 `Registry.c` is compiled into both the driver and DispatchSandbox.

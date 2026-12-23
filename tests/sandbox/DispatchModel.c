@@ -511,18 +511,6 @@ PEPROCESS IoGetRequestorProcess(PIRP Irp) { (void)Irp; return PsGetCurrentProces
 VOID IoAcquireVpbSpinLock(PKIRQL Irql) { if (Irql) { *Irql = 0; } }
 VOID IoReleaseVpbSpinLock(KIRQL Irql) { (void)Irql; }
 
-NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT D, PDEVICE_OBJECT* V)
-{
-    (void)D;
-
-    if (V)
-    {
-        *V = NULL;
-    }
-
-    return STATUS_NOT_IMPLEMENTED;
-}
-
 BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE R) { return (BOOLEAN)(R->ExclusiveOwner == KmSchedThreadId()); }
 
 //
@@ -599,10 +587,6 @@ NTSTATUS PsTerminateSystemThread(NTSTATUS S) { return S; }
 
 PVOID KeGetCurrentThread(VOID) { return PsGetCurrentThread(); }
 LONG KeSetBasePriorityThread(PVOID T, LONG P) { (void)T; (void)P; return 0; }
-
-ULONG KeGetCurrentProcessorIndex(VOID) { return 0; }
-ULONG KeQueryActiveProcessorCountEx(USHORT G) { (void)G; return 1; }
-ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return 1; }
 
 //
 // KeQueryPerformanceCounter's backing counter ticks once per call, not
@@ -787,15 +771,26 @@ NTSTATUS RtlSetDaclSecurityDescriptor(PVOID D, BOOLEAN P, PVOID A, BOOLEAN Def) 
 NTSTATUS RtlSetOwnerSecurityDescriptor(PVOID D, PSID O, BOOLEAN Def) { (void)D; (void)O; (void)Def; return STATUS_SUCCESS; }
 NTSTATUS RtlSetGroupSecurityDescriptor(PVOID D, PSID G, BOOLEAN Def) { (void)D; (void)G; (void)Def; return STATUS_SUCCESS; }
 
+//
+// Asked with too small a buffer, reports the size it needs, as the real one
+// does; the driver sizes its copy that way.
+//
+#define SHIM_SELF_RELATIVE_LENGTH 64
+
 NTSTATUS RtlAbsoluteToSelfRelativeSD(PVOID A, PVOID S, PULONG L)
 {
-    (void)A; (void)S;
+    (void)A;
 
-    if (L)
+    const ULONG available = *L;
+
+    *L = SHIM_SELF_RELATIVE_LENGTH;
+
+    if (!S || available < SHIM_SELF_RELATIVE_LENGTH)
     {
-        *L = 0;
+        return STATUS_BUFFER_TOO_SMALL;
     }
 
+    memset(S, 0, SHIM_SELF_RELATIVE_LENGTH);
     return STATUS_SUCCESS;
 }
 

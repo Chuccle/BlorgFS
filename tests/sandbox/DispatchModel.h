@@ -71,9 +71,6 @@ VOID ObDereferenceObject(PVOID Object);
 
 PVOID KeGetCurrentThread(VOID);
 LONG KeSetBasePriorityThread(PVOID Thread, LONG Priority);
-ULONG KeGetCurrentProcessorIndex(VOID);
-ULONG KeQueryActiveProcessorCountEx(USHORT Group);
-ULONG KeQueryMaximumProcessorCountEx(USHORT Group);
 ULONG64 KeQueryInterruptTime(VOID);
 VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns);
 
@@ -116,8 +113,6 @@ NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
 NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK Access, POBJECT_TYPE Type,
     KPROCESSOR_MODE Mode, PVOID* Object, PVOID HandleInformation);
 NTSTATUS ZwClose(HANDLE Handle);
-
-NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT* VolumeDeviceObject);
 
 NTSTATUS RtlCreateSecurityDescriptor(PVOID Descriptor, ULONG Revision);
 NTSTATUS RtlSetDaclSecurityDescriptor(PVOID Descriptor, BOOLEAN DaclPresent, PVOID Dacl, BOOLEAN Defaulted);

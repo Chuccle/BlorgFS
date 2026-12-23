@@ -138,6 +138,17 @@ ULONG SandboxHandshakesAbovePassive(VOID);
 //
 VOID SandboxSetTrafficKeys(const UCHAR* ClientKey, const UCHAR* ClientIv, const UCHAR* ServerKey, const UCHAR* ServerIv);
 
+//
+// What DriverEntry asked of the transport: the host and port it resolved
+// and the connections it asked to pre-warm. The next client start or
+// resolution fails with a status set here.
+//
+VOID SandboxFailNextClientInitWith(NTSTATUS Status);
+VOID SandboxFailNextResolveWith(NTSTATUS Status);
+PCWSTR SandboxResolvedHost(VOID);
+PCWSTR SandboxResolvedPort(VOID);
+ULONG SandboxPrewarmRequested(VOID);
+
 // Runs deferred (non-inline) completions until none remain.
 VOID SandboxDrainCompletions(VOID);
 

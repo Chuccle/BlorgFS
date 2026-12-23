@@ -268,6 +268,11 @@ static VOID DiskCacheModelComplete(PIRP Irp)
 
 NTSTATUS IoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
+    if (DriverModelOwnsDevice(DeviceObject))
+    {
+        return DriverModelCallMountManager(Irp);
+    }
+
     KmRequireIrqlAtMost(APC_LEVEL, "IoCallDriver to a file system");
 
     PIO_STACK_LOCATION irpSp = Irp->StackLocation;

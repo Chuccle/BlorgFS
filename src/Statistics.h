@@ -599,7 +599,7 @@ typedef struct _BLORGFS_STATISTICS_RESPONSE
 
 //
 //  Vendor IOCTLs on the FSDO. 0x800 is IOCTL_BLORGFS_SET_TLS_PIN
-//  (DevIoCtrl.c); these continue that range. Device type is
+//  (TlsHandshake.h); these continue that range. Device type is
 //  FILE_DEVICE_UNKNOWN, not FILE_DEVICE_FILE_SYSTEM: the I/O manager
 //  routes any IOCTL whose CTL_CODE device type is FILE_DEVICE_FILE_SYSTEM
 //  as IRP_MJ_FILE_SYSTEM_CONTROL (an FSCTL) instead of
