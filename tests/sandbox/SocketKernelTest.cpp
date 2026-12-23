@@ -544,6 +544,39 @@ TEST_F(SocketKernelTest, ReleasedSocketIsHandedBackAsReused)
 }
 
 //
+// A completion that sends the next read acquires at DISPATCH_LEVEL. A pooled
+// socket is handed to it; WskSocketConnect may not be called there, so with
+// none pooled it is told to come back, and nothing is started or kept.
+//
+TEST_F(SocketKernelTest, AtDispatchLevelOnlyAPooledSocketIsHandedOver)
+{
+    SOCKADDR_IN address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(80);
+
+    PKSOCKET pooled = AcquireSocket();
+    BlorgReleaseReusableWskSocket(pooled);
+    LastAcquire = {};
+
+    KIRQL oldIrql;
+    KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
+
+    EXPECT_EQ(STATUS_PENDING,
+        BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, FALSE, RecordAcquire, nullptr));
+    EXPECT_EQ(pooled, LastAcquire.Socket);
+
+    EXPECT_EQ(STATUS_RETRY,
+        BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, FALSE, RecordAcquire, nullptr));
+
+    KeLowerIrql(oldIrql);
+
+    EXPECT_EQ(1, LastAcquire.Calls) << "a refused acquire must not call back";
+    EXPECT_EQ(1u, WskModelConnects());
+
+    BlorgCloseWskSocketAsync(pooled);
+}
+
+//
 // ForceFresh is what the retry path uses so a retry cannot land on a
 // second stale connection. If it ever started reusing, the retry would be
 // pointless and the failure would look intermittent.
@@ -713,11 +746,10 @@ TEST_F(SocketKernelTest, ATlsReceiveNeedsItsWholeAccumulatorAndBuildsItOnce)
 }
 
 //
-// Framing. A record is handed out once all of it is there and never before,
-// each exactly once; a partial one is moved to the front only when the space
-// behind it could not hold a whole record; and a declared length past TLS's
-// maximum is refused from the header alone, since the accumulator could never
-// hold it and the connection would wait for bytes it has no room for.
+// A record is handed out once, when all of it is there. A partial one is
+// moved to the front only when the space behind it could not hold a whole
+// record. A declared length past TLS's maximum is refused from the header
+// alone, since the accumulator could never hold it.
 //
 TEST_F(SocketKernelTest, TlsRecordsAreFramedWholeAndAPartialOneIsKept)
 {

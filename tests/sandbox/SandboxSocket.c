@@ -225,50 +225,64 @@ static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NT
 }
 
 //
-// Completions run at DISPATCH_LEVEL, because that is where WSK delivers
-// them and the whole point of the driver's bounce logic is to cope with
-// it. Running them at PASSIVE would silently excuse exactly the bugs
+// Connects and completions run at DISPATCH_LEVEL, because that is where WSK
+// delivers them and the whole point of the driver's bounce logic is to cope
+// with it. Running them at PASSIVE would silently excuse exactly the bugs
 // this sandbox exists to catch.
 //
-VOID SandboxDrainCompletions(VOID)
+VOID SandboxDrainAcquires(VOID)
 {
-    for (;;)
+    while (AcquireDeferredHead)
     {
-        while (AcquireDeferredHead)
-        {
-            SANDBOX_ACQUIRE_DEFERRED* node = AcquireDeferredHead;
-            AcquireDeferredHead = node->Next;
-
-            KIRQL saved = KmGetIrql();
-            KmSetIrql(DISPATCH_LEVEL);
-
-            node->Routine(node->Status, node->Socket, node->Reused, node->Context);
-
-            KmSetIrql(saved);
-            free(node);
-        }
-
-        if (!DeferredHead)
-        {
-            return;
-        }
-
-        SANDBOX_DEFERRED* node = DeferredHead;
-        DeferredHead = node->Next;
-
-        if (!DeferredHead)
-        {
-            DeferredTail = NULL;
-        }
+        SANDBOX_ACQUIRE_DEFERRED* node = AcquireDeferredHead;
+        AcquireDeferredHead = node->Next;
 
         KIRQL saved = KmGetIrql();
         KmSetIrql(DISPATCH_LEVEL);
 
-        node->Routine(node->Status, (ULONG_PTR)node->Bytes, node->Context);
+        const KM_APC_STATE outer = ShimEnterBareThread();
+        node->Routine(node->Status, node->Socket, node->Reused, node->Context);
+        ShimLeaveBareThread(outer);
 
         KmSetIrql(saved);
         free(node);
     }
+}
+
+VOID SandboxCompleteOne(VOID)
+{
+    SandboxDrainAcquires();
+
+    if (!DeferredHead)
+    {
+        return;
+    }
+
+    SANDBOX_DEFERRED* node = DeferredHead;
+    DeferredHead = node->Next;
+
+    if (!DeferredHead)
+    {
+        DeferredTail = NULL;
+    }
+
+    KIRQL saved = KmGetIrql();
+    KmSetIrql(DISPATCH_LEVEL);
+
+    const KM_APC_STATE outer = ShimEnterBareThread();
+    node->Routine(node->Status, (ULONG_PTR)node->Bytes, node->Context);
+    ShimLeaveBareThread(outer);
+
+    KmSetIrql(saved);
+    free(node);
+}
+
+VOID SandboxDrainCompletions(VOID)
+{
+    do
+    {
+        SandboxCompleteOne();
+    } while (AcquireDeferredHead || DeferredHead);
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -581,7 +595,10 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
         return STATUS_PENDING;
     }
 
-    KmRequireIrqlAtMost(APC_LEVEL, "WskSocketConnect");
+    if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
+    {
+        return STATUS_RETRY;
+    }
 
     PKSOCKET fresh = SandboxCreateSocket();
 

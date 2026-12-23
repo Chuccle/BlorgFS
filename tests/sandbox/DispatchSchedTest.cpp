@@ -77,6 +77,7 @@ NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 }
 
 #include "ListingBuilder.h"
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -237,7 +238,7 @@ void DispatchProofSetup(void* Parameter)
     meta.Size = 4096;
 
     PCOMMON_CONTEXT node = nullptr;
-    BlorgInsertByPath(proof->Root, &proof->Path, &meta, proof->Volume, &node);
+    InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node);
     BlorgPathCacheTakeTicket(&((PFCB)node)->MetaTicket);
     BlorgNodeTablePublish(node);
     proof->Node = node;
@@ -380,9 +381,8 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
 // that converts fails that assertion.
 //
 // The directory's listing is cached, so neither query reaches the network.
-// Both carry IN_FSP and WAIT, as DirCtrlTest's do, so a query that sets
-// the pattern runs inline rather than posting to an FSP queue that is not
-// running here. The restart always enumerates from the start; the first
+// Both carry WAIT, as DirCtrlTest's do, so neither is posted when it meets
+// the other's hold. The restart always enumerates from the start; the first
 // query finds nothing left when the restart ran ahead of it and took every
 // entry, which is the one other answer either order allows.
 //
@@ -427,7 +427,7 @@ void PrepareQuery(QueryState* query, DirCtrlProof* proof, UCHAR slFlags)
     query->Irp.UserBuffer = query->Buffer;
     query->Irp.RequestorMode = KernelMode;
     query->Irp.Tail.Overlay.DriverContext[0] =
-        (PVOID)(ULONG_PTR)(IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_WAIT);
+        (PVOID)(ULONG_PTR)IRP_CONTEXT_FLAG_WAIT;
 }
 
 void FirstQueryThread(void* Parameter)

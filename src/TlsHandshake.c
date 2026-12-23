@@ -387,13 +387,13 @@ static VOID TlsHandshakeReceive(PTLS_HANDSHAKE_CONTEXT Ctx)
 
 //
 // Completion for a ciphertext receive. A zero-byte one is the peer closing,
-// which is always premature here: the handshake only receives while it still
-// needs a record.
+// always premature here: the handshake only receives while it needs a
+// record.
 //
-// The records are drained from the work item even when this runs at
-// PASSIVE_LEVEL. The CNG calls behind the drain need that level, which a WSK
-// completion does not promise, and a fresh stack per receive means a peer
-// sending a byte at a time cannot nest receives that complete inline.
+// The records are drained from the work item even at PASSIVE_LEVEL. A WSK
+// completion does not promise the level the CNG calls need, and a fresh
+// stack per receive keeps a peer sending a byte at a time from nesting
+// inline completions.
 //
 static VOID TlsHandshakeOnReceive(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context)
 {
@@ -739,13 +739,12 @@ static NTSTATUS TlsHandshakeProcessFlightMessages(PTLS_HANDSHAKE_CONTEXT Ctx, BO
 //
 // Derives the master secret and application traffic keys, installs those on
 // the socket as key handles usable at DISPATCH_LEVEL (Tls.h), then encrypts
-// and sends the client Finished.
+// and sends the client Finished. That is the last message under the
+// handshake keys (RFC 8446 4.4.4), which are the context's, so the socket's
+// can change before it is sent. Sequence numbers start again at 0.
 //
-// The socket's keys can change before that send because it does not use
-// them: the client Finished is the last message under the handshake keys
-// (RFC 8446 4.4.4), and those are the context's. Sequence numbers start
-// again at 0 for the new keys. The Finished plaintext's trailing byte is its
-// inner content type (RFC 8446 5.2).
+// The Finished plaintext's trailing byte is its inner content type (RFC
+// 8446 5.2).
 //
 static VOID TlsHandshakeSendClientFinished(PTLS_HANDSHAKE_CONTEXT Ctx)
 {

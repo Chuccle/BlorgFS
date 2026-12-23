@@ -45,15 +45,16 @@
 //
 //  FSCTL_FILESYSTEM_GET_STATISTICS(_EX) is handled first and separately: it
 //  is a volume-wide query with no node to validate, so it must not fall
-//  through the FCB/DCB type checks the oplock codes need. Answering it in
-//  the documented FILESYSTEM_STATISTICS shape (Statistics.h) lets a caller
-//  that knows only the standard query read it. STATUS_BUFFER_OVERFLOW from the fill is a
-//  success outcome for these FSCTLs, not an error -- callers are expected
-//  to probe with a short buffer and resize -- so the status is returned
-//  as-is alongside the byte count. After FsRtlOplockFsctrl returns, the IRP
-//  belongs to FsRtl (held pending a break, or already completed) and must
-//  not be touched or completed here; the check may have broken conflicting
-//  oplocks, so IsFastIoPossible is refreshed before releasing the lock.
+//  through the FCB/DCB type checks the oplock codes need. Answering it in the
+//  documented FILESYSTEM_STATISTICS shape (Statistics.h) lets a caller that
+//  knows only the standard query read it. STATUS_BUFFER_OVERFLOW from the
+//  fill is a success outcome for these FSCTLs, not an error -- callers are
+//  expected to probe with a short buffer and resize -- so the status is
+//  returned as-is alongside the byte count. After FsRtlOplockFsctrl returns,
+//  the IRP belongs to FsRtl (held pending a break, or already completed) and
+//  must not be touched or completed here; the check may have broken
+//  conflicting oplocks, so IsFastIoPossible is refreshed before releasing the
+//  lock.
 //
 static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {

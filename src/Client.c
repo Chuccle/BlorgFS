@@ -1532,11 +1532,11 @@ static BOOLEAN HttpNeedsWorkItem(HTTP_OPERATION Operation)
 // HttpStageAcquireSocket bypasses the pool only on a retry attempt (the
 // idle-close retry or a timed-out connect, both of which force
 // ConnectionSource to Fresh); the initial attempt is free to reuse a pooled
-// connection. That fresh attempt is a WskSocketConnect, which reaches
-// pageable code in tcpip and so is issued below DISPATCH_LEVEL; a retry
-// runs from a receive or connect completion, so at
-// DISPATCH_LEVEL it bounces to PASSIVE first, allocating the work item a
-// plaintext file read does not carry. HttpStageTlsHandshake bounces to
+// connection. A connect cannot be made at DISPATCH_LEVEL, where a retry
+// runs, and a file read sent from another's completion (Read.c) that finds
+// the pool empty; the socket layer says so with STATUS_RETRY, and the stage
+// runs again from a work item, allocated here because a plaintext file read
+// carries none. HttpStageTlsHandshake bounces to
 // PASSIVE unconditionally (unlike HttpMustBounceToPassive, independent of
 // Ctx->Operation) because BlorgTlsStartHandshakeAsync's ECDH key-pair
 // generation is documented PASSIVE_LEVEL-only CNG, while this stage can be
@@ -1552,9 +1552,13 @@ static VOID HttpKick(HTTP_CONTEXT* Ctx)
     {
         case HttpStageAcquireSocket:
         {
-            BOOLEAN forceFresh = C_CAST(BOOLEAN, Ctx->ConnectionSource == HttpConnectionFresh);
+            NTSTATUS result = BlorgAcquireReusableWskSocketAsync(
+                C_CAST(PSOCKADDR, &Ctx->RemoteAddress),
+                C_CAST(BOOLEAN, HttpConnectionFresh == Ctx->ConnectionSource),
+                HttpOnSocket,
+                Ctx);
 
-            if (forceFresh && (DISPATCH_LEVEL <= KeGetCurrentIrql()))
+            if (STATUS_RETRY == result)
             {
                 if (!Ctx->WorkItem)
                 {
@@ -1570,12 +1574,6 @@ static VOID HttpKick(HTTP_CONTEXT* Ctx)
                 IoQueueWorkItem(Ctx->WorkItem, HttpAcquireSocketWorker, DelayedWorkQueue, Ctx);
                 break;
             }
-
-            NTSTATUS result = BlorgAcquireReusableWskSocketAsync(
-                C_CAST(PSOCKADDR, &Ctx->RemoteAddress),
-                forceFresh,
-                HttpOnSocket,
-                Ctx);
 
             if (!NT_SUCCESS(result) && STATUS_PENDING != result)
             {
@@ -1973,25 +1971,22 @@ static VOID HttpIssueReceiveDispatch(HTTP_CONTEXT* Ctx)
 //
 // Issues the next receive on a plaintext connection.
 //
-// Before the headers are parsed (BodyOffset 0) it posts whatever room Buffer
-// has and completes on what arrives. The buffer grows by a page only once
-// the headers have filled it: growing ahead of that reallocated every
-// zero-copy read's 2 KB header buffer for room only body bytes ever used.
-// HttpParseHeaders bounds how often, by HTTP_MAX_HEADER_BYTES.
+// Before the headers are parsed (BodyOffset 0) it posts the room left in
+// Buffer and completes on whatever arrives. Buffer grows a page only once
+// the headers have filled it, at most HTTP_MAX_HEADER_BYTES in all
+// (HttpParseHeaders).
 //
-// After it, it posts exactly what is left of the body with WSK_FLAG_WAITALL,
-// one completion rather than one per segment, into the caller's MDL or into
-// Buffer, which HttpReadResponse has already grown to hold it. The length
-// must be exact: WAITALL completes only on a full buffer or a broken
-// connection, so asking for more parks the request until the watchdog.
+// After that it posts exactly what is left of the body with
+// WSK_FLAG_WAITALL, into the caller's MDL or into Buffer, already grown to
+// hold it. The length must be exact: WAITALL completes only on a full
+// buffer or a broken connection, so asking for more parks the request until
+// the watchdog.
 //
-// Both can complete inline and come back here, so the stack is checked first
-// and expanded if low (see the stack-safety discussion above). Wait is FALSE
-// because TRUE is refused at DISPATCH_LEVEL.
-//
-// Ctx may be freed once the callout has run or the receive has returned
-// STATUS_PENDING, since the request may have completed inside either. After
-// any other result nothing has touched it, and it is completed here.
+// Both can complete inline and come back here, so the stack is checked
+// first and expanded if low (see the stack-safety discussion above). Wait
+// is FALSE because TRUE is refused at DISPATCH_LEVEL. Ctx may be freed once
+// the callout has run or the receive has returned STATUS_PENDING. After any
+// other result it is untouched, and is completed here.
 //
 static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
 {
@@ -3131,28 +3126,28 @@ static HTTP_CONTEXT* HttpAllocateContext(HTTP_OPERATION Operation, int ExpectedS
 // the server, whose URI lengths are 16 bits.
 #define HTTP_MAX_ENCODED_PATH_BYTES (MAXUSHORT - 1)
 
-// Room for a query or a Range header holding two numbers at their widest.
+// Room for a query, or the end of a file request, holding two numbers at
+// their widest.
 #define HTTP_REQUEST_PART_BYTES 64
 
 //
-// Builds the request into Ctx->RequestBuffer: a GET of Endpoint, then Path
-// URL-encoded if there is one, then Query, with RangeHeader (a whole line,
-// or empty) after the headers every request carries.
+// Builds a request's text into a buffer of its own at Request, for the
+// caller to free: a GET of Endpoint, then Path URL-encoded if there is one,
+// then Query, with Trailer after the headers every request carries.
 //
-// The buffer is the only allocation. It has room for every byte of the path
-// to encode to three, so the path is converted to UTF-8 at its end and
-// encoded from there to where it belongs, as HttpEncodePath allows.
+// The buffer is sized for every byte of the path to encode to three. The
+// path is converted to UTF-8 at its end and encoded from there
+// (HttpEncodePath).
 //
-// PASSIVE_LEVEL only: RtlUnicodeToUTF8N and the formatting are paged code,
-// so no request may be issued above PASSIVE. A failure leaves the buffer,
-// if there is one, to HttpFreeContext.
+// PASSIVE_LEVEL only: RtlUnicodeToUTF8N and the formatting are paged code.
 //
 static NTSTATUS HttpBuildRequest(
-    HTTP_CONTEXT* Ctx,
     const char* Endpoint,
     const UNICODE_STRING* Path,
     const char* Query,
-    const char* RangeHeader
+    const char* Trailer,
+    PCHAR* Request,
+    PULONG RequestLength
 )
 {
     ULONG utf8Length = 0;
@@ -3165,82 +3160,76 @@ static NTSTATUS HttpBuildRequest(
 
     const SIZE_T capacity = HTTP_REQUEST_FIXED_BYTES + BLORGFS_REMOTE_HOST_ANSI_MAX_BYTES + (C_CAST(SIZE_T, utf8Length) * 3);
 
-    Ctx->RequestBuffer = ExAllocatePoolUninitialized(NonPagedPoolNx, capacity, HTTP_REQUEST_TAG);
+    PCHAR buffer = ExAllocatePoolUninitialized(NonPagedPoolNx, capacity, HTTP_REQUEST_TAG);
 
-    if (!Ctx->RequestBuffer)
+    if (!buffer)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     PCHAR cursor;
-    result = RtlStringCbPrintfExA(Ctx->RequestBuffer, capacity, &cursor, NULL, 0, "GET /%hs", Endpoint);
+    result = RtlStringCbPrintfExA(buffer, capacity, &cursor, NULL, 0, "GET /%hs", Endpoint);
+
+    if (NT_SUCCESS(result) && Path)
+    {
+        PCHAR utf8 = buffer + capacity - utf8Length;
+        result = RtlUnicodeToUTF8N(utf8, utf8Length, &utf8Length, Path->Buffer, Path->Length);
+
+        if (NT_SUCCESS(result))
+        {
+            PCHAR encoded = cursor;
+            cursor = HttpEncodePath(encoded, utf8, utf8Length);
+
+            if (cursor - encoded > HTTP_MAX_ENCODED_PATH_BYTES)
+            {
+                result = STATUS_NAME_TOO_LONG;
+            }
+        }
+    }
+
+    if (NT_SUCCESS(result))
+    {
+        result = RtlStringCbPrintfExA(
+            cursor,
+            capacity - C_CAST(SIZE_T, cursor - buffer),
+            &cursor,
+            NULL,
+            0,
+            "%hs HTTP/1.1\r\n"
+            "Host: %hs\r\n"
+            "Connection: keep-alive\r\n"
+            "%hs",
+            Query,
+            global.RemoteHostAnsi,
+            Trailer);
+    }
 
     if (!NT_SUCCESS(result))
     {
+        ExFreePool(buffer);
         return result;
     }
 
-    if (Path)
-    {
-        PCHAR utf8 = Ctx->RequestBuffer + capacity - utf8Length;
-        result = RtlUnicodeToUTF8N(utf8, utf8Length, &utf8Length, Path->Buffer, Path->Length);
+    *Request = buffer;
+    *RequestLength = C_CAST(ULONG, cursor - buffer);
 
-        if (!NT_SUCCESS(result))
-        {
-            return result;
-        }
-
-        PCHAR encoded = cursor;
-        cursor = HttpEncodePath(encoded, utf8, utf8Length);
-
-        if (cursor - encoded > HTTP_MAX_ENCODED_PATH_BYTES)
-        {
-            return STATUS_NAME_TOO_LONG;
-        }
-    }
-
-    result = RtlStringCbPrintfExA(
-        cursor,
-        capacity - C_CAST(SIZE_T, cursor - Ctx->RequestBuffer),
-        &cursor,
-        NULL,
-        0,
-        "%hs HTTP/1.1\r\n"
-        "Host: %hs\r\n"
-        "Connection: keep-alive\r\n"
-        "%hs"
-        "\r\n",
-        Query,
-        global.RemoteHostAnsi,
-        RangeHeader);
-
-    Ctx->RequestLength = C_CAST(ULONG, cursor - Ctx->RequestBuffer);
-
-    return result;
+    return STATUS_SUCCESS;
 }
 
 //
-// Builds the request (HttpBuildRequest) and starts it, returning
-// STATUS_PENDING. A request that could not be built is freed and its status
-// returned, and its completion routine never runs. FinalStatus is set first
-// because the zeroed default is a success, on which HttpFreeContext leaves
-// a file read's Buffer to a caller that never received it.
+// Starts a request whose text Built it, returning STATUS_PENDING. One that
+// could not be built is freed and its status returned, and its completion
+// routine never runs. FinalStatus is set first because the zeroed default is
+// a success, on which HttpFreeContext leaves a file read's Buffer to a
+// caller that never received it.
 //
-static NTSTATUS HttpIssueRequest(
-    HTTP_CONTEXT* Ctx,
-    const char* Endpoint,
-    const UNICODE_STRING* Path,
-    const char* Query,
-    const char* RangeHeader
-)
+static NTSTATUS HttpIssueRequest(HTTP_CONTEXT* Ctx, NTSTATUS Built)
 {
-    NTSTATUS result = HttpBuildRequest(Ctx, Endpoint, Path, Query, RangeHeader);
-
-    if (!NT_SUCCESS(result))
+    if (!NT_SUCCESS(Built))
     {
-        Ctx->FinalStatus = result;
+        Ctx->FinalStatus = Built;
         HttpFreeContext(Ctx);
-        return result;
+        return Built;
     }
 
     HttpKick(Ctx);
@@ -3285,7 +3274,7 @@ NTSTATUS BlorgHttpGetDirectoryInfo(
         C_CAST(VOID, RtlStringCbPrintfA(query, sizeof(query), "&subtree=%lu", SubtreeEntries));
     }
 
-    return HttpIssueRequest(ctx, "get_dir_info?path=", Path, query, "");
+    return HttpIssueRequest(ctx, HttpBuildRequest("get_dir_info?path=", Path, query, "\r\n", &ctx->RequestBuffer, &ctx->RequestLength));
 }
 
 //
@@ -3316,7 +3305,7 @@ NTSTATUS BlorgHttpGetFileInformation(
     BLORGFS_STAT_INC(FileInfoRequests);
     BLORGFS_STAT_INC(MetaDataDiskReads);
 
-    return HttpIssueRequest(ctx, "get_dir_entry_info?path=", Path, "", "");
+    return HttpIssueRequest(ctx, HttpBuildRequest("get_dir_entry_info?path=", Path, "", "\r\n", &ctx->RequestBuffer, &ctx->RequestLength));
 }
 
 //
@@ -3348,15 +3337,57 @@ NTSTATUS BlorgHttpGetChanges(
     CHAR query[HTTP_REQUEST_PART_BYTES];
     C_CAST(VOID, RtlStringCbPrintfA(query, sizeof(query), "epoch=%I64u&since=%I64u", Epoch, Since));
 
-    return HttpIssueRequest(ctx, "get_changes?", NULL, query, "");
+    return HttpIssueRequest(ctx, HttpBuildRequest("get_changes?", NULL, query, "\r\n", &ctx->RequestBuffer, &ctx->RequestLength));
+}
+
+//
+// Builds everything a ranged GET of the file at Path says before the range
+// itself: the request up to and including "Range: bytes=", as a string for
+// the caller to free with ExFreePool. Every fetch of the file starts from
+// it (HttpGetFileCommon), so the path is encoded once and a fetch can be
+// made at DISPATCH_LEVEL. PASSIVE_LEVEL only (HttpBuildRequest).
+//
+NTSTATUS BlorgHttpBuildFileRequest(const UNICODE_STRING* Path, PCHAR* FileRequest)
+{
+    if (!Path || 0 == Path->Length || !Path->Buffer)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ULONG length;
+
+    return HttpBuildRequest("get_file?path=", Path, "", "Range: bytes=", FileRequest, &length);
+}
+
+//
+// Writes Value in decimal at Cursor and returns where it ends. By hand
+// because the formatting routines are PASSIVE_LEVEL only.
+//
+static PCHAR HttpWriteDecimal(PCHAR Cursor, ULONG64 Value)
+{
+    CHAR digits[20];
+    ULONG count = 0;
+
+    do
+    {
+        digits[count++] = C_CAST(CHAR, '0' + (Value % 10));
+        Value /= 10;
+    } while (0 != Value);
+
+    while (0 != count)
+    {
+        *Cursor++ = digits[--count];
+    }
+
+    return Cursor;
 }
 
 //
 // Shared implementation behind BlorgHttpGetFile/BlorgHttpGetFileMdl: issues
 // an async ranged GET for file content, into Buffer (TargetMdl NULL) or
-// directly into the caller's locked MDL (zero-copy). endOffsetExclusive is
-// StartOffset + Length; the Range header wants this minus 1. The check
-// below rejects either an overflow in that sum, or the case where
+// directly into the caller's locked MDL (zero-copy), at <= DISPATCH_LEVEL.
+// endOffsetExclusive is StartOffset + Length; the Range header wants this
+// minus 1. The check below rejects either an overflow in that sum, or the case where
 // (StartOffset + Length) - 1 would itself underflow -- only possible if
 // the checked add produced exactly 0, i.e. StartOffset == Length == 0,
 // already excluded by the 0 == Length check above, but kept explicit
@@ -3367,7 +3398,7 @@ NTSTATUS BlorgHttpGetChanges(
 // 256 KB of NonPagedPoolNx per in-flight 4 KB fault.
 //
 static NTSTATUS HttpGetFileCommon(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PMDL TargetMdl,
@@ -3375,7 +3406,7 @@ static NTSTATUS HttpGetFileCommon(
     PVOID CallerContext
 )
 {
-    if (!Path || 0 == Path->Length || !Path->Buffer || !CompletionRoutine || 0 == Length)
+    if (!FileRequest || !CompletionRoutine || 0 == Length)
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -3406,25 +3437,39 @@ static NTSTATUS HttpGetFileCommon(
     ctx->CallerContext = CallerContext;
     ctx->ExpectedContentLength = Length;
 
-    CHAR range[HTTP_REQUEST_PART_BYTES];
-    C_CAST(VOID, RtlStringCbPrintfA(range, sizeof(range), "Range: bytes=%zu-%zu\r\n", StartOffset, endOffsetExclusive - 1));
+    const SIZE_T sharedLength = strlen(FileRequest);
 
-    return HttpIssueRequest(ctx, "get_file?path=", Path, "", range);
+    ctx->RequestBuffer = ExAllocatePoolUninitialized(NonPagedPoolNx, sharedLength + HTTP_REQUEST_PART_BYTES, HTTP_REQUEST_TAG);
+
+    if (!ctx->RequestBuffer)
+    {
+        return HttpIssueRequest(ctx, STATUS_INSUFFICIENT_RESOURCES);
+    }
+
+    RtlCopyMemory(ctx->RequestBuffer, FileRequest, sharedLength);
+
+    PCHAR cursor = HttpWriteDecimal(ctx->RequestBuffer + sharedLength, StartOffset);
+    *cursor++ = '-';
+    cursor = HttpWriteDecimal(cursor, endOffsetExclusive - 1);
+    RtlCopyMemory(cursor, "\r\n\r\n", 4);
+    ctx->RequestLength = C_CAST(ULONG, cursor + 4 - ctx->RequestBuffer);
+
+    return HttpIssueRequest(ctx, STATUS_SUCCESS);
 }
 
 NTSTATUS BlorgHttpGetFile(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PBLORG_FILEREAD_COMPLETION CompletionRoutine,
     PVOID CallerContext
 )
 {
-    return HttpGetFileCommon(Path, StartOffset, Length, NULL, CompletionRoutine, CallerContext);
+    return HttpGetFileCommon(FileRequest, StartOffset, Length, NULL, CompletionRoutine, CallerContext);
 }
 
 NTSTATUS BlorgHttpGetFileMdl(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PMDL TargetMdl,
@@ -3437,7 +3482,7 @@ NTSTATUS BlorgHttpGetFileMdl(
         return STATUS_INVALID_PARAMETER;
     }
 
-    return HttpGetFileCommon(Path, StartOffset, Length, TargetMdl, CompletionRoutine, CallerContext);
+    return HttpGetFileCommon(FileRequest, StartOffset, Length, TargetMdl, CompletionRoutine, CallerContext);
 }
 
 //

@@ -283,6 +283,14 @@ VOID BlorgReadRegistryConfig(PUNICODE_STRING ServiceRegistryPath, PUNICODE_STRIN
 
     RegistryReadKilobytes(parametersKey, L"ReadFairBudgetKb", &global.ReadFairBudget);
 
+    ULONG fetches = 0;
+    RegistryReadUlong(parametersKey, L"ReadFairFetches", &fetches);
+
+    if (0 != fetches && READ_FAIR_MAX_FETCHES >= fetches)
+    {
+        global.ReadFairFetches = fetches;
+    }
+
     ULONG granularity;
 
     if (RegistryReadKilobytes(parametersKey, L"ReadAheadGranularityKb", &granularity) &&

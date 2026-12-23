@@ -58,13 +58,8 @@ VOID ExInitializePushLock(PEX_PUSH_LOCK Lock)
 }
 
 //
-// Push locks are APC_LEVEL-or-below. The IRQL half of that contract is
-// checked on every acquire; the critical-region half is NOT tracked --
-// KeEnterCriticalRegion records nothing, so a push lock taken outside
-// FsRtlEnterFileSystem is invisible here. That is a stated boundary: the
-// dispatch paths all enter the file system first, and tracking the
-// region would flag every sandbox body that calls into the table
-// directly rather than through a dispatch entry.
+// Push locks are APC_LEVEL-or-below, with kernel APCs disabled. The first is
+// checked on every acquire, the second where ShimRequireApcsDisabled can.
 //
 //
 // Under systematic exploration a push lock is a counter rather than an
@@ -139,6 +134,7 @@ VOID ExAcquirePushLockExclusive(PEX_PUSH_LOCK Lock)
 {
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockExclusive");
+    ShimRequireApcsDisabled("ExAcquirePushLockExclusive");
 
     if (Lock->ExclusiveOwner == KmSchedThreadId())
     {
@@ -203,6 +199,7 @@ VOID ExAcquirePushLockShared(PEX_PUSH_LOCK Lock)
 {
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockShared");
+    ShimRequireApcsDisabled("ExAcquirePushLockShared");
 
     KmNoteLockAcquire(Lock->Id, "push-lock");
 
@@ -352,9 +349,15 @@ NTSTATUS ExDeleteResourceLite(PERESOURCE Resource)
     return STATUS_SUCCESS;
 }
 
+BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource)
+{
+    return (BOOLEAN)(Resource->ExclusiveOwner == KmSchedThreadId());
+}
+
 BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 {
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceExclusiveLite");
+    ShimRequireApcsDisabled("ExAcquireResourceExclusiveLite");
 
     if (Resource->ExclusiveOwner == KmSchedThreadId())
     {
@@ -418,6 +421,7 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
 {
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceSharedLite");
+    ShimRequireApcsDisabled("ExAcquireResourceSharedLite");
 
     if (KmSchedActive())
     {

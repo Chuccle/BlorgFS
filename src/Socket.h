@@ -175,6 +175,10 @@ typedef VOID(*PKSOCKET_ACQUIRE_COMPLETION_ROUTINE)(NTSTATUS Status, PKSOCKET Soc
 // Used by the retry path so a retry cannot land on a second stale pooled
 // connection.
 //
+// A pooled socket is handed over at <= DISPATCH_LEVEL. Connecting needs less:
+// STATUS_RETRY means none was pooled and the caller must ask again below
+// DISPATCH_LEVEL; the completion routine has not run.
+//
 NTSTATUS BlorgAcquireReusableWskSocketAsync(
     const SOCKADDR* RemoteAddress,
     BOOLEAN ForceFresh,

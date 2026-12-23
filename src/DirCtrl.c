@@ -160,20 +160,19 @@ static VOID DirCtrlFillEntry(PVOID Entry, ULONG EntryBytes, ULONG NameOffset, PD
 // query resumes, are set on every return. Caller holds the DCB resource, at
 // least shared.
 //
-// Returns STATUS_SUCCESS if at least one entry was written,
-// STATUS_NO_MORE_FILES if none matched, and STATUS_BUFFER_OVERFLOW only if
-// the first match did not fit: returning it after a partial fill is what
-// surfaces as the ERROR_MORE_DATA popup in Explorer.
+// Returns STATUS_SUCCESS if an entry was written, STATUS_NO_MORE_FILES if
+// none matched, and STATUS_BUFFER_OVERFLOW only if the first match did not
+// fit. Returned after a partial fill, that status surfaces as the
+// ERROR_MORE_DATA popup in Explorer.
 //
-// OutBuffer can be the caller's user-mode buffer, so it is only written
-// through the user-mode accessors, as OutMode says: each entry is built in
-// Scratch (DIRCTRL_ENTRY_MAX_BYTES) and copied out whole. A fault raises
-// to the caller's handler. A name too long for the scratch, which no
-// listing admits, overflows instead of overrunning it.
+// OutBuffer can be a user-mode buffer, so each entry is built in Scratch
+// (DIRCTRL_ENTRY_MAX_BYTES) and copied out whole through the user-mode
+// accessors, as OutMode says. A fault raises to the caller's handler. A
+// name too long for the scratch, which no listing admits, overflows instead
+// of overrunning it.
 //
 // The last entry written ends the chain with a zero NextEntryOffset, the
-// first ULONG of every class, whatever stopped the enumeration: a caller
-// walking it would otherwise read on into a slot nothing was written to.
+// first ULONG of every class, whatever stopped the enumeration.
 //
 static NTSTATUS DirCtrlEnumerate(PCCB Ccb, PULONG Index, BOOLEAN ReturnSingle, ULONG NameOffset, PUCHAR OutBuffer, ULONG OutLength, KPROCESSOR_MODE OutMode, PVOID Scratch, PULONG BytesUsed)
 {
@@ -278,20 +277,15 @@ static VOID DirCtrlPublish(const UNICODE_STRING* Dir, PDIRECTORY_INFO DirInfo, c
 }
 
 //
-//  Completion for the fetch a directory query issued on a listing-cache
-//  miss. A success runs at PASSIVE_LEVEL (Client.c bounces deserialization
-//  there), so the ERESOURCE is legal; it is wrapped in a critical region
-//  since a system worker thread does not disable APCs the way an FSP thread
-//  does. A failure only completes the IRP and frees nonpaged memory.
+// Completion for the fetch a directory query issued on a listing-cache
+// miss. A success runs at PASSIVE_LEVEL on a system worker, so its one
+// critical region covers the caches, the directory's resource and the
+// query's next pass. A failure only completes the IRP.
 //
-//  The listing becomes this handle's snapshot unless the handle already has
-//  one: a second query on the same handle can race this fetch with its own
-//  (see BlorgVolumeDirectoryControl), and an enumeration that has started on
-//  one snapshot must not have it swapped underneath. The loser's reference
-//  is dropped. The IRP is then re-queued with NET_DONE set so the PASSIVE
-//  enumeration runs on an FSP thread; if BlorgFsdRequeueRequest fails (FSP
-//  threads tearing down), the snapshot already belongs to the CCB and is
-//  released with it, so the query is simply failed.
+// The listing becomes the handle's snapshot unless it already has one: two
+// queries on a handle can race (see BlorgVolumeDirectoryControl), and a
+// started enumeration must keep its snapshot. The loser's reference is
+// dropped. The query then runs again here, with NET_DONE set.
 //
 static VOID DirCtrlComplete(NTSTATUS Status, PDIRECTORY_INFO DirInfo, PVOID CallerContext)
 {
@@ -309,10 +303,11 @@ static VOID DirCtrlComplete(NTSTATUS Status, PDIRECTORY_INFO DirInfo, PVOID Call
     PDCB dcb = irpSp->FileObject->FsContext;
     PCCB ccb = irpSp->FileObject->FsContext2;
 
+    FsRtlEnterFileSystem();
+
     DirCtrlPublish(&dcb->FullPath, DirInfo, &fetch->Ticket);
     ExFreePool(fetch);
 
-    KeEnterCriticalRegion();
     ExAcquireResourceExclusiveLite(dcb->Header.Resource, TRUE);
 
     if (!ccb->Entries)
@@ -322,28 +317,33 @@ static VOID DirCtrlComplete(NTSTATUS Status, PDIRECTORY_INFO DirInfo, PVOID Call
     }
 
     ExReleaseResourceLite(dcb->Header.Resource);
-    KeLeaveCriticalRegion();
 
     BlorgReleaseDirectoryInfo(DirInfo);
 
     BlorgSetIrpContextFlag(irp, IRP_CONTEXT_FLAG_NET_DONE);
+    BlorgFspDispatch(irp);
 
-    NTSTATUS requeue = BlorgFsdRequeueRequest(irp);
-
-    if (STATUS_PENDING != requeue)
-    {
-        BlorgCompleteRequest(irp, requeue, IO_DISK_INCREMENT);
-    }
+    FsRtlExitFileSystem();
 }
 
 //
-//  Issues the listing fetch for a query that missed the listing cache.
+//  Issues the listing fetch for a query that missed the listing cache. The
+//  query finishes on another thread, so its buffer is locked here, in the
+//  requester's context, and the IRP is marked pending before a completion
+//  can race it.
 //  STATUS_PENDING means DirCtrlComplete owns the IRP and the context; any
 //  other result means the completion never ran, so the context is freed
 //  here and the caller completes the IRP with the result.
 //
 static NTSTATUS DirCtrlFetch(PIRP Irp, const DCB* Dcb)
 {
+    NTSTATUS result = BlorgPrePostIrp(NULL, Irp);
+
+    if (!NT_SUCCESS(result))
+    {
+        return result;
+    }
+
     PDIRCTRL_FETCH fetch = ExAllocatePoolZero(NonPagedPoolNx, sizeof(DIRCTRL_FETCH), DIRCTRL_FETCH_TAG);
 
     if (!fetch)
@@ -354,7 +354,9 @@ static NTSTATUS DirCtrlFetch(PIRP Irp, const DCB* Dcb)
     fetch->Irp = Irp;
     BlorgPathCacheTakeTicket(&fetch->Ticket);
 
-    NTSTATUS result = BlorgHttpGetDirectoryInfo(&Dcb->FullPath, global.SubtreeEntries, DirCtrlComplete, fetch);
+    IoMarkIrpPending(Irp);
+
+    result = BlorgHttpGetDirectoryInfo(&Dcb->FullPath, global.SubtreeEntries, DirCtrlComplete, fetch);
 
     if (STATUS_PENDING != result)
     {
@@ -376,7 +378,10 @@ static VOID DirCtrlRefreshComplete(NTSTATUS Status, PDIRECTORY_INFO DirInfo, PVO
 
     if (NT_SUCCESS(Status))
     {
+        FsRtlEnterFileSystem();
         DirCtrlPublish(&fetch->Path, DirInfo, &fetch->Ticket);
+        FsRtlExitFileSystem();
+
         BlorgReleaseDirectoryInfo(DirInfo);
     }
 
@@ -573,7 +578,7 @@ static NTSTATUS DirCtrlReturnEntries(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCCB Cc
 // async completion (it runs on a different thread), so it is released
 // before issuing, and a restart scan drops the handle's old snapshot first
 // so the completion installs the new one. DirCtrlComplete publishes the
-// listing and re-queues this IRP with NET_DONE set, and that pass must not
+// listing and runs this query again with NET_DONE set, and that pass must not
 // begin the scan again, which would drop what the fetch brought.
 //
 // A snapshot is looked for whenever the handle has none, not only on an
@@ -588,15 +593,10 @@ static NTSTATUS DirCtrlReturnEntries(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCCB Cc
 // the same reason if a racing restart on the handle dropped the snapshot
 // the completion installed.
 //
-// A miss is the only query posted to the FSP, and it is posted when not
-// already there: the fetch can complete the IRP before it returns, so it
-// is only issued once the IRP is pending. An initial query or a restart
-// sets the handle's pattern and takes its snapshot in the FSD, where a
-// cached listing answers it at once; they used to be posted first, which
-// cost a cached tree walk a worker hop, a buffer lock and a system-PTE
-// map per directory. The FSP pass of one that missed finds the pattern
-// set, so it is no longer an initial query and takes the resource shared,
-// which is all a lookup needs.
+// Only a query that may not wait and finds the resource held is posted to a
+// system worker, which waits for it. The pass after that, or after a fetch,
+// finds the handle's pattern set, so it is no longer an initial query and
+// takes the resource shared, which is all a lookup needs.
 //
 static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
@@ -632,7 +632,7 @@ static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
     if (!acquired)
     {
-        BLORGFS_PRINT("DirCtrlQuery: Enqueue to Fsp\n");
+        BLORGFS_PRINT("DirCtrlQuery: posted, resource held\n");
         return BlorgFsdPostRequest(Irp);
     }
 
@@ -668,12 +668,6 @@ static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         if (!snapshot)
         {
             ExReleaseResourceLite(dcb->Header.Resource);
-
-            if (!BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_IN_FSP))
-            {
-                BLORGFS_PRINT("DirCtrlQuery: Enqueue to Fsp\n");
-                return BlorgFsdPostRequest(Irp);
-            }
 
             BLORGFS_STAT_INC(ListingCacheMisses);
             return DirCtrlFetch(Irp, dcb);
@@ -741,8 +735,8 @@ static NTSTATUS DirCtrlNotify(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 }
 
 //
-// Handles IRP_MJ_DIRECTORY_CONTROL for the volume device, in the FSD and
-// again from the FSP for a query posted there.
+// Handles IRP_MJ_DIRECTORY_CONTROL for the volume device, on the requester's
+// thread and again for a query's later passes (Fsp.c).
 //
 NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
@@ -793,7 +787,7 @@ NTSTATUS BlorgDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             result = BlorgVolumeDirectoryControl(Irp, irpSp);
             if (STATUS_PENDING != result)
             {
-                BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+                result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             }
             break;
         }

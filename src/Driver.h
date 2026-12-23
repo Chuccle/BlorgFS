@@ -153,11 +153,14 @@
 #define READ_FAIR_BUDGET (PAGE_SIZE * 512)
 
 //
-// Fetches that may be in flight at once before any more, demand included,
-// wait for one to settle (Read.c, ReadFair). The prewarmed connections
-// (BLORGFS_SOCKET_PREWARM_COUNT) carry that many without a connect, and
-// even 4 KB fetches that many deep keep the reference link full.
+// Fetches in flight past which a file with one among them sends no more
+// (Read.c, ReadFair), overridable through ReadFairFetches. More at once
+// carry more over a long link and overrun a short receive queue sooner, so
+// it is a setting rather than a guess at the network: it only binds a file
+// read many ways at once. No setting takes the link past
+// READ_FAIR_MAX_FETCHES, whichever files they are for.
 //
+#define READ_FAIR_FETCHES 16
 #define READ_FAIR_MAX_FETCHES 32
 
 //
@@ -180,7 +183,7 @@
 #include "ChangeFeed.h"
 #include "Statistics.h"
 #include "CacheManager.h"
-#include "FspWorkQueue.h"
+#include "Fsp.h"
 
 #define BLORGFS_FSDO_STRING  L"\\BlorgFS"
 #define BLORGFS_FSDO_DEVICE_SDDL_STRING L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;WD)"
@@ -263,6 +266,7 @@ FAST_IO_READ BlorgFastIoRead;
 VOID BlorgReadInit(VOID);
 
 _Dispatch_type_(IRP_MJ_QUERY_INFORMATION)        DRIVER_DISPATCH BlorgQueryInformation;
+_Dispatch_type_(IRP_MJ_SET_INFORMATION)          DRIVER_DISPATCH BlorgSetInformation;
 _Dispatch_type_(IRP_MJ_QUERY_EA)                 DRIVER_DISPATCH BlorgQueryEa;
 _Dispatch_type_(IRP_MJ_FLUSH_BUFFERS)            DRIVER_DISPATCH BlorgFlushBuffers;
 _Dispatch_type_(IRP_MJ_QUERY_VOLUME_INFORMATION) DRIVER_DISPATCH BlorgQueryVolumeInformation;
@@ -418,6 +422,13 @@ extern struct GLOBAL
     // value; zero never holds. Defaults to READ_FAIR_BUDGET.
     //
     ULONG ReadFairBudget;
+
+    //
+    // Fetches in flight past which a file with one among them waits
+    // (Read.c, ReadFair), from the ReadFairFetches registry value, 1 to
+    // READ_FAIR_MAX_FETCHES. Defaults to READ_FAIR_FETCHES.
+    //
+    ULONG ReadFairFetches;
 
     //
     //  A single self-relative security descriptor handed out (in the

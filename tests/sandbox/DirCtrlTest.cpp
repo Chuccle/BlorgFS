@@ -77,6 +77,11 @@ protected:
 
         BlorgPathCacheInvalidatePrefix(&Dcb->FullPath);
 
+        for (auto& request : Requests)
+        {
+            ShimReleaseIrpMdl(&request->Irp);
+        }
+
         BlorgFreeFileContext(Dcb, Volume);
         BlorgFreeFileContext(Ccb, Volume);
         BlorgFreeFileContext(WrongTypeNode, Volume);
@@ -130,14 +135,9 @@ protected:
     };
 
     //
-    // IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_WAIT are set directly on
-    // DriverContext[0] rather than via BlorgSetupIrpContext (which the top
-    // -level BlorgDirectoryControl calls and which asserts DriverContext[0]
-    // starts at 0) -- the same reason ReadTest.cpp's non-paging direct
-    // -fetch test calls BlorgVolumeRead directly. IN_FSP is what lets a
-    // first query with an explicit pattern proceed inline instead of
-    // reposting to the (not running, in this harness) FSP queue; WAIT is
-    // what makes the resource acquisitions non-failing.
+    // IRP_CONTEXT_FLAG_WAIT is what BlorgDirectoryControl sets for a
+    // synchronous query, set here because these tests call
+    // BlorgVolumeDirectoryControl; it makes the resource acquisitions wait.
     //
     QueryRequest* PrepareQuery(PVOID fsContext, PVOID ccb, PUNICODE_STRING fileName,
         FILE_INFORMATION_CLASS infoClass, PVOID buffer, ULONG length, ULONG slFlags = 0)
@@ -163,7 +163,7 @@ protected:
         req->Irp.UserBuffer = buffer;
         req->Irp.RequestorMode = KernelMode;
         req->Irp.Tail.Overlay.DriverContext[0] =
-            (PVOID)(ULONG_PTR)(IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_WAIT);
+            (PVOID)(ULONG_PTR)IRP_CONTEXT_FLAG_WAIT;
 
         return req;
     }
@@ -712,9 +712,9 @@ TEST_F(DirCtrlTest, SecondQueryWhileFirstFetchIsOutstandingDoesNotReportNoMoreFi
 //
 // A subtree answer fetched for a query publishes each descendant as a
 // listing of its own and seeds the path cache from the root alone, and the
-// handle's snapshot keeps none of the descendants. This fixture runs no FSP
-// workers, so the requeue after publication fails and completes the query
-// with STATUS_DEVICE_REMOVED.
+// handle's snapshot keeps none of the descendants. The query is answered from
+// that snapshot by the completion that installed it, without a post, and
+// counts its miss once.
 //
 TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
 {
@@ -726,7 +726,10 @@ TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
         { SandboxStepDeliver, C_CAST(const unsigned char*, response.data()), response.size(), STATUS_SUCCESS, FALSE }
     };
     SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
-    const ULONG64 before = BlorgStatisticsForCurrentProcessor()->ListingsPrefetched;
+    PBLORGFS_STATISTICS stats = BlorgStatisticsForCurrentProcessor();
+    const ULONG64 before = stats->ListingsPrefetched;
+    const ULONG64 missesBefore = stats->ListingCacheMisses;
+    const ULONG64 postsBefore = stats->FspPosts;
     UNICODE_STRING pattern = Path(L"*");
     unsigned char buffer[512] = {};
     QueryRequest* query = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
@@ -734,7 +737,10 @@ TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
     ASSERT_EQ(STATUS_PENDING, BlorgVolumeDirectoryControl(&query->Irp, &query->Stack));
     Drain();
     ASSERT_EQ(1, query->Irp.CompletionCount);
-    ASSERT_EQ(STATUS_DEVICE_REMOVED, query->Irp.IoStatus.Status);
+    ASSERT_EQ(STATUS_SUCCESS, query->Irp.IoStatus.Status);
+    EXPECT_NE(0u, query->Irp.IoStatus.Information);
+    EXPECT_EQ(missesBefore + 1, stats->ListingCacheMisses);
+    EXPECT_EQ(postsBefore, stats->FspPosts) << "a cold listing cost a hop to another thread";
     ASSERT_NE(nullptr, Ccb->Entries);
     EXPECT_EQ(0u, Ccb->Entries->DescendantCount);
     EXPECT_EQ(nullptr, Ccb->Entries->Descendants);
@@ -859,46 +865,59 @@ TEST_F(DirCtrlTest, StaleListingAnswersAtOnceAndOwesOneBackgroundRefresh)
 }
 
 //
-// A miss outside the FSP is posted and looked up again there, so it is
-// counted there, where the fetch is issued, and only once. The FSP queue
-// is not running in this harness, so the post is refused, which is enough
-// to show the query reached it.
+// A query that may not wait, on a directory whose resource is held, is the
+// one that needs a thread to wait on: it is posted, and answered by the
+// worker once the holder lets go.
 //
-TEST_F(DirCtrlTest, AMissPostedToTheFspIsCountedOnce)
+TEST_F(DirCtrlTest, AQueryThatMayNotWaitForAHeldDirectoryIsPosted)
 {
-    static const SANDBOX_STEP script[] = { CLOSE_STEP };
-    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+    SeedListing(2, 1);
 
-    PBLORGFS_STATISTICS stats = BlorgStatisticsForCurrentProcessor();
-    ASSERT_NE(nullptr, stats);
-    const ULONG64 missesBefore = stats->ListingCacheMisses;
-
-    unsigned char buffer[512] = {};
-    QueryRequest* posted = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
+    unsigned char buffer[1024] = {};
+    QueryRequest* query = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
-    posted->Irp.Tail.Overlay.DriverContext[0] = (PVOID)(ULONG_PTR)IRP_CONTEXT_FLAG_WAIT;
+    query->Irp.Tail.Overlay.DriverContext[0] = nullptr;
 
-    EXPECT_EQ(STATUS_DEVICE_REMOVED, BlorgVolumeDirectoryControl(&posted->Irp, &posted->Stack));
-    EXPECT_EQ(missesBefore, stats->ListingCacheMisses)
-        << "a miss was counted before the FSP looked it up again";
+    HANDLE held = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-    QueryRequest* inFsp = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
-        buffer, sizeof(buffer));
+    struct Holder { PERESOURCE Resource; HANDLE Held; HANDLE Release; } holder =
+        { Dcb->Header.Resource, held, release };
 
-    EXPECT_EQ(STATUS_PENDING, BlorgVolumeDirectoryControl(&inFsp->Irp, &inFsp->Stack));
-    EXPECT_EQ(missesBefore + 1, stats->ListingCacheMisses);
+    HANDLE thread = CreateThread(nullptr, 0, [](LPVOID parameter) -> DWORD
+    {
+        Holder* mine = static_cast<Holder*>(parameter);
+        KeEnterCriticalRegion();
+        ExAcquireResourceExclusiveLite(mine->Resource, TRUE);
+        SetEvent(mine->Held);
+        WaitForSingleObject(mine->Release, 30000);
+        ExReleaseResourceLite(mine->Resource);
+        KeLeaveCriticalRegion();
+        return 0;
+    }, &holder, 0, nullptr);
+    ASSERT_NE((HANDLE)NULL, thread);
+    ASSERT_EQ(WAIT_OBJECT_0, WaitForSingleObject(held, 30000));
 
-    Drain();
+    EXPECT_EQ(STATUS_PENDING, BlorgVolumeDirectoryControl(&query->Irp, &query->Stack));
+    EXPECT_EQ(0u, query->Irp.CompletionCount);
+
+    SetEvent(release);
+    EXPECT_EQ(WAIT_OBJECT_0, WaitForSingleObject(thread, 30000));
+    CloseHandle(thread);
+    CloseHandle(held);
+    CloseHandle(release);
+
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, query->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, query->Irp.IoStatus.Status);
+    EXPECT_EQ(3u, Ccb->CurrentIndex);
 }
-
 
 //
 // An initial query, and a restart, of a directory whose listing is cached
 // is answered in the FSD: setting the handle's pattern and taking the
-// snapshot need nothing a worker has. Both used to be posted to the FSP
-// before the listing was even looked up, a worker hop, buffer lock and
-// system-PTE map per directory of a fully cached tree walk. The queue is
-// not running in this harness, so a post is refused.
+// snapshot need nothing a worker has.
 //
 TEST_F(DirCtrlTest, AQueryOfACachedListingIsAnsweredWithoutAPost)
 {
@@ -911,8 +930,6 @@ TEST_F(DirCtrlTest, AQueryOfACachedListingIsAnsweredWithoutAPost)
         unsigned char buffer[1024] = {};
         QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
             buffer, sizeof(buffer), flags);
-        req->Irp.Tail.Overlay.DriverContext[0] = (PVOID)(ULONG_PTR)IRP_CONTEXT_FLAG_WAIT;
-
         ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack))
             << "flags " << flags << ": a cached listing was posted rather than answered";
         EXPECT_TRUE(BooleanFlagOn(Ccb->Flags, CCB_FLAG_MATCH_ALL));

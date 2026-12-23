@@ -14,7 +14,7 @@
 // The cached path (IRP_NOCACHE clear) goes through DispatchModel.c's Cc*
 // stubs: CcCopyReadEx and CcMdlRead always succeed unless
 // ShimForceNextCcCopyReadMiss() is armed, which is what makes the
-// posted-on-cache-miss branch reachable at all.
+// CcAsyncCopyRead branch reachable at all.
 //
 // The fair-share tests at the end hold one file's read-ahead behind
 // another's fetches. Deferred (non-inline) peer steps keep a fetch in
@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cwchar>
 #include <memory>
 #include <vector>
@@ -37,9 +38,6 @@ VOID ShimForceNextCcCopyReadMiss(VOID);
 // for why this test needs to call it directly.
 NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 
-// Not declared in any header either; FspWorkQueueStressTest.cpp runs it the
-// same way, on a thread of its own.
-VOID BlorgFspDispatch(PVOID StartContext);
 }
 
 #include "DeviceKindScope.h"
@@ -65,6 +63,7 @@ protected:
     {
         SandboxInitialize();
         BlorgReadInit();
+        global.ReadFairFetches = READ_FAIR_FETCHES;
 
         Volume = StructsModelCreateVolume();
         ASSERT_NE(nullptr, Volume);
@@ -403,7 +402,7 @@ TEST_F(ReadTest, UnknownDeviceObjectStillCompletesTheIrp)
 //
 // A paging read goes straight to BlorgHttpGetFileMdl -- the "load-bearing,
 // not just an optimisation" inline-issue path the file's header comment
-// describes: nothing posts this to the FSP queue.
+// describes: nothing posts this.
 //
 TEST_F(ReadTest, PagingReadIssuesADirectFetchInline)
 {
@@ -469,15 +468,12 @@ TEST_F(ReadTest, FailedDirectFetchCompletesTheIrpWithAFailureStatus)
 ///////////////////////////////////////////////////////////////////////////
 
 //
-// A posted non-paging read reaches the direct-fetch path on an FSP worker
+// A posted non-paging read reaches the direct-fetch path on a system worker
 // (IRP_CONTEXT_FLAG_IN_FSP), with its buffer locked by the post. That flag
-// is only ever set by FspWorkQueue.c's own re-dispatch, never by
-// BlorgRead's entry-point setup -- BlorgSetupIrpContext in fact asserts
-// DriverContext[0] is still 0 when it runs. So this calls BlorgVolumeRead
-// directly, the same layer FspWorkQueue.c itself calls into, rather than
-// through BlorgRead -- which is what lets a posted non-paging completion's
-// extra bookkeeping (CurrentByteOffset, FO_FILE_FAST_IO_READ) be observed
-// without also standing up a real work-queue drive.
+// is only ever set by BlorgFspDispatch, never by BlorgRead's entry-point
+// setup, so this calls BlorgVolumeRead directly, as a second pass does --
+// which is what lets a posted non-paging completion's extra bookkeeping
+// (CurrentByteOffset, FO_FILE_FAST_IO_READ) be observed on its own.
 //
 TEST_F(ReadTest, NonPagingDirectFetchAdvancesFileOffsetAndSetsFastIoOnCompletion)
 {
@@ -536,86 +532,110 @@ TEST_F(ReadTest, CachedMdlReadUsesCcMdlRead)
 }
 
 //
-// CcCopyReadEx returning FALSE (a would-block miss with Wait=TRUE) is Cc's
-// signal to come back on a thread that can wait -- BlorgVolumeRead answers
-// by reposting to the FSP queue via BlorgFsdPostRequest rather than looping or
-// blocking here. This only reaches BlorgRead's Wait=TRUE call to
-// BlorgSetupIrpContext when the file object is marked synchronous.
+// A cached read that misses and was not asked to wait is finished by the
+// cache manager, holding neither the caller's thread nor a system worker.
+// It is counted, timed and completed once, by the callback.
 //
-// STATUS_DEVICE_REMOVED, not STATUS_PENDING, is the correct result in this
-// harness: BlorgFsdPostRequest's first act is checking FspQueue.ThreadsActive,
-// and nothing in DispatchSandbox starts the real FSP worker threads
-// (FspWorkQueue.c has no coverage of its own yet -- see the project's
-// coverage-closing plan). That gate firing is still Read.c reaching
-// BlorgFsdPostRequest on this branch, which is what this test is about; driving
-// a posted request all the way through a live queue is FspWorkQueue.c's
-// own test to write.
-//
-TEST_F(ReadTest, CachedReadMissWithWaitReachesFsdPostRequest)
+TEST_F(ReadTest, ACachedReadThatMissesIsFinishedByTheCacheManager)
 {
-    ShimForceNextCcCopyReadMiss();
-
-    ReadRequest* req = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
-    req->FileObject.Flags = FO_SYNCHRONOUS_IO;
-    req->Irp.Flags |= IRP_SYNCHRONOUS_API;
-
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
-
-    EXPECT_EQ(STATUS_DEVICE_REMOVED, status)
-        << "reached BlorgFsdPostRequest, which refused because the FSP queue isn't running here";
-    EXPECT_EQ(0u, SandboxSocketsCreated())
-        << "a cache-miss repost must not have gone anywhere near the network";
-
-    ShimDrainWorkItems();
-}
-
-//
-// The same miss with the queue running: the FSD pass posts, and a worker
-// serves the read. Each pass used to count the read's bytes toward the
-// read-ahead window, and the worker's pass recorded no latency, because the
-// queue had cleared the arrival stamp. The idle gap that decides whether a
-// reader is greedy then included the whole stall, so an overlapped copy
-// never grew its granule. Counted once, after the copy, and timed by the
-// worker, the read looks the same as one served without a post.
-//
-TEST_F(ReadTest, APostedCachedReadIsCountedOnceAndTimedByTheWorker)
-{
-    ASSERT_EQ(STATUS_SUCCESS, BlorgCreateWorkQueue());
-
-    HANDLE worker = CreateThread(NULL, 0, [](LPVOID) -> DWORD { BlorgFspDispatch(NULL); return 0; }, NULL, 0, NULL);
-    ASSERT_NE((HANDLE)NULL, worker);
-
+    PBLORGFS_STATISTICS stats = BlorgStatisticsForCurrentProcessor();
     const ULONG length = 4096;
     const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
-    const ULONG64 samples = BlorgStatisticsForCurrentProcessor()->UserReadSamples;
+    const ULONG64 samples = stats->UserReadSamples;
+    const ULONG64 posts = stats->FspPosts;
+    const ULONG64 async = stats->ReadsCachedAsync;
+    const ULONG64 cached = stats->ReadsCached;
 
     ShimForceNextCcCopyReadMiss();
-    ShimSetNextCcCopyReadInformation(length);
 
     ReadRequest* req = PrepareRead(Fcb, 0, length, 0, 0, NewBuffer(length));
-    req->FileObject.Flags = FO_SYNCHRONOUS_IO;
-    req->Irp.Flags |= IRP_SYNCHRONOUS_API;
 
     EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+    EXPECT_EQ(0u, req->Irp.CompletionCount);
+    EXPECT_EQ(posts, stats->FspPosts);
+    EXPECT_EQ(0u, SandboxSocketsCreated());
 
-    const DWORD start = GetTickCount();
-
-    while (0 == ReadNoFence(&req->Irp.CompletionCount) && GetTickCount() - start < 30000)
-    {
-        SwitchToThread();
-    }
-
-    BlorgDestroyWorkQueue();
-    EXPECT_EQ(WAIT_OBJECT_0, WaitForSingleObject(worker, 30000));
-    CloseHandle(worker);
+    ShimDrainWorkItems();
 
     ASSERT_EQ(1u, req->Irp.CompletionCount);
     EXPECT_EQ(STATUS_SUCCESS, req->Irp.IoStatus.Status);
-    EXPECT_EQ(consumed + length, Fcb->ReadAheadConsumedBytes)
-        << "a posted read counted toward the read-ahead window once per pass";
-    EXPECT_EQ(samples + 1, BlorgStatisticsForCurrentProcessor()->UserReadSamples)
-        << "the worker's completion recorded no latency: the arrival stamp did not survive the queue";
+    EXPECT_EQ(length, req->Irp.IoStatus.Information);
+    EXPECT_EQ(consumed + length, Fcb->ReadAheadConsumedBytes);
+    EXPECT_EQ(samples + 1, stats->UserReadSamples);
+    EXPECT_EQ(async + 1, stats->ReadsCachedAsync);
+    EXPECT_EQ(cached + 1, stats->ReadsCached);
     EXPECT_NE(0, Fcb->ReadIdleLastEndQpc);
+}
+
+TEST_F(ReadTest, APendedCachedReadThatFailsReportsTheFailure)
+{
+    ShimForceNextCcCopyReadMiss();
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncPends, STATUS_IO_TIMEOUT);
+
+    const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
+    ReadRequest* req = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+
+    EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, req->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_IO_TIMEOUT, req->Irp.IoStatus.Status);
+    EXPECT_EQ(consumed, Fcb->ReadAheadConsumedBytes);
+}
+
+//
+// The two ways the cache manager does not take the read: it refuses, and the
+// copy is made waiting, or it raises. The IRP is completed by the dispatch
+// routine, once, and the callback never runs. Both were marked pending before
+// the call, so STATUS_PENDING is still what is returned.
+//
+TEST_F(ReadTest, ACachedReadTheCacheManagerDoesNotTakeIsCompletedInline)
+{
+    const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
+
+    ShimForceNextCcCopyReadMiss();
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncRefuses, STATUS_SUCCESS);
+    ReadRequest* refused = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &refused->Irp));
+    EXPECT_EQ(1u, refused->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, refused->Irp.IoStatus.Status);
+    EXPECT_EQ(consumed + 4096, Fcb->ReadAheadConsumedBytes);
+
+    ShimForceNextCcCopyReadMiss();
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncRaises, STATUS_ACCESS_VIOLATION);
+    ReadRequest* raised = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &raised->Irp));
+    EXPECT_EQ(1u, raised->Irp.CompletionCount);
+    EXPECT_EQ(C_CAST(NTSTATUS, STATUS_ACCESS_VIOLATION), raised->Irp.IoStatus.Status);
+
+    EXPECT_EQ(0u, ShimDrainWorkItems());
+}
+
+//
+// A synchronous read waits on its caller's own thread. On a system worker,
+// where an oplock break can put it, the same read must not wait: a few
+// would hold every worker the system has.
+//
+TEST_F(ReadTest, ASynchronousCachedReadWaitsOnlyOnItsCallersThread)
+{
+    PBLORGFS_STATISTICS stats = BlorgStatisticsForCurrentProcessor();
+    const ULONG64 async = stats->ReadsCachedAsync;
+
+    ShimForceNextCcCopyReadMiss();
+
+    ReadRequest* own = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    own->Irp.Flags |= IRP_SYNCHRONOUS_API;
+    EXPECT_EQ(STATUS_SUCCESS, BlorgRead(Volume, &own->Irp));
+    EXPECT_EQ(async, stats->ReadsCachedAsync);
+
+    ReadRequest* posted = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    posted->Irp.Flags |= IRP_SYNCHRONOUS_API;
+    posted->Irp.Tail.Overlay.DriverContext[0] = C_CAST(PVOID, C_CAST(ULONG_PTR, IRP_CONTEXT_FLAG_WAIT));
+    ASSERT_EQ(STATUS_PENDING, BlorgFsdPostRequest(&posted->Irp));
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, posted->Irp.CompletionCount);
+    EXPECT_EQ(async + 1, stats->ReadsCachedAsync) << "the miss was still armed, and the worker waited it out";
 }
 
 //
@@ -634,7 +654,8 @@ TEST_F(ReadTest, APostedCachedReadIsCountedOnceAndTimedByTheWorker)
 //
 // A NOCACHE paging read with no MDL is the deterministic way to reach a
 // synchronous failure: BlorgHttpGetFileMdl refuses a null TargetMdl
-// outright, no pool-failure injection needed.
+// outright, no pool-failure injection needed. The IRP is marked pending by
+// then, so STATUS_PENDING is what the dispatch routine must return for it.
 //
 TEST_F(ReadTest, DirectFetchThatFailsToIssueSettlesItsOwnAccounting)
 {
@@ -645,9 +666,9 @@ TEST_F(ReadTest, DirectFetchThatFailsToIssueSettlesItsOwnAccounting)
     ASSERT_EQ(nullptr, req->Irp.MdlAddress)
         << "this test needs the issue to fail synchronously, which a null MDL guarantees";
 
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
-
-    ASSERT_NE(STATUS_PENDING, status)
+    EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+    ASSERT_EQ(1u, req->Irp.CompletionCount);
+    ASSERT_FALSE(NT_SUCCESS(req->Irp.IoStatus.Status))
         << "a null target MDL must be refused by the client, not issued";
 
     Drain();
@@ -728,6 +749,28 @@ protected:
         return response.Totals.ReadsHeld;
     }
 
+    ULONG OnTheLink()
+    {
+        BLORGFS_STATISTICS_RESPONSE response;
+        BlorgStatisticsQuery(&response);
+        return C_CAST(ULONG, response.FetchesActive);
+    }
+
+    VOID Fault(ULONG Count)
+    {
+        static const SANDBOX_STEP script[] =
+        {
+            DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+        };
+        SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+        for (ULONG i = 0; i < Count; i++)
+        {
+            ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+            EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &fault->Irp));
+        }
+    }
+
     PFCB CopyFcb = nullptr;
 };
 
@@ -789,6 +832,110 @@ TEST_F(ReadFairTest, ReadAheadPastTheBudgetWaitsThenIssues)
 }
 
 //
+// The completion that releases a held read sends it, with no thread to wait
+// for: handing it to a worker cost more than the send. No work item is run
+// here. The held read straddles the end of the file, and must be sent with
+// the length it was trimmed to when it was held, which the scripted
+// Content-Length is. The peer answers twice on one connection.
+//
+TEST_F(ReadFairTest, AHeldReadIsSentByTheCompletionThatReleasesIt)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ"),
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    ReadRequest* first = ReadAhead(CopyFcb, NewBuffer(4));
+    ReadRequest* held = PrepareRead(CopyFcb, kFileSize - 4, 8, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(8));
+
+    IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
+    ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &held->Irp));
+    IoSetTopLevelIrp(nullptr);
+    ASSERT_EQ(1ull, Held());
+
+    SandboxDrainCompletions();
+    SandboxDrainCompletions();
+
+    EXPECT_EQ(0u, ShimPendingWorkItems());
+    EXPECT_EQ(1, first->Irp.CompletionCount);
+    EXPECT_EQ(1, held->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, held->Irp.IoStatus.Status);
+    EXPECT_EQ(4u, held->Irp.IoStatus.Information);
+    EXPECT_EQ(1u, SandboxSocketsCreated()) << "the finished fetch's connection was not reused";
+}
+
+//
+// The fetch that releases a held read may have taken its connection with it,
+// and no connection can be opened from a completion. The read then goes out
+// from a work item and lands like any other.
+//
+TEST_F(ReadFairTest, AHeldReadReleasedWithNoConnectionPooledStillGoesOut)
+{
+    static const SANDBOX_STEP failing[] =
+    {
+        { SandboxStepFail, nullptr, 0, STATUS_CONNECTION_RESET, FALSE }
+    };
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+
+    SandboxSetPeerScript(failing, RTL_NUMBER_OF(failing));
+    ReadRequest* first = ReadAhead(CopyFcb, NewBuffer(4));
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+    ReadRequest* held = ReadAhead(CopyFcb, NewBuffer(4));
+    ASSERT_EQ(1ull, Held());
+
+    SandboxDrainCompletions();
+
+    EXPECT_EQ(1, first->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_CONNECTION_RESET, first->Irp.IoStatus.Status);
+    EXPECT_EQ(1u, ShimPendingWorkItems());
+
+    Settle();
+
+    EXPECT_EQ(1, held->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, held->Irp.IoStatus.Status);
+    EXPECT_EQ(2u, SandboxSocketsCreated());
+}
+
+//
+// A send that fails at once releases the next held read from inside itself,
+// so what keeps a long queue off one stack is the check of what is left of
+// it. With little left the read waits for a worker. The peer answers
+// twice on one connection, so that no retry sends it to one anyway.
+//
+TEST_F(ReadFairTest, AHeldReadReleasedOnAShortStackGoesThroughAWorker)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ"),
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    ReadRequest* first = ReadAhead(CopyFcb, NewBuffer(4));
+    ReadRequest* held = ReadAhead(CopyFcb, NewBuffer(4));
+    ASSERT_EQ(1ull, Held());
+
+    ShimSetRemainingStack((PAGE_SIZE * 3) - 1);
+    SandboxDrainCompletions();
+    SandboxDrainCompletions();
+    ShimSetRemainingStack(PAGE_SIZE * 6);
+
+    EXPECT_EQ(1, first->Irp.CompletionCount);
+    EXPECT_EQ(0, held->Irp.CompletionCount);
+    EXPECT_EQ(1u, ShimPendingWorkItems());
+
+    Settle();
+
+    EXPECT_EQ(1, held->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, held->Irp.IoStatus.Status);
+}
+
+//
 // A read admitted to the fair share that then fails to issue must give its
 // bytes back, or every later read-ahead on the volume is held behind a
 // fetch that will never complete. A paging read with no MDL is refused by
@@ -809,8 +956,9 @@ TEST_F(ReadFairTest, ReadAheadThatFailsToIssueGivesItsBytesBack)
     ReadRequest* failed = PrepareRead(CopyFcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE);
 
     IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
-    EXPECT_NE(STATUS_PENDING, BlorgRead(Volume, &failed->Irp));
+    EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &failed->Irp));
     IoSetTopLevelIrp(nullptr);
+    ASSERT_EQ(1u, failed->Irp.CompletionCount) << "this read was to fail to issue";
 
     ReadRequest* first = ReadAhead(Fcb, NewBuffer(4));
     ReadRequest* second = ReadAhead(Fcb, NewBuffer(4));
@@ -825,7 +973,7 @@ TEST_F(ReadFairTest, ReadAheadThatFailsToIssueGivesItsBytesBack)
 }
 
 //
-// The same for a held read: it is issued from a work item once released,
+// The same for a held read: it is sent by the completion that releases it,
 // and if the issue fails there it is completed with the failure and its
 // bytes settled, rather than left pending with them counted.
 //
@@ -1061,7 +1209,7 @@ TEST_F(ReadFairTest, AFileWhoseLastFetchSettlesGetsItsHeldReadPastTheBudget)
 // Nothing else bounds demand, so the fetch limit has to. A mapped read
 // faulting a page at a time issued 10,100 fetches at once in the guest,
 // one connection each, and the connects that overran the server's accept
-// queue timed out and failed the reads. Past READ_FAIR_MAX_FETCHES a fault
+// queue timed out and failed the reads. Past READ_FAIR_FETCHES a fault
 // must not reach the network until a fetch settles, and must then be
 // issued and land like any other.
 //
@@ -1075,14 +1223,14 @@ TEST_F(ReadFairTest, DemandPastTheFetchLimitWaitsForAFetchToSettle)
 
     std::vector<ReadRequest*> faults;
 
-    for (ULONG i = 0; i <= READ_FAIR_MAX_FETCHES; i++)
+    for (ULONG i = 0; i <= READ_FAIR_FETCHES; i++)
     {
         ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
         ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &fault->Irp));
         faults.push_back(fault);
     }
 
-    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_MAX_FETCHES), SandboxSocketsCreated())
+    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), SandboxSocketsCreated())
         << "a fault past the fetch limit went to the network";
     EXPECT_EQ(0ull, Held())
         << "a fault waiting for the fetch limit was counted as held read-ahead";
@@ -1098,8 +1246,8 @@ TEST_F(ReadFairTest, DemandPastTheFetchLimitWaitsForAFetchToSettle)
 }
 
 //
-// A fault past the fetch limit is released from a work item, so one that
-// cannot have a work item cannot wait. It fails, with nothing sent, rather
+// A fault past the fetch limit may have to go out from a work item, so one
+// that cannot have one cannot wait. It fails, with nothing sent, rather
 // than going out past the limit. Admission used to allocate the work item
 // only when an unlocked look at the link said a wait was coming, and went
 // ahead without one whenever the locked look disagreed.
@@ -1114,7 +1262,7 @@ TEST_F(ReadFairTest, DemandPastTheFetchLimitWithoutAWorkItemFailsRatherThanGoing
 
     std::vector<ReadRequest*> faults;
 
-    for (ULONG i = 0; i < READ_FAIR_MAX_FETCHES; i++)
+    for (ULONG i = 0; i < READ_FAIR_FETCHES; i++)
     {
         ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
         ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &fault->Irp));
@@ -1123,11 +1271,12 @@ TEST_F(ReadFairTest, DemandPastTheFetchLimitWithoutAWorkItemFailsRatherThanGoing
 
     ShimFailNextWorkItem();
 
-    ReadRequest* over = PrepareRead(Fcb, READ_FAIR_MAX_FETCHES * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+    ReadRequest* over = PrepareRead(Fcb, READ_FAIR_FETCHES * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
 
-    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgRead(Volume, &over->Irp));
+    EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &over->Irp));
     EXPECT_EQ(1, over->Irp.CompletionCount);
-    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_MAX_FETCHES), SandboxSocketsCreated())
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, over->Irp.IoStatus.Status);
+    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), SandboxSocketsCreated())
         << "a fault with nothing to wait on went to the network past the fetch limit";
 
     Settle();
@@ -1140,13 +1289,39 @@ TEST_F(ReadFairTest, DemandPastTheFetchLimitWithoutAWorkItemFailsRatherThanGoing
 }
 
 //
-// A fault has an application blocked on it and read-ahead does not, so
-// when a slot frees, a waiting fault takes it ahead of read-ahead that
-// was held first. Every fetch but one stalls, so exactly one slot frees
-// on the first drain; the read-ahead's file has nothing in flight, so the
-// budget alone would never have held it.
+// One file's overlapped reads can keep the link at the fetch limit for as
+// long as they run. Another file's only read must not wait for them: held at
+// the limit, a player beside eight such reads missed every deadline.
 //
-TEST_F(ReadFairTest, WaitingDemandGoesAheadOfHeldReadAhead)
+TEST_F(ReadFairTest, OneFileAtTheFetchLimitDoesNotHoldAnother)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    Fault(READ_FAIR_FETCHES + 1);
+    ASSERT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), SandboxSocketsCreated());
+
+    ReadRequest* player = ReadAhead(CopyFcb, NewBuffer(4));
+
+    EXPECT_EQ(READ_FAIR_FETCHES + 1u, SandboxSocketsCreated())
+        << "the player's only read waited behind another file's";
+
+    Settle();
+
+    EXPECT_EQ(1, player->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, player->Irp.IoStatus.Status);
+}
+
+//
+// What waits at the limit goes out in fair order, demand or not. The busy
+// file has been charged for every fault it sent since the other last read, so
+// when a slot frees, the other's read-ahead takes it, though the busy file's
+// fault was there first.
+//
+TEST_F(ReadFairTest, WaitingFetchesTakeFairTurnsAtTheLimit)
 {
     static const SANDBOX_STEP script[] =
     {
@@ -1157,44 +1332,101 @@ TEST_F(ReadFairTest, WaitingDemandGoesAheadOfHeldReadAhead)
         { SandboxStepStall, nullptr, 0, STATUS_SUCCESS, FALSE },
         DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
     };
-    SandboxSetPeerScript(stalled, RTL_NUMBER_OF(stalled));
 
-    for (ULONG i = 0; i + 1 < READ_FAIR_MAX_FETCHES; i++)
+    global.ReadFairBudget = 1024;
+
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+    ReadRequest* quick = ReadAhead(CopyFcb, NewBuffer(4));
+
+    SandboxSetPeerScript(stalled, RTL_NUMBER_OF(stalled));
+    ReadAhead(CopyFcb, NewBuffer(4));
+
+    for (ULONG i = 0; i < READ_FAIR_FETCHES - 2; i++)
     {
         ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
         ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &fault->Irp));
     }
 
     SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+    ASSERT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), OnTheLink());
 
-    ReadRequest* last = PrepareRead(Fcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
-    ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &last->Irp));
-
-    ReadRequest* readAhead = ReadAhead(CopyFcb, NewBuffer(4));
-
-    unsigned char* waitingBuffer = NewBuffer(4);
-    ReadRequest* waiting = PrepareRead(Fcb, 4, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, waitingBuffer);
+    ReadRequest* waiting = PrepareRead(Fcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
     ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &waiting->Irp));
 
-    ASSERT_EQ(C_CAST(ULONG, READ_FAIR_MAX_FETCHES), SandboxSocketsCreated());
+    ReadRequest* readAhead = ReadAhead(CopyFcb, NewBuffer(4));
+    ASSERT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), OnTheLink());
 
     SandboxDrainCompletions();
-    ASSERT_EQ(1, last->Irp.CompletionCount);
+    ASSERT_EQ(1, quick->Irp.CompletionCount);
+    ASSERT_EQ(0, waiting->Irp.CompletionCount);
     ShimDrainWorkItems();
-    SandboxDrainCompletions();
+    SandboxDrainAcquires();
+    SandboxCompleteOne();
 
-    EXPECT_EQ(1, waiting->Irp.CompletionCount)
-        << "the slot a settled fetch freed did not go to the waiting fault";
-    EXPECT_EQ(STATUS_SUCCESS, waiting->Irp.IoStatus.Status);
-    EXPECT_EQ(0, memcmp(waitingBuffer, "WXYZ", 4));
-    EXPECT_EQ(0, readAhead->Irp.CompletionCount)
-        << "read-ahead took the freed slot ahead of a fault an application is blocked on";
+    EXPECT_EQ(1, readAhead->Irp.CompletionCount);
+    EXPECT_EQ(0, waiting->Irp.CompletionCount)
+        << "the busy file's fault went ahead of a file that had fetched less";
 
     SandboxResumeStalled();
     Settle();
 
-    EXPECT_EQ(1, readAhead->Irp.CompletionCount);
-    EXPECT_EQ(STATUS_SUCCESS, readAhead->Irp.IoStatus.Status);
+    EXPECT_EQ(1, waiting->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, waiting->Irp.IoStatus.Status);
+}
+
+//
+// A file with nothing in flight goes past the limit, but not past the most:
+// a tree of small files opened at once would otherwise connect once for each.
+//
+TEST_F(ReadFairTest, FirstFetchesStopAtTheMost)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    PFCB files[READ_FAIR_MAX_FETCHES + 1] = {};
+    std::vector<ReadRequest*> reads;
+
+    for (PFCB& file : files)
+    {
+        UNICODE_STRING name = Path(L"\\media\\small.bin");
+        ASSERT_EQ(STATUS_SUCCESS,
+            BlorgCreateFCB(&file, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, kFileSize));
+        InitializeListHead(&file->Links);
+        reads.push_back(ReadAhead(file, NewBuffer(4)));
+    }
+
+    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_MAX_FETCHES), OnTheLink());
+
+    Settle();
+
+    for (ReadRequest* read : reads)
+    {
+        EXPECT_EQ(1, read->Irp.CompletionCount);
+    }
+
+    for (PFCB file : files)
+    {
+        BlorgFreeFileContext(file, Volume);
+    }
+}
+
+//
+// The limit is the setting, not the default it starts from.
+//
+TEST_F(ReadFairTest, TheFetchLimitIsTheOneConfigured)
+{
+    for (ULONG limit : { 1ul, C_CAST(ULONG, READ_FAIR_MAX_FETCHES) })
+    {
+        global.ReadFairFetches = limit;
+        Fault(limit + 1);
+
+        EXPECT_EQ(limit, OnTheLink());
+
+        Settle();
+    }
 }
 
 //
@@ -1275,7 +1507,7 @@ TEST_F(ReadTest, FastIoReadCountsOnlyHandledReads)
     EXPECT_NE(0, completed);
 
     ShimForceNextCcCopyReadMiss();
-    EXPECT_FALSE(BlorgFastIoRead(&file, &offset, sizeof(buffer), TRUE, 0, buffer, &status, Volume));
+    EXPECT_FALSE(BlorgFastIoRead(&file, &offset, sizeof(buffer), FALSE, 0, buffer, &status, Volume));
     EXPECT_EQ(samples + 1, BlorgStatisticsForCurrentProcessor()->UserReadSamples);
     EXPECT_EQ(consumed + sizeof(buffer), Fcb->ReadAheadConsumedBytes);
     EXPECT_EQ(completed, Fcb->ReadIdleLastEndQpc);
@@ -1284,9 +1516,8 @@ TEST_F(ReadTest, FastIoReadCountsOnlyHandledReads)
 //
 // A non-paging non-cached read (FILE_FLAG_NO_BUFFERING) arrives at
 // PASSIVE_LEVEL in the requester's own context, which is where its buffer
-// has to be locked, and nothing after the lock blocks. It used to be posted
-// to the FSP anyway, a worker hop and a context switch per read. The queue
-// is not running here, so a post is refused with STATUS_DEVICE_REMOVED; a
+// has to be locked, and nothing after the lock blocks. A post
+// would cost a worker hop and a context switch per read; a
 // read issued inline without locking has no MDL for the body to land in.
 //
 TEST_F(ReadTest, ANonPagingUncachedReadLocksItsBufferAndIssuesInline)
@@ -1561,7 +1792,8 @@ protected:
             ReadRequest* req = PrepareRead(Fcb, NextOffset, length, IRP_PAGING_IO | IRP_NOCACHE);
             req->Stack.FileObject = &Handle;
 
-            EXPECT_NE(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+            BlorgRead(Volume, &req->Irp);
+            EXPECT_EQ(1u, req->Irp.CompletionCount);
 
             NextOffset += length;
         }

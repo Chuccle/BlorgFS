@@ -2,9 +2,9 @@
 
 //
 //  IRP_MJ_QUERY_INFORMATION handling: fills the supported
-//  FILE_XXX_INFORMATION classes from the in-memory FCB/DCB. Setting
-//  information is not supported on this read-only volume, and has no
-//  handler.
+//  FILE_XXX_INFORMATION classes from the in-memory FCB/DCB. The one thing
+//  that can be set on this read-only volume is a handle's own file position
+//  (IRP_MJ_SET_INFORMATION).
 //
 
 //
@@ -225,6 +225,57 @@ NTSTATUS BlorgQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
 
     Irp->IoStatus.Status = result;
+
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return result;
+}
+
+//
+// Sets a handle's file position, checked as fastfat and the I/O manager
+// check it: a handle opened without buffering may only sit on an aligned
+// offset.
+//
+static NTSTATUS FileInfoSetPosition(PIRP Irp, PIO_STACK_LOCATION IrpSp)
+{
+    const FILE_POSITION_INFORMATION* position = Irp->AssociatedIrp.SystemBuffer;
+    PFILE_OBJECT fileObject = IrpSp->FileObject;
+
+    if (IrpSp->Parameters.SetFile.Length < sizeof(FILE_POSITION_INFORMATION))
+    {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    if (0 > position->CurrentByteOffset.QuadPart ||
+        (BooleanFlagOn(fileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING) &&
+         0 != (position->CurrentByteOffset.LowPart & IrpSp->DeviceObject->AlignmentRequirement)))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    fileObject->CurrentByteOffset = position->CurrentByteOffset;
+    return STATUS_SUCCESS;
+}
+
+//
+// IRP_MJ_SET_INFORMATION dispatch entry point. The I/O manager keeps a
+// synchronous handle's file position itself, and sends the driver only that
+// of a handle opened for overlapped I/O. A .NET FileStream opened that way
+// sets it on every seek and read, so refusing it fails the whole stream.
+// Everything else that can be set would change the volume.
+//
+NTSTATUS BlorgSetInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
+
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject) &&
+        FilePositionInformation == irpSp->Parameters.SetFile.FileInformationClass)
+    {
+        result = FileInfoSetPosition(Irp, irpSp);
+    }
+
+    Irp->IoStatus.Status = result;
+    Irp->IoStatus.Information = 0;
 
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return result;

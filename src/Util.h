@@ -63,10 +63,10 @@ inline VOID BlorgSetIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
 
 //
 // Counterpart to BlorgSetIrpContextFlag, for flags that must be single-shot
-// across FSP re-drives of the same IRP: a flag whose payload is consumed
+// across passes of the same IRP: a flag whose payload is consumed
 // on one pass (e.g. IRP_CONTEXT_FLAG_NET_DONE and its DriverContext[1]
-// stash, BlorgVolumeCreate) is cleared at consumption so a later re-drive
-// of the IRP -- an oplock break re-queues it through BlorgOplockComplete --
+// answer, BlorgVolumeCreate) is cleared at consumption so a later pass
+// of the IRP -- an oplock break posts it through BlorgOplockComplete --
 // cannot act on the flag with the payload already gone.
 //
 inline VOID BlorgClearIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
@@ -118,6 +118,22 @@ inline VOID BlorgCompleteRequest(
 
         IoCompleteRequest(Irp, PriorityBoost);
     }
+}
+
+//
+// Completes an IRP a dispatch routine still owns and gives what the routine
+// must return. That is Status, unless the IRP was marked pending on the way
+// to a step that then failed to start: the I/O manager has to be told
+// STATUS_PENDING for every IRP so marked, or it finishes the request a
+// second time.
+//
+inline NTSTATUS BlorgCompleteDispatched(PIRP Irp, NTSTATUS Status, CCHAR PriorityBoost)
+{
+    const BOOLEAN pended = BooleanFlagOn(IoGetCurrentIrpStackLocation(Irp)->Control, SL_PENDING_RETURNED);
+
+    BlorgCompleteRequest(Irp, Status, PriorityBoost);
+
+    return pended ? STATUS_PENDING : Status;
 }
 
 //

@@ -4,8 +4,8 @@
 //  IRP_MJ_CREATE handling: access/share-access checks, oplock breaks on
 //  sharing violations, path resolution against in-memory FCB/DCB tree,
 //  path-cache and parent-listing lookups, and the async network fallback
-//  (BlorgHttpGetFileInformation) that re-drives the create via the FSP
-//  once remote metadata is available.
+//  (BlorgHttpGetFileInformation) that runs the create again once remote
+//  metadata is available.
 //
 
 //
@@ -94,7 +94,7 @@ static NTSTATUS CreateApplyShareAccess(PFILE_OBJECT FileObject, const ACCESS_MAS
 //  Called from CreateOpenNode when CreateApplyShareAccess returns
 //  a sharing violation. A handle (RH/RWH) oplock holder may be keeping the
 //  file open for caching; break it so the holder closes and the conflict
-//  can resolve when the FSP re-drives this create -- without this a handle
+//  can resolve when this create runs again (Fsp.c) -- without this a handle
 //  oplock locks the conflicting opener out permanently. Mirrors fastfat's
 //  FsRtlOplockBreakH on the sharing-violation path (create.c). Must be
 //  called under the node resource. Returns STATUS_PENDING if the break was
@@ -129,7 +129,7 @@ static NTSTATUS CreateBreakHandleOplockOnSharingViolation(POPLOCK Oplock, PIRP I
 //  OPLOCK structure, not this open-count invariant. FsRtlCheckOplock is
 //  called unconditionally (it fast-returns SUCCESS with no oplock). On a
 //  pending break it posts the IRP and returns STATUS_PENDING;
-//  BlorgOplockComplete re-queues it to the FSP, which re-drives this create
+//  BlorgOplockComplete posts it (Fsp.c), and the create runs again
 //  from the top, releasing the resource so the re-drive starts from a clean
 //  slate.
 //
@@ -315,18 +315,18 @@ static BOOLEAN CreateFcbIsCurrent(PFCB Fcb)
 }
 
 //
-//  Applies current metadata, read under Ticket, to a resident FCB on the
-//  cold path, under the VCB resource exclusive and before CreateOpenNode.
-//  For an FCB this open just inserted that is the first stamp it gets. When the size and write time match, which is the
-//  usual case, only the stamp moves: the FCB is known current as of Ticket.
-//  Otherwise what Cc and Mm hold of the old contents is dropped and the FCB
-//  takes the new size and times. Dropping them needs no handle open, no
-//  user-mapped view left (a view outlives its handle) and no image section
-//  (a running executable). When any of those holds the old pages the FCB
-//  keeps the old copy, which is still internally consistent, and is stamped
-//  anyway: every open would otherwise take the VCB resource exclusive to
-//  fail the same purge, so the next attempt waits for the stamp to lapse, a
-//  lifetime or the next invalidation on.
+//  Applies current metadata, read under Ticket, to a resident FCB on the cold
+//  path, under the VCB resource exclusive and before CreateOpenNode. For an
+//  FCB this open just inserted that is the first stamp it gets. When the size
+//  and write time match, which is the usual case, only the stamp moves: the
+//  FCB is known current as of Ticket. Otherwise what Cc and Mm hold of the
+//  old contents is dropped and the FCB takes the new size and times. Dropping
+//  them needs no handle open, no user-mapped view left (a view outlives its
+//  handle) and no image section (a running executable). When any of those
+//  holds the old pages the FCB keeps the old copy, which is still internally
+//  consistent, and is stamped anyway: every open would otherwise take the VCB
+//  resource exclusive to fail the same purge, so the next attempt waits for
+//  the stamp to lapse, a lifetime or the next invalidation on.
 //
 //  The sizes change under the paging resource as well, which is what Mm
 //  reads them under. A shared cache map can outlive the purge until Cc's
@@ -388,12 +388,11 @@ typedef struct _CREATE_NET_CONTEXT
 //  Async completion for the BlorgHttpGetFileInformation lookup issued from
 //  CreateIssueLookup. Memoizes the result in the path cache (only a
 //  definitive not-found, never a transient failure, and neither if an
-//  invalidation overtook the request -- see PATH_CACHE_TICKET), stashes the
-//  metadata on the IRP, and re-queues it with NET_DONE set so
-//  BlorgVolumeCreate resumes from the top with the result already in hand.
-//  If the re-queue fails (FSP threads tearing down), the stash is freed and
-//  the create is failed with the re-queue status rather than leaking the
-//  stash.
+//  invalidation overtook the request -- see PATH_CACHE_TICKET), and runs the
+//  create again from the top with the answer in hand. That pass takes the
+//  answer before it can return (CreateTakeNetResult), so it can stay on this
+//  stack. A success runs at PASSIVE_LEVEL (Client.c bounces deserialization
+//  there); a failure only completes the IRP.
 //
 static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* FileInfo, PVOID CallerContext)
 {
@@ -406,7 +405,9 @@ static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* File
 
         if (STATUS_OBJECT_NAME_NOT_FOUND == Status)
         {
+            FsRtlEnterFileSystem();
             BlorgPathCacheInsertNotFound(&netCtx->Path, &netCtx->Ticket);
+            FsRtlExitFileSystem();
         }
 
         ExFreePool(netCtx->Path.Buffer);
@@ -418,37 +419,20 @@ static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* File
 
     BLORGFS_LOG("Create net result OK (dir=%u size=%llu)\n", FileInfo->IsDirectory, FileInfo->Size);
 
+    FsRtlEnterFileSystem();
+
     BlorgPathCacheInsertExists(&netCtx->Path, FileInfo, &netCtx->Ticket);
 
-    PCREATE_NET_RESULT stash = ExAllocatePoolUninitialized(NonPagedPoolNx, sizeof(CREATE_NET_RESULT), 'CRET');
-
-    if (!stash)
-    {
-        ExFreePool(netCtx->Path.Buffer);
-        ExFreePool(netCtx);
-        BlorgCountCreate(STATUS_INSUFFICIENT_RESOURCES);
-        BlorgCompleteRequest(irp, STATUS_INSUFFICIENT_RESOURCES, IO_DISK_INCREMENT);
-        return;
-    }
-
-    stash->Meta = *FileInfo;
-    stash->Ticket = netCtx->Ticket;
-    irp->Tail.Overlay.DriverContext[1] = stash;
-
-    BlorgSetIrpContextFlag(irp, IRP_CONTEXT_FLAG_NET_DONE);
-
-    NTSTATUS requeue = BlorgFsdRequeueRequest(irp);
+    CREATE_NET_RESULT answer = { .Ticket = netCtx->Ticket, .Meta = *FileInfo };
 
     ExFreePool(netCtx->Path.Buffer);
     ExFreePool(netCtx);
 
-    if (STATUS_PENDING != requeue)
-    {
-        ExFreePool(stash);
-        irp->Tail.Overlay.DriverContext[1] = NULL;
-        BlorgCountCreate(requeue);
-        BlorgCompleteRequest(irp, requeue, IO_DISK_INCREMENT);
-    }
+    irp->Tail.Overlay.DriverContext[1] = &answer;
+    BlorgSetIrpContextFlag(irp, IRP_CONTEXT_FLAG_NET_DONE);
+    BlorgFspDispatch(irp);
+
+    FsRtlExitFileSystem();
 }
 
 //
@@ -488,14 +472,14 @@ static BOOLEAN CreateFindEntryByName(PDIRECTORY_INFO Listing, const UNICODE_STRI
 }
 
 //
-//  Takes what CreateComplete left on the IRP, if this pass follows a network
-//  lookup. NET_DONE and its stash are consumed together as a single shot:
-//  the same IRP can be re-driven a third time by an oplock break
-//  (BlorgOplockComplete re-queues it), and a still-set NET_DONE with the
-//  stash already freed would dereference the NULLed DriverContext[1]. A
-//  re-drive after consumption re-resolves normally -- node table, then the
-//  path cache this pass already seeded. Ticket stays zero, which is never
-//  current, for an answer the server marked no-store.
+// Takes the answer CreateComplete handed this pass, if it follows a network
+// lookup. The flag and the pointer are cleared together before anything can
+// pend: the answer is on CreateComplete's stack, and an oplock break may
+// run the create again after it is gone. That pass resolves normally, from
+// what CreateComplete seeded.
+//
+// Ticket stays zero, which is never current, for an answer the server
+// marked no-store.
 //
 static BOOLEAN CreateTakeNetResult(PIRP Irp, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket)
 {
@@ -504,24 +488,17 @@ static BOOLEAN CreateTakeNetResult(PIRP Irp, PDIRECTORY_ENTRY_METADATA Meta, PPA
         return FALSE;
     }
 
+    const CREATE_NET_RESULT* answer = Irp->Tail.Overlay.DriverContext[1];
+
+    *Meta = answer->Meta;
+
+    if (!answer->Meta.NoStore)
+    {
+        *Ticket = answer->Ticket;
+    }
+
     BlorgClearIrpContextFlag(Irp, IRP_CONTEXT_FLAG_NET_DONE);
-
-    PCREATE_NET_RESULT stash = Irp->Tail.Overlay.DriverContext[1];
-
-    if (!stash)
-    {
-        return FALSE;
-    }
-
-    *Meta = stash->Meta;
-
-    if (!stash->Meta.NoStore)
-    {
-        *Ticket = stash->Ticket;
-    }
-
     Irp->Tail.Overlay.DriverContext[1] = NULL;
-    ExFreePool(stash);
 
     return TRUE;
 }
@@ -574,18 +551,17 @@ static NTSTATUS CreateJoinRelatedPath(const FILE_OBJECT* FileObject, PUNICODE_ST
 }
 
 //
-//  Answers what Path is from what the driver already holds: the path cache,
-//  which absorbs the shell's repeated probe storm, then the parent's cached
-//  listing, taken by path and so also for a parent nobody has open -- fresh
-//  only, since a name missing from it is answered as not-found outright.
-//  Meta and Ticket are filled when the answer is that it exists. What the
-//  listing answers is inserted into the path cache with the ticket of the
-//  listing's own fetch, so it does not re-cache what an invalidation in
-//  between removed (PATH_CACHE_TICKET).
+// Resolves Path from the path cache, then from the parent's cached listing,
+// which needs no open parent. Only a fresh listing is used, since a name
+// missing from it is answered as not-found. Meta and Ticket are filled when
+// the path exists.
 //
-//  CreateHits is raised when either says the path exists, which is what
-//  FAT_STATISTICS means by the name: a create answered from what the driver
-//  already had, with no request to the backend.
+// What the listing answers is inserted into the path cache with the
+// listing's own ticket, so it cannot re-cache what an invalidation since
+// removed (PATH_CACHE_TICKET).
+//
+// CreateHits is raised when either says the path exists: a create answered
+// without a request to the backend.
 //
 static PATH_CACHE_RESULT CreateResolveCached(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket)
 {
@@ -637,11 +613,10 @@ static PATH_CACHE_RESULT CreateResolveCached(const UNICODE_STRING* Path, PDIRECT
 }
 
 //
-//  Asks the server what Path is. The async completion needs its own copy of
-//  the path, to seed the path cache, since the caller's is gone before it
-//  runs. STATUS_PENDING means CreateComplete owns the IRP and the context
-//  and frees the latter; any other result means the completion never ran, so
-//  the context is freed here and the IRP is completed with the result.
+// Asks the server what Path is. The completion gets its own copy of the
+// path, since the caller's is gone before it runs. STATUS_PENDING means
+// CreateComplete owns the IRP and the context. Any other result means it
+// never ran: the context is freed here and the IRP completed.
 //
 static NTSTATUS CreateIssueLookup(PIRP Irp, const UNICODE_STRING* Path)
 {
@@ -678,28 +653,25 @@ static NTSTATUS CreateIssueLookup(PIRP Irp, const UNICODE_STRING* Path)
 }
 
 //
-//  The cold path: opens Path, known to exist as Meta says, under the VCB
-//  resource exclusive. The tree is searched again there, since another
-//  thread may have inserted the node after the warm miss. The type is
-//  checked before that, so a mismatch costs no node; CreateOpenNode checks
-//  again, against a node that may be of the other type than Meta if the
-//  server replaced one with the other. Such a node is not refreshed from
-//  metadata that does not describe it. A directory takes its times here
-//  rather than when it is inserted, because one inserted as an ancestor of
-//  something else is only known by name until it is opened itself.
+// Opens Path, known to exist as Meta says, under the VCB resource
+// exclusive. The tree is searched again there, since another thread may
+// have inserted the node after the warm miss.
 //
-//  Only a fully successful open publishes the node into the table --
-//  STATUS_SUCCESS exactly, not NT_SUCCESS, which would also pass an
-//  oplock-pended STATUS_PENDING: a pended open has taken no reference, so
-//  its node is left for the re-driven create to re-resolve. A pre-existing
-//  node left idle is deferred to the reap worker, which re-checks both
-//  counts under the bucket lock, rather than stranded parked forever should
-//  the break fail and the create never be re-driven. That is safe even
-//  though the re-drive may revive it first: the parked IRP holds no node
-//  pointer, so a worker that wins re-creates nothing stale. A node inserted
-//  by this pass is freed here with any now-empty intermediate DCBs: it is
-//  unpublished, unreachable by the lock-free path, so no pin can exist and
-//  the free is safe under the exclusive hold.
+// The type is checked first, so a mismatch costs no node. CreateOpenNode
+// checks it again: a resident node may be of the other type if the server
+// replaced one with the other, and is then not refreshed from metadata that
+// does not describe it.
+//
+// A directory takes its times here, not when it is inserted: one inserted
+// as an ancestor is known only by name until it is opened.
+//
+// Only STATUS_SUCCESS publishes the node into the table. NT_SUCCESS would
+// also pass an oplock-pended STATUS_PENDING, which has taken no reference,
+// so its node is left for the re-driven create to resolve again. An idle
+// node that was already there goes to the reap worker, which re-checks both
+// counts under the bucket lock. The parked IRP holds no node pointer, so
+// either may win. A node inserted by this pass is freed here with any empty
+// intermediate DCBs: it is unpublished, so no pin can exist.
 //
 static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket, const DEVICE_OBJECT* VolumeDeviceObject)
 {
@@ -767,20 +739,20 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
 }
 
 //
-//  Opens the node at Path, its full path without a trailing separator.
-//  Resolved is whether Meta and Ticket already hold the server's answer.
+// Opens the node at Path, its full path without a trailing separator.
+// Resolved is whether Meta and Ticket already hold the server's answer.
 //
-//  The warm path is one bucket probe under a shared push lock, with no VCB
-//  resource (see the protocol note in Structs.c), and holds only the node's
-//  pin, taken by BlorgNodeTableLookupPin; the unpin defers the node to the
-//  reap worker when a failed or filtered open leaves it with no handles. A
-//  resident FCB answers there only while CreateFcbIsCurrent holds; otherwise
-//  its open resolves like a miss, and CreateFcbRefresh brings it up to date.
+// The warm path is one bucket probe under a shared push lock, with no VCB
+// resource (see the protocol note in Structs.c). It holds only the pin
+// BlorgNodeTableLookupPin took, and the unpin defers a node left with no
+// handles to the reap worker. A resident FCB answers there only while
+// CreateFcbIsCurrent holds; otherwise the open resolves like a miss and
+// CreateFcbRefresh brings it up to date.
 //
-//  Past that the path is resolved from the caches, then by asking the
-//  server, which only happens in the FSP: the lookup can complete the IRP
-//  before it returns, so it is issued once the IRP is pending. CreateComplete
-//  re-queues the create with the answer, which this then finds Resolved.
+// Past that the caches are asked, then the server. The lookup can complete
+// the IRP before the call that issues it returns, so the IRP is marked
+// pending first. CreateComplete runs the create again with the answer,
+// which finds Resolved set.
 //
 static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNICODE_STRING* Path, BOOLEAN Resolved, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket, const DEVICE_OBJECT* VolumeDeviceObject)
 {
@@ -816,27 +788,23 @@ static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNICODE
         return CreateOpenResolved(Irp, IrpSp, Path, Meta, Ticket, VolumeDeviceObject);
     }
 
-    if (!BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_IN_FSP))
-    {
-        BLORGFS_PRINT("CreateOpenPath: Enqueue to Fsp\n");
-        return BlorgFsdPostRequest(Irp);
-    }
-
     BlorgPathCacheCountLookup(PathCacheMiss);
     BLORGFS_LOG("Create cache MISS -> network: %wZ\n", Path);
+
+    IoMarkIrpPending(Irp);
 
     return CreateIssueLookup(Irp, Path);
 }
 
 //
-//  IRP_MJ_CREATE on the volume. Designed to re-run top-to-bottom on each FSP
-//  pass: the answer to a network lookup is taken off the IRP before anything
-//  can return, so no early return leaks it, and everything else is decided
-//  again. An empty name with no related file object is the volume itself.
+// IRP_MJ_CREATE on the volume. A pass runs top to bottom and may run again.
+// The answer to a network lookup is taken off the IRP before anything can
+// return, since it does not outlive the pass.
 //
-//  The path is the file object's own name, or for a relative open the joined
-//  one, whose buffer is this function's. The IRP and its file object may be
-//  gone once CreateOpenPath has pended, so which it was is decided first.
+// An empty name with no related file object is the volume itself. The path
+// is the file object's own name, or for a relative open the joined one,
+// whose buffer is this function's. The IRP and its file object may be gone
+// once CreateOpenPath has pended, so which it was is decided first.
 //
 NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
 {
@@ -890,8 +858,8 @@ NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT Vo
 //  status it is completed with. Called wherever a volume create is
 //  completed rather than at each return inside BlorgVolumeCreate, since
 //  only the completion knows the final status: BlorgCreate for one finished
-//  in the FSD pass, the FSP worker for one finished there or cancelled in
-//  the queue, and CreateComplete for one it fails itself. A create that
+//  in the FSD pass, Fsp.c for one finished in a later pass, and
+//  CreateComplete for one it fails itself. A create that
 //  pends is counted once, by whichever completion finishes it.
 //
 VOID BlorgCountCreate(NTSTATUS Status)
@@ -909,7 +877,7 @@ VOID BlorgCountCreate(NTSTATUS Status)
 //
 //  IRP_MJ_CREATE dispatch entry: sets up the IRP context/top-level state,
 //  dispatches by device type, and completes the IRP unless the volume
-//  path returned STATUS_PENDING (async network lookup or FSP requeue in
+//  path returned STATUS_PENDING (a network lookup or an oplock break in
 //  flight). The disk and file system devices have nothing to open and just
 //  report success.
 //
@@ -935,7 +903,7 @@ NTSTATUS BlorgCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             if (STATUS_PENDING != result)
             {
                 BlorgCountCreate(result);
-                BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+                result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             }
             break;
         }

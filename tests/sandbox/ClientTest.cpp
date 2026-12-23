@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,22 @@ extern "C" {
 
 namespace
 {
+
+// What a file's reads share (BlorgHttpBuildFileRequest), freed with the test.
+struct PoolFree
+{
+    void operator()(char* Block) const
+    {
+        ExFreePool(Block);
+    }
+};
+
+std::unique_ptr<char, PoolFree> FileRequest(const UNICODE_STRING& Path)
+{
+    PCHAR request = nullptr;
+    EXPECT_EQ(STATUS_SUCCESS, BlorgHttpBuildFileRequest(&Path, &request));
+    return std::unique_ptr<char, PoolFree>(request);
+}
 
 struct ReadResult
 {
@@ -174,10 +191,8 @@ protected:
     {
         Mdl = ShimCreateMdl(target, length);
 
-        wchar_t path[] = L"/media/file.bin";
-        UNICODE_STRING pathString = MakePath(path);
-
-        return BlorgHttpGetFileMdl(&pathString, offset, length, Mdl, OnFileRead, nullptr);
+        return BlorgHttpGetFileMdl("GET /get_file?path=%2Fmedia%2Ffile.bin HTTP/1.1\r\nRange: bytes=",
+            offset, length, Mdl, OnFileRead, nullptr);
     }
 
     //
@@ -1056,7 +1071,7 @@ TEST_F(HttpClientTest, RequestLineAndRangeAreWellFormed)
     wchar_t path[] = L"/a b/c.bin";
     UNICODE_STRING pathString = MakePath(path);
 
-    BlorgHttpGetFileMdl(&pathString, 100, sizeof(target), Mdl, OnFileRead, nullptr);
+    BlorgHttpGetFileMdl(FileRequest(pathString).get(), 100, sizeof(target), Mdl, OnFileRead, nullptr);
 
     Drain();
 
@@ -1073,10 +1088,58 @@ TEST_F(HttpClientTest, RequestLineAndRangeAreWellFormed)
 }
 
 //
+// The range is written by hand, since a fetch can start at DISPATCH_LEVEL
+// and the formatting routines cannot. Both ends of it are asserted at the
+// widths where that goes wrong: a zero, and the most digits there can be.
+//
+TEST_F(HttpClientTest, ARangeIsWrittenAtEveryWidthAtDispatchLevel)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nABCD")
+    };
+
+    const struct
+    {
+        SIZE_T Offset;
+        const char* Request;
+    } cases[] =
+    {
+        { 0, "bytes=0-3\r\n\r\n" },
+        { 996, "bytes=996-999\r\n\r\n" },
+        { 18446744073709551611ull, "bytes=18446744073709551611-18446744073709551614\r\n\r\n" }
+    };
+
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    unsigned char target[4] = {};
+    Mdl = ShimCreateMdl(target, sizeof(target));
+
+    for (const auto& range : cases)
+    {
+        LastRead = {};
+
+        KIRQL oldIrql;
+        KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
+        EXPECT_EQ(STATUS_PENDING, BlorgHttpGetFileMdl("bytes=", range.Offset, sizeof(target), Mdl, OnFileRead, nullptr));
+        KeLowerIrql(oldIrql);
+
+        Drain();
+
+        SIZE_T sentLength = 0;
+        const char* text = (const char*)SandboxLastRequest(&sentLength);
+
+        EXPECT_EQ(std::string(range.Request), std::string(text, sentLength));
+        EXPECT_EQ(STATUS_SUCCESS, LastRead.Status);
+    }
+
+    FreeMdl();
+}
+
+//
 // What a zero-copy read allocates before it reaches the socket: its
-// context, the buffer its headers land in and the request, whose path is
-// encoded where it is sent from. Every read off the network pays this, so
-// one more is worth noticing.
+// context, its header buffer and the request. Every read off the network
+// pays this.
 //
 TEST_F(HttpClientTest, AZeroCopyReadMakesThreeAllocations)
 {
@@ -1094,9 +1157,10 @@ TEST_F(HttpClientTest, AZeroCopyReadMakesThreeAllocations)
     wchar_t path[] = L"/a b/\u00FC.bin";
     UNICODE_STRING pathString = MakePath(path);
 
+    const auto request = FileRequest(pathString);
     const LONG before = ShimPoolAllocations();
 
-    BlorgHttpGetFileMdl(&pathString, 0, sizeof(target), Mdl, OnFileRead, nullptr);
+    BlorgHttpGetFileMdl(request.get(), 0, sizeof(target), Mdl, OnFileRead, nullptr);
 
     Drain();
 
@@ -1129,7 +1193,7 @@ TEST_F(HttpClientTest, APathThatIsAllEscapesIsEncodedInPlaceWhole)
         std::wstring path(length, L'\u20AC');
         UNICODE_STRING pathString = MakePath(&path[0]);
 
-        BlorgHttpGetFileMdl(&pathString, 0, sizeof(target), Mdl, OnFileRead, nullptr);
+        BlorgHttpGetFileMdl(FileRequest(pathString).get(), 0, sizeof(target), Mdl, OnFileRead, nullptr);
 
         Drain();
 
@@ -1176,7 +1240,7 @@ TEST_F(HttpClientTest, NonAsciiPathIsPercentEncodedFromItsUtf8Bytes)
     wchar_t path[] = L"/m\u00E9dia/\u00FCn\u00EFcode.bin";
     UNICODE_STRING pathString = MakePath(path);
 
-    BlorgHttpGetFileMdl(&pathString, 0, sizeof(target), Mdl, OnFileRead, nullptr);
+    BlorgHttpGetFileMdl(FileRequest(pathString).get(), 0, sizeof(target), Mdl, OnFileRead, nullptr);
 
     Drain();
 
@@ -1896,7 +1960,7 @@ TEST_F(HttpClientTest, ABufferedFetchHoldsOnlyItsHeadersAndBody)
     BufferedReadBlock = 0;
     BufferedReadBody.clear();
 
-    ASSERT_EQ(STATUS_PENDING, BlorgHttpGetFile(&pathString, 0, 8, OnBufferedFileRead, nullptr));
+    ASSERT_EQ(STATUS_PENDING, BlorgHttpGetFile(FileRequest(pathString).get(), 0, 8, OnBufferedFileRead, nullptr));
 
     Drain();
 

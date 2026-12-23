@@ -76,7 +76,9 @@
 
 //
 // One cached path-lookup result (exists+metadata, or not-found), in PagedPool:
-// every access is at <= APC_LEVEL under a bucket's push lock.
+// every access is at <= APC_LEVEL under a bucket's push lock, which the
+// caller must have disabled kernel APCs for: a dispatch routine has, and each
+// completion or thread that calls in here does so once around all it does.
 // Reserved is explicit tail padding so CHECK_PADDING_END can verify layout.
 //
 typedef struct _PATH_CACHE_ENTRY
@@ -322,7 +324,8 @@ static BOOLEAN PathCacheEntryLive(const PATH_CACHE_ENTRY* Entry, ULONG64 Now, UL
 }
 
 //
-// Initializes all bucket locks and lists. Called once at driver load, before any lookups/inserts can occur.
+// Initializes all bucket locks and lists. Called once at driver load, before
+// any lookups/inserts can occur.
 //
 VOID BlorgPathCacheInit(VOID)
 {
@@ -451,7 +454,7 @@ PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_EN
     ULONG64 lifetime = PathCacheLifetime();
     PATH_CACHE_RESULT result = PathCacheMiss;
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockShared(&bucket->Lock);
 
     for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
@@ -485,7 +488,6 @@ PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_EN
     }
 
     ExReleasePushLockShared(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     return result;
 }
@@ -498,10 +500,9 @@ PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_EN
 // not "metadata I/O" -- a pure cache hit moves no bytes and must not
 // inflate an I/O-shaped number.
 //
-// Counted apart from the lookup because a create that misses outside the
-// FSP posts itself and looks the path up again there; it is counted by the
-// pass that acts on the result (BlorgVolumeCreate), as a directory query's
-// listing miss is (DirCtrl.c), so a posted miss is counted once.
+// Counted apart from the lookup because a create that misses here may still
+// be answered by its parent's listing; whoever acts on the result counts it
+// (Create.c), once.
 //
 VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result)
 {
@@ -560,7 +561,7 @@ static VOID PathCacheInsert(const UNICODE_STRING* Path, BOOLEAN Exists, const DI
 
     PATH_CACHE_BUCKET* bucket = PathCacheBucket(Path);
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
     if (PathCacheTicketHonoured(Ticket))
@@ -592,7 +593,6 @@ static VOID PathCacheInsert(const UNICODE_STRING* Path, BOOLEAN Exists, const DI
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     if (newEntry)
     {
@@ -619,7 +619,7 @@ static VOID ListingCacheDrop(const UNICODE_STRING* Dir)
 {
     PATH_CACHE_BUCKET* bucket = ListingCacheBucket(Dir);
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
     for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
@@ -634,7 +634,6 @@ static VOID ListingCacheDrop(const UNICODE_STRING* Dir)
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 }
 
 //
@@ -667,7 +666,7 @@ VOID BlorgPathCacheInvalidate(const UNICODE_STRING* Path)
 
     PATH_CACHE_BUCKET* bucket = PathCacheBucket(Path);
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
     for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
@@ -682,7 +681,6 @@ VOID BlorgPathCacheInvalidate(const UNICODE_STRING* Path)
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     ListingCacheDrop(Path);
     ListingCacheDropParent(Path);
@@ -760,7 +758,7 @@ static VOID PathCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir, BOOLEAN KeepD
     {
         PATH_CACHE_BUCKET* bucket = &PathCache.Buckets[i];
 
-        KeEnterCriticalRegion();
+        NT_ASSERT(KeAreApcsDisabled());
         ExAcquirePushLockExclusive(&bucket->Lock);
 
         PLIST_ENTRY e = bucket->List.Flink;
@@ -782,7 +780,6 @@ static VOID PathCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir, BOOLEAN KeepD
         }
 
         ExReleasePushLockExclusive(&bucket->Lock);
-        KeLeaveCriticalRegion();
     }
 }
 
@@ -796,7 +793,7 @@ static VOID ListingCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir)
     {
         PATH_CACHE_BUCKET* bucket = &PathCache.ListingBuckets[i];
 
-        KeEnterCriticalRegion();
+        NT_ASSERT(KeAreApcsDisabled());
         ExAcquirePushLockExclusive(&bucket->Lock);
 
         PLIST_ENTRY e = bucket->List.Flink;
@@ -815,7 +812,6 @@ static VOID ListingCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir)
         }
 
         ExReleasePushLockExclusive(&bucket->Lock);
-        KeLeaveCriticalRegion();
     }
 }
 
@@ -904,7 +900,8 @@ static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, const WCHAR* Name, SIZE_
 //  (CreateFindEntryByName), which it stands in for once the DCB is gone:
 //   - Names are matched case-insensitively there, first match winning, files
 //     before subdirectories; on a case-sensitive backend two entries can
-//     collide. Insertion replaces an existing entry, so entries go in subdirectories-last-first then files-last-first, and the entry
+//     collide. Insertion replaces an existing entry, so entries go in
+//     subdirectories-last-first then files-last-first, and the entry
 //     CreateFindEntryByName would have returned is the one inserted last.
 //   - At most PATH_CACHE_SEED_MAX entries, the first ones in listing order.
 //     The cache holds PATH_CACHE_BUCKETS * PATH_CACHE_MAX_PER_BUCKET entries
@@ -1019,7 +1016,7 @@ PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN A
         ULONG64 now = KeQueryInterruptTime();
         ULONG64 lifetime = PathCacheLifetime();
 
-        KeEnterCriticalRegion();
+        NT_ASSERT(KeAreApcsDisabled());
         ExAcquirePushLockShared(&bucket->Lock);
 
         for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
@@ -1054,7 +1051,6 @@ PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN A
         }
 
         ExReleasePushLockShared(&bucket->Lock);
-        KeLeaveCriticalRegion();
     }
 
     if (Stale)
@@ -1072,11 +1068,12 @@ PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN A
 
 //
 //  Drops every listing past its lifetime and stale grace from every listing
-//  bucket, one lock at a time. Expiry is otherwise only noticed in a bucket that takes a publish, so a dead
-//  listing in a quiet bucket stayed charged to the byte budget, and once the
-//  budget filled that way a new listing evicted live neighbours in its own
-//  bucket and could still be refused. Called by a publish that would exceed
-//  the budget, before it takes its own bucket's lock.
+//  bucket, one lock at a time. Expiry is otherwise only noticed in a bucket
+//  that takes a publish, so a dead listing in a quiet bucket stayed charged
+//  to the byte budget, and once the budget filled that way a new listing
+//  evicted live neighbours in its own bucket and could still be refused.
+//  Called by a publish that would exceed the budget, before it takes its own
+//  bucket's lock.
 //
 static VOID ListingCacheReapDead(ULONG64 Now, ULONG64 Lifetime)
 {
@@ -1084,7 +1081,7 @@ static VOID ListingCacheReapDead(ULONG64 Now, ULONG64 Lifetime)
     {
         PATH_CACHE_BUCKET* bucket = &PathCache.ListingBuckets[i];
 
-        KeEnterCriticalRegion();
+        NT_ASSERT(KeAreApcsDisabled());
         ExAcquirePushLockExclusive(&bucket->Lock);
 
         PLIST_ENTRY e = bucket->List.Flink;
@@ -1103,7 +1100,6 @@ static VOID ListingCacheReapDead(ULONG64 Now, ULONG64 Lifetime)
         }
 
         ExReleasePushLockExclusive(&bucket->Lock);
-        KeLeaveCriticalRegion();
     }
 }
 
@@ -1163,7 +1159,7 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
 
     PATH_CACHE_BUCKET* bucket = ListingCacheBucket(Dir);
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
     if (newEntry)
@@ -1234,7 +1230,6 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     if (newEntry)
     {

@@ -197,11 +197,10 @@ TEST_F(StatisticsTest, InFlightCountsAFailedFetchAsSettled)
 ///////////////////////////////////////////////////////////////////////////
 
 //
-// Reset clears the counters, but not the fetches in flight: they settle in
-// the new window, so it has to have seen them issued. The depth is not only
-// reported -- the read-ahead policy grows a granule only while the transport
-// is quiet by it -- and one that forgot them would read low by that many for
-// good, which is what the second half of this counts out.
+// Reset clears the counters but not the fetches in flight, which settle in
+// the new window. The read-ahead policy grows a granule only while that
+// depth is low, so one that forgot them would read low by that many until
+// the next reset.
 //
 TEST_F(StatisticsTest, ResetZeroesTheCountersAndKeepsTheFetchesInFlight)
 {
@@ -271,25 +270,16 @@ TEST_F(StatisticsTest, FillFsctlBufferNonExtendedMapsFieldsAndClampsToUlong)
     Block->UserFileReads = 10;
     Block->UserFileReadBytes = 20;
     Block->UserDiskReads = 30;
-    Block->UserFileWrites = 40;
-    Block->UserFileWriteBytes = 50;
-    Block->UserDiskWrites = 60;
     Block->MetaDataReads = 70;
     Block->MetaDataReadBytes = 80;
     Block->MetaDataDiskReads = 90;
-    Block->MetaDataWrites = 100;
-    Block->MetaDataWriteBytes = 110;
-    Block->MetaDataDiskWrites = 120;
 
     Block->CreateHits = 1;
     Block->SuccessfulCreates = 2;
     Block->FailedCreates = 3;
     Block->NonCachedReads = 4;
-    Block->NonCachedReadBytes = 5;
-    Block->NonCachedWrites = 6;
-    Block->NonCachedWriteBytes = C_CAST(ULONG64, MAXULONG) + 1000; // must saturate, not wrap
+    Block->NonCachedReadBytes = C_CAST(ULONG64, MAXULONG) + 1000; // must saturate, not wrap
     Block->NonCachedDiskReads = 8;
-    Block->NonCachedDiskWrites = 9;
 
     ULONG stride = NonExtendedStride();
     std::vector<unsigned char> buffer(stride, 0xCD);
@@ -305,26 +295,26 @@ TEST_F(StatisticsTest, FillFsctlBufferNonExtendedMapsFieldsAndClampsToUlong)
     EXPECT_EQ(10u, header->UserFileReads);
     EXPECT_EQ(20u, header->UserFileReadBytes);
     EXPECT_EQ(30u, header->UserDiskReads);
-    EXPECT_EQ(40u, header->UserFileWrites);
-    EXPECT_EQ(50u, header->UserFileWriteBytes);
-    EXPECT_EQ(60u, header->UserDiskWrites);
+    EXPECT_EQ(0u, header->UserFileWrites);
+    EXPECT_EQ(0u, header->UserFileWriteBytes);
+    EXPECT_EQ(0u, header->UserDiskWrites);
     EXPECT_EQ(70u, header->MetaDataReads);
     EXPECT_EQ(80u, header->MetaDataReadBytes);
     EXPECT_EQ(90u, header->MetaDataDiskReads);
-    EXPECT_EQ(100u, header->MetaDataWrites);
-    EXPECT_EQ(110u, header->MetaDataWriteBytes);
-    EXPECT_EQ(120u, header->MetaDataDiskWrites);
+    EXPECT_EQ(0u, header->MetaDataWrites);
+    EXPECT_EQ(0u, header->MetaDataWriteBytes);
+    EXPECT_EQ(0u, header->MetaDataDiskWrites);
 
     auto* fat = reinterpret_cast<PFAT_STATISTICS>(buffer.data() + sizeof(FILESYSTEM_STATISTICS));
     EXPECT_EQ(1u, fat->CreateHits);
     EXPECT_EQ(2u, fat->SuccessfulCreates);
     EXPECT_EQ(3u, fat->FailedCreates);
     EXPECT_EQ(4u, fat->NonCachedReads);
-    EXPECT_EQ(5u, fat->NonCachedReadBytes);
-    EXPECT_EQ(6u, fat->NonCachedWrites);
-    EXPECT_EQ(MAXULONG, fat->NonCachedWriteBytes) << "a counter above MAXULONG must saturate, not wrap";
+    EXPECT_EQ(MAXULONG, fat->NonCachedReadBytes) << "a counter above MAXULONG must saturate, not wrap";
+    EXPECT_EQ(0u, fat->NonCachedWrites);
+    EXPECT_EQ(0u, fat->NonCachedWriteBytes);
     EXPECT_EQ(8u, fat->NonCachedDiskReads);
-    EXPECT_EQ(9u, fat->NonCachedDiskWrites);
+    EXPECT_EQ(0u, fat->NonCachedDiskWrites);
 }
 
 TEST_F(StatisticsTest, FillFsctlBufferExtendedPassesFullWidthCountersUnclamped)

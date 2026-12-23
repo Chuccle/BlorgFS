@@ -74,11 +74,10 @@ CHECK_PADDING_BETWEEN(PATH_CACHE_TICKET, Sequence, IssueTime);
 CHECK_PADDING_END(PATH_CACHE_TICKET, IssueTime);
 
 //
-//  What a create's network lookup leaves on the IRP for its re-drive
+//  What a create's network lookup hands the create's next pass
 //  (CreateComplete in Create.c): the metadata, and the ticket it was read
-//  under, which stamps an FCB the re-drive inserts or refreshes unless the
-//  server marked the answer no-store. Freed by whichever consumes it, or by
-//  the work queue when the re-drive never runs (FspWorkQueue.c).
+//  under, which stamps an FCB the pass inserts or refreshes unless the
+//  server marked the answer no-store.
 //
 typedef struct _CREATE_NET_RESULT
 {
@@ -402,6 +401,13 @@ typedef struct _NON_PAGED_NODE
     ULONG64 DiskCacheFile[2];
     ULONG64 DiskCacheSize;
     ULONG64 DiskCacheModifiedTime;
+
+    //
+    // What every fetch of this file's data starts its request with
+    // (BlorgHttpBuildFileRequest), built by its first non-cached read and
+    // NULL until then. Here so a fetch can be made at DISPATCH_LEVEL.
+    //
+    PCHAR FileRequest;
 } NON_PAGED_NODE, * PNON_PAGED_NODE;
 
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, SectionObjectPointers, HdrFastMutex);
@@ -413,7 +419,8 @@ CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFetchesInFlight, Reserved);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, Reserved, DiskCacheFile);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheFile, DiskCacheSize);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheSize, DiskCacheModifiedTime);
-CHECK_PADDING_END(NON_PAGED_NODE, DiskCacheModifiedTime);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheModifiedTime, FileRequest);
+CHECK_PADDING_END(NON_PAGED_NODE, FileRequest);
 
 //
 // Fields shared by every file-context node (FCB/DCB); embedded as the first

@@ -852,9 +852,9 @@ TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnUnsupportedServerHelloCipherSuite
 
 //
 // A peer may send its flight in pieces of any size, splitting headers and
-// messages alike. Each arrival is drained from a work item of its own, which
-// is what keeps the kernel stack from growing with the number of pieces, so
-// exactly one is queued per receive and none runs inside another.
+// messages alike. Each arrival is drained from one work item, and none runs
+// inside another, so the kernel stack does not grow with the number of
+// pieces.
 //
 TEST_F(TlsHandshakeKernelTest, AFlightArrivingInPiecesIsDrainedOneWorkItemPerReceive)
 {
@@ -916,10 +916,9 @@ TEST_F(TlsHandshakeKernelTest, AFlightArrivingInPiecesIsDrainedOneWorkItemPerRec
 
 //
 // A server sends its NewSessionTicket straight after its Finished, so part
-// of it usually shares the last receive. Those bytes are application-keyed
-// records the handshake cannot read, and the first request drains them: lost
-// here, every sequence number after them would be off by one and the first
-// response would fail to decrypt.
+// of it usually shares the last receive. Those bytes are left for the first
+// request to drain. If they were lost, every later sequence number would be
+// off by one and the first response would fail to decrypt.
 //
 TEST_F(TlsHandshakeKernelTest, BytesBehindTheServersFinishedAreLeftForTheFirstRequest)
 {

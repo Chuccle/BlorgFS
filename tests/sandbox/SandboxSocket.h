@@ -147,8 +147,14 @@ PCWSTR SandboxResolvedHost(VOID);
 PCWSTR SandboxResolvedPort(VOID);
 ULONG SandboxPrewarmRequested(VOID);
 
-// Runs deferred (non-inline) completions until none remain.
+// Runs deferred connects until none remain, which sends their requests.
+VOID SandboxDrainAcquires(VOID);
+
+// Runs deferred (non-inline) completions until none remain, connects included.
 VOID SandboxDrainCompletions(VOID);
+
+// Runs deferred connects and then one other completion, if there is one.
+VOID SandboxCompleteOne(VOID);
 
 //
 // Lets every receive parked on a Stall step carry on with the step after

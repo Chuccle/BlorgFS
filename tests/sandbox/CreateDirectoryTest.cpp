@@ -52,14 +52,10 @@ extern "C" {
 #include "SandboxSocket.h"
 
 NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject);
-
-// Not declared in any header -- FspWorkQueue.c's only other caller is
-// PsCreateSystemThread, which is a no-op in this sandbox. ReadTest.cpp runs
-// it the same way, on a thread of its own.
-VOID BlorgFspDispatch(PVOID StartContext);
 }
 
 #include "ListingBuilder.h"
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -190,7 +186,7 @@ protected:
         UNICODE_STRING name = Path(path);
         PCOMMON_CONTEXT node = nullptr;
 
-        EXPECT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &name, &meta, Volume, &node));
+        EXPECT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
 
         if (node)
         {
@@ -319,10 +315,9 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbSucceedsWithReadOnlyAccessMask)
 }
 
 //
-// Times reached a file's node and never a directory's, so asking an open
-// directory for them answered 1601. The parent here is on the tree only as
-// the child's ancestor, known by name alone: opened itself, it must take the
-// times too rather than keep the zeroes it was inserted with.
+// Times reached a file's node and never a directory's, so an open directory
+// answered 1601. The parent here is on the tree only as the child's
+// ancestor, and must take its times when it is opened itself.
 //
 TEST_F(CreateDirectoryTest, AColdDirectoryOpenTakesTheTimesTheServerReported)
 {
@@ -903,26 +898,12 @@ TEST_F(CreateDirectoryTest, RelativeOpenAgainstARelativelyOpenedDirectoryUsesIts
 }
 
 //
-// A relative open that resolves nowhere locally has to go out to the
-// network, and the first pass runs on the caller's thread rather than an
-// FSP worker, so it reposts itself and returns. That repost is the one
-// exit in BlorgVolumeCreate that leaves the joined path behind: every
-// other early return frees it, and the second pass builds its own copy
-// from the file object, so the first pass's buffer has no owner left.
+// A relative open that resolves nowhere locally asks the server, and must
+// free the path it joined for that however the asking goes. The absolute
+// form allocates none. The lookup is refused here for want of a work item,
+// so the pool delta is this call's alone.
 //
-// The absolute-open form of the same miss allocates nothing (the path is
-// FileObject->FileName, borrowed), which is why only the relative form
-// can show this. The pool delta across the call is the assertion -- this
-// branch allocates nothing else, so a failed repost must leave the count
-// exactly where it started.
-//
-// STATUS_DEVICE_REMOVED rather than STATUS_PENDING is BlorgFsdPostRequest's
-// ThreadsActive gate: DispatchSandbox never starts the real FSP workers
-// (see ReadTest.cpp's CachedReadMissWithWaitReachesFsdPostRequest). The
-// gate fires before the queue insert, so the IRP is still ours and the
-// leak is attributable to this call and nothing else.
-//
-TEST_F(CreateDirectoryTest, RelativeOpenThatRepostsToTheFspFreesItsJoinedPath)
+TEST_F(CreateDirectoryTest, RelativeOpenThatAsksTheServerFreesItsJoinedPath)
 {
     PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, parent);
@@ -939,13 +920,14 @@ TEST_F(CreateDirectoryTest, RelativeOpenThatRepostsToTheFspFreesItsJoinedPath)
     PrepareOpener(&missOpener, Path(L"nowhere.bin"), FILE_READ_DATA, kShareAll, 0);
     missOpener.FileObject.RelatedFileObject = &parentOpener.FileObject;
 
+    ShimFailNextWorkItem();
     BlorgCreate(Volume, &missOpener.CreateIrp);
 
-    ASSERT_EQ(STATUS_DEVICE_REMOVED, missOpener.CreateIrp.IoStatus.Status)
-        << "this test needs the create to reach BlorgFsdPostRequest and be refused there";
+    ASSERT_EQ(STATUS_INSUFFICIENT_RESOURCES, missOpener.CreateIrp.IoStatus.Status)
+        << "this test needs the create to reach the lookup and be refused there";
 
     EXPECT_EQ(before, ShimPoolOutstanding())
-        << "the joined path built for the first pass was not freed before reposting";
+        << "the joined path was not freed";
 
     CloseOpener(&parentOpener);
 }
@@ -984,7 +966,7 @@ TEST_F(CreateDirectoryTest, InsertByPathRejectsAFileStandingInForADirectory)
     UNICODE_STRING throughTheFile = Path(L"\\media\\clip.bin\\inner.bin");
     PCOMMON_CONTEXT inserted = reinterpret_cast<PCOMMON_CONTEXT>(~0ull);
 
-    NTSTATUS status = BlorgInsertByPath(Root, &throughTheFile, &meta, Volume, &inserted);
+    NTSTATUS status = InsertUnderVcb(Root, &throughTheFile, &meta, Volume, &inserted);
 
     EXPECT_EQ(STATUS_OBJECT_PATH_NOT_FOUND, status)
         << "a file cannot be an intermediate path component";
@@ -1021,7 +1003,7 @@ TEST_F(CreateDirectoryTest, InsertByPathTreatsAnExistingFileLeafAsAlreadyPresent
     UNICODE_STRING samePath = Path(L"\\media\\clip.bin");
     PCOMMON_CONTEXT inserted = reinterpret_cast<PCOMMON_CONTEXT>(~0ull);
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &samePath, &meta, Volume, &inserted));
+    EXPECT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &samePath, &meta, Volume, &inserted));
     EXPECT_EQ(nullptr, inserted) << "nothing new is created for a path that already resolves";
 }
 
@@ -1046,7 +1028,7 @@ TEST_F(CreateDirectoryTest, FailedColdOpenDefersItsInsertedNodeForReap)
     UNICODE_STRING clipPath = Path(L"\\clip.bin");
 
     PCOMMON_CONTEXT node = nullptr;
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &clipPath, &meta, Volume, &node));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &clipPath, &meta, Volume, &node));
     ASSERT_NE(nullptr, node);
 
     PublishListing(L"\\", L"clip.bin", L"movies");
@@ -1127,49 +1109,22 @@ protected:
 
     //
     // The pass CreateComplete re-queues once the network answered: the
-    // result stashed on the IRP the way it leaves it, consumed at the top
-    // of BlorgVolumeCreate on the FSP thread.
+    // answer handed over the way it hands it, consumed at the top
+    // of BlorgVolumeCreate.
     //
     NTSTATUS Redrive(CreateOpener* opener, const wchar_t* path, const PATH_CACHE_TICKET& ticket, BOOLEAN noStore)
     {
-        PCREATE_NET_RESULT stash = C_CAST(PCREATE_NET_RESULT,
-            ExAllocatePoolZero(NonPagedPoolNx, sizeof(CREATE_NET_RESULT), 'CRET'));
-        EXPECT_NE(nullptr, stash);
-        stash->Ticket = ticket;
-        stash->Meta.Size = 4096;
-        stash->Meta.NoStore = noStore;
+        CREATE_NET_RESULT answer = {};
+        answer.Ticket = ticket;
+        answer.Meta.Size = 4096;
+        answer.Meta.NoStore = noStore;
 
         PrepareOpener(opener, Path(path), FILE_READ_DATA, kShareAll, 0);
         opener->CreateIrp.Tail.Overlay.DriverContext[0] =
             C_CAST(PVOID, C_CAST(ULONG_PTR, IRP_CONTEXT_FLAG_WAIT | IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_NET_DONE));
-        opener->CreateIrp.Tail.Overlay.DriverContext[1] = stash;
+        opener->CreateIrp.Tail.Overlay.DriverContext[1] = &answer;
 
         return BlorgVolumeCreate(&opener->CreateIrp, &opener->CreateStack, Volume);
-    }
-
-    //
-    // Runs one FSP worker on a thread of its own until every opener's
-    // create has completed, then stops the queue and waits for it to exit.
-    // The queue must already be running.
-    //
-    static void RunFspWorkerUntilCompleted(std::initializer_list<CreateOpener*> openers)
-    {
-        HANDLE worker = CreateThread(NULL, 0, [](LPVOID) -> DWORD { BlorgFspDispatch(NULL); return 0; }, NULL, 0, NULL);
-        ASSERT_NE((HANDLE)NULL, worker);
-
-        const DWORD start = GetTickCount();
-
-        for (CreateOpener* opener : openers)
-        {
-            while (0 == ReadNoFence(&opener->CreateIrp.CompletionCount) && GetTickCount() - start < 30000)
-            {
-                SwitchToThread();
-            }
-        }
-
-        BlorgDestroyWorkQueue();
-        EXPECT_EQ(WAIT_OBJECT_0, WaitForSingleObject(worker, 30000));
-        CloseHandle(worker);
     }
 
     PFCB File = nullptr;
@@ -1527,49 +1482,31 @@ TEST_F(FcbReopenTest, AnExclusiveOplockCountsHandlesNotYetCleanedUp)
 }
 
 //
-// A create that misses outside the FSP posts itself, and the worker looks
-// the path up again. Both passes used to count the lookup, so a posted miss
-// counted two MetaDataReads and two PathCacheMisses, and neither pass
-// counted the create: BlorgCreate counted only what the FSD pass finished,
-// and the worker completed the rest uncounted. The parent's listing is
-// published between the post and the worker's pass, so the worker answers
-// both opens from it, one found and one not, and the FSD pass is the one
-// that posted them. A third open of the name the worker learned is gone is
-// a path-cache hit the FSD pass finishes itself.
+// A create answered by its parent's listing counts one lookup and one path
+// cache miss, found or not, and itself once. A third open, of the name the
+// second learned is gone, is a path-cache hit.
 //
-TEST_F(FcbReopenTest, ACreatePostedToTheFspIsCountedOnceByThePassThatFinishesIt)
+TEST_F(FcbReopenTest, ACreateAnsweredByItsParentsListingIsCountedOnce)
 {
-    ASSERT_EQ(STATUS_SUCCESS, BlorgCreateWorkQueue());
-
     const ULONG64 successesBefore = Stats->SuccessfulCreates;
     const ULONG64 failuresBefore = Stats->FailedCreates;
     const ULONG64 lookupsBefore = Stats->MetaDataReads;
     const ULONG64 missesBefore = Stats->PathCacheMisses;
     const ULONG64 hitsBefore = Stats->PathCacheHits;
 
+    PublishListing(L"\\media", L"movie.bin", L"movies");
+
     CreateOpener found;
     PrepareOpener(&found, Path(L"\\media\\movie.bin"), FILE_READ_DATA, kShareAll, 0);
-    ASSERT_EQ(STATUS_PENDING, BlorgCreate(Volume, &found.CreateIrp));
+    EXPECT_EQ(STATUS_SUCCESS, BlorgCreate(Volume, &found.CreateIrp));
 
     CreateOpener ghost;
     PrepareOpener(&ghost, Path(L"\\media\\ghost.bin"), FILE_READ_DATA, kShareAll, 0);
-    ASSERT_EQ(STATUS_PENDING, BlorgCreate(Volume, &ghost.CreateIrp));
+    EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, BlorgCreate(Volume, &ghost.CreateIrp));
 
-    EXPECT_EQ(lookupsBefore, Stats->MetaDataReads) << "the FSD pass counted a lookup it only posted";
-    EXPECT_EQ(missesBefore, Stats->PathCacheMisses);
-
-    PublishListing(L"\\media", L"movie.bin", L"movies");
-
-    RunFspWorkerUntilCompleted({ &found, &ghost });
-
-    ASSERT_EQ(1u, found.CreateIrp.CompletionCount);
-    ASSERT_EQ(1u, ghost.CreateIrp.CompletionCount);
-    EXPECT_EQ(STATUS_SUCCESS, found.CreateIrp.IoStatus.Status);
-    EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, ghost.CreateIrp.IoStatus.Status);
-
-    EXPECT_EQ(successesBefore + 1, Stats->SuccessfulCreates) << "a create the worker finished was not counted";
+    EXPECT_EQ(successesBefore + 1, Stats->SuccessfulCreates);
     EXPECT_EQ(failuresBefore + 1, Stats->FailedCreates);
-    EXPECT_EQ(lookupsBefore + 2, Stats->MetaDataReads) << "a posted miss was counted on both passes";
+    EXPECT_EQ(lookupsBefore + 2, Stats->MetaDataReads);
     EXPECT_EQ(missesBefore + 2, Stats->PathCacheMisses);
     EXPECT_EQ(hitsBefore, Stats->PathCacheHits);
 
@@ -1680,15 +1617,11 @@ static const char kCreateFileInfo[] =
 
 //
 // A path that neither the node table, the path cache nor a cached listing
-// answers is looked up on the server. The pass that sends it, driven here
-// the way the worker that dequeued it runs it, issues the lookup and pends;
-// CreateComplete memoizes the answer and either fails the IRP or re-queues
-// it with the result stashed on it, and the FSP worker's second pass opens
-// from the stash. The lookup is the real Client.c request against the peer
-// scripted through SandboxSocket.h, so the answer comes back through the
-// chain a server's does. A create CreateComplete fails, or whose re-queue
-// is refused, is completed there, which neither BlorgCreate nor the worker
-// sees, so it counts the create itself.
+// answers is looked up on the server, from the create's own dispatch, which
+// pends; CreateComplete memoizes the answer and either fails the IRP or runs
+// the create again with the answer in hand. The lookup is the real Client.c
+// request against the peer scripted through SandboxSocket.h, so the answer
+// comes back through the chain a server's does.
 //
 class CreateNetworkTest : public FcbReopenTest
 {
@@ -1702,12 +1635,6 @@ protected:
     void TearDown() override
     {
         Drain();
-
-        if (QueueRunning)
-        {
-            BlorgDestroyWorkQueue();
-            QueueRunning = FALSE;
-        }
 
         BlorgCleanupWskClient();
 
@@ -1735,12 +1662,6 @@ protected:
         SandboxSetPeerScript(Script, count);
     }
 
-    void StartQueue()
-    {
-        ASSERT_EQ(STATUS_SUCCESS, BlorgCreateWorkQueue());
-        QueueRunning = TRUE;
-    }
-
     //
     // A work item can issue more I/O, so this runs until neither side has
     // anything left, as ClientTest.cpp's does.
@@ -1756,30 +1677,8 @@ protected:
     NTSTATUS SendToTheNetwork(CreateOpener* opener, const wchar_t* path)
     {
         PrepareOpener(opener, Path(path), FILE_READ_DATA, kShareAll, 0);
-        opener->CreateIrp.Tail.Overlay.DriverContext[0] =
-            C_CAST(PVOID, C_CAST(ULONG_PTR, IRP_CONTEXT_FLAG_WAIT | IRP_CONTEXT_FLAG_IN_FSP));
 
-        return BlorgVolumeCreate(&opener->CreateIrp, &opener->CreateStack, Volume);
-    }
-
-    //
-    // Lets one worker take the re-queued IRP, then stops the queue once it
-    // has completed it.
-    //
-    void RunRequeuedPass(CreateOpener* opener)
-    {
-        RunFspWorkerUntilCompleted({ opener });
-        QueueRunning = FALSE;
-    }
-
-    static PCREATE_NET_RESULT Stash(CreateOpener* opener)
-    {
-        return C_CAST(PCREATE_NET_RESULT, opener->CreateIrp.Tail.Overlay.DriverContext[1]);
-    }
-
-    static BOOLEAN NetDone(CreateOpener* opener)
-    {
-        return BooleanFlagOn(C_CAST(ULONG_PTR, opener->CreateIrp.Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_NET_DONE);
+        return BlorgCreate(Volume, &opener->CreateIrp);
     }
 
     static PATH_CACHE_RESULT Cached(const wchar_t* path, DIRECTORY_ENTRY_METADATA* meta)
@@ -1790,7 +1689,6 @@ protected:
 
     std::string Response;
     SANDBOX_STEP Script[2] = {};
-    BOOLEAN QueueRunning = FALSE;
 };
 
 TEST_F(CreateNetworkTest, ACreateTheNetworkLookupFailsIsCountedOnce)
@@ -1814,71 +1712,43 @@ TEST_F(CreateNetworkTest, ACreateTheNetworkLookupFailsIsCountedOnce)
 }
 
 //
-// The FSP queue is not started here, so CreateComplete's re-queue of a
-// found file is refused, which is what a volume tearing down does to it.
+// The whole cold open: the create's own dispatch asks the server without
+// waiting on a worker thread, the answer is remembered, and the create opens
+// from the answer instead of asking again, on the thread that brought it and
+// so without a post. It is counted once however many passes it took. The file
+// is stamped with the lookup's ticket, so its next open inside the lifetime is
+// answered warm.
 //
-TEST_F(CreateNetworkTest, ACreateWhoseRequeueIsRefusedIsCountedOnce)
+TEST_F(CreateNetworkTest, FoundOnTheServerOpensFromTheAnswer)
 {
     Respond("HTTP/1.1 200 OK\r\n", kCreateFileInfo, sizeof(kCreateFileInfo) - 1);
-
-    const ULONG64 successesBefore = Stats->SuccessfulCreates;
-    const ULONG64 failuresBefore = Stats->FailedCreates;
-
-    CreateOpener opener;
-    ASSERT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\fresh.bin"));
-
-    Drain();
-
-    ASSERT_EQ(1u, opener.CreateIrp.CompletionCount);
-    EXPECT_EQ(STATUS_DEVICE_REMOVED, opener.CreateIrp.IoStatus.Status);
-    EXPECT_EQ(failuresBefore + 1, Stats->FailedCreates) << "a create whose re-queue was refused was not counted";
-    EXPECT_EQ(successesBefore, Stats->SuccessfulCreates);
-}
-
-//
-// The whole cold open: one lookup, the answer remembered, the IRP handed
-// back to the queue carrying it rather than completed, and a second pass
-// that opens from what it carries instead of asking again. The file is
-// stamped with the lookup's ticket, so its next open inside the lifetime
-// is answered warm.
-//
-TEST_F(CreateNetworkTest, FoundOnTheServerOpensFromTheStashedAnswer)
-{
-    Respond("HTTP/1.1 200 OK\r\n", kCreateFileInfo, sizeof(kCreateFileInfo) - 1);
-    StartQueue();
 
     const ULONG64 lookupsBefore = Stats->FileInfoRequests;
+    const ULONG64 postsBefore = Stats->FspPosts;
+    const ULONG64 successesBefore = Stats->SuccessfulCreates;
+    const ULONG64 missesBefore = Stats->PathCacheMisses;
 
     CreateOpener opener;
     ASSERT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\net.bin"));
 
     Drain();
 
-    EXPECT_EQ(lookupsBefore + 1, Stats->FileInfoRequests);
-    ASSERT_EQ(0u, opener.CreateIrp.CompletionCount)
-        << "a found file goes back to the FSP queue for its open, not to the caller";
-    EXPECT_TRUE(NetDone(&opener));
-    ASSERT_NE(nullptr, Stash(&opener));
-    EXPECT_EQ(4096u, Stash(&opener)->Meta.Size);
-    EXPECT_FALSE(Stash(&opener)->Meta.IsDirectory);
-
     DIRECTORY_ENTRY_METADATA cached = {};
     EXPECT_EQ(PathCacheExists, Cached(L"\\media\\net.bin", &cached));
     EXPECT_EQ(4096u, cached.Size);
 
-    RunRequeuedPass(&opener);
-
     ASSERT_EQ(1u, opener.CreateIrp.CompletionCount);
     ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
-    EXPECT_FALSE(NetDone(&opener));
-    EXPECT_EQ(nullptr, Stash(&opener));
+    EXPECT_EQ(successesBefore + 1, Stats->SuccessfulCreates);
+    EXPECT_EQ(missesBefore + 1, Stats->PathCacheMisses) << "the second pass counted the lookup again";
+    EXPECT_EQ(postsBefore, Stats->FspPosts) << "a cold open cost a hop to another thread";
 
     PFCB fcb = C_CAST(PFCB, opener.FileObject.FsContext);
     ASSERT_NE(nullptr, fcb);
     EXPECT_EQ(4096, fcb->Header.FileSize.QuadPart);
     EXPECT_TRUE(BlorgPathCacheTicketCurrent(&fcb->MetaTicket));
     EXPECT_EQ(lookupsBefore + 1, Stats->FileInfoRequests)
-        << "the second pass must open from the stash, not look the file up again";
+        << "the second pass must open from the answer, not look the file up again";
 
     CloseOpener(&opener);
 }
@@ -1899,7 +1769,6 @@ TEST_F(CreateNetworkTest, NotFoundOnTheServerFailsTheOpenAndIsRemembered)
     ASSERT_EQ(1u, opener.CreateIrp.CompletionCount);
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, opener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(nullptr, opener.FileObject.FsContext);
-    EXPECT_EQ(nullptr, Stash(&opener));
 
     DIRECTORY_ENTRY_METADATA cached = {};
     EXPECT_EQ(PathCacheNotFound, Cached(L"\\media\\gone.bin", &cached));
@@ -1974,22 +1843,15 @@ TEST_F(CreateNetworkTest, ServerErrorFailsTheOpenAndIsNotRemembered)
 TEST_F(CreateNetworkTest, NoStoreAnswerOpensTheFileButVouchesForNothing)
 {
     Respond("HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n", kCreateFileInfo, sizeof(kCreateFileInfo) - 1);
-    StartQueue();
 
     CreateOpener opener;
     ASSERT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\aliased.bin"));
 
     Drain();
 
-    ASSERT_EQ(0u, opener.CreateIrp.CompletionCount);
-    ASSERT_NE(nullptr, Stash(&opener));
-    EXPECT_TRUE(Stash(&opener)->Meta.NoStore);
-
     DIRECTORY_ENTRY_METADATA cached = {};
     EXPECT_EQ(PathCacheMiss, Cached(L"\\media\\aliased.bin", &cached))
         << "an answer the server marked no-store was kept in the path cache";
-
-    RunRequeuedPass(&opener);
 
     ASSERT_EQ(1u, opener.CreateIrp.CompletionCount);
     ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
@@ -2004,10 +1866,12 @@ TEST_F(CreateNetworkTest, NoStoreAnswerOpensTheFileButVouchesForNothing)
 
 //
 // A lookup that fails before it is issued never reaches CreateComplete, so
-// the pass that tried it owns its context and returns the failure for the
-// worker loop to complete the IRP with.
+// the pass that tried it owns its context and fails the create. The IRP was
+// marked pending by then, so the dispatch routine returns STATUS_PENDING and
+// the failure is in the IRP: returning it as well would have the I/O manager
+// finish the create twice.
 //
-TEST_F(CreateNetworkTest, LookupThatFailsToIssueReturnsItsStatusAndFreesItsContext)
+TEST_F(CreateNetworkTest, LookupThatFailsToIssueFailsTheCreateAndFreesItsContext)
 {
     const SIZE_T poolBefore = ShimPoolOutstanding();
     const ULONG socketsBefore = SandboxSocketsCreated();
@@ -2015,11 +1879,13 @@ TEST_F(CreateNetworkTest, LookupThatFailsToIssueReturnsItsStatusAndFreesItsConte
     ShimFailNextWorkItem();
 
     CreateOpener opener;
-    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, SendToTheNetwork(&opener, L"\\media\\never.bin"));
+    EXPECT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\never.bin"));
+    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, opener.CreateIrp.IoStatus.Status);
 
     Drain();
 
-    EXPECT_EQ(0u, opener.CreateIrp.CompletionCount);
+    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
     EXPECT_EQ(socketsBefore, SandboxSocketsCreated());
     EXPECT_EQ(poolBefore, ShimPoolOutstanding())
         << "the lookup's context leaked when the lookup was never issued";

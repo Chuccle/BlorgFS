@@ -327,6 +327,18 @@ void* KmGetThreadScratch(int Slot);
 void KmSetThreadScratch(int Slot, void* Value);
 
 //
+// The calling modelled thread's critical regions, and whether it is one on
+// which only the driver can have entered any; see NtShim.c.
+//
+typedef struct _KM_APC_STATE
+{
+    long Disabled;
+    int OnBareThread;
+} KM_APC_STATE;
+
+KM_APC_STATE* KmApcState(void);
+
+//
 // Zeroes every modelled thread's executor-side state. Called by the
 // scheduler at each replay boundary because fibers are pooled across
 // replays; real-thread TLS state is deliberately untouched.

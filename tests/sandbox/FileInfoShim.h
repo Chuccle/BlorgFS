@@ -35,7 +35,6 @@ extern "C" {
 #define FILE_DEVICE_FILE_SYSTEM 0x00000009
 #endif
 #define METHOD_BUFFERED         0
-#define METHOD_NEITHER          3
 #define FILE_ANY_ACCESS         0
 #define FILE_READ_ACCESS        1
 #define FILE_WRITE_ACCESS       2
@@ -78,15 +77,10 @@ typedef struct _REQUEST_OPLOCK_OUTPUT_BUFFER
 // Create options and dispositions
 ///////////////////////////////////////////////////////////////////////////
 
-#define FILE_SUPERSEDE                  0x00000000
 #define FILE_OPEN                       0x00000001
-#define FILE_CREATE                     0x00000002
 #define FILE_OPEN_IF                    0x00000003
-#define FILE_OVERWRITE                  0x00000004
-#define FILE_OVERWRITE_IF               0x00000005
 
 #define FILE_COMPLETE_IF_OPLOCKED       0x00000100
-#define FILE_OPEN_BY_FILE_ID            0x00002000
 
 #define FO_FILE_FAST_IO_READ            0x00080000
 #define VPB_MOUNTED                     0x00000001
