@@ -27,6 +27,7 @@
 extern "C" {
 #include "..\..\src\Driver.h"
 #include "..\..\src\Socket.h"
+#include "..\..\src\TlsRecord.h"
 #include "Scheduler.h"
 
 // The handshake stub's controls (NoTlsHandshakeStub.c, SandboxSocket.h).
@@ -666,21 +667,19 @@ TEST_F(SocketKernelTest, AllocationFailuresAreClean)
 ///////////////////////////////////////////////////////////////////////////
 
 //
-// BlorgEnsureTlsRecvBuffer's three resources (TlsRecvBuffer, TlsPlaintextScratch,
-// TlsRecvMdl) must each be checked against its own allocation, not a
-// neighbour's -- a failure allocating TlsRecvBuffer must be reported as
-// such, not laundered through the TlsPlaintextScratch check, and must
-// short-circuit before attempting TlsPlaintextScratch at all. Index 0 is
-// TlsRecvBuffer's allocation; index 1 is TlsPlaintextScratch's, right
-// behind it once TlsRecvBuffer has succeeded.
+// The accumulator's three resources (TlsRecvBuffer, TlsPlaintextScratch,
+// TlsRecvMdl) must each be checked against its own allocation, and a receive
+// that could not have one must fail without going out: a scratch left NULL
+// is written through only when a response's tail reaches it. Index 0 is
+// TlsRecvBuffer's allocation; index 1 is TlsPlaintextScratch's.
 //
-TEST_F(SocketKernelTest, EnsureTlsRecvBufferFailsResourcesIndependently)
+TEST_F(SocketKernelTest, ATlsReceiveNeedsItsWholeAccumulatorAndBuildsItOnce)
 {
     PKSOCKET socket = AcquireSocket();
     ASSERT_NE(nullptr, socket);
 
     ShimPoolFailAt(0);
-    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgEnsureTlsRecvBuffer(socket));
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgTlsReceive(socket, RecordCompletion, nullptr));
     ShimPoolFailAt(-1);
 
     EXPECT_EQ(nullptr, socket->TlsRecvBuffer);
@@ -688,27 +687,83 @@ TEST_F(SocketKernelTest, EnsureTlsRecvBufferFailsResourcesIndependently)
         << "scratch must not be attempted once TlsRecvBuffer itself failed";
 
     ShimPoolFailAt(1);
-    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgEnsureTlsRecvBuffer(socket));
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgTlsReceive(socket, RecordCompletion, nullptr));
     ShimPoolFailAt(-1);
 
     EXPECT_NE(nullptr, socket->TlsRecvBuffer)
         << "TlsRecvBuffer succeeded on this call and must be kept for the retry";
     EXPECT_EQ(nullptr, socket->TlsPlaintextScratch);
+    EXPECT_EQ(0, LastCompletion.Calls);
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgEnsureTlsRecvBuffer(socket));
-    EXPECT_NE(nullptr, socket->TlsRecvBuffer);
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
     EXPECT_NE(nullptr, socket->TlsPlaintextScratch);
     ASSERT_NE(nullptr, socket->TlsRecvMdl);
+    EXPECT_EQ(1, LastCompletion.Calls);
 
     PUCHAR recvBuffer = socket->TlsRecvBuffer;
     PUCHAR scratch = socket->TlsPlaintextScratch;
     PMDL mdl = socket->TlsRecvMdl;
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgEnsureTlsRecvBuffer(socket))
-        << "a second call must be a no-op once the MDL already exists";
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
     EXPECT_EQ(recvBuffer, socket->TlsRecvBuffer);
     EXPECT_EQ(scratch, socket->TlsPlaintextScratch);
     EXPECT_EQ(mdl, socket->TlsRecvMdl);
+
+    BlorgCloseWskSocketAsync(socket);
+}
+
+//
+// Framing. A record is handed out once all of it is there and never before,
+// each exactly once; a partial one is moved to the front only when the space
+// behind it could not hold a whole record; and a declared length past TLS's
+// maximum is refused from the header alone, since the accumulator could never
+// hold it and the connection would wait for bytes it has no room for.
+//
+TEST_F(SocketKernelTest, TlsRecordsAreFramedWholeAndAPartialOneIsKept)
+{
+    PKSOCKET socket = AcquireSocket();
+    ASSERT_NE(nullptr, socket);
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
+
+    PUCHAR record = nullptr;
+    ULONG payloadLength = 0;
+
+    static const UCHAR two[] = { 0x17, 3, 3, 0, 2, 0xAA, 0xBB, 0x14, 3, 3, 0, 0, 0x17, 3, 3, 0, 3, 0xCC };
+    memcpy(socket->TlsRecvBuffer, two, sizeof(two));
+    socket->TlsRecvOffset = 0;
+    socket->TlsRecvLength = 4;
+    EXPECT_EQ(STATUS_PENDING, BlorgTlsNextRecord(socket, &record, &payloadLength)) << "a partial header";
+    socket->TlsRecvLength = 6;
+    EXPECT_EQ(STATUS_PENDING, BlorgTlsNextRecord(socket, &record, &payloadLength)) << "a partial payload";
+    EXPECT_EQ(0u, socket->TlsRecvOffset);
+
+    socket->TlsRecvLength = sizeof(two);
+    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsNextRecord(socket, &record, &payloadLength));
+    EXPECT_EQ(socket->TlsRecvBuffer, record);
+    EXPECT_EQ(2u, payloadLength);
+    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsNextRecord(socket, &record, &payloadLength));
+    EXPECT_EQ(0x14, record[0]);
+    EXPECT_EQ(0u, payloadLength);
+    EXPECT_EQ(STATUS_PENDING, BlorgTlsNextRecord(socket, &record, &payloadLength));
+
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
+    EXPECT_EQ(12u, socket->TlsRecvOffset) << "room for a whole record behind it, so nothing moves";
+
+    const ULONG tail = BlorgTlsRecvCapacity - 6;
+    memcpy(socket->TlsRecvBuffer + tail, two + 12, 6);
+    socket->TlsRecvOffset = tail;
+    socket->TlsRecvLength = BlorgTlsRecvCapacity;
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
+    EXPECT_EQ(0u, socket->TlsRecvOffset);
+    EXPECT_EQ(6u, socket->TlsRecvLength);
+    EXPECT_EQ(0, memcmp(socket->TlsRecvBuffer, two + 12, 6));
+
+    const ULONG largest = TLS_RECORD_CIPHERTEXT_MAX;
+    socket->TlsRecvBuffer[3] = (UCHAR)(largest >> 8);
+    socket->TlsRecvBuffer[4] = (UCHAR)largest;
+    EXPECT_EQ(STATUS_PENDING, BlorgTlsNextRecord(socket, &record, &payloadLength));
+    socket->TlsRecvBuffer[4]++;
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgTlsNextRecord(socket, &record, &payloadLength));
 
     BlorgCloseWskSocketAsync(socket);
 }

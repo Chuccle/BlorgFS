@@ -7,12 +7,9 @@
 // prerequisites.
 //
 // Drives a full TLS 1.3 handshake (ClientHello through client Finished)
-// over an already-connected KSOCKET, using the same async WSK primitives
-// (BlorgSendWskAsync/BlorgReceiveWskAsync) and completion-chain idioms as
-// the HTTP client (Client.c) -- including its stack-safety discipline for
-// synchronous completion chains (see HttpIssueReceive's comment there for
-// why that matters). This is the kernel-specific I/O-driving glue; the
-// actual protocol logic (message construction/parsing, key schedule,
+// over an already-connected KSOCKET, on the same async WSK primitives as
+// the HTTP client (Client.c). This is the kernel-specific I/O-driving glue;
+// the actual protocol logic (message construction/parsing, key schedule,
 // crypto) lives entirely in Tls.c.
 //
 
@@ -24,8 +21,8 @@ typedef VOID(*PBLORG_TLS_HANDSHAKE_COMPLETION)(NTSTATUS Status, PVOID CallerCont
 // completed a handshake must skip straight past this, see HttpOnSocket).
 //
 // On success: Socket->Tls.State == TlsHandshakeComplete, with
-// WriteKey/WriteIv (client) and ReadKey/ReadIv (server) set to the
-// derived *application* traffic keys (sequence numbers reset to 0) --
+// its key handles and IVs set to the derived *application* traffic keys
+// (sequence numbers reset to 0) --
 // ready for wrapping ordinary HTTP send/receive through the record
 // layer. On failure: Socket->Tls.State == TlsHandshakeFailed -- the
 // caller must close this socket, never pool it.
@@ -80,5 +77,5 @@ VOID BlorgTlsStartHandshakeAsync(
 // registry read that may call BlorgTlsSetPin.
 //
 VOID BlorgTlsHandshakeGlobalInit(VOID);
-NTSTATUS BlorgTlsSetPin(const UCHAR Pin[TLS_HASH_LEN]);
+VOID BlorgTlsSetPin(const UCHAR Pin[TLS_HASH_LEN]);
 BOOLEAN BlorgTlsCheckPin(const UCHAR* Spki, ULONG SpkiLen);

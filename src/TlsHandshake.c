@@ -1,6 +1,7 @@
 ﻿#include "Driver.h"
 #include "Socket.h"
 #include "TlsHandshake.h"
+#include "TlsRecord.h"
 
 //
 // Kernel-specific I/O glue for the TLS handshake -- see TlsHandshake.h.
@@ -35,17 +36,7 @@
 // once, and not at all once the chain has failed, which is the point.
 //
 #define TLS_CHAIN_STEP(Status, Expression) ((Status) = NT_SUCCESS(Status) ? (Expression) : (Status))
-//
-// A received record is capped at TLS_RECORD_CIPHERTEXT_MAX (Tls.h), not at
-// the 2^14 plaintext maximum: RFC 8446 5.1 caps TLSPlaintext.length at
-// 2^14, but 5.2 lets TLSCiphertext.length carry that plus the inner
-// content type and the AEAD tag. A server fragmenting a large certificate
-// chain at the plaintext maximum emits exactly that, so capping at 2^14
-// rejected a legal record 17 bytes over and failed the handshake outright.
-// The same constant is what Client.c's post-handshake drain and Socket.c's
-// accumulator sizing already used, so this is one shared definition rather
-// than a second one free to drift out of step with them again.
-//
+
 #define TLS_HS_FLIGHT_MAX     32768  // 2x max record: comfortable headroom for
                                       // a flight spanning a couple of records
 #define TLS_HS_TRANSCRIPT_MAX  8192  // generous headroom for a realistic cert chain
@@ -80,7 +71,7 @@ VOID BlorgTlsHandshakeGlobalInit(VOID)
 // reader in BlorgTlsCheckPin never observes Configured=TRUE with a partially
 // written Value.
 //
-NTSTATUS BlorgTlsSetPin(const UCHAR Pin[TLS_HASH_LEN])
+VOID BlorgTlsSetPin(const UCHAR Pin[TLS_HASH_LEN])
 {
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&TlsPin.Lock);
@@ -90,8 +81,6 @@ NTSTATUS BlorgTlsSetPin(const UCHAR Pin[TLS_HASH_LEN])
 
     ExReleasePushLockExclusive(&TlsPin.Lock);
     KeLeaveCriticalRegion();
-
-    return STATUS_SUCCESS;
 }
 
 //
@@ -120,9 +109,6 @@ BOOLEAN BlorgTlsCheckPin(const UCHAR* Spki, ULONG SpkiLen)
     return match;
 }
 
-#define TLS_HS_STACK_SAFETY_MARGIN (PAGE_SIZE * 2)
-#define TLS_HS_STACK_EXPAND_SIZE   (PAGE_SIZE * 8)
-
 typedef enum _TLS_HS_STAGE
 {
     TlsHsWaitingForServerHello,
@@ -149,19 +135,14 @@ typedef struct _TLS_HANDSHAKE_CONTEXT
     PVOID CallerContext;                                 // opaque context passed to CompletionRoutine
 
     //
-    // Preallocated so the PASSIVE bounce in
-    // TlsHandshakeOnReceiveRecordPayload can never fail; that is the one
-    // completion that leads to every PASSIVE_LEVEL-only CNG call in this
-    // handshake (ECDH, ECDSA verify, hash/HKDF), reached transitively
-    // from there. PendingBounceStatus carries the Status argument across
-    // the bounce (IoQueueWorkItem's worker signature has no room for it).
+    // Carries the drain to PASSIVE_LEVEL, which every CNG call in the
+    // handshake needs (TlsHandshakeOnReceive). Preallocated so that hop
+    // cannot fail.
     //
-    PIO_WORKITEM WorkItem;           // preallocated work item for the PASSIVE bounce
+    PIO_WORKITEM WorkItem;
     ULONGLONG ServerSeq;             // server record sequence number during handshake
-    NTSTATUS PendingBounceStatus;    // Status value carried across the bounce
     TLS_HS_STAGE Stage;              // current wait state in the handshake
     ULONG TranscriptLen;             // bytes currently in Transcript
-    ULONG RecordPayloadLen;          // declared length of RecordPayload
     ULONG FlightLen;                 // bytes currently in Flight
 
     UCHAR ClientPrivate[TLS_ECC_COORD_LEN];   // our ephemeral ECDHE private scalar
@@ -187,16 +168,6 @@ typedef struct _TLS_HANDSHAKE_CONTEXT
     BOOLEAN SawCertVerify;            // CertificateVerify message received
 
     //
-    // Record framing: header first (always exactly 5 bytes), then
-    // exactly the declared payload length, both via WSK_FLAG_WAITALL --
-    // one completion per piece, no raw-stream reassembly needed, since
-    // a TLS record's length is always known from its own fixed-size
-    // header.
-    //
-    UCHAR RecordHeader[5];                        // current record's 5-byte header
-    UCHAR RecordPayload[TLS_RECORD_CIPHERTEXT_MAX];  // current record's payload
-
-    //
     // Decrypted handshake bytes not yet fully message-parsed (a record's
     // decrypted content may end mid-message if the peer fragments a
     // large Certificate across multiple records).
@@ -208,41 +179,35 @@ typedef struct _TLS_HANDSHAKE_CONTEXT
     // until their async send completes, so they live in the context, not
     // on a stack frame that may already have unwound.
     //
-    UCHAR ClientHelloRecord[5 + TLS_CLIENT_HELLO_MAX_LEN];               // outgoing ClientHello record
-    UCHAR ClientFinishedRecord[5 + 4 + TLS_HASH_LEN + 1 + TLS_TAG_LEN];  // outgoing client Finished record
+    UCHAR ClientHelloRecord[TLS_RECORD_HEADER_LEN + TLS_CLIENT_HELLO_MAX_LEN];
+    UCHAR ClientFinishedRecord[TLS_RECORD_HEADER_LEN + 4 + TLS_HASH_LEN + 1 + TLS_TAG_LEN];
 } TLS_HANDSHAKE_CONTEXT, *PTLS_HANDSHAKE_CONTEXT;
 
 CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, CallerContext, WorkItem);
 CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, WorkItem, ServerSeq);
-CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, ServerSeq, PendingBounceStatus);
-CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, PendingBounceStatus, Stage);
+CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, ServerSeq, Stage);
 CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, Stage, TranscriptLen);
-CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, TranscriptLen, RecordPayloadLen);
-CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, RecordPayloadLen, FlightLen);
+CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, TranscriptLen, FlightLen);
 CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, FlightLen, ClientPrivate);
 CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, ServerHsIv, ServerLongTermKey);
 CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, Transcript, HandshakeSecret);
-CHECK_PADDING_BETWEEN(TLS_HANDSHAKE_CONTEXT, RecordPayload, Flight);
 
-static VOID TlsHandshakeFail(PTLS_HANDSHAKE_CONTEXT Ctx, NTSTATUS Status);
-
+static VOID TlsHandshakeFinish(PTLS_HANDSHAKE_CONTEXT Ctx, NTSTATUS Status);
 static VOID TlsHandshakeOnSendClientHello(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context);
-
-static VOID TlsHandshakeIssueReceiveRecordHeader(PTLS_HANDSHAKE_CONTEXT Ctx);
-static VOID TlsHandshakeIssueReceiveRecordHeaderExpandedCallout(PVOID Parameter);
-static VOID TlsHandshakeOnBulkReceive(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context);
-static VOID TlsHandshakeOnReceiveRecordPayload(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context);
-static VOID TlsHandshakeOnReceiveServerHello(PTLS_HANDSHAKE_CONTEXT Ctx);
+static VOID TlsHandshakeReceive(PTLS_HANDSHAKE_CONTEXT Ctx);
+static VOID TlsHandshakeOnReceive(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context);
+static IO_WORKITEM_ROUTINE TlsHandshakeDrainWorker;
+static NTSTATUS TlsHandshakeProcessRecord(PTLS_HANDSHAKE_CONTEXT Ctx, PUCHAR Record, ULONG PayloadLen, BOOLEAN* Done);
+static NTSTATUS TlsHandshakeProcessServerHello(PTLS_HANDSHAKE_CONTEXT Ctx, const UCHAR* Message, ULONG MessageLen);
 static NTSTATUS TlsHandshakeProcessFlightMessages(PTLS_HANDSHAKE_CONTEXT Ctx, BOOLEAN* Done);
-
 static VOID TlsHandshakeSendClientFinished(PTLS_HANDSHAKE_CONTEXT Ctx);
 static VOID TlsHandshakeOnSendClientFinished(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context);
 
 //
 // Starts the TLS handshake state machine on a fresh socket: allocates the
-// handshake context and its PASSIVE-bounce work item, generates the
-// client's ephemeral ECDHE key pair and ClientHello random, builds and
-// sends the ClientHello record, then waits for the server's response.
+// handshake context and its work item, generates the client's ephemeral
+// ECDHE key pair and ClientHello random, builds and sends the ClientHello
+// record, then waits for the server's response.
 // The SNI extension carries global.RemoteHostSniAnsi (Driver.h) -- the
 // configured hostname without any port suffix -- so a TLS-terminating
 // backend that picks its certificate by SNI sees the same name the
@@ -250,10 +215,8 @@ static VOID TlsHandshakeOnSendClientFinished(NTSTATUS Status, ULONG_PTR BytesTra
 // always legal) when the host is an IP literal, which RFC 6066 forbids
 // in SNI. Its length is measured with RtlStringCbLengthA against
 // BLORGFS_REMOTE_HOST_ANSI_MAX_BYTES (Driver.h), the same bound the
-// string was allocated under. The ClientHello record header's type
-// byte is 0x16 (handshake); its
-// legacy_record_version is fixed at 0x0301, which RFC 8446 requires only
-// for the very first record.
+// string was allocated under. The ClientHello's legacy_record_version is
+// 0x0301, which RFC 8446 5.1 allows only on a connection's first record.
 //
 VOID BlorgTlsStartHandshakeAsync(
     PKSOCKET Socket,
@@ -269,16 +232,6 @@ VOID BlorgTlsStartHandshakeAsync(
         return;
     }
 
-    ctx->WorkItem = IoAllocateWorkItem(global.FileSystemDeviceObject);
-
-    if (!ctx->WorkItem)
-    {
-        ExFreePool(ctx);
-        Socket->Tls.State = TlsHandshakeFailed;
-        CompletionRoutine(STATUS_INSUFFICIENT_RESOURCES, CallerContext);
-        return;
-    }
-
     ctx->Socket = Socket;
     ctx->CompletionRoutine = CompletionRoutine;
     ctx->CallerContext = CallerContext;
@@ -288,6 +241,14 @@ VOID BlorgTlsStartHandshakeAsync(
     BLORGFS_STAT_INC(HandshakesStarted);
 
     Socket->Tls.State = TlsHandshakeInProgress;
+
+    ctx->WorkItem = IoAllocateWorkItem(global.FileSystemDeviceObject);
+
+    if (!ctx->WorkItem)
+    {
+        TlsHandshakeFinish(ctx, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
 
     UCHAR clientRandom[TLS_HANDSHAKE_RANDOM_LEN];
     NTSTATUS status = BlorgTlsEcdhGenerateKeyPair(ctx->ClientPrivate, ctx->ClientPublic);
@@ -315,62 +276,81 @@ VOID BlorgTlsStartHandshakeAsync(
         {
             status = BlorgTlsBuildClientHello(
                 clientRandom, ctx->ClientPublic, serverName, serverNameLen,
-                ctx->ClientHelloRecord + 5, C_CAST(ULONG, sizeof(ctx->ClientHelloRecord) - 5), &clientHelloLen);
+                ctx->ClientHelloRecord + TLS_RECORD_HEADER_LEN, TLS_CLIENT_HELLO_MAX_LEN, &clientHelloLen);
         }
     }
 
     if (!NT_SUCCESS(status))
     {
-        TlsHandshakeFail(ctx, status);
+        TlsHandshakeFinish(ctx, status);
         return;
     }
 
-    ctx->ClientHelloRecord[0] = 0x16;
-    ctx->ClientHelloRecord[1] = 0x03;
+    BlorgTlsPutRecordHeader(ctx->ClientHelloRecord, TLS_CONTENT_HANDSHAKE, clientHelloLen);
     ctx->ClientHelloRecord[2] = 0x01;
-    ctx->ClientHelloRecord[3] = C_CAST(UCHAR, clientHelloLen >> 8);
-    ctx->ClientHelloRecord[4] = C_CAST(UCHAR, clientHelloLen & 0xFF);
 
-    RtlCopyMemory(ctx->Transcript, ctx->ClientHelloRecord + 5, clientHelloLen);
+    RtlCopyMemory(ctx->Transcript, ctx->ClientHelloRecord + TLS_RECORD_HEADER_LEN, clientHelloLen);
     ctx->TranscriptLen = clientHelloLen;
 
     NTSTATUS sendStatus = BlorgSendWskAsync(
         Socket,
         ctx->ClientHelloRecord,
-        5 + clientHelloLen,
+        TLS_RECORD_HEADER_LEN + clientHelloLen,
         WSK_FLAG_NODELAY,
         TlsHandshakeOnSendClientHello,
         ctx);
 
     if (STATUS_PENDING != sendStatus)
     {
-        TlsHandshakeFail(ctx, sendStatus);
+        TlsHandshakeFinish(ctx, sendStatus);
     }
 }
 
 //
-// Common failure path for the handshake state machine: marks the socket
-// failed, tears down the context, and invokes the caller's completion
-// routine with the given status. The context is zeroed before the pool
-// free -- it holds the ephemeral ECDHE private scalar and every
-// handshake secret/traffic key, and freed pool contents are otherwise
-// preserved; same policy as BlorgTlsDestroyConnectionState (Tls.c) applies to
-// the socket's own key material.
+// Ends the handshake either way: settles the socket's state and the
+// counters, tears down the context and calls the caller back. The context
+// is zeroed before the pool free -- it holds the ephemeral ECDHE private
+// scalar and every handshake secret and traffic key, and freed pool keeps
+// its contents.
 //
-static VOID TlsHandshakeFail(PTLS_HANDSHAKE_CONTEXT Ctx, NTSTATUS Status)
+static VOID TlsHandshakeFinish(PTLS_HANDSHAKE_CONTEXT Ctx, NTSTATUS Status)
 {
-    BLORGFS_LOG("TlsHandshakeFail: status=0x%08lX\n", Status);
-
-    Ctx->Socket->Tls.State = TlsHandshakeFailed;
-
     PBLORG_TLS_HANDSHAKE_COMPLETION completionRoutine = Ctx->CompletionRoutine;
     PVOID callerContext = Ctx->CallerContext;
     PIO_WORKITEM workItem = Ctx->WorkItem;
 
-    BLORGFS_STAT_INC(HandshakesFailed);
+    if (NT_SUCCESS(Status))
+    {
+        Ctx->Socket->Tls.State = TlsHandshakeComplete;
+
+        PBLORGFS_STATISTICS statsBlock = BlorgStatisticsForCurrentProcessor();
+
+        if (statsBlock)
+        {
+            statsBlock->HandshakesCompleted++;
+
+            BlorgStatisticsRecordLatency(
+                &statsBlock->HandshakeLatencySumUs,
+                &statsBlock->HandshakeLatencyMaxUs,
+                NULL,
+                BlorgStatisticsNow() - Ctx->IssueQpc);
+        }
+    }
+    else
+    {
+        BLORGFS_LOG("TlsHandshakeFinish: status=0x%08lX\n", Status);
+
+        Ctx->Socket->Tls.State = TlsHandshakeFailed;
+        BLORGFS_STAT_INC(HandshakesFailed);
+    }
 
     RtlSecureZeroMemory(Ctx, sizeof(*Ctx));
-    IoFreeWorkItem(workItem);
+
+    if (workItem)
+    {
+        IoFreeWorkItem(workItem);
+    }
+
     ExFreePool(Ctx);
 
     completionRoutine(Status, callerContext);
@@ -378,7 +358,7 @@ static VOID TlsHandshakeFail(PTLS_HANDSHAKE_CONTEXT Ctx, NTSTATUS Status)
 
 //
 // Completion for the ClientHello send: on success, starts waiting for the
-// server's record header.
+// server's first record.
 //
 static VOID TlsHandshakeOnSendClientHello(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context)
 {
@@ -388,341 +368,155 @@ static VOID TlsHandshakeOnSendClientHello(NTSTATUS Status, ULONG_PTR BytesTransf
 
     if (!NT_SUCCESS(Status))
     {
-        TlsHandshakeFail(ctx, Status);
+        TlsHandshakeFinish(ctx, Status);
         return;
     }
 
-    TlsHandshakeIssueReceiveRecordHeader(ctx);
+    TlsHandshakeReceive(ctx);
 }
 
-//
-// Trampoline used as the callout target for KeExpandKernelStackAndCalloutEx,
-// re-entering TlsHandshakeIssueReceiveRecordHeader on the expanded stack.
-//
-static VOID TlsHandshakeIssueReceiveRecordHeaderExpandedCallout(PVOID Parameter)
+static VOID TlsHandshakeReceive(PTLS_HANDSHAKE_CONTEXT Ctx)
 {
-    TlsHandshakeIssueReceiveRecordHeader(C_CAST(PTLS_HANDSHAKE_CONTEXT, Parameter));
-}
+    NTSTATUS status = BlorgTlsReceive(Ctx->Socket, TlsHandshakeOnReceive, Ctx);
 
-//
-// A server sending many small records back-to-back could chain many
-// synchronous completions on this same stack if WSK completes each
-// receive inline. Check remaining stack and expand rather than guess a
-// fixed chain-length cap.
-//
-// Framing: this used to post two exact-length WAITALL receives per
-// record -- five bytes for the header, then the declared payload -- which
-// costs an IRP, an MDL allocate/probe/lock, and a watchdog timer arm and
-// cancel, twice, for every record in the server's flight. A TLS 1.3
-// server flight is four to six records once the certificate chain is
-// counted, so a handshake spent roughly ten to twelve WSK operations
-// reading a few kilobytes, and any of them that did not complete inline
-// cost a full scheduling round trip. All of that sits on connection
-// establishment, which a fresh stream pays once per connection as Cc's
-// read-ahead fans out.
-//
-// Instead the ciphertext is received in bulk into the connection's
-// accumulator (Socket.h, shared with the post-handshake record drain in
-// Client.c) and whole records are handed to the state machine straight
-// out of it, so a typical flight costs one or two receives rather than
-// ten. The accumulator is the right home for it rather than a
-// context-local buffer for a second reason: whatever the last bulk
-// receive pulls in past the server's Finished -- a NewSessionTicket,
-// typically -- stays buffered on the connection for the first request to
-// drain, instead of being discarded with the handshake context and
-// desyncing the record sequence.
-//
-// The delivery shape is deliberately unchanged: a buffered record is
-// copied into Ctx->RecordHeader/RecordPayload and fed to
-// TlsHandshakeOnReceiveRecordPayload exactly as a completed WAITALL pair
-// used to be, so every parsing, decryption, and PASSIVE-bounce path
-// downstream is untouched. Delivery is a direct call, so consecutive
-// buffered records recurse rather than iterate -- bounded by the records
-// in one flight, and covered by the same stack check as before.
-//
-// When no complete record is buffered, the cursors are reset if the buffer
-// drained exactly, and otherwise the partial tail is compacted to the front
-// so the next receive has room for a whole max-size record behind it.
-//
-static VOID TlsHandshakeIssueReceiveRecordHeader(PTLS_HANDSHAKE_CONTEXT Ctx)
-{
-    SIZE_T remainingStack = IoGetRemainingStackSize();
-
-    if (remainingStack < TLS_HS_STACK_SAFETY_MARGIN)
+    if (STATUS_PENDING != status)
     {
-        NTSTATUS expandResult = KeExpandKernelStackAndCalloutEx(
-            TlsHandshakeIssueReceiveRecordHeaderExpandedCallout,
-            Ctx,
-            TLS_HS_STACK_EXPAND_SIZE,
-            FALSE,
-            NULL);
-
-        if (!NT_SUCCESS(expandResult))
-        {
-            TlsHandshakeFail(Ctx, STATUS_INSUFFICIENT_RESOURCES);
-        }
-
-        return;
-    }
-
-    PKSOCKET socket = Ctx->Socket;
-
-    NTSTATUS accumulatorStatus = BlorgEnsureTlsRecvBuffer(socket);
-
-    if (!NT_SUCCESS(accumulatorStatus))
-    {
-        TlsHandshakeFail(Ctx, accumulatorStatus);
-        return;
-    }
-
-    ULONG buffered = socket->TlsRecvLength - socket->TlsRecvOffset;
-
-    if (buffered >= 5)
-    {
-        PUCHAR record = socket->TlsRecvBuffer + socket->TlsRecvOffset;
-        ULONG declaredLen = (C_CAST(ULONG, record[3]) << 8) | C_CAST(ULONG, record[4]);
-
-        if (declaredLen > TLS_RECORD_CIPHERTEXT_MAX)
-        {
-            TlsHandshakeFail(Ctx, STATUS_INVALID_PARAMETER);
-            return;
-        }
-
-        if (buffered >= 5 + declaredLen)
-        {
-            RtlCopyMemory(Ctx->RecordHeader, record, 5);
-
-            if (declaredLen)
-            {
-                RtlCopyMemory(Ctx->RecordPayload, record + 5, declaredLen);
-            }
-
-            Ctx->RecordPayloadLen = declaredLen;
-            socket->TlsRecvOffset += 5 + declaredLen;
-
-            TlsHandshakeOnReceiveRecordPayload(STATUS_SUCCESS, declaredLen, Ctx);
-            return;
-        }
-    }
-
-    if (socket->TlsRecvOffset == socket->TlsRecvLength)
-    {
-        socket->TlsRecvLength = 0;
-        socket->TlsRecvOffset = 0;
-    }
-    else if (socket->TlsRecvOffset &&
-        (BlorgSocketTlsRecvCapacity - socket->TlsRecvLength) < (5 + TLS_RECORD_CIPHERTEXT_MAX))
-    {
-        RtlMoveMemory(
-            socket->TlsRecvBuffer,
-            socket->TlsRecvBuffer + socket->TlsRecvOffset,
-            socket->TlsRecvLength - socket->TlsRecvOffset);
-
-        socket->TlsRecvLength -= socket->TlsRecvOffset;
-        socket->TlsRecvOffset = 0;
-    }
-
-    BLORGFS_STAT_INC(TlsBulkReceives);
-
-    NTSTATUS result = BlorgReceiveWskAsyncMdl(
-        socket,
-        socket->TlsRecvMdl,
-        socket->TlsRecvLength,
-        BlorgSocketTlsRecvCapacity - socket->TlsRecvLength,
-        0,
-        TlsHandshakeOnBulkReceive,
-        Ctx);
-
-    if (STATUS_PENDING != result)
-    {
-        TlsHandshakeFail(Ctx, result);
+        TlsHandshakeFinish(Ctx, status);
     }
 }
 
 //
-// Completion for a bulk ciphertext receive during the handshake: accounts
-// the arrived bytes and re-enters the drain, which either delivers a
-// now-complete record or posts another receive. A zero-byte completion is
-// the peer closing mid-handshake, which is always premature here -- unlike
-// the post-handshake path there is no "response already complete" case to
-// carve out, since the handshake only ever receives while it still needs
-// a record.
+// Completion for a ciphertext receive. A zero-byte one is the peer closing,
+// which is always premature here: the handshake only receives while it still
+// needs a record.
 //
-static VOID TlsHandshakeOnBulkReceive(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context)
+// The records are drained from the work item even when this runs at
+// PASSIVE_LEVEL. The CNG calls behind the drain need that level, which a WSK
+// completion does not promise, and a fresh stack per receive means a peer
+// sending a byte at a time cannot nest receives that complete inline.
+//
+static VOID TlsHandshakeOnReceive(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context)
 {
     PTLS_HANDSHAKE_CONTEXT ctx = C_CAST(PTLS_HANDSHAKE_CONTEXT, Context);
 
-    if (!NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status) && 0 == BytesTransferred)
     {
-        TlsHandshakeFail(ctx, Status);
-        return;
+        Status = STATUS_CONNECTION_DISCONNECTED;
     }
 
-    if (0 == BytesTransferred)
+    if (!NT_SUCCESS(Status))
     {
-        TlsHandshakeFail(ctx, STATUS_CONNECTION_DISCONNECTED);
+        TlsHandshakeFinish(ctx, Status);
         return;
     }
 
     ctx->Socket->TlsRecvLength += C_CAST(ULONG, BytesTransferred);
 
-    TlsHandshakeIssueReceiveRecordHeader(ctx);
+    IoQueueWorkItem(ctx->WorkItem, TlsHandshakeDrainWorker, DelayedWorkQueue, ctx);
 }
 
 //
-// PASSIVE_LEVEL work-item callback that re-enters
-// TlsHandshakeOnReceiveRecordPayload with the status stashed by the
-// DISPATCH_LEVEL bounce check in that function. Re-entry runs at
-// PASSIVE_LEVEL, so that function's bounce check falls through inline
-// this time.
+// Takes every whole record out of the connection's accumulator and receives
+// again if the server's flight is not finished. Whatever arrived behind its
+// Finished -- a NewSessionTicket, typically -- stays there for the first
+// request to drain.
 //
-static VOID TlsHandshakeOnReceiveRecordPayloadWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
+static VOID TlsHandshakeDrainWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
 
     PTLS_HANDSHAKE_CONTEXT ctx = C_CAST(PTLS_HANDSHAKE_CONTEXT, Context);
 
-    TlsHandshakeOnReceiveRecordPayload(ctx->PendingBounceStatus, 0, ctx);
-}
-
-//
-// Record-payload completion and dispatch point for the handshake state
-// machine: decrypts/parses ServerHello or flight records and drives the
-// next step. Also the PASSIVE bounce point for every CNG call reachable
-// from the rest of the handshake (see the bounce check below).
-//
-// Everything reachable from here -- BlorgTlsAeadDecrypt, and (via
-// TlsHandshakeOnReceiveServerHello / TlsHandshakeProcessFlightMessages /
-// TlsHandshakeSendClientFinished) BlorgTlsEcdhComputeSharedSecret,
-// BlorgTlsEcdsaVerify, and every HKDF/HMAC/SHA-256 call in Tls.c -- may call
-// PASSIVE_LEVEL-only CNG (BCryptSecretAgreement, BCryptVerifySignature,
-// BCryptCreateHash). This completion runs on the WSK completion chain,
-// which carries no IRQL guarantee below DISPATCH_LEVEL -- the IRQL check
-// at the top of this function bounces to PASSIVE first, unconditionally,
-// before touching any of that. IRQL isn't sticky across a completion
-// boundary, so every async op needs its own bounce, not just the first
-// one.
-//
-// Once past the ServerHello stage (TlsHsWaitingForFlightRecord), the
-// legal incoming record types are: 0x15 alert (fails the handshake),
-// 0x14 change_cipher_spec (a middlebox-compat no-op per RFC 8446
-// Appendix D.4, not part of the encrypted flight -- just re-arms the
-// next record receive), and 0x17 application_data, the only other legal
-// type here and the one actually carrying encrypted flight content.
-//
-static VOID TlsHandshakeOnReceiveRecordPayload(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context)
-{
-    UNREFERENCED_PARAMETER(BytesTransferred);
-
-    PTLS_HANDSHAKE_CONTEXT ctx = C_CAST(PTLS_HANDSHAKE_CONTEXT, Context);
-
-    if (KeGetCurrentIrql() > PASSIVE_LEVEL)
+    for (;;)
     {
-        ctx->PendingBounceStatus = Status;
-        IoQueueWorkItem(ctx->WorkItem, TlsHandshakeOnReceiveRecordPayloadWorker, DelayedWorkQueue, ctx);
-        return;
-    }
+        PUCHAR record;
+        ULONG payloadLen;
+        BOOLEAN done = FALSE;
+        NTSTATUS status = BlorgTlsNextRecord(ctx->Socket, &record, &payloadLen);
 
-    if (!NT_SUCCESS(Status))
-    {
-        TlsHandshakeFail(ctx, Status);
-        return;
-    }
-
-    UCHAR recordType = ctx->RecordHeader[0];
-
-    if (TlsHsWaitingForServerHello == ctx->Stage)
-    {
-        if (0x16 != recordType)
+        if (STATUS_PENDING == status)
         {
-            TlsHandshakeFail(ctx, STATUS_INVALID_PARAMETER);
+            TlsHandshakeReceive(ctx);
             return;
         }
 
-        TlsHandshakeOnReceiveServerHello(ctx);
-        return;
-    }
+        TLS_CHAIN_STEP(status, TlsHandshakeProcessRecord(ctx, record, payloadLen, &done));
 
-    if (0x15 == recordType)
+        if (!NT_SUCCESS(status))
+        {
+            TlsHandshakeFinish(ctx, status);
+            return;
+        }
+
+        if (done)
+        {
+            TlsHandshakeSendClientFinished(ctx);
+            return;
+        }
+    }
+}
+
+//
+// One record of the server's flight; Done is set once its Finished has been
+// verified. The first must be the ServerHello. After it the legal outer
+// types are change_cipher_spec, a middlebox-compatibility no-op (RFC 8446
+// Appendix D.4), and application_data, which carries the encrypted flight.
+// Anything else, an alert included, fails the handshake.
+//
+static NTSTATUS TlsHandshakeProcessRecord(PTLS_HANDSHAKE_CONTEXT Ctx, PUCHAR Record, ULONG PayloadLen, BOOLEAN* Done)
+{
+    const UCHAR recordType = Record[0];
+    PUCHAR payload = Record + TLS_RECORD_HEADER_LEN;
+
+    if (TlsHsWaitingForServerHello == Ctx->Stage)
     {
-        TlsHandshakeFail(ctx, STATUS_INVALID_PARAMETER);
-        return;
+        return (TLS_CONTENT_HANDSHAKE == recordType) ?
+            TlsHandshakeProcessServerHello(Ctx, payload, PayloadLen) : STATUS_INVALID_PARAMETER;
     }
 
-    if (0x14 == recordType)
+    if (TLS_CONTENT_CHANGE_CIPHER_SPEC == recordType)
     {
-        TlsHandshakeIssueReceiveRecordHeader(ctx);
-        return;
+        return STATUS_SUCCESS;
     }
 
-    if (0x17 != recordType)
+    if (TLS_CONTENT_APPLICATION_DATA != recordType || PayloadLen < TLS_TAG_LEN)
     {
-        TlsHandshakeFail(ctx, STATUS_INVALID_PARAMETER);
-        return;
+        return STATUS_INVALID_PARAMETER;
     }
 
-    if (ctx->RecordPayloadLen < TLS_TAG_LEN)
+    const ULONG ciphertextLen = PayloadLen - TLS_TAG_LEN;
+    PUCHAR plaintext = Ctx->Flight + Ctx->FlightLen;
+
+    if (Ctx->FlightLen + ciphertextLen > sizeof(Ctx->Flight))
     {
-        TlsHandshakeFail(ctx, STATUS_INVALID_PARAMETER);
-        return;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ULONG ciphertextLen = ctx->RecordPayloadLen - TLS_TAG_LEN;
+    NTSTATUS status = BlorgTlsAeadDecrypt(
+        Ctx->ServerHsKey, Ctx->ServerHsIv, Ctx->ServerSeq,
+        Record, TLS_RECORD_HEADER_LEN,
+        payload, ciphertextLen, payload + ciphertextLen,
+        plaintext);
 
-    if (ctx->FlightLen + ciphertextLen > sizeof(ctx->Flight))
+    if (!NT_SUCCESS(status))
     {
-        TlsHandshakeFail(ctx, STATUS_INSUFFICIENT_RESOURCES);
-        return;
+        return status;
     }
 
-    NTSTATUS decStatus = BlorgTlsAeadDecrypt(
-        ctx->ServerHsKey, ctx->ServerHsIv, ctx->ServerSeq,
-        ctx->RecordHeader, 5,
-        ctx->RecordPayload, ciphertextLen, ctx->RecordPayload + ciphertextLen,
-        ctx->Flight + ctx->FlightLen);
-
-    if (!NT_SUCCESS(decStatus))
-    {
-        TlsHandshakeFail(ctx, decStatus);
-        return;
-    }
-
-    ctx->ServerSeq++;
+    Ctx->ServerSeq++;
 
     UCHAR contentType;
     ULONG contentLen;
 
-    if (!BlorgTlsStripInnerPlaintext(ctx->Flight + ctx->FlightLen, ciphertextLen, &contentType, &contentLen))
+    if (!BlorgTlsStripInnerPlaintext(plaintext, ciphertextLen, &contentType, &contentLen) ||
+        TLS_CONTENT_HANDSHAKE != contentType)
     {
-        TlsHandshakeFail(ctx, STATUS_INVALID_PARAMETER);
-        return;
+        return STATUS_INVALID_PARAMETER;
     }
 
-    if (0x16 != contentType)
-    {
-        TlsHandshakeFail(ctx, STATUS_INVALID_PARAMETER);
-        return;
-    }
+    Ctx->FlightLen += contentLen;
 
-    ctx->FlightLen += contentLen;
-
-    BOOLEAN done = FALSE;
-    NTSTATUS processStatus = TlsHandshakeProcessFlightMessages(ctx, &done);
-
-    if (!NT_SUCCESS(processStatus))
-    {
-        TlsHandshakeFail(ctx, processStatus);
-        return;
-    }
-
-    if (done)
-    {
-        TlsHandshakeSendClientFinished(ctx);
-    }
-    else
-    {
-        TlsHandshakeIssueReceiveRecordHeader(ctx);
-    }
+    return TlsHandshakeProcessFlightMessages(Ctx, Done);
 }
 
 //
@@ -730,40 +524,27 @@ static VOID TlsHandshakeOnReceiveRecordPayload(NTSTATUS Status, ULONG_PTR BytesT
 // the handshake secret and traffic keys (RFC 8446 7.1) from the ECDH shared
 // secret, transitioning to waiting for the encrypted flight.
 //
-static VOID TlsHandshakeOnReceiveServerHello(PTLS_HANDSHAKE_CONTEXT Ctx)
+static NTSTATUS TlsHandshakeProcessServerHello(PTLS_HANDSHAKE_CONTEXT Ctx, const UCHAR* Message, ULONG MessageLen)
 {
-    if (Ctx->RecordPayloadLen < 4 || 0x02 != Ctx->RecordPayload[0])
+    if (MessageLen < 4 || TLS_MESSAGE_SERVER_HELLO != Message[0] || BlorgTlsGetUint24(Message + 1) != MessageLen - 4)
     {
-        TlsHandshakeFail(Ctx, STATUS_INVALID_PARAMETER);
-        return;
+        return STATUS_INVALID_PARAMETER;
     }
 
-    ULONG shBodyLen = (C_CAST(ULONG, Ctx->RecordPayload[1]) << 16) |
-                       (C_CAST(ULONG, Ctx->RecordPayload[2]) << 8) |
-                       Ctx->RecordPayload[3];
-
-    if (4 + shBodyLen != Ctx->RecordPayloadLen)
+    if (Ctx->TranscriptLen + MessageLen > sizeof(Ctx->Transcript))
     {
-        TlsHandshakeFail(Ctx, STATUS_INVALID_PARAMETER);
-        return;
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    if (Ctx->TranscriptLen + Ctx->RecordPayloadLen > sizeof(Ctx->Transcript))
-    {
-        TlsHandshakeFail(Ctx, STATUS_INSUFFICIENT_RESOURCES);
-        return;
-    }
-
-    RtlCopyMemory(Ctx->Transcript + Ctx->TranscriptLen, Ctx->RecordPayload, Ctx->RecordPayloadLen);
-    Ctx->TranscriptLen += Ctx->RecordPayloadLen;
+    RtlCopyMemory(Ctx->Transcript + Ctx->TranscriptLen, Message, MessageLen);
+    Ctx->TranscriptLen += MessageLen;
 
     UCHAR serverRandom[TLS_HANDSHAKE_RANDOM_LEN];
-    NTSTATUS status = BlorgTlsParseServerHello(Ctx->RecordPayload + 4, shBodyLen, serverRandom, Ctx->ServerPublic);
+    NTSTATUS status = BlorgTlsParseServerHello(Message + 4, MessageLen - 4, serverRandom, Ctx->ServerPublic);
 
     if (!NT_SUCCESS(status))
     {
-        TlsHandshakeFail(Ctx, status);
-        return;
+        return status;
     }
 
     UCHAR zero32[32] = { 0 };
@@ -782,19 +563,15 @@ static VOID TlsHandshakeOnReceiveServerHello(PTLS_HANDSHAKE_CONTEXT Ctx)
     TLS_CHAIN_STEP(status, BlorgTlsHkdfExtract(derivedForHandshake, TLS_HASH_LEN, sharedSecret, TLS_ECC_COORD_LEN, Ctx->HandshakeSecret));
     TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(Ctx->HandshakeSecret, TLS_HASH_LEN, "c hs traffic", transcriptHashChSh, TLS_HASH_LEN, TLS_HASH_LEN, Ctx->ClientHsTraffic));
     TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(Ctx->HandshakeSecret, TLS_HASH_LEN, "s hs traffic", transcriptHashChSh, TLS_HASH_LEN, TLS_HASH_LEN, Ctx->ServerHsTraffic));
-    TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(Ctx->ServerHsTraffic, TLS_HASH_LEN, "key", NULL, 0, TLS_KEY_LEN, Ctx->ServerHsKey));
-    TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(Ctx->ServerHsTraffic, TLS_HASH_LEN, "iv", NULL, 0, TLS_IV_LEN, Ctx->ServerHsIv));
-    TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(Ctx->ClientHsTraffic, TLS_HASH_LEN, "key", NULL, 0, TLS_KEY_LEN, Ctx->ClientHsKey));
-    TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(Ctx->ClientHsTraffic, TLS_HASH_LEN, "iv", NULL, 0, TLS_IV_LEN, Ctx->ClientHsIv));
+    TLS_CHAIN_STEP(status, BlorgTlsDeriveTrafficKey(Ctx->ServerHsTraffic, Ctx->ServerHsKey, Ctx->ServerHsIv));
+    TLS_CHAIN_STEP(status, BlorgTlsDeriveTrafficKey(Ctx->ClientHsTraffic, Ctx->ClientHsKey, Ctx->ClientHsIv));
 
-    if (!NT_SUCCESS(status))
+    if (NT_SUCCESS(status))
     {
-        TlsHandshakeFail(Ctx, status);
-        return;
+        Ctx->Stage = TlsHsWaitingForFlightRecord;
     }
 
-    Ctx->Stage = TlsHsWaitingForFlightRecord;
-    TlsHandshakeIssueReceiveRecordHeader(Ctx);
+    return status;
 }
 
 //
@@ -833,9 +610,7 @@ static NTSTATUS TlsHandshakeProcessFlightMessages(PTLS_HANDSHAKE_CONTEXT Ctx, BO
     while (msgOffset + 4 <= Ctx->FlightLen)
     {
         UCHAR msgType = Ctx->Flight[msgOffset];
-        ULONG msgBodyLen = (C_CAST(ULONG, Ctx->Flight[msgOffset + 1]) << 16) |
-                            (C_CAST(ULONG, Ctx->Flight[msgOffset + 2]) << 8) |
-                            Ctx->Flight[msgOffset + 3];
+        ULONG msgBodyLen = BlorgTlsGetUint24(Ctx->Flight + msgOffset + 1);
         ULONG msgTotalLen = 4 + msgBodyLen;
 
         if (msgOffset + msgTotalLen > Ctx->FlightLen)
@@ -854,7 +629,7 @@ static NTSTATUS TlsHandshakeProcessFlightMessages(PTLS_HANDSHAKE_CONTEXT Ctx, BO
         RtlCopyMemory(Ctx->Transcript + Ctx->TranscriptLen, Ctx->Flight + msgOffset, msgTotalLen);
         Ctx->TranscriptLen += msgTotalLen;
 
-        if (0x08 == msgType)
+        if (TLS_MESSAGE_ENCRYPTED_EXTENSIONS == msgType)
         {
             if (Ctx->SawEncryptedExtensions || Ctx->SawCertificate)
             {
@@ -863,7 +638,7 @@ static NTSTATUS TlsHandshakeProcessFlightMessages(PTLS_HANDSHAKE_CONTEXT Ctx, BO
 
             Ctx->SawEncryptedExtensions = TRUE;
         }
-        else if (0x0B == msgType)
+        else if (TLS_MESSAGE_CERTIFICATE == msgType)
         {
             const UCHAR* leafCert = NULL;
             ULONG leafCertLen = 0;
@@ -892,7 +667,7 @@ static NTSTATUS TlsHandshakeProcessFlightMessages(PTLS_HANDSHAKE_CONTEXT Ctx, BO
                 Ctx->SawCertificate = TRUE;
             }
         }
-        else if (0x0F == msgType)
+        else if (TLS_MESSAGE_CERTIFICATE_VERIFY == msgType)
         {
             UCHAR rawSignature[64];
             UCHAR verifyContent[TLS_CERT_VERIFY_CONTENT_LEN];
@@ -914,12 +689,12 @@ static NTSTATUS TlsHandshakeProcessFlightMessages(PTLS_HANDSHAKE_CONTEXT Ctx, BO
                 Ctx->SawCertVerify = TRUE;
             }
         }
-        else if (0x14 == msgType)
+        else if (TLS_MESSAGE_FINISHED == msgType)
         {
             UCHAR serverFinishedKey[TLS_HASH_LEN];
             UCHAR expectedFinishedMac[TLS_HASH_LEN];
 
-            if (!Ctx->SawCertVerify || 32 != msgBodyLen)
+            if (!Ctx->SawCertVerify || TLS_HASH_LEN != msgBodyLen)
             {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -962,34 +737,19 @@ static NTSTATUS TlsHandshakeProcessFlightMessages(PTLS_HANDSHAKE_CONTEXT Ctx, BO
 }
 
 //
-// Derives the master secret and application traffic keys, installs them on
-// the socket (and imports dispatch-usable AEAD key handles), then encrypts
-// and sends the client Finished message under the still-current handshake
-// keys.
+// Derives the master secret and application traffic keys, installs those on
+// the socket as key handles usable at DISPATCH_LEVEL (Tls.h), then encrypts
+// and sends the client Finished.
 //
-// Application traffic keys become the socket's *current* keys (Write/Read
-// Key/Iv/Seq) as soon as they're derived -- used for real HTTP traffic
-// once this handshake completes. Sequence numbers start fresh at 0 for
-// this new key (RFC 8446 7.2's key schedule transition). It's safe to
-// update Socket->Tls before the Finished send below: that send explicitly
-// uses Ctx->ClientHsKey/ClientHsIv, not Socket->Tls's already-swapped
-// fields -- the client Finished is the last message sent under handshake
-// keys, per RFC 8446 4.4.4.
-//
-// DISPATCH-usable key handles (WriteKeyHandle/ReadKeyHandle) are cached
-// alongside the raw key bytes right after -- this is what lets the
-// record-layer hot path (ordinary HTTP read/write once this handshake
-// completes) call BlorgTlsAeadEncryptKeyed/BlorgTlsAeadDecryptKeyed without
-// ever needing a PASSIVE bounce. Safe to do here: this whole function only
-// runs within the handshake's own PASSIVE-bounced completion chain (see
-// TlsHandshakeOnReceiveRecordPayload), and BlorgTlsImportKeyHandle has no
-// IRQL restriction of its own.
-//
-// The client Finished plaintext's trailing byte is the inner content
-// type (0x16, handshake), per RFC 8446 5.2's TLSInnerPlaintext.
+// The socket's keys can change before that send because it does not use
+// them: the client Finished is the last message under the handshake keys
+// (RFC 8446 4.4.4), and those are the context's. Sequence numbers start
+// again at 0 for the new keys. The Finished plaintext's trailing byte is its
+// inner content type (RFC 8446 5.2).
 //
 static VOID TlsHandshakeSendClientFinished(PTLS_HANDSHAKE_CONTEXT Ctx)
 {
+    PTLS_CONNECTION_STATE tls = &Ctx->Socket->Tls;
     UCHAR emptyHash[TLS_HASH_LEN];
     UCHAR derivedForMaster[TLS_HASH_LEN];
     UCHAR masterSecret[TLS_HASH_LEN];
@@ -998,9 +758,7 @@ static VOID TlsHandshakeSendClientFinished(PTLS_HANDSHAKE_CONTEXT Ctx)
     UCHAR clientAppTraffic[TLS_HASH_LEN];
     UCHAR serverAppTraffic[TLS_HASH_LEN];
     UCHAR clientAppKey[TLS_KEY_LEN];
-    UCHAR clientAppIv[TLS_IV_LEN];
     UCHAR serverAppKey[TLS_KEY_LEN];
-    UCHAR serverAppIv[TLS_IV_LEN];
     UCHAR clientFinishedKey[TLS_HASH_LEN];
     UCHAR clientFinishedMac[TLS_HASH_LEN];
     NTSTATUS status;
@@ -1011,74 +769,55 @@ static VOID TlsHandshakeSendClientFinished(PTLS_HANDSHAKE_CONTEXT Ctx)
     TLS_CHAIN_STEP(status, BlorgTlsSha256(Ctx->Transcript, Ctx->TranscriptLen, transcriptHashThroughServerFinished));
     TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(masterSecret, TLS_HASH_LEN, "c ap traffic", transcriptHashThroughServerFinished, TLS_HASH_LEN, TLS_HASH_LEN, clientAppTraffic));
     TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(masterSecret, TLS_HASH_LEN, "s ap traffic", transcriptHashThroughServerFinished, TLS_HASH_LEN, TLS_HASH_LEN, serverAppTraffic));
-    TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(clientAppTraffic, TLS_HASH_LEN, "key", NULL, 0, TLS_KEY_LEN, clientAppKey));
-    TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(clientAppTraffic, TLS_HASH_LEN, "iv", NULL, 0, TLS_IV_LEN, clientAppIv));
-    TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(serverAppTraffic, TLS_HASH_LEN, "key", NULL, 0, TLS_KEY_LEN, serverAppKey));
-    TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(serverAppTraffic, TLS_HASH_LEN, "iv", NULL, 0, TLS_IV_LEN, serverAppIv));
+    TLS_CHAIN_STEP(status, BlorgTlsDeriveTrafficKey(clientAppTraffic, clientAppKey, tls->WriteIv));
+    TLS_CHAIN_STEP(status, BlorgTlsDeriveTrafficKey(serverAppTraffic, serverAppKey, tls->ReadIv));
+    TLS_CHAIN_STEP(status, BlorgTlsImportKeyHandle(clientAppKey, &tls->WriteKeyHandle));
+    TLS_CHAIN_STEP(status, BlorgTlsImportKeyHandle(serverAppKey, &tls->ReadKeyHandle));
     TLS_CHAIN_STEP(status, BlorgTlsHkdfExpandLabel(Ctx->ClientHsTraffic, TLS_HASH_LEN, "finished", NULL, 0, TLS_HASH_LEN, clientFinishedKey));
     TLS_CHAIN_STEP(status, BlorgTlsHmacSha256(clientFinishedKey, TLS_HASH_LEN, transcriptHashThroughServerFinished, TLS_HASH_LEN, clientFinishedMac));
 
     if (!NT_SUCCESS(status))
     {
-        TlsHandshakeFail(Ctx, status);
+        TlsHandshakeFinish(Ctx, status);
         return;
     }
 
-    RtlCopyMemory(Ctx->Socket->Tls.WriteKey, clientAppKey, TLS_KEY_LEN);
-    RtlCopyMemory(Ctx->Socket->Tls.WriteIv, clientAppIv, TLS_IV_LEN);
-    Ctx->Socket->Tls.WriteSeq = 0;
-
-    RtlCopyMemory(Ctx->Socket->Tls.ReadKey, serverAppKey, TLS_KEY_LEN);
-    RtlCopyMemory(Ctx->Socket->Tls.ReadIv, serverAppIv, TLS_IV_LEN);
-    Ctx->Socket->Tls.ReadSeq = 0;
-
-    status = BlorgTlsImportKeyHandle(clientAppKey, &Ctx->Socket->Tls.WriteKeyHandle);
-    TLS_CHAIN_STEP(status, BlorgTlsImportKeyHandle(serverAppKey, &Ctx->Socket->Tls.ReadKeyHandle));
-
-    if (!NT_SUCCESS(status))
-    {
-        TlsHandshakeFail(Ctx, status);
-        return;
-    }
+    tls->WriteSeq = 0;
+    tls->ReadSeq = 0;
 
     UCHAR plaintext[4 + TLS_HASH_LEN + 1];
-    plaintext[0] = 0x14;
-    plaintext[1] = 0x00;
-    plaintext[2] = 0x00;
-    plaintext[3] = TLS_HASH_LEN;
+    plaintext[0] = TLS_MESSAGE_FINISHED;
+    BlorgTlsPutUint24(plaintext + 1, TLS_HASH_LEN);
     RtlCopyMemory(plaintext + 4, clientFinishedMac, TLS_HASH_LEN);
-    plaintext[4 + TLS_HASH_LEN] = 0x16;
+    plaintext[4 + TLS_HASH_LEN] = TLS_CONTENT_HANDSHAKE;
 
-    ULONG recordLen = C_CAST(ULONG, sizeof(plaintext)) + TLS_TAG_LEN;
-    Ctx->ClientFinishedRecord[0] = 0x17;
-    Ctx->ClientFinishedRecord[1] = 0x03;
-    Ctx->ClientFinishedRecord[2] = 0x03;
-    Ctx->ClientFinishedRecord[3] = C_CAST(UCHAR, recordLen >> 8);
-    Ctx->ClientFinishedRecord[4] = C_CAST(UCHAR, recordLen & 0xFF);
+    PUCHAR ciphertext = Ctx->ClientFinishedRecord + TLS_RECORD_HEADER_LEN;
+
+    BlorgTlsPutRecordHeader(Ctx->ClientFinishedRecord, TLS_CONTENT_APPLICATION_DATA, sizeof(plaintext) + TLS_TAG_LEN);
 
     status = BlorgTlsAeadEncrypt(
         Ctx->ClientHsKey, Ctx->ClientHsIv, 0,
-        Ctx->ClientFinishedRecord, 5,
-        plaintext, C_CAST(ULONG, sizeof(plaintext)),
-        Ctx->ClientFinishedRecord + 5, Ctx->ClientFinishedRecord + 5 + sizeof(plaintext));
+        Ctx->ClientFinishedRecord, TLS_RECORD_HEADER_LEN,
+        plaintext, sizeof(plaintext),
+        ciphertext, ciphertext + sizeof(plaintext));
 
     if (!NT_SUCCESS(status))
     {
-        TlsHandshakeFail(Ctx, status);
+        TlsHandshakeFinish(Ctx, status);
         return;
     }
 
     NTSTATUS sendStatus = BlorgSendWskAsync(
         Ctx->Socket,
         Ctx->ClientFinishedRecord,
-        C_CAST(ULONG, 5 + sizeof(plaintext) + TLS_TAG_LEN),
+        sizeof(Ctx->ClientFinishedRecord),
         WSK_FLAG_NODELAY,
         TlsHandshakeOnSendClientFinished,
         Ctx);
 
     if (STATUS_PENDING != sendStatus)
     {
-        TlsHandshakeFail(Ctx, sendStatus);
+        TlsHandshakeFinish(Ctx, sendStatus);
     }
 }
 
@@ -1093,36 +832,5 @@ static VOID TlsHandshakeOnSendClientFinished(NTSTATUS Status, ULONG_PTR BytesTra
 {
     UNREFERENCED_PARAMETER(BytesTransferred);
 
-    PTLS_HANDSHAKE_CONTEXT ctx = C_CAST(PTLS_HANDSHAKE_CONTEXT, Context);
-
-    if (!NT_SUCCESS(Status))
-    {
-        TlsHandshakeFail(ctx, Status);
-        return;
-    }
-
-    ctx->Socket->Tls.State = TlsHandshakeComplete;
-
-    PBLORG_TLS_HANDSHAKE_COMPLETION completionRoutine = ctx->CompletionRoutine;
-    PVOID callerContext = ctx->CallerContext;
-    PIO_WORKITEM workItem = ctx->WorkItem;
-
-    PBLORGFS_STATISTICS statsBlock = BlorgStatisticsForCurrentProcessor();
-
-    if (statsBlock)
-    {
-        statsBlock->HandshakesCompleted++;
-
-        BlorgStatisticsRecordLatency(
-            &statsBlock->HandshakeLatencySumUs,
-            &statsBlock->HandshakeLatencyMaxUs,
-            NULL,
-            BlorgStatisticsNow() - ctx->IssueQpc);
-    }
-
-    RtlSecureZeroMemory(ctx, sizeof(*ctx));
-    IoFreeWorkItem(workItem);
-    ExFreePool(ctx);
-
-    completionRoutine(STATUS_SUCCESS, callerContext);
+    TlsHandshakeFinish(C_CAST(PTLS_HANDSHAKE_CONTEXT, Context), Status);
 }

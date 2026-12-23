@@ -48,6 +48,12 @@ static void CheckStatus(const char* label, NTSTATUS status)
 
 int main()
 {
+    if (!NT_SUCCESS(BlorgTlsGlobalInit()))
+    {
+        printf("BlorgTlsGlobalInit failed\n");
+        return 1;
+    }
+
     printf("=== Stage 1: HKDF key schedule + AES-128-GCM vs RFC 8448 ===\n\n");
 
     unsigned char zero32[32] = { 0 };

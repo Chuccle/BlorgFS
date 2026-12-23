@@ -10,8 +10,7 @@
 #define BLORGFS_SHIM_INTERNAL
 
 #include "SandboxSocket.h"
-
-ULONG BlorgSocketTlsRecvCapacity = 16 * (5 + TLS_RECORD_CIPHERTEXT_MAX);
+#include "TlsRecord.h"
 
 static const SANDBOX_STEP* ScriptSteps = NULL;
 static SIZE_T ScriptStepCount = 0;
@@ -270,47 +269,6 @@ VOID SandboxDrainCompletions(VOID)
         KmSetIrql(saved);
         free(node);
     }
-}
-
-///////////////////////////////////////////////////////////////////////////
-// Accumulator
-///////////////////////////////////////////////////////////////////////////
-
-NTSTATUS BlorgEnsureTlsRecvBuffer(PKSOCKET Socket)
-{
-    if (Socket->TlsRecvMdl)
-    {
-        return STATUS_SUCCESS;
-    }
-
-    if (!Socket->TlsRecvBuffer)
-    {
-        Socket->TlsRecvBuffer = (PUCHAR)ExAllocatePoolUninitialized(NonPagedPoolNx, BlorgSocketTlsRecvCapacity, 'TSKS');
-
-        if (!Socket->TlsRecvBuffer)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    if (!Socket->TlsPlaintextScratch)
-    {
-        Socket->TlsPlaintextScratch = (PUCHAR)ExAllocatePoolUninitialized(NonPagedPoolNx, TLS_RECORD_CIPHERTEXT_MAX, 'TSKS');
-
-        if (!Socket->TlsPlaintextScratch)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    Socket->TlsRecvMdl = ShimCreateMdl(Socket->TlsRecvBuffer, BlorgSocketTlsRecvCapacity);
-
-    if (!Socket->TlsRecvMdl)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    return STATUS_SUCCESS;
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -584,21 +542,7 @@ static PKSOCKET SandboxCreateSocket(void)
 
 static VOID SandboxDestroySocket(PKSOCKET Socket)
 {
-    if (Socket->TlsRecvMdl)
-    {
-        ShimFreeMdl(Socket->TlsRecvMdl);
-    }
-
-    if (Socket->TlsRecvBuffer)
-    {
-        ExFreePool(Socket->TlsRecvBuffer);
-    }
-
-    if (Socket->TlsPlaintextScratch)
-    {
-        ExFreePool(Socket->TlsPlaintextScratch);
-    }
-
+    BlorgTlsFreeRecvBuffer(Socket);
     BlorgTlsDestroyConnectionState(&Socket->Tls);
 
     free(SocketState(Socket)->Peer);

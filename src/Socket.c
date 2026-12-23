@@ -7,6 +7,7 @@
 #include "Driver.h"
 #include "Socket.h"
 #include "TlsHandshake.h"
+#include "TlsRecord.h"
 
 #define SOCKET_TAG 'kSPB'
 
@@ -68,29 +69,6 @@ static SOCKET_POOL_STATE SocketPool;
 // the reused-connection retry in the HTTP client.
 //
 #define SOCKET_MAX_POOL_SIZE 64
-
-//
-// TLS ciphertext accumulator sizing (see Socket.h). Ciphertext is
-// received in bulk and complete records are drained out of this buffer
-// without touching the wire again, so this bounds how many on-wire
-// records one WSK receive can pick up, not any per-response total. It
-// must exceed one max-size record or a drain loop could never make
-// progress on a full buffer.
-//
-// Tiered by machine size, the same coarse MmQuerySystemSize tiering
-// fastfat and ntfs use for cache sizing: the worst case is this times
-// SOCKET_MAX_POOL_SIZE of NonPagedPoolNx, and a small machine has no
-// business reserving that to save receive IRPs. Only sockets that
-// actually carry TLS ever allocate one (BlorgEnsureTlsRecvBuffer), so a
-// plaintext deployment pays none of it.
-//
-#define SOCKET_TLS_RECV_RECORDS_LARGE  16
-#define SOCKET_TLS_RECV_RECORDS_MEDIUM 8
-#define SOCKET_TLS_RECV_RECORDS_SMALL  4
-
-#define SOCKET_TLS_RECORD_MAX_BYTES (5 + TLS_RECORD_CIPHERTEXT_MAX)
-
-ULONG BlorgSocketTlsRecvCapacity = SOCKET_TLS_RECV_RECORDS_LARGE * SOCKET_TLS_RECORD_MAX_BYTES;
 
 // Synchronous (event-wait) IRP context for a single WSK call.
 typedef struct _KSOCKET_CONTEXT
@@ -195,77 +173,15 @@ static PIO_WORKITEM SocketPrewarmWorkItem;
 static VOID SocketCloseWskSocket(PKSOCKET Socket);
 
 //
-// See Socket.h. The MDL is both the last thing built and the guard, so a
-// caller that failed partway through leaves nothing a later caller can
-// mistake for a finished accumulator. NonPagedPoolNx because the drain
-// loops read this at <= DISPATCH_LEVEL, and MmBuildMdlForNonPagedPool
-// because that lets every bulk receive skip a fresh IoAllocateMdl plus
-// MmProbeAndLockPages.
-//
-NTSTATUS BlorgEnsureTlsRecvBuffer(PKSOCKET Socket)
-{
-    if (Socket->TlsRecvMdl)
-    {
-        return STATUS_SUCCESS;
-    }
-
-    if (!Socket->TlsRecvBuffer)
-    {
-        Socket->TlsRecvBuffer = ExAllocatePoolUninitialized(NonPagedPoolNx, BlorgSocketTlsRecvCapacity, SOCKET_TAG);
-
-        if (!Socket->TlsRecvBuffer)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    if (!Socket->TlsPlaintextScratch)
-    {
-        Socket->TlsPlaintextScratch = ExAllocatePoolUninitialized(NonPagedPoolNx, TLS_RECORD_CIPHERTEXT_MAX, SOCKET_TAG);
-
-        if (!Socket->TlsPlaintextScratch)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    Socket->TlsRecvMdl = IoAllocateMdl(Socket->TlsRecvBuffer, BlorgSocketTlsRecvCapacity, FALSE, FALSE, NULL);
-
-    if (!Socket->TlsRecvMdl)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    MmBuildMdlForNonPagedPool(Socket->TlsRecvMdl);
-
-    return STATUS_SUCCESS;
-}
-
-//
 // Single free point for a KSOCKET and everything riding on it: the TLS
-// connection state and the TLS receive accumulator (allocated by the HTTP
-// client, freed here because every socket free funnels through this
-// file). Safe at <= DISPATCH_LEVEL: the buffers are NonPagedPoolNx and
-// the key handles are dispatch-safe (BCRYPT_PROV_DISPATCH).
+// connection state and the TLS receive accumulator. Safe at
+// <= DISPATCH_LEVEL: the buffers are NonPagedPoolNx and the key handles are
+// dispatch-safe (BCRYPT_PROV_DISPATCH).
 //
 static VOID SocketFreeKSocket(PKSOCKET Socket)
 {
     BlorgTlsDestroyConnectionState(&Socket->Tls);
-
-    if (Socket->TlsRecvMdl)
-    {
-        IoFreeMdl(Socket->TlsRecvMdl);
-    }
-
-    if (Socket->TlsRecvBuffer)
-    {
-        ExFreePool(Socket->TlsRecvBuffer);
-    }
-
-    if (Socket->TlsPlaintextScratch)
-    {
-        ExFreePool(Socket->TlsPlaintextScratch);
-    }
+    BlorgTlsFreeRecvBuffer(Socket);
 
     ExFreePool(Socket);
 }
@@ -542,28 +458,7 @@ NTSTATUS BlorgInitialiseWskClient(VOID)
     SocketPrewarmPumpRunning = FALSE;
     SocketPrewarmWorkItem = NULL;
 
-    ULONG tlsRecvRecords;
-
-    switch (MmQuerySystemSize())
-    {
-        case MmSmallSystem:
-        {
-            tlsRecvRecords = SOCKET_TLS_RECV_RECORDS_SMALL;
-            break;
-        }
-        case MmMediumSystem:
-        {
-            tlsRecvRecords = SOCKET_TLS_RECV_RECORDS_MEDIUM;
-            break;
-        }
-        default:
-        {
-            tlsRecvRecords = SOCKET_TLS_RECV_RECORDS_LARGE;
-            break;
-        }
-    }
-
-    BlorgSocketTlsRecvCapacity = tlsRecvRecords * SOCKET_TLS_RECORD_MAX_BYTES;
+    BlorgInitialiseTlsRecord();
 
     return STATUS_SUCCESS;
 }

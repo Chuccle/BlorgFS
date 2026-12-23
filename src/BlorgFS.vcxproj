@@ -151,6 +151,7 @@
     <ClCompile Include="FsCtrl.c" />
     <ClCompile Include="Socket.c" />
     <ClCompile Include="Tls.c" />
+    <ClCompile Include="TlsRecord.c" />
     <ClCompile Include="TlsHandshake.c" />
     <ClCompile Include="PathCache.c" />
     <ClCompile Include="Statistics.c" />
@@ -175,6 +176,7 @@
     <ClInclude Include="Socket.h" />
     <ClInclude Include="Tls.h" />
     <ClInclude Include="TlsHandshake.h" />
+    <ClInclude Include="TlsRecord.h" />
     <ClInclude Include="Statistics.h" />
     <ClInclude Include="metadata_flatbuffer_reader.h" />
     <ClInclude Include="metadata_flatbuffer_verifier.h" />
