@@ -954,48 +954,66 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 }
 
 //
-// Returns the final path component (substring, not a copy) of Path,
-// skipping one trailing separator if present.
+// Splits Path at its last separator, both halves aliasing its buffer: Leaf is
+// the final component, and Parent the directory it sits in, which is the root
+// ("\") for a path directly beneath it. A path with no separator is all leaf,
+// with an empty Parent. FALSE, with nothing written, for a path that names no
+// component of its own: empty, or ending in a separator as the root does.
 //
-static UNICODE_STRING NodeGetLastComponent(const UNICODE_STRING* Path)
+_Success_(return)
+BOOLEAN BlorgSplitPath(const UNICODE_STRING* Path, _Out_opt_ PUNICODE_STRING Parent, _Out_opt_ PUNICODE_STRING Leaf)
 {
-    UNICODE_STRING lastComponent = { 0 };
+    const USHORT chars = Path->Length / sizeof(WCHAR);
+    USHORT leafStart = chars;
 
-    if (Path == NULL || Path->Length == 0 || Path->Buffer == NULL)
+    while (leafStart > 0 && L'\\' != Path->Buffer[leafStart - 1])
     {
-        return lastComponent;
+        leafStart--;
     }
 
-    PWCHAR pathEnd = Path->Buffer + (Path->Length / sizeof(WCHAR)) - 1;
-    PWCHAR current = pathEnd;
-
-    if (*current == L'\\' && current > Path->Buffer)
+    if (leafStart == chars)
     {
-        current--;
-        pathEnd = current;
+        return FALSE;
     }
 
-    while (current >= Path->Buffer)
+    if (Parent)
     {
-        if (*current == L'\\')
-        {
-            break;
-        }
-        current--;
+        Parent->Buffer = Path->Buffer;
+        Parent->Length = C_CAST(USHORT, ((1 < leafStart) ? leafStart - 1u : leafStart) * sizeof(WCHAR));
+        Parent->MaximumLength = Parent->Length;
     }
 
-    PWCHAR start = (current < Path->Buffer) ? Path->Buffer : current + 1;
-
-    USHORT componentLength = C_CAST(USHORT, (pathEnd - start + 1) * sizeof(WCHAR));
-
-    if (componentLength > 0)
+    if (Leaf)
     {
-        lastComponent.Length = componentLength;
-        lastComponent.MaximumLength = componentLength;
-        lastComponent.Buffer = start;
+        Leaf->Buffer = Path->Buffer + leafStart;
+        Leaf->Length = C_CAST(USHORT, (chars - leafStart) * sizeof(WCHAR));
+        Leaf->MaximumLength = Leaf->Length;
     }
 
-    return lastComponent;
+    return TRUE;
+}
+
+//
+// Appends a component to the directory path in Path, with a separator unless
+// the path already ends in one, which only the root does: a second would make
+// a path that matches nothing. NameLength is in characters. FALSE, with Path
+// unchanged, when the result does not fit in Path's MaximumLength.
+//
+BOOLEAN BlorgAppendPathComponent(PUNICODE_STRING Path, const WCHAR* Name, SIZE_T NameLength)
+{
+    const SIZE_T chars = Path->Length / sizeof(WCHAR);
+    const SIZE_T nameStart = (0 < chars && L'\\' == Path->Buffer[chars - 1]) ? chars : chars + 1;
+
+    if ((nameStart + NameLength) * sizeof(WCHAR) > Path->MaximumLength)
+    {
+        return FALSE;
+    }
+
+    Path->Buffer[nameStart - 1] = L'\\';
+    RtlCopyMemory(Path->Buffer + nameStart, Name, NameLength * sizeof(WCHAR));
+    Path->Length = C_CAST(USHORT, (nameStart + NameLength) * sizeof(WCHAR));
+
+    return TRUE;
 }
 
 //
@@ -1026,7 +1044,8 @@ static PCOMMON_CONTEXT NodeChildren[NODE_CHILD_BUCKETS];
 
 static VOID NodeChildLink(PCOMMON_CONTEXT Node)
 {
-    UNICODE_STRING name = NodeGetLastComponent(&Node->FullPath);
+    UNICODE_STRING name = { 0 };
+    BlorgSplitPath(&Node->FullPath, NULL, &name);
     PCOMMON_CONTEXT* bucket = &NodeChildren[BlorgNodeChildBucket(Node->ParentDcb, &name)];
 
     Node->ChildNext = *bucket;
@@ -1039,7 +1058,8 @@ static VOID NodeChildLink(PCOMMON_CONTEXT Node)
 //
 static VOID NodeChildUnlink(PCOMMON_CONTEXT Node)
 {
-    UNICODE_STRING name = NodeGetLastComponent(&Node->FullPath);
+    UNICODE_STRING name = { 0 };
+    BlorgSplitPath(&Node->FullPath, NULL, &name);
 
     for (PCOMMON_CONTEXT* link = &NodeChildren[BlorgNodeChildBucket(Node->ParentDcb, &name)]; *link; link = &(*link)->ChildNext)
     {
@@ -1064,7 +1084,8 @@ static PCOMMON_CONTEXT NodeSearchByName(const DCB* ParentDcb, const UNICODE_STRI
             continue;
         }
 
-        UNICODE_STRING lastComponent = NodeGetLastComponent(&child->FullPath);
+        UNICODE_STRING lastComponent = { 0 };
+        BlorgSplitPath(&child->FullPath, NULL, &lastComponent);
 
         if (NodeArePathComponentsEqual(Name, &lastComponent))
         {

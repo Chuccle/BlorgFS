@@ -594,7 +594,7 @@ VOID IoFreeMdl(PMDL Mdl)
     free(Mdl);
 }
 
-VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE AccessMode, ULONG Operation)
+VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE AccessMode, LOCK_OPERATION Operation)
 {
     (void)AccessMode;
     (void)Operation;

@@ -165,6 +165,7 @@ typedef struct _SHIM_NOTIFY_REPORT
 ULONG ShimNotifyReportCount(VOID);
 const SHIM_NOTIFY_REPORT* ShimNotifyReport(ULONG Index);
 VOID ShimNotifyReportsReset(VOID);
+BOOLEAN FsRtlDoesNameContainWildCards(PUNICODE_STRING Name);
 BOOLEAN FsRtlAreNamesEqual(PCUNICODE_STRING A, PCUNICODE_STRING B, BOOLEAN IgnoreCase, PCWCH Upcase);
 
 VOID CcInitializeCacheMap(PFILE_OBJECT F, PCC_FILE_SIZES Sizes, BOOLEAN PinAccess, PCACHE_MANAGER_CALLBACKS Callbacks, PVOID Context);

@@ -108,7 +108,7 @@ TEST_F(KernelModelTest, BlockingAtDispatchIsRejected)
 //
 TEST_F(KernelModelTest, RecursiveSpinLockAcquisitionIsRejected)
 {
-    KM_LOCK lock;
+    KM_LOCK lock = {};
     KmInitializeLock(&lock, "recursion-test");
 
     unsigned char irql = KmAcquireLock(&lock);
@@ -129,8 +129,8 @@ TEST_F(KernelModelTest, RecursiveSpinLockAcquisitionIsRejected)
 //
 TEST_F(KernelModelTest, LockOrderInversionIsDetected)
 {
-    KM_LOCK a;
-    KM_LOCK b;
+    KM_LOCK a = {};
+    KM_LOCK b = {};
 
     KmInitializeLock(&a, "lock-A");
     KmInitializeLock(&b, "lock-B");
@@ -160,9 +160,9 @@ TEST_F(KernelModelTest, LockOrderInversionIsDetected)
 //
 TEST_F(KernelModelTest, ConsistentLockOrderIsNotFlagged)
 {
-    KM_LOCK a;
-    KM_LOCK b;
-    KM_LOCK c;
+    KM_LOCK a = {};
+    KM_LOCK b = {};
+    KM_LOCK c = {};
 
     KmInitializeLock(&a, "ordered-A");
     KmInitializeLock(&b, "ordered-B");
@@ -375,7 +375,7 @@ TEST_F(KernelModelTest, ReinitialisingALockKeepsItsIdWithRecyclingOff)
 //
 TEST_F(KernelModelTest, SpinLockRaisesAndRestoresIrql)
 {
-    KM_LOCK lock;
+    KM_LOCK lock = {};
     KmInitializeLock(&lock, "irql-test");
 
     ASSERT_EQ(PASSIVE_LEVEL, KmGetIrql());

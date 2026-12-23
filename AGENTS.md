@@ -966,14 +966,10 @@ attaches to `\Device\BlorgDrive`) and `SearchHost` all probe files with
 write masks, and anything registering a library or saving settings (Steam,
 game launchers) opens for write as a matter of course.
 
-**Five of the six are now gone** — refusing a write on a read-only volume is
+**All of them are gone** — refusing a write on a read-only volume is
 an expected outcome, not an anomaly worth trapping (see the comment above
-`CreateCheckFileAccess`). **Do not re-add them.** One deliberately remains, on the
-terminal `STATUS_INVALID_DEVICE_REQUEST` fallthrough at the end of
-`BlorgVolumeCreate`, which is a genuine "should not get here" -- the create
-matched no case at all. Its own reason is recorded in that function's header
-comment too, so grepping for `KdBreakPoint` and landing on the survivor
-turns up the explanation without having to find this file first.
+`CreateIsAccessPermitted`). **Do not re-add them.** The last one guarded a
+create that matched no case at all; `CreateOpenNode` has no such case left.
 
 **Confirm it in one command.** Attach KD, break in, and resolve the
 instruction pointer:
@@ -986,9 +982,8 @@ Landing anywhere inside the `BlorgFS` module — `BlorgFS!CheckFileAccess+0x46`
 was the original signature — is a driver breakpoint, not a debugger
 break-in artifact. Contrast with `nt!DbgBreakPointWithStatus`, which is the
 normal forced break-in (see below). Check the module range with
-`lm m Blorg*` if the symbol does not resolve. Since the fix this should only
-resolve to the `BlorgCreate` fallthrough; anything else means a breakpoint
-was reintroduced.
+`lm m Blorg*` if the symbol does not resolve. The driver has no breakpoints
+of its own now, so this means one was reintroduced.
 
 **Use a Release build for any correctness or performance testing.**
 `KdBreakPoint()` compiles to nothing there, and the statistics counters are

@@ -25,6 +25,7 @@
 #include <climits>
 #include <cstdio>
 #include <cwchar>
+#include <string>
 #include <vector>
 
 extern "C" {
@@ -879,6 +880,63 @@ TEST_F(NodeTableTest, AFreedChildLeavesTheChildIndex)
     ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &filePath, &meta, Volume, &again));
     EXPECT_NE(nullptr, again);
     EXPECT_EQ(again, BlorgSearchByPath(Root, &filePath));
+}
+
+//
+// The two path helpers every other file splits and joins paths through, at
+// their edges: the root, which ends in the separator every other path only
+// contains, and the byte the buffer runs out on.
+//
+TEST_F(NodeTableTest, SplitPathFindsTheParentAndTheLeaf)
+{
+    const struct
+    {
+        const wchar_t* Path;
+        BOOLEAN Splits;
+        const wchar_t* Parent;
+        const wchar_t* Leaf;
+    } cases[] =
+    {
+        { L"\\media\\clip.bin", TRUE, L"\\media", L"clip.bin" },
+        { L"\\media", TRUE, L"\\", L"media" },
+        { L"media", TRUE, L"", L"media" },
+        { L"\\", FALSE, L"", L"" },
+        { L"\\media\\", FALSE, L"", L"" },
+        { L"", FALSE, L"", L"" },
+    };
+
+    for (const auto& c : cases)
+    {
+        UNICODE_STRING path = Path(c.Path);
+        UNICODE_STRING parent = {};
+        UNICODE_STRING leaf = {};
+
+        ASSERT_EQ(c.Splits, BlorgSplitPath(&path, &parent, &leaf)) << c.Path;
+
+        if (c.Splits)
+        {
+            EXPECT_EQ(std::wstring(c.Parent), std::wstring(parent.Buffer, parent.Length / sizeof(WCHAR)));
+            EXPECT_EQ(std::wstring(c.Leaf), std::wstring(leaf.Buffer, leaf.Length / sizeof(WCHAR)));
+        }
+    }
+}
+
+TEST_F(NodeTableTest, AppendComponentAddsOneSeparatorAndStopsAtTheCapacity)
+{
+    WCHAR buffer[7] = L"\\";
+    UNICODE_STRING path = { sizeof(WCHAR), 6 * sizeof(WCHAR), buffer };
+
+    buffer[6] = L'#';
+
+    ASSERT_TRUE(BlorgAppendPathComponent(&path, L"ab", 2));
+    EXPECT_EQ(std::wstring(L"\\ab"), std::wstring(path.Buffer, path.Length / sizeof(WCHAR)));
+
+    EXPECT_FALSE(BlorgAppendPathComponent(&path, L"cde", 3));
+    EXPECT_EQ(3 * sizeof(WCHAR), path.Length) << "a refused append leaves the path alone";
+
+    ASSERT_TRUE(BlorgAppendPathComponent(&path, L"cd", 2));
+    EXPECT_EQ(std::wstring(L"\\ab\\cd"), std::wstring(path.Buffer, path.Length / sizeof(WCHAR)));
+    EXPECT_EQ(L'#', buffer[6]);
 }
 
 } // namespace

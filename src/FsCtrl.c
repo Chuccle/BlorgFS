@@ -34,7 +34,7 @@
 //  that check is load-bearing rather than defensive. BlorgFileSystemControl
 //  routes the FSDO down this same IRP_MN_USER_FS_REQUEST arm as the volume,
 //  and a handle on the control device has no node behind it --
-//  CreateFileSystem reports FILE_OPENED and leaves FsContext NULL. The
+//  BlorgCreate reports FILE_OPENED and leaves FsContext NULL. The
 //  oplock FSCTLs are all FILE_ANY_ACCESS, so reaching them needs only the
 //  GENERIC_READ the FSDO's SDDL grants World (BLORGFS_FSDO_DEVICE_SDDL_STRING,
 //  Driver.h); without the check, GET_NODE_TYPE dereferences NULL and any

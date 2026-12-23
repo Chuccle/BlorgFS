@@ -316,7 +316,7 @@ VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 // STATUS_PENDING here means the oplock package took ownership of the IRP
 // and will re-drive the caller from BlorgOplockComplete -- the single most
 // dangerous status this file returns, per Create.c's own comment above
-// CreateOpenExistingFcb. An always-SUCCESS stub makes every oplock-pending path
+// CreateOpenNode. An always-SUCCESS stub makes every oplock-pending path
 // in Create.c (three call sites) and Read.c permanently unreachable: not
 // merely untested today, but incapable of ever being tested against this
 // stub. ShimForceNextOplockCheck makes the branch reachable.
@@ -474,6 +474,21 @@ BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name
     }
 
     return (BOOLEAN)(e == expLen);
+}
+
+BOOLEAN FsRtlDoesNameContainWildCards(PUNICODE_STRING Name)
+{
+    for (USHORT i = 0; i < Name->Length / sizeof(WCHAR); ++i)
+    {
+        const WCHAR ch = Name->Buffer[i];
+
+        if (ch == L'*' || ch == L'?' || ch == DOS_DOT || ch == DOS_QM || ch == DOS_STAR)
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
 }
 
 BOOLEAN FsRtlAreNamesEqual(PCUNICODE_STRING A, PCUNICODE_STRING B, BOOLEAN IgnoreCase, PCWCH Upcase)

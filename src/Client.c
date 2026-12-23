@@ -1000,10 +1000,7 @@ static PCHAR HttpAlignBodyInPlace(PCHAR Body, SIZE_T BodyLen)
     return Body - misalignment;
 }
 
-//
-// The name of entry Entry of DirInfo, files first, then subdirectories.
-//
-static VOID HttpListingEntryName(PDIRECTORY_INFO DirInfo, SIZE_T Entry, PUNICODE_STRING Name)
+VOID BlorgGetDirectoryEntryName(PDIRECTORY_INFO DirInfo, SIZE_T Entry, PUNICODE_STRING Name)
 {
     PWCH buffer;
     SIZE_T length;
@@ -1112,7 +1109,7 @@ VOID BlorgIndexDirectoryInfo(PDIRECTORY_INFO DirInfo)
     for (SIZE_T entry = DirInfo->FileCount + DirInfo->SubDirCount; entry > 0; entry--)
     {
         UNICODE_STRING name;
-        HttpListingEntryName(DirInfo, entry - 1, &name);
+        BlorgGetDirectoryEntryName(DirInfo, entry - 1, &name);
 
         PULONG chain = HttpListingChain(DirInfo, &name);
 
@@ -1128,7 +1125,7 @@ BOOLEAN BlorgFindDirectoryEntry(PDIRECTORY_INFO DirInfo, const UNICODE_STRING* N
     for (ULONG next = *HttpListingChain(DirInfo, Name); 0 != next; next = links[next - 1])
     {
         UNICODE_STRING entryName;
-        HttpListingEntryName(DirInfo, next - 1, &entryName);
+        BlorgGetDirectoryEntryName(DirInfo, next - 1, &entryName);
 
         if (RtlEqualUnicodeString(&entryName, Name, TRUE))
         {
@@ -1193,8 +1190,7 @@ static NTSTATUS HttpDecodeName(flatbuffers_string_t Utf8, PWCH* Cursor, PWCH* Na
 // empty name, or one longer than MAX_NAME_LEN - 1 characters, rejects the
 // listing. Each is converted with RtlUTF8ToUnicodeN straight into the
 // block -- no per-name intermediate allocation -- and stays NUL-terminated
-// because the block is zero-allocated with room for every terminator
-// (DirCtrlEnumerateDirectoryEntries reads Name as null-terminated).
+// because the block is zero-allocated with room for every terminator.
 //
 static NTSTATUS HttpDecodeListing(BlorgMetaFlat_Directory_table_t Directory, SIZE_T BodyLen, BOOLEAN NoStore, PDIRECTORY_INFO* OutDirInfo)
 {

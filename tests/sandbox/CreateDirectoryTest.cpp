@@ -1,30 +1,27 @@
 ﻿//
 // Directory create/open coverage over the real Create.c:
-// CreateCheckDirectoryAccess, CreateOpenExistingDcb, CreateOpenRootDcb,
-// CreateBreakHandleOplockOnSharingViolation, CreateSplitPathLeaf and
-// CreateFindEntryByName -- none of which any other sandbox target drives.
+// CreateIsAccessPermitted, CreateOpenNode,
+// CreateBreakHandleOplockOnSharingViolation and CreateFindEntryByName -- none of which any other sandbox target drives.
 // DispatchTest/DispatchSchedTest/DispatchStressTest all open FILES through
-// BlorgCreate; a directory open takes a structurally different branch in
-// BlorgVolumeCreate (FILE_NON_DIRECTORY_FILE checks, CreateOpenExistingDcb's
-// CCB allocation, the root-path shortcut) that a file-only opener never
-// touches. The same plumbing drives the reopen of a resident file after the
+// BlorgCreate; a directory open takes branches of CreateOpenNode and
+// CreateOpenPath (FILE_NON_DIRECTORY_FILE checks, the directory access mask,
+// the root-path shortcut) that a file-only opener never touches. The same plumbing drives the reopen of a resident file after the
 // server's copy changed (FcbReopenTest, at the end), the one file-open
 // branch those targets do not reach.
 //
-// CreateCheckFileAccess and CreateCheckDirectoryAccess are `static inline`
-// in Create.c, unreachable from any other translation unit -- the same
-// situation DispatchTest.cpp documents for CreateOpenExistingFcb. Matching
+// CreateIsAccessPermitted is `static` in Create.c, unreachable from any other translation unit -- the same
+// situation DispatchTest.cpp documents for CreateOpenNode. Matching
 // that file's approach, this drives them through real directory- and
 // file-open IRPs rather than declaring them extern, which would test a copy
 // of the mask rather than the mask the driver actually applies.
 //
-// The volume is read-only, so both checks apply a single read-only mask;
+// The volume is read-only, so a file and a directory each have one mask;
 // the bit-by-bit tests below cover the file and the directory mask.
 //
 // Most cold paths here resolve through a fresh listing of the parent in
 // the listing cache, which is exactly how a warm directory's children
 // resolve once DirCtrlComplete has published its listing. That path
-// exercises CreateSplitPathLeaf and both of CreateFindEntryByName's loops
+// exercises BlorgSplitPath and both of CreateFindEntryByName's loops
 // for free. FcbReopenTest drives the re-drive that consumes what
 // CreateComplete stashes directly, and CreateNetworkTest, at the end, the
 // lookup itself: a real HTTP round trip through Client.c and the
@@ -80,7 +77,7 @@ protected:
         global.VolumeDeviceObject = Volume;
 
         //
-        // CreateOpenExistingDcb/CreateOpenRootDcb wire FileObject->Vpb from
+        // CreateOpenNode wires FileObject->Vpb from
         // global.DiskDeviceObject on every successful open; without it
         // they dereference a null Vpb pointer.
         //
@@ -298,7 +295,7 @@ protected:
 };
 
 ///////////////////////////////////////////////////////////////////////////
-// CreateCheckDirectoryAccess / CreateOpenExistingDcb
+// CreateIsAccessPermitted / CreateOpenNode
 ///////////////////////////////////////////////////////////////////////////
 
 TEST_F(CreateDirectoryTest, OpenExistingDcbSucceedsWithReadOnlyAccessMask)
@@ -315,15 +312,15 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbSucceedsWithReadOnlyAccessMask)
     EXPECT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(node, opener.FileObject.FsContext);
     EXPECT_NE(nullptr, opener.FileObject.FsContext2)
-        << "CreateOpenExistingDcb must allocate a CCB for the directory handle";
+        << "CreateOpenNode must allocate a CCB for the directory handle";
     EXPECT_EQ((ULONG_PTR)FILE_OPENED, opener.CreateIrp.IoStatus.Information);
 
     CloseOpener(&opener);
 }
 
 //
-// The entire reason CreateCheckDirectoryAccess exists separately from
-// CreateCheckFileAccess: a directory's read-only mask additionally permits
+// The entire reason CreateIsAccessPermitted asks whether the node is a
+// directory: a directory's read-only mask additionally permits
 // FILE_ADD_SUBDIRECTORY/FILE_ADD_FILE/FILE_DELETE_CHILD, because adding or
 // removing a child is a normal directory operation, not a data write. The
 // same bits against a FILE must still be denied -- proving the allowance
@@ -346,7 +343,7 @@ TEST_F(CreateDirectoryTest, DirectoryReadOnlyMaskAllowsChildMutationBitsThatFile
 
     EXPECT_EQ(STATUS_SUCCESS, dirOpener.CreateIrp.IoStatus.Status)
         << "FILE_ADD_SUBDIRECTORY/FILE_ADD_FILE/FILE_DELETE_CHILD are inside "
-           "CreateCheckDirectoryAccess's read-only mask";
+           "the directory mask";
 
     CloseOpener(&dirOpener);
 
@@ -355,7 +352,7 @@ TEST_F(CreateDirectoryTest, DirectoryReadOnlyMaskAllowsChildMutationBitsThatFile
     BlorgCreate(Volume, &fileOpener.CreateIrp);
 
     EXPECT_EQ(STATUS_ACCESS_DENIED, fileOpener.CreateIrp.IoStatus.Status)
-        << "the same bits are outside CreateCheckFileAccess's read-only mask -- a "
+        << "the same bits are outside the file mask -- a "
            "file has no children to add or delete";
     EXPECT_EQ(nullptr, fileOpener.FileObject.FsContext);
 }
@@ -481,8 +478,8 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbDeniesAccessOutsideReadOnlyMask)
 
     //
     // GENERIC_WRITE, not one of the FILE_WRITE_DATA/FILE_APPEND_DATA bits:
-    // every low FILE_* bit CreateCheckDirectoryAccess's read-only mask omits for
-    // files (WRITE_DATA=0x2, APPEND_DATA=0x4) aliases a directory-specific
+    // every low FILE_* bit the read-only mask omits for files
+    // (WRITE_DATA=0x2, APPEND_DATA=0x4) aliases a directory-specific
     // bit the SAME mask explicitly allows (ADD_FILE=0x2, ADD_SUBDIRECTORY
     // =0x4 -- see the test above), so those bits cannot demonstrate a
     // directory-mask rejection at all. GENERIC_WRITE is outside the
@@ -498,11 +495,11 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbDeniesAccessOutsideReadOnlyMask)
     EXPECT_EQ(nullptr, opener.FileObject.FsContext)
         << "a denied open must not wire up the file object";
     EXPECT_EQ(0, ReadNoFence64(&node->RefCount))
-        << "CreateCheckDirectoryAccess must reject before CreateOpenExistingDcb takes a reference";
+        << "CreateIsAccessPermitted must reject before CreateOpenNode takes a reference";
 }
 
 ///////////////////////////////////////////////////////////////////////////
-// CreateOpenRootDcb
+// CreateOpenNode on the root
 ///////////////////////////////////////////////////////////////////////////
 
 TEST_F(CreateDirectoryTest, OpenRootDcbSucceedsWithReadOnlyAccessMask)
@@ -515,7 +512,7 @@ TEST_F(CreateDirectoryTest, OpenRootDcbSucceedsWithReadOnlyAccessMask)
     EXPECT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(Root, opener.FileObject.FsContext);
     EXPECT_NE(nullptr, opener.FileObject.FsContext2)
-        << "CreateOpenRootDcb must allocate a CCB just like CreateOpenExistingDcb";
+        << "the root's handle needs a CCB like any other directory's";
 
     CloseOpener(&opener);
 }
@@ -562,7 +559,7 @@ TEST_F(CreateDirectoryTest, SharingViolationOnDirectoryOpenTriggersOplockBreakAn
 
     EXPECT_EQ(STATUS_SHARING_VIOLATION, second.CreateIrp.IoStatus.Status);
     EXPECT_EQ(nullptr, second.FileObject.FsContext2)
-        << "a failed directory open must not leak the CCB CreateOpenExistingDcb "
+        << "a failed directory open must not leak the CCB CreateOpenNode "
            "allocated before the share-access check failed";
 
     PDCB dcb = C_CAST(PDCB, node);
@@ -601,13 +598,13 @@ TEST_F(CreateDirectoryTest, SharingViolationWithCompleteIfOplockedSkipsTheOplock
 }
 
 ///////////////////////////////////////////////////////////////////////////
-// CreateSplitPathLeaf / CreateFindEntryByName, via a cached parent listing
+// BlorgSplitPath / CreateFindEntryByName, via a cached parent listing
 ///////////////////////////////////////////////////////////////////////////
 
 //
 // A directory neither in the node table nor the path cache, but present in
 // its parent's already-cached listing, is exactly how a warm directory's
-// children resolve day to day -- and it reaches CreateSplitPathLeaf and
+// children resolve day to day -- and it reaches BlorgSplitPath and
 // CreateFindEntryByName's subdirectory loop without a network round trip.
 //
 TEST_F(CreateDirectoryTest, NewSubdirectoryResolvedThroughCachedParentListingIsOpenedAndPublished)
@@ -683,7 +680,7 @@ TEST_F(CreateDirectoryTest, EntrySeededFromACachedListingIsAsOldAsTheListing)
     ShimAdvanceInterruptTime(2 * kSecond);
 
     UNICODE_STRING movies = Path(L"\\media\\movies");
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&movies, nullptr))
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&movies, nullptr, nullptr))
         << "the listing was fetched five seconds ago, past the four the cache trusts";
 }
 
@@ -1264,6 +1261,40 @@ TEST_F(FcbReopenTest, FileResolvedFromANoStoreAnswerIsNotStamped)
     CloseOpener(&opener);
 }
 
+//
+// The server replaced the file with a directory of the same name while the
+// file was resident. A directory's metadata has no size, so refreshing the
+// FCB from it cut the file to zero bytes under whatever still mapped it.
+//
+TEST_F(FcbReopenTest, AFileReplacedByADirectoryIsNotRefreshedFromTheDirectory)
+{
+    CreateOpener first;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&first));
+    BlorgCleanup(Volume, &first.CleanupIrp);
+
+    UNICODE_STRING path = Path(L"\\media\\clip.bin");
+    BlorgPathCacheInvalidate(&path);
+
+    DIRECTORY_ENTRY_METADATA meta = {};
+    meta.IsDirectory = TRUE;
+    meta.LastModifiedTime = 7;
+    BlorgPathCacheInsertExists(&path, &meta, nullptr);
+
+    const LONG purgesBefore = ShimCachePurges();
+
+    CreateOpener second;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&second));
+
+    EXPECT_EQ(File, second.FileObject.FsContext);
+    EXPECT_EQ(4096, File->Header.FileSize.QuadPart);
+    EXPECT_EQ(purgesBefore, ShimCachePurges());
+    EXPECT_FALSE(BlorgPathCacheTicketCurrent(&File->MetaTicket))
+        << "metadata that does not describe the file must not vouch for it";
+
+    CloseOpener(&second);
+    BlorgClose(Volume, &first.CloseIrp);
+}
+
 TEST_F(FcbReopenTest, ReopenWhileAHandleIsOpenSharesTheCopyThatHandleHas)
 {
     CreateOpener first;
@@ -1715,7 +1746,7 @@ protected:
     static PATH_CACHE_RESULT Cached(const wchar_t* path, DIRECTORY_ENTRY_METADATA* meta)
     {
         UNICODE_STRING name = Path(path);
-        return BlorgPathCacheLookup(&name, meta);
+        return BlorgPathCacheLookup(&name, meta, nullptr);
     }
 
     std::string Response;

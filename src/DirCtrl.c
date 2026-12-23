@@ -2,399 +2,223 @@
 
 //
 // Directory control (query directory / notify) IRP handling: pattern
-// matching, filling FILE_*_DIR_INFORMATION output buffers, the async
+// matching, filling FILE_*_INFORMATION output buffers, the async
 // directory-listing fetch and its completion, and directory-change
 // notification registration.
 //
 
-typedef NTSTATUS(*PFILL_ROUTINE)(
-    PVOID Out,
-    ULONG RemainingLength,
-    ULONG Index,
-    const PUNICODE_STRING Name,
-    LARGE_INTEGER Creation,
-    LARGE_INTEGER Access,
-    LARGE_INTEGER Write,
-    LARGE_INTEGER FileSize,
-    ULONG Attributes,
-    BOOLEAN ReturnSingle,
-    BOOLEAN IsLast,
-    SIZE_T* BytesWritten
-    );
-
 //
 // Rounds a directory-entry size up to the next 8-byte boundary, as
-// required for NextEntryOffset alignment in FILE_*_DIR_INFORMATION buffers.
+// required for NextEntryOffset alignment in the output buffer.
 //
-static inline ULONG DirCtrlAlignEntrySize(ULONG Size)
+#define DIRCTRL_ALIGN_ENTRY(Size) ((C_CAST(ULONG, (Size)) + 7u) & ~7u)
+
+//
+// The largest entry a query writes: FILE_ID_BOTH_DIR_INFORMATION has the
+// longest fixed part, and a listing admits names of up to MAX_NAME_LEN - 1
+// characters. Entries are built in a scratch block of this size before they
+// are copied to the caller's buffer.
+//
+#define DIRCTRL_ENTRY_MAX_BYTES \
+    DIRCTRL_ALIGN_ENTRY(FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName) + ((MAX_NAME_LEN - 1) * sizeof(WCHAR)))
+
+//
+// Every directory information class but FileNamesInformation begins with
+// FILE_DIRECTORY_INFORMATION's fields up to FileNameLength, so one routine
+// fills them all (DirCtrlFillEntry): they differ only in what lies between
+// that and the name, all of which this volume reports as zero (EaSize, the
+// short name, FileId), and so in where the name starts.
+//
+C_ASSERT(FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileNameLength) == FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileNameLength));
+C_ASSERT(FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileNameLength) == FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileNameLength));
+C_ASSERT(FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileNameLength) == FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileNameLength));
+C_ASSERT(FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileNameLength) == FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileNameLength));
+C_ASSERT(FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileAttributes) == FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileAttributes));
+
+//
+// Where Class's entry keeps its name, or zero for a class a directory query
+// does not take.
+//
+static ULONG DirCtrlNameOffset(FILE_INFORMATION_CLASS Class)
 {
-    return (Size + 7u) & ~7u;
+    switch (Class)
+    {
+        case FileDirectoryInformation:
+        {
+            return FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName);
+        }
+        case FileFullDirectoryInformation:
+        {
+            return FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName);
+        }
+        case FileIdFullDirectoryInformation:
+        {
+            return FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileName);
+        }
+        case FileBothDirectoryInformation:
+        {
+            return FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName);
+        }
+        case FileIdBothDirectoryInformation:
+        {
+            return FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName);
+        }
+        case FileNamesInformation:
+        {
+            return FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName);
+        }
+        default:
+        {
+            return 0;
+        }
+    }
 }
 
 //
-// The largest entry any fill routine writes: FILE_ID_BOTH_DIR_INFORMATION
-// has the longest fixed part, and a listing admits names of up to
-// MAX_NAME_LEN - 1 characters. Entries are built in a scratch block of this
-// size before they are copied to the caller's buffer.
+// Whether EntryName satisfies the handle's search criteria: always under
+// CCB_FLAG_MATCH_ALL, else by wildcard matching or exact comparison
+// depending on whether the pattern holds wildcards. Wrapped in a __try since
+// FsRtlIsNameInExpression can raise STATUS_NO_MEMORY under low resources.
 //
-#define DIRCTRL_ENTRY_MAX_BYTES \
-    C_CAST(ULONG, (FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName) + ((MAX_NAME_LEN - 1) * sizeof(WCHAR)) + 7u) & ~7u)
-
-C_ASSERT(FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName) <= FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName));
-C_ASSERT(FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName) <= FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName));
-
-//
-// Shared by all three Fill*DirInfo routines below -- they fill three
-// distinct Windows FILE_*_DIR_INFORMATION struct types (no common base
-// type to write generic code against in C), but all three lay out the
-// same eleven common fields identically, differing only in 1-2 extra
-// fields (FileId, ShortNameLength) and which struct type Out points to.
-// A macro keeps the duplication out of the source without losing each
-// function's concrete pointer type (a shared PVOID-taking function would
-// give up that type safety). Field write order doesn't matter -- none
-// of these depend on another already being set -- so this is free to
-// group them together regardless of each struct's own field order.
-//
-#define FILL_DIR_INFO_COMMON_FIELDS(Out, AlignedSize, Index, CreationTime, LastAccessTime, LastWriteTime, FileSize, FileAttributes, ReturnSingle, IsLast) \
-    do { \
-        RtlZeroMemory((Out), (AlignedSize)); \
-        (Out)->NextEntryOffset = ((ReturnSingle) || (IsLast)) ? 0 : (AlignedSize); \
-        (Out)->FileIndex = (Index); \
-        (Out)->CreationTime = (CreationTime); \
-        (Out)->LastAccessTime = (LastAccessTime); \
-        (Out)->LastWriteTime = (LastWriteTime); \
-        (Out)->ChangeTime = (LastWriteTime); \
-        (Out)->EndOfFile = (FileSize); \
-        (Out)->AllocationSize = (FileSize); \
-        (Out)->FileAttributes = (FileAttributes); \
-        (Out)->EaSize = 0; \
-    } while (0)
-
-//
-// Tests whether EntryName satisfies the query's search criteria: always
-// true under CCB_FLAG_MATCH_ALL, false with no pattern, else wildcard
-// matching (FsRtlIsNameInExpression) or exact comparison depending on
-// whether SearchPattern contains wildcard/DOS characters. Wrapped in a
-// __try since FsRtlIsNameInExpression can raise STATUS_NO_MEMORY under
-// low resources.
-//
-static inline BOOLEAN DirCtrlMatchPattern(const PUNICODE_STRING EntryName, const PUNICODE_STRING SearchPattern, ULONGLONG Flags)
+static BOOLEAN DirCtrlMatchPattern(PCCB Ccb, PUNICODE_STRING EntryName, BOOLEAN HasWildcards)
 {
-    if (FlagOn(Flags, CCB_FLAG_MATCH_ALL))
+    if (FlagOn(Ccb->Flags, CCB_FLAG_MATCH_ALL))
     {
         return TRUE;
     }
 
-    if (!SearchPattern || !SearchPattern->Buffer || !SearchPattern->Length)
+    if (!HasWildcards)
+    {
+        return FsRtlAreNamesEqual(&Ccb->SearchPattern, EntryName, TRUE, NULL);
+    }
+
+    __try
+    {
+        return FsRtlIsNameInExpression(&Ccb->SearchPattern, EntryName, TRUE, NULL);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
     {
         return FALSE;
     }
+}
 
-    BOOLEAN containsWildCards = FALSE;
+//
+// Builds the EntryBytes-long output entry for listing entry Index in Entry,
+// for a class whose name starts at NameOffset. NextEntryOffset always
+// points past the entry; the last one written is terminated by
+// DirCtrlEnumerate, which alone knows which that is.
+//
+static VOID DirCtrlFillEntry(PVOID Entry, ULONG EntryBytes, ULONG NameOffset, PDIRECTORY_INFO Listing, ULONG Index, const UNICODE_STRING* Name)
+{
+    RtlZeroMemory(Entry, EntryBytes);
+    RtlCopyMemory(C_CAST(PUCHAR, Entry) + NameOffset, Name->Buffer, Name->Length);
 
-    for (ULONG i = 0; i < (SearchPattern->Length / C_CAST(ULONG, sizeof(WCHAR))); i++)
+    if (FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName) == NameOffset)
     {
-        WCHAR ch = SearchPattern->Buffer[i];
+        PFILE_NAMES_INFORMATION names = Entry;
 
-        if (ch == L'*' || ch == L'?' || ch == DOS_DOT || ch == DOS_QM || ch == DOS_STAR)
-        {
-            containsWildCards = TRUE;
-            break;
-        }
+        names->NextEntryOffset = EntryBytes;
+        names->FileIndex = Index;
+        names->FileNameLength = Name->Length;
+        return;
     }
 
-    BOOLEAN match = FALSE;
+    PFILE_DIRECTORY_INFORMATION info = Entry;
 
-    if (containsWildCards)
+    info->NextEntryOffset = EntryBytes;
+    info->FileIndex = Index;
+    info->FileNameLength = Name->Length;
+
+    if (Index < Listing->FileCount)
     {
-        __try
-        {
-            match = FsRtlIsNameInExpression(
-                SearchPattern,
-                EntryName,
-                TRUE,
-                NULL
-            );
-        }
-        __except(EXCEPTION_EXECUTE_HANDLER)
-        {
-            return FALSE;
-        }
+        PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(Listing, Index);
+
+        info->CreationTime.QuadPart = file->CreationTime;
+        info->LastAccessTime.QuadPart = file->LastAccessedTime;
+        info->LastWriteTime.QuadPart = file->LastModifiedTime;
+        info->EndOfFile.QuadPart = file->Size;
+        info->AllocationSize.QuadPart = file->Size;
+        info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
     }
     else
     {
-        match = FsRtlAreNamesEqual(
-            SearchPattern,
-            EntryName,
-            TRUE,
-            NULL
-        );
+        PDIRECTORY_SUBDIR_METADATA sub = BlorgGetSubDirEntry(Listing, Index - Listing->FileCount);
+
+        info->CreationTime.QuadPart = sub->CreationTime;
+        info->LastAccessTime.QuadPart = sub->LastAccessedTime;
+        info->LastWriteTime.QuadPart = sub->LastModifiedTime;
+        info->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
     }
 
-    return match;
+    info->ChangeTime = info->LastWriteTime;
 }
 
 //
-// Out/Name are not restrict-qualified even though every call site passes
-// disjoint objects: these functions are called indirectly through the
-// PFILL_ROUTINE function pointer above, and MSVC's function-pointer-type
-// compatibility check (C4113, /WX-fatal in this project) treats a
-// restrict-qualified parameter as incompatible with PFILL_ROUTINE's
-// unqualified one.
-//
-static inline NTSTATUS DirCtrlFillFileIdBothDirInfo(
-    PFILE_ID_BOTH_DIR_INFORMATION Out,
-    ULONG RemainingLength,
-    ULONG Index,
-    const PUNICODE_STRING Name,
-    LARGE_INTEGER CreationTime,
-    LARGE_INTEGER LastAccessTime,
-    LARGE_INTEGER LastWriteTime,
-    LARGE_INTEGER FileSize,
-    ULONG FileAttributes,
-    BOOLEAN ReturnSingle,
-    BOOLEAN IsLast,
-    SIZE_T* BytesWritten
-)
-{
-    ULONG rawSize = FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName) + Name->Length;
-    ULONG alignedSize = DirCtrlAlignEntrySize(rawSize);
-
-    if (RemainingLength < alignedSize)
-    {
-        return STATUS_BUFFER_OVERFLOW;
-    }
-
-    FILL_DIR_INFO_COMMON_FIELDS(Out, alignedSize, Index, CreationTime, LastAccessTime, LastWriteTime, FileSize, FileAttributes, ReturnSingle, IsLast);
-
-    Out->FileId.QuadPart = 0;
-    Out->FileNameLength = Name->Length;
-    Out->ShortNameLength = 0;
-
-    RtlCopyMemory(Out->FileName, Name->Buffer, Name->Length);
-
-    *BytesWritten = alignedSize;
-    return STATUS_SUCCESS;
-}
-
-static inline NTSTATUS DirCtrlFillFileFullDirInfo(
-    PFILE_FULL_DIR_INFORMATION Out,
-    ULONG RemainingLength,
-    ULONG Index,
-    const PUNICODE_STRING Name,
-    LARGE_INTEGER CreationTime,
-    LARGE_INTEGER LastAccessTime,
-    LARGE_INTEGER LastWriteTime,
-    LARGE_INTEGER FileSize,
-    ULONG FileAttributes,
-    BOOLEAN ReturnSingle,
-    BOOLEAN IsLast,
-    SIZE_T* BytesWritten
-)
-{
-    ULONG rawSize = FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName) + Name->Length;
-    ULONG alignedSize = DirCtrlAlignEntrySize(rawSize);
-
-    if (RemainingLength < alignedSize)
-    {
-        return STATUS_BUFFER_OVERFLOW;
-    }
-
-    FILL_DIR_INFO_COMMON_FIELDS(Out, alignedSize, Index, CreationTime, LastAccessTime, LastWriteTime, FileSize, FileAttributes, ReturnSingle, IsLast);
-
-    Out->FileNameLength = Name->Length;
-
-    RtlCopyMemory(Out->FileName, Name->Buffer, Name->Length);
-
-    *BytesWritten = alignedSize;
-    return STATUS_SUCCESS;
-}
-
-static inline NTSTATUS DirCtrlFillFileBothDirInfo(
-    PFILE_BOTH_DIR_INFORMATION Out,
-    ULONG RemainingLength,
-    ULONG Index,
-    const PUNICODE_STRING Name,
-    LARGE_INTEGER CreationTime,
-    LARGE_INTEGER LastAccessTime,
-    LARGE_INTEGER LastWriteTime,
-    LARGE_INTEGER FileSize,
-    ULONG FileAttributes,
-    BOOLEAN ReturnSingle,
-    BOOLEAN IsLast,
-    SIZE_T* BytesWritten
-)
-{
-    ULONG rawSize = FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName) + Name->Length;
-    ULONG alignedSize = DirCtrlAlignEntrySize(rawSize);
-
-    if (RemainingLength < alignedSize)
-    {
-        return STATUS_BUFFER_OVERFLOW;
-    }
-
-    FILL_DIR_INFO_COMMON_FIELDS(Out, alignedSize, Index, CreationTime, LastAccessTime, LastWriteTime, FileSize, FileAttributes, ReturnSingle, IsLast);
-
-    Out->FileNameLength = Name->Length;
-    Out->ShortNameLength = 0;
-
-    RtlCopyMemory(Out->FileName, Name->Buffer, Name->Length);
-
-    *BytesWritten = alignedSize;
-    return STATUS_SUCCESS;
-}
-
-//
-// Iterates directory entries from StartIndex to TotalEntries (files
-// indexed 0..FileCount-1, subdirs FileCount..FileCount+SubDirCount-1),
-// applies pattern matching, and fills OutBuffer via FillFn with entries
-// that match. Stops on ReturnSingle, on running out of entries, or when
-// an entry doesn't fit OutLength. BytesUsed and FinalIndex are set on
-// every return; FinalIndex points to where the next query should resume.
-// Caller must hold the DCB/CCB lock appropriate for the access (shared
-// for enumeration, exclusive for initialization).
+// Writes the entries of the handle's snapshot from *Index on that match its
+// criteria to OutBuffer, until ReturnSingle is satisfied, the entries run
+// out, or one does not fit OutLength. *BytesUsed and *Index, where the next
+// query resumes, are set on every return. Caller holds the DCB resource, at
+// least shared.
 //
 // Returns STATUS_SUCCESS if at least one entry was written,
-// STATUS_NO_MORE_FILES if none matched, STATUS_BUFFER_OVERFLOW if the
-// first candidate entry didn't fit, or an error from FillFn. On a fill
-// error after at least one entry already fit, that is a normal partial
-// result (STATUS_SUCCESS, not the error), since returning
-// STATUS_BUFFER_OVERFLOW after a successful partial fill is what
-// surfaces as the ERROR_MORE_DATA popup in Explorer; only an error on
-// the very first candidate is propagated. NextEntryOffset (the first
-// ULONG of every FILE_*_DIR_INFORMATION) is zeroed on the entry actually
-// written last regardless of why enumeration stopped, since a caller
-// walking that chain would otherwise read past the last written entry
-// into an unwritten slot.
+// STATUS_NO_MORE_FILES if none matched, and STATUS_BUFFER_OVERFLOW only if
+// the first match did not fit: returning it after a partial fill is what
+// surfaces as the ERROR_MORE_DATA popup in Explorer.
 //
 // OutBuffer can be the caller's user-mode buffer, so it is only written
 // through the user-mode accessors, as OutMode says: each entry is built in
 // Scratch (DIRCTRL_ENTRY_MAX_BYTES) and copied out whole. A fault raises
-// to the caller's handler. The fill is offered at most the scratch's size,
-// so a name longer than a listing admits overflows instead of overrunning
-// it.
+// to the caller's handler. A name too long for the scratch, which no
+// listing admits, overflows instead of overrunning it.
 //
-static NTSTATUS DirCtrlEnumerateDirectoryEntries(
-    const PCCB Ccb,
-    ULONG StartIndex,
-    ULONG TotalEntries,
-    const PUNICODE_STRING Pattern,
-    ULONGLONG Flags,
-    BOOLEAN ReturnSingle,
-    PVOID OutBuffer,
-    ULONG OutLength,
-    KPROCESSOR_MODE OutMode,
-    PVOID Scratch,
-    PFILL_ROUTINE FillFn,
-    SIZE_T* BytesUsed,
-    ULONG* FinalIndex
-)
+// The last entry written ends the chain with a zero NextEntryOffset, the
+// first ULONG of every class, whatever stopped the enumeration: a caller
+// walking it would otherwise read on into a slot nothing was written to.
+//
+static NTSTATUS DirCtrlEnumerate(PCCB Ccb, PULONG Index, BOOLEAN ReturnSingle, ULONG NameOffset, PUCHAR OutBuffer, ULONG OutLength, KPROCESSOR_MODE OutMode, PVOID Scratch, PULONG BytesUsed)
 {
-    ULONG index = StartIndex;
-    ULONG remaining = OutLength;
-    PUCHAR cursor = C_CAST(PUCHAR, OutBuffer);
+    PDIRECTORY_INFO listing = Ccb->Entries;
+    const ULONG totalEntries = C_CAST(ULONG, listing->FileCount + listing->SubDirCount);
+    const BOOLEAN hasWildcards = FsRtlDoesNameContainWildCards(&Ccb->SearchPattern);
     PUCHAR lastEntry = NULL;
-    SIZE_T totalWritten = 0;
-    BOOLEAN found = FALSE;
+    ULONG used = 0;
+    BOOLEAN overflow = FALSE;
 
-    while (index < TotalEntries)
+    while (*Index < totalEntries && !(ReturnSingle && lastEntry))
     {
-        BOOLEAN isDirectory = index >= Ccb->Entries->FileCount;
         UNICODE_STRING name;
-        LARGE_INTEGER creation = { 0 }, access = { 0 }, write = { 0 }, size = { 0 };
-        ULONG attrs = 0;
+        BlorgGetDirectoryEntryName(listing, *Index, &name);
 
-        if (isDirectory)
+        if (DirCtrlMatchPattern(Ccb, &name, hasWildcards))
         {
-            PDIRECTORY_SUBDIR_METADATA sub = BlorgGetSubDirEntry(Ccb->Entries, index - Ccb->Entries->FileCount);
+            const ULONG entryBytes = DIRCTRL_ALIGN_ENTRY(NameOffset + name.Length);
 
-            if (!sub)
+            if (entryBytes > OutLength - used || entryBytes > DIRCTRL_ENTRY_MAX_BYTES)
             {
+                overflow = TRUE;
                 break;
             }
 
-            RtlInitUnicodeString(&name, sub->Name);
-            creation.QuadPart = sub->CreationTime;
-            access.QuadPart = sub->LastAccessedTime;
-            write.QuadPart = sub->LastModifiedTime;
-            attrs = FILE_ATTRIBUTE_DIRECTORY;
-        }
-        else
-        {
-            PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(Ccb->Entries, index);
+            DirCtrlFillEntry(Scratch, entryBytes, NameOffset, listing, *Index, &name);
 
-            if (!file)
-            {
-                break;
-            }
-
-            RtlInitUnicodeString(&name, file->Name);
-            creation.QuadPart = file->CreationTime;
-            access.QuadPart = file->LastAccessedTime;
-            write.QuadPart = file->LastModifiedTime;
-            size.QuadPart = file->Size;
-            attrs = FILE_ATTRIBUTE_NORMAL;
+            lastEntry = OutBuffer + used;
+            CopyToMode(lastEntry, Scratch, entryBytes, OutMode);
+            used += entryBytes;
         }
 
-        if (DirCtrlMatchPattern(&name, Pattern, Flags))
-        {
-            SIZE_T written = 0;
-            NTSTATUS st = FillFn(
-                Scratch,
-                (remaining < DIRCTRL_ENTRY_MAX_BYTES) ? remaining : DIRCTRL_ENTRY_MAX_BYTES,
-                index,
-                &name,
-                creation,
-                access,
-                write,
-                size,
-                attrs,
-                ReturnSingle,
-                (index == TotalEntries - 1),
-                &written
-            );
-
-            if (!NT_SUCCESS(st))
-            {
-                if (!found)
-                {
-                    *BytesUsed = 0;
-                    *FinalIndex = index;
-                    return st;
-                }
-
-                break;
-            }
-
-            CopyToMode(cursor, Scratch, written, OutMode);
-            lastEntry = cursor;
-
-            cursor += written;
-            remaining -= C_CAST(ULONG, written);
-            totalWritten += written;
-            found = TRUE;
-
-            index++;
-
-            if (ReturnSingle)
-            {
-                break;
-            }
-        }
-        else
-        {
-            index++;
-        }
+        (*Index)++;
     }
 
-    if (lastEntry)
+    *BytesUsed = used;
+
+    if (!lastEntry)
     {
-        WriteULongToMode(C_CAST(PULONG, lastEntry), 0, OutMode);
+        return overflow ? STATUS_BUFFER_OVERFLOW : STATUS_NO_MORE_FILES;
     }
 
-    *BytesUsed = totalWritten;
-    *FinalIndex = index;
-    return found ? STATUS_SUCCESS : STATUS_NO_MORE_FILES;
+    WriteULongToMode(C_CAST(PULONG, lastEntry), 0, OutMode);
+
+    return STATUS_SUCCESS;
 }
 
 #define DIRCTRL_FETCH_TAG 'FDLB'
@@ -614,28 +438,133 @@ static VOID DirCtrlInstallSnapshot(PCCB Ccb, PDIRECTORY_INFO Snapshot)
 }
 
 //
-// Handles IRP_MJ_DIRECTORY_CONTROL for the volume device: QUERY_DIRECTORY
-// (acquire DCB resource per scan-restart/pattern-change rules, take a
-// listing snapshot from the listing cache or fetch one over HTTP and
-// re-enter via NET_DONE, then enumerate into the caller's
-// FILE_*_DIR_INFORMATION buffer) and NOTIFY_CHANGE_DIRECTORY (register with
-// the FsRtl notify package; nothing reports changes yet, so the IRP is only
-// completed at handle cleanup).
+// Whether Context is a directory's node, the volume root included.
+//
+static BOOLEAN DirCtrlIsDirectory(PVOID Context)
+{
+    const ULONG_PTR type = GET_NODE_TYPE(Context);
+
+    return (BLORGFS_DCB_SIGNATURE == type) || (BLORGFS_ROOT_DCB_SIGNATURE == type);
+}
+
+//
+// Whether an earlier query set what this handle searches for.
+//
+static BOOLEAN DirCtrlHasCriteria(const CCB* Ccb)
+{
+    return Ccb->SearchPattern.Buffer || FlagOn(Ccb->Flags, CCB_FLAG_MATCH_ALL);
+}
+
+//
+// Starts a handle's scan over: its search criteria become Pattern, or every
+// entry with none or a bare "*", and the snapshot it had is dropped so the
+// scan reads the directory again. Caller holds the DCB resource exclusive.
+//
+static NTSTATUS DirCtrlBeginScan(PCCB Ccb, const UNICODE_STRING* Pattern)
+{
+    Ccb->Flags = 0;
+
+    if (Ccb->SearchPattern.Buffer)
+    {
+        RtlFreeUnicodeString(&Ccb->SearchPattern);
+        RtlZeroMemory(&Ccb->SearchPattern, sizeof(UNICODE_STRING));
+    }
+
+    BlorgReleaseDirectoryInfo(Ccb->Entries);
+    Ccb->Entries = NULL;
+
+    if (!Pattern || !Pattern->Buffer || 0 == Pattern->Length ||
+        (sizeof(WCHAR) == Pattern->Length && L'*' == Pattern->Buffer[0]))
+    {
+        SetFlag(Ccb->Flags, CCB_FLAG_MATCH_ALL);
+        return STATUS_SUCCESS;
+    }
+
+    return RtlUpcaseUnicodeString(&Ccb->SearchPattern, Pattern, TRUE);
+}
+
+//
+// Fills the caller's buffer from the handle's snapshot and moves the handle
+// past what it returned, unless the query named its own index. Caller holds
+// the DCB resource, at least shared.
+//
+static NTSTATUS DirCtrlReturnEntries(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCCB Ccb)
+{
+    const ULONG nameOffset = DirCtrlNameOffset(IrpSp->Parameters.QueryDirectory.FileInformationClass);
+
+    if (0 == nameOffset)
+    {
+        return STATUS_INVALID_INFO_CLASS;
+    }
+
+    PVOID buffer = (!Irp->MdlAddress) ?
+        Irp->UserBuffer :
+        MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+
+    PVOID scratch = buffer ? ExAllocatePoolUninitialized(PagedPool, DIRCTRL_ENTRY_MAX_BYTES, DIRCTRL_ENTRY_TAG) : NULL;
+
+    if (!scratch)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    const BOOLEAN indexSpecified = BooleanFlagOn(IrpSp->Flags, SL_INDEX_SPECIFIED);
+    ULONG index = indexSpecified ? IrpSp->Parameters.QueryDirectory.FileIndex : C_CAST(ULONG, Ccb->CurrentIndex);
+    NTSTATUS result;
+
+    __try
+    {
+        ULONG used = 0;
+
+        result = DirCtrlEnumerate(
+            Ccb,
+            &index,
+            BooleanFlagOn(IrpSp->Flags, SL_RETURN_SINGLE_ENTRY),
+            nameOffset,
+            buffer,
+            IrpSp->Parameters.QueryDirectory.Length,
+            (!Irp->MdlAddress) ? Irp->RequestorMode : KernelMode,
+            scratch,
+            &used);
+
+        if (NT_SUCCESS(result))
+        {
+            Irp->IoStatus.Information = used;
+        }
+
+        if (!indexSpecified)
+        {
+            Ccb->CurrentIndex = index;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        result = GetExceptionCode();
+    }
+
+    ExFreePool(scratch);
+
+    return result;
+}
+
+//
+// IRP_MN_QUERY_DIRECTORY on the volume: acquires the DCB resource as the
+// scan needs, takes a listing snapshot from the listing cache or fetches one
+// over HTTP and re-enters via NET_DONE, then enumerates it into the caller's
+// buffer.
 //
 // Each handle enumerates its own snapshot (CCB.Entries), taken on its
 // initial query and again on every restart scan, and kept unchanged in
 // between: an enumeration in progress never sees entries move under its
 // index, which is what NTFS and SMB give a caller too. A newer listing of
 // the same directory replaces the cached one for the queries that come
-// after, never the one a handle is reading. The CCB is re-checked for a
-// pattern/MATCH_ALL after acquiring the resource exclusive, since it could
-// have been set by another thread in the window before the lock was taken.
-// A restart scan that finds it set keeps the resource exclusive: it is
-// about to replace the handle's snapshot, which a query holding the
-// resource shared may be enumerating.
-// On a restart scan or initial query, the CCB's search pattern is cleared
-// and regenerated from the query's FileName (or CCB_FLAG_MATCH_ALL if none
-// given).
+// after, never the one a handle is reading. The handle's criteria are
+// re-checked after acquiring the resource exclusive, since another thread
+// could have set them in the window before the lock was taken; a query that
+// finds them set is no longer initial and carries on shared. A restart scan
+// keeps the resource exclusive whatever it finds: it is about to replace the
+// handle's snapshot, which a query holding the resource shared may be
+// enumerating.
 //
 // The listing cache answers fresh snapshots outright, and stale ones too
 // within its bounded window, in which case this query owes one background
@@ -644,7 +573,8 @@ static VOID DirCtrlInstallSnapshot(PCCB Ccb, PDIRECTORY_INFO Snapshot)
 // async completion (it runs on a different thread), so it is released
 // before issuing, and a restart scan drops the handle's old snapshot first
 // so the completion installs the new one. DirCtrlComplete publishes the
-// listing and re-queues this IRP with NET_DONE set.
+// listing and re-queues this IRP with NET_DONE set, and that pass must not
+// begin the scan again, which would drop what the fetch brought.
 //
 // A snapshot is looked for whenever the handle has none, not only on an
 // initial query or a restart: a second QUERY_DIRECTORY on the same handle,
@@ -668,351 +598,170 @@ static VOID DirCtrlInstallSnapshot(PCCB Ccb, PDIRECTORY_INFO Snapshot)
 // set, so it is no longer an initial query and takes the resource shared,
 // which is all a lookup needs.
 //
-// NOTIFY_CHANGE_DIRECTORY registers the watch with the FsRtl notify
-// package, which captures its own copy of the directory name and holds
-// the IRP pending until a change is reported under it or the handle is
-// cleaned up (FsRtlNotifyCleanup in CleanupVolume). Changes are reported
-// only from the server's change feed (ChangeFeed.c), and the package
-// matches them against this name, so the name is the DCB's FullPath,
-// spelled as the feed's paths are converted (HttpDeserializeChangeBatch).
-// The package marks the IRP pending itself, so this function returns
-// STATUS_PENDING and must not touch the IRP afterward.
+static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
+{
+    BLORGFS_PRINT("DirCtrlQuery...\n");
+    BLORGFS_PRINT(" Irp                    = %p\n", Irp);
+    BLORGFS_PRINT(" ->Length               = %08lx\n", IrpSp->Parameters.QueryDirectory.Length);
+    BLORGFS_PRINT(" ->FileName             = %wZ\n", IrpSp->Parameters.QueryDirectory.FileName);
+    BLORGFS_PRINT(" ->FileInformationClass = %08lx\n", IrpSp->Parameters.QueryDirectory.FileInformationClass);
+    BLORGFS_PRINT(" ->FileIndex            = %08lx\n", IrpSp->Parameters.QueryDirectory.FileIndex);
+    BLORGFS_PRINT(" ->UserBuffer           = %p\n", Irp->UserBuffer);
+    BLORGFS_PRINT(" ->RequestorMode        = %lu\n", Irp->RequestorMode);
+    BLORGFS_PRINT(" ->RestartScan          = %08lx\n", FlagOn(IrpSp->Flags, SL_RESTART_SCAN));
+    BLORGFS_PRINT(" ->ReturnSingleEntry    = %08lx\n", FlagOn(IrpSp->Flags, SL_RETURN_SINGLE_ENTRY));
+    BLORGFS_PRINT(" ->IndexSpecified       = %08lx\n", FlagOn(IrpSp->Flags, SL_INDEX_SPECIFIED));
+
+    PDCB dcb = IrpSp->FileObject->FsContext;
+    PCCB ccb = IrpSp->FileObject->FsContext2;
+
+    if (!DirCtrlIsDirectory(dcb) || !ccb)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const ULONG_PTR irpFlags = C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]);
+    const BOOLEAN wait = BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_WAIT);
+    const BOOLEAN netDone = BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_NET_DONE);
+    const BOOLEAN restartScan = BooleanFlagOn(IrpSp->Flags, SL_RESTART_SCAN);
+    BOOLEAN beginScan = restartScan || !DirCtrlHasCriteria(ccb);
+
+    const BOOLEAN acquired = beginScan ?
+        ExAcquireResourceExclusiveLite(dcb->Header.Resource, wait) :
+        ExAcquireResourceSharedLite(dcb->Header.Resource, wait);
+
+    if (!acquired)
+    {
+        BLORGFS_PRINT("DirCtrlQuery: Enqueue to Fsp\n");
+        return BlorgFsdPostRequest(Irp, IrpSp);
+    }
+
+    if (beginScan && !restartScan && DirCtrlHasCriteria(ccb))
+    {
+        beginScan = FALSE;
+        ExConvertExclusiveToSharedLite(dcb->Header.Resource);
+    }
+
+    if (restartScan)
+    {
+        ccb->CurrentIndex = 0;
+    }
+
+    if (beginScan && !netDone)
+    {
+        NTSTATUS result = DirCtrlBeginScan(ccb, IrpSp->Parameters.QueryDirectory.FileName);
+
+        if (!NT_SUCCESS(result))
+        {
+            ExReleaseResourceLite(dcb->Header.Resource);
+            return result;
+        }
+    }
+
+    BOOLEAN refreshOwed = FALSE;
+
+    if (!ReadPointerAcquire(C_CAST(PVOID volatile*, &ccb->Entries)))
+    {
+        BOOLEAN stale = FALSE;
+        PDIRECTORY_INFO snapshot = BlorgPathCacheLookupListing(&dcb->FullPath, TRUE, &stale, &refreshOwed, NULL);
+
+        if (!snapshot)
+        {
+            ExReleaseResourceLite(dcb->Header.Resource);
+
+            if (!BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_IN_FSP))
+            {
+                BLORGFS_PRINT("DirCtrlQuery: Enqueue to Fsp\n");
+                return BlorgFsdPostRequest(Irp, IrpSp);
+            }
+
+            BLORGFS_STAT_INC(ListingCacheMisses);
+            return DirCtrlFetch(Irp, dcb);
+        }
+
+        if (stale)
+        {
+            BLORGFS_STAT_INC(ListingCacheStaleHits);
+        }
+        else
+        {
+            BLORGFS_STAT_INC(ListingCacheHits);
+        }
+
+        DirCtrlInstallSnapshot(ccb, snapshot);
+    }
+
+    NTSTATUS result = DirCtrlReturnEntries(Irp, IrpSp, ccb);
+
+    ExReleaseResourceLite(dcb->Header.Resource);
+
+    if (refreshOwed)
+    {
+        DirCtrlRefresh(&dcb->FullPath);
+    }
+
+    return result;
+}
+
+//
+// IRP_MN_NOTIFY_CHANGE_DIRECTORY on the volume: registers the watch with the
+// FsRtl notify package, which holds the IRP pending until a change is
+// reported under the directory or the handle is cleaned up
+// (FsRtlNotifyCleanup in CleanupVolume). Changes are reported only from the
+// server's change feed (ChangeFeed.c), and the package matches them against
+// this name, so the name is the DCB's FullPath, spelled as the feed's paths
+// are converted (HttpDeserializeChangeBatch). The package marks the IRP
+// pending itself, so nothing may touch the IRP afterward.
+//
+static NTSTATUS DirCtrlNotify(PIRP Irp, PIO_STACK_LOCATION IrpSp)
+{
+    PDCB dcb = IrpSp->FileObject->FsContext;
+    PCCB ccb = IrpSp->FileObject->FsContext2;
+
+    if (!DirCtrlIsDirectory(dcb) || !ccb)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(dcb->VolumeDeviceObject);
+
+    FsRtlNotifyFullChangeDirectory(
+        devExt->NotifySync,
+        &devExt->NotifyList,
+        ccb,
+        C_CAST(PSTRING, &dcb->FullPath),
+        BooleanFlagOn(IrpSp->Flags, SL_WATCH_TREE),
+        FALSE,
+        IrpSp->Parameters.NotifyDirectory.CompletionFilter,
+        Irp,
+        NULL,
+        NULL);
+
+    return STATUS_PENDING;
+}
+
+//
+// Handles IRP_MJ_DIRECTORY_CONTROL for the volume device, in the FSD and
+// again from the FSP for a query posted there.
 //
 NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
-    NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
-
     switch (IrpSp->MinorFunction)
     {
         case IRP_MN_QUERY_DIRECTORY:
         {
-            BLORGFS_PRINT("BlorgVolumeDirectoryControl...\n");
-            BLORGFS_PRINT(" Irp                    = %p\n", Irp);
-            BLORGFS_PRINT(" ->Length               = %08lx\n", IrpSp->Parameters.QueryDirectory.Length);
-            BLORGFS_PRINT(" ->FileName             = %wZ\n", IrpSp->Parameters.QueryDirectory.FileName);
-            BLORGFS_PRINT(" ->FileInformationClass = %08lx\n", IrpSp->Parameters.QueryDirectory.FileInformationClass);
-            BLORGFS_PRINT(" ->FileIndex            = %08lx\n", IrpSp->Parameters.QueryDirectory.FileIndex);
-            BLORGFS_PRINT(" ->UserBuffer           = %p\n", Irp->AssociatedIrp.SystemBuffer);
-            BLORGFS_PRINT(" ->RequestorMode        = %lu\n", Irp->RequestorMode);
-            BLORGFS_PRINT(" ->RestartScan          = %08lx\n", FlagOn(IrpSp->Flags, SL_RESTART_SCAN));
-            BLORGFS_PRINT(" ->ReturnSingleEntry    = %08lx\n", FlagOn(IrpSp->Flags, SL_RETURN_SINGLE_ENTRY));
-            BLORGFS_PRINT(" ->IndexSpecified       = %08lx\n", FlagOn(IrpSp->Flags, SL_INDEX_SPECIFIED));
-
-            PDCB dcb = IrpSp->FileObject->FsContext;
-
-            switch (GET_NODE_TYPE(dcb))
-            {
-                case BLORGFS_DCB_SIGNATURE:
-                {
-                    break;
-                }
-                case BLORGFS_ROOT_DCB_SIGNATURE:
-                {
-                    break;
-                }
-                default:
-                {
-                    BLORGFS_PRINT("BlorgVolumeDirectoryControl: Invalid node type\n");
-                    return STATUS_INVALID_PARAMETER;
-                }
-            }
-
-            PCCB ccb = IrpSp->FileObject->FsContext2;
-
-            if (!ccb)
-            {
-                return STATUS_INVALID_PARAMETER;
-            }
-
-            BOOLEAN restartScan = FlagOn(IrpSp->Flags, SL_RESTART_SCAN);
-            BOOLEAN returnSingleEntry = FlagOn(IrpSp->Flags, SL_RETURN_SINGLE_ENTRY);
-            BOOLEAN indexSpecified = FlagOn(IrpSp->Flags, SL_INDEX_SPECIFIED);
-
-            ULONG_PTR irpFlags = C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]);
-            BOOLEAN netDone = BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_NET_DONE);
-
-            BOOLEAN initialQuery = !ccb->SearchPattern.Buffer &&
-                !FlagOn(ccb->Flags, CCB_FLAG_MATCH_ALL);
-
-            if (initialQuery)
-            {
-                if (!ExAcquireResourceExclusiveLite(dcb->Header.Resource, BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_WAIT)))
-                {
-                    BLORGFS_PRINT("BlorgVolumeDirectoryControl: Enqueue to Fsp\n");
-                    return BlorgFsdPostRequest(Irp, IrpSp);
-                }
-
-                if (ccb->SearchPattern.Buffer || FlagOn(ccb->Flags, CCB_FLAG_MATCH_ALL))
-                {
-                    initialQuery = FALSE;
-
-                    if (restartScan)
-                    {
-                        ccb->CurrentIndex = 0;
-                    }
-                    else
-                    {
-                        ExConvertExclusiveToSharedLite(dcb->Header.Resource);
-                    }
-                }
-            }
-            else if (restartScan)
-            {
-                if (!ExAcquireResourceExclusiveLite(dcb->Header.Resource, BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_WAIT)))
-                {
-                    BLORGFS_PRINT("BlorgVolumeDirectoryControl: Enqueue to Fsp\n");
-                    return BlorgFsdPostRequest(Irp, IrpSp);
-                }
-
-                ccb->CurrentIndex = 0;
-            }
-            else
-            {
-                if (!ExAcquireResourceSharedLite(dcb->Header.Resource, BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_WAIT)))
-                {
-                    BLORGFS_PRINT("BlorgVolumeDirectoryControl: Enqueue to Fsp\n");
-                    return BlorgFsdPostRequest(Irp, IrpSp);
-                }
-            }
-
-            PUNICODE_STRING pattern = IrpSp->Parameters.QueryDirectory.FileName;
-            BOOLEAN hasPattern = pattern && pattern->Buffer && (0 < pattern->Length);
-
-            if ((initialQuery || restartScan) && !netDone)
-            {
-                RtlZeroMemory(&ccb->Flags, sizeof(ULONGLONG));
-
-                if (ccb->SearchPattern.Buffer)
-                {
-                    RtlFreeUnicodeString(&ccb->SearchPattern);
-                    RtlZeroMemory(&ccb->SearchPattern, sizeof(UNICODE_STRING));
-                }
-
-                if (!hasPattern)
-                {
-                    SetFlag(ccb->Flags, CCB_FLAG_MATCH_ALL);
-                }
-                else
-                {
-                    result = RtlUpcaseUnicodeString(&ccb->SearchPattern, pattern, TRUE);
-
-                    if (!NT_SUCCESS(result))
-                    {
-                        ExReleaseResourceLite(dcb->Header.Resource);
-                        return result;
-                    }
-
-                    if ((sizeof(WCHAR) == ccb->SearchPattern.Length) && (L'*' == ccb->SearchPattern.Buffer[0]))
-                    {
-                        SetFlag(ccb->Flags, CCB_FLAG_MATCH_ALL);
-                    }
-                }
-            }
-
-            BOOLEAN freshSnapshot = !netDone && (initialQuery || restartScan);
-            BOOLEAN refreshOwed = FALSE;
-
-            NT_ASSERT(!freshSnapshot || ExIsResourceAcquiredExclusiveLite(dcb->Header.Resource));
-
-            if (freshSnapshot)
-            {
-                BlorgReleaseDirectoryInfo(ccb->Entries);
-                ccb->Entries = NULL;
-            }
-
-            if (!ReadPointerAcquire(C_CAST(PVOID volatile*, &ccb->Entries)))
-            {
-                BOOLEAN stale = FALSE;
-                PDIRECTORY_INFO snapshot = BlorgPathCacheLookupListing(&dcb->FullPath, TRUE, &stale, &refreshOwed, NULL);
-
-                if (!snapshot)
-                {
-                    ExReleaseResourceLite(dcb->Header.Resource);
-
-                    if (!BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_IN_FSP))
-                    {
-                        BLORGFS_PRINT("BlorgVolumeDirectoryControl: Enqueue to Fsp\n");
-                        return BlorgFsdPostRequest(Irp, IrpSp);
-                    }
-
-                    BLORGFS_STAT_INC(ListingCacheMisses);
-                    return DirCtrlFetch(Irp, dcb);
-                }
-
-                if (stale)
-                {
-                    BLORGFS_STAT_INC(ListingCacheStaleHits);
-                }
-                else
-                {
-                    BLORGFS_STAT_INC(ListingCacheHits);
-                }
-
-                DirCtrlInstallSnapshot(ccb, snapshot);
-            }
-
-            if (!ccb->Entries)
-            {
-                ExReleaseResourceLite(dcb->Header.Resource);
-                return STATUS_NO_MORE_FILES;
-            }
-
-            ULONG remainingLength = IrpSp->Parameters.QueryDirectory.Length;
-            BOOLEAN updateCcb = FALSE;
-            ULONG index = (indexSpecified) ? IrpSp->Parameters.QueryDirectory.FileIndex : C_CAST(ULONG, ccb->CurrentIndex);
-
-            ULONG totalEntries = C_CAST(ULONG, ccb->Entries->FileCount + ccb->Entries->SubDirCount);
-
-            PFILL_ROUTINE fill = NULL;
-
-            switch (IrpSp->Parameters.QueryDirectory.FileInformationClass)
-            {
-                case FileIdBothDirectoryInformation:
-                {
-                    fill = DirCtrlFillFileIdBothDirInfo;
-                    break;
-                }
-                case FileFullDirectoryInformation:
-                {
-                    fill = DirCtrlFillFileFullDirInfo;
-                    break;
-                }
-                case FileBothDirectoryInformation:
-                {
-                    fill = DirCtrlFillFileBothDirInfo;
-                    break;
-                }
-                case FileDirectoryInformation:
-                case FileIdFullDirectoryInformation:
-                case FileNamesInformation:
-                {
-                    result = STATUS_NOT_IMPLEMENTED;
-                    break;
-                }
-                default:
-                {
-                    result = STATUS_INVALID_INFO_CLASS;
-                }
-            }
-
-            PVOID scratch = NULL;
-
-            if (fill)
-            {
-                scratch = ExAllocatePoolUninitialized(PagedPool, DIRCTRL_ENTRY_MAX_BYTES, DIRCTRL_ENTRY_TAG);
-
-                if (!scratch)
-                {
-                    result = STATUS_INSUFFICIENT_RESOURCES;
-                }
-            }
-
-            if (scratch)
-            {
-                __try
-                {
-                    PVOID buffer = (!Irp->MdlAddress) ?
-                        Irp->UserBuffer :
-                        MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
-
-                    if (!buffer)
-                    {
-                        result = STATUS_INSUFFICIENT_RESOURCES;
-                    }
-                    else
-                    {
-                        SIZE_T used = 0;
-                        result = DirCtrlEnumerateDirectoryEntries(
-                            ccb,
-                            index,
-                            totalEntries,
-                            &ccb->SearchPattern,
-                            ccb->Flags,
-                            returnSingleEntry,
-                            buffer,
-                            remainingLength,
-                            (!Irp->MdlAddress) ? Irp->RequestorMode : KernelMode,
-                            scratch,
-                            fill,
-                            &used,
-                            &index
-                        );
-
-                        if (NT_SUCCESS(result))
-                        {
-                            Irp->IoStatus.Information = used;
-                        }
-
-                        updateCcb = !indexSpecified;
-                    }
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER)
-                {
-                    updateCcb = FALSE;
-                    result = GetExceptionCode();
-                }
-
-                ExFreePool(scratch);
-            }
-
-            if (updateCcb)
-            {
-                ccb->CurrentIndex = index;
-            }
-
-            ExReleaseResourceLite(dcb->Header.Resource);
-
-            if (refreshOwed)
-            {
-                DirCtrlRefresh(&dcb->FullPath);
-            }
-
-            break;
+            return DirCtrlQuery(Irp, IrpSp);
         }
         case IRP_MN_NOTIFY_CHANGE_DIRECTORY:
         {
-            PDCB dcb = IrpSp->FileObject->FsContext;
-
-            if (BLORGFS_DCB_SIGNATURE != GET_NODE_TYPE(dcb) &&
-                BLORGFS_ROOT_DCB_SIGNATURE != GET_NODE_TYPE(dcb))
-            {
-                result = STATUS_INVALID_PARAMETER;
-                break;
-            }
-
-            PCCB ccb = IrpSp->FileObject->FsContext2;
-
-            if (!ccb)
-            {
-                result = STATUS_INVALID_PARAMETER;
-                break;
-            }
-
-            PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(dcb->VolumeDeviceObject);
-
-            FsRtlNotifyFullChangeDirectory(
-                devExt->NotifySync,
-                &devExt->NotifyList,
-                ccb,
-                C_CAST(PSTRING, &dcb->FullPath),
-                BooleanFlagOn(IrpSp->Flags, SL_WATCH_TREE),
-                FALSE,
-                IrpSp->Parameters.NotifyDirectory.CompletionFilter,
-                Irp,
-                NULL,
-                NULL);
-
-            result = STATUS_PENDING;
-            break;
+            return DirCtrlNotify(Irp, IrpSp);
         }
         default:
         {
             BLORGFS_LOG("UNHANDLED DirectoryControl minor=%u -> STATUS_INVALID_DEVICE_REQUEST\n", IrpSp->MinorFunction);
-            result = STATUS_INVALID_DEVICE_REQUEST;
+            return STATUS_INVALID_DEVICE_REQUEST;
         }
     }
-
-    return result;
 }
 
 //
@@ -1029,8 +778,6 @@ NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 //
 NTSTATUS BlorgDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
