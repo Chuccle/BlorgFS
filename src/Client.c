@@ -1971,38 +1971,27 @@ static VOID HttpIssueReceiveDispatch(HTTP_CONTEXT* Ctx)
 }
 
 //
-// Issues the next plaintext receive: header-phase (grows Buffer a page at
-// a time, bounded by HTTP_MAX_HEADER_BYTES in HttpParseHeaders) or
-// body-phase (exact remainder via WSK_FLAG_WAITALL, into
-// Buffer or the caller's MDL). Checks remaining stack first and expands via
-// callout if low -- see the stack-safety discussion above; Wait = FALSE is
-// required at DISPATCH_LEVEL (Wait = TRUE there returns
-// STATUS_INVALID_PARAMETER_4), and the callout is documented as not having
-// been invoked when expansion fails, so Ctx is untouched in that case --
-// but after a successful callout, the callout (and everything it did,
-// possibly including completing this request) has already run and Ctx may
-// already be freed. Two receive regimes are selected by whether headers
-// have been parsed yet (BodyOffset != 0): header phase posts the
-// remaining capacity and completes on whatever arrives (Flags = 0),
-// growing a page only once the headers have filled it (growing ahead of
-// that reallocated every zero-copy read's 2 KB header buffer before its
-// first receive, for room that only filled with body bytes to spill-copy),
-// and only re-posting while HttpParseHeaders keeps answering
-// STATUS_BUFFER_TOO_SMALL, which it stops doing past
-// HTTP_MAX_HEADER_BYTES; body phase
-// posts exactly the outstanding remainder with WSK_FLAG_WAITALL -- one
-// completion for the whole body rather than one per arriving segment,
-// into either the caller's locked MDL (TargetMdl set, body byte i at MDL
-// offset i) or Buffer, pre-grown to BodyEndOffset by HttpReadResponse.
-// The posted length must be exact: WAITALL only completes when the buffer
-// is filled or the connection breaks, so over-posting parks the request
-// until the receive watchdog kills it. A short or failed WAITALL
-// completion (peer close, cancellation) flows through HttpOnReceive ->
-// HttpReadResponse, which re-issues or fails via the same length checks.
-// The receive returns STATUS_PENDING once issued, even when HttpOnReceive
-// has already run inside the call, so Ctx is not touched after a pending
-// issue. Any other status is a failure before issue: HttpOnReceive never
-// runs, and the request is completed here.
+// Issues the next receive on a plaintext connection.
+//
+// Before the headers are parsed (BodyOffset 0) it posts whatever room Buffer
+// has and completes on what arrives. The buffer grows by a page only once
+// the headers have filled it: growing ahead of that reallocated every
+// zero-copy read's 2 KB header buffer for room only body bytes ever used.
+// HttpParseHeaders bounds how often, by HTTP_MAX_HEADER_BYTES.
+//
+// After it, it posts exactly what is left of the body with WSK_FLAG_WAITALL,
+// one completion rather than one per segment, into the caller's MDL or into
+// Buffer, which HttpReadResponse has already grown to hold it. The length
+// must be exact: WAITALL completes only on a full buffer or a broken
+// connection, so asking for more parks the request until the watchdog.
+//
+// Both can complete inline and come back here, so the stack is checked first
+// and expanded if low (see the stack-safety discussion above). Wait is FALSE
+// because TRUE is refused at DISPATCH_LEVEL. A callout that ran may have
+// completed the request and freed Ctx; one that could not be made did not
+// touch it. The same goes for a receive that returned STATUS_PENDING, which
+// HttpOnReceive may already have finished, and one that returned anything
+// else, for which it never runs.
 //
 static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
 {
@@ -2024,7 +2013,6 @@ static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
                 expandResult);
 
             HttpComplete(Ctx, STATUS_INSUFFICIENT_RESOURCES);
-            return;
         }
 
         return;
