@@ -441,6 +441,10 @@ The daily and weekly ones are deliberately not gates: a CBMC regression or
 a new CodeQL finding is worth waking up to, not worth blocking a merge that
 PREfast and the Fast tier already cleared.
 
+The three that compile the driver's sources take the flatcc build and the
+generated reader from one composite action,
+`.github/actions/flatbuffer-reader`.
+
 `codeql.yml`'s third trigger is the one worth understanding. Scheduled
 workflows only ever run on the default branch, so a change to what CodeQL
 analyses -- above all a query-pack pin in `.github/codeql/codeql-config.yml`
