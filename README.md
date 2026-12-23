@@ -16,7 +16,6 @@ tests/         everything that verifies it
   TlsTest/       RFC 8448 vectors        TlsFuzzTest/  record layer under ASan
   TlsHandshakeTest/  live openssl handshake
   PerfHarness/   workload driver and counter reader
-  VolumeTester/  volume-level behaviour against a mounted drive
 tools/         tiered check runner, metric comparison, crash triage,
                differential correctness harness; blorg, the Linux
                entrypoint for packaging and the test guest

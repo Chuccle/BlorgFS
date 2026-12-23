@@ -578,6 +578,76 @@ function Invoke-TestStep {
         }
         Invoke-Step 'service' $serviceRunning | Out-Null
 
+        # What the volume says it is, and that it answers the standard
+        # statistics query on \\.\B: itself rather than its root, which
+        # nothing else here opens. fsutil is no use for either: it refuses
+        # to ask a file system whose name it does not know for statistics.
+        Invoke-Step 'volume' -NeedsMount {
+            param($log)
+            if (-not ('BlorgVolume' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class BlorgVolume {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumeInformationW(string root, StringBuilder label, int labelChars, out uint serial,
+        out uint maxComponent, out uint flags, StringBuilder fileSystem, int fileSystemChars);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition,
+        uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle device, uint code, IntPtr input, uint inputBytes, byte[] output,
+        uint outputBytes, out uint returned, IntPtr overlapped);
+
+    public static uint Flags(string root) {
+        uint serial, maxComponent, flags;
+        if (!GetVolumeInformationW(root, null, 0, out serial, out maxComponent, out flags, null, 0)) throw new Win32Exception();
+        return flags;
+    }
+
+    // FSCTL_FILESYSTEM_GET_STATISTICS, a FILESYSTEM_STATISTICS per processor.
+    // GENERIC_READ, though the query needs no access: a volume opened for
+    // none is opened on the disk device, past the file system.
+    public static byte[] Statistics(string volume) {
+        using (SafeFileHandle handle = CreateFileW(volume, 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception();
+            byte[] output = new byte[65536];
+            uint returned;
+            if (!DeviceIoControl(handle, 0x90060, IntPtr.Zero, 0, output, (uint)output.Length, out returned, IntPtr.Zero)) throw new Win32Exception();
+            Array.Resize(ref output, (int)returned);
+            return output;
+        }
+    }
+}
+'@
+            }
+
+            $info = [System.IO.DriveInfo]::new($Drive)
+            $flags = [BlorgVolume]::Flags("${Drive}:\")
+            "format=$($info.DriveFormat) label=$($info.VolumeLabel) flags=$('0x{0:X8}' -f $flags)" | Write-StepLog -Log $log
+            if ($info.DriveFormat -cne 'BLORGFS') { return "the file system calls itself '$($info.DriveFormat)'" }
+            # FILE_READ_ONLY_VOLUME, which a program checks before it writes.
+            if (-not ($flags -band 0x00080000)) { return 'the volume does not report itself read-only' }
+
+            $reply = [BlorgVolume]::Statistics("\\.\${Drive}:")
+            if ($reply.Length -lt 56) { return "the statistics query answered $($reply.Length) bytes" }
+            $type = [BitConverter]::ToUInt16($reply, 0)
+            $stride = [BitConverter]::ToUInt32($reply, 4)
+            "statistics: $($reply.Length) bytes, type $type, $stride a processor" | Write-StepLog -Log $log
+            if ($type -ne 2) { return "statistics of type $type, not FILESYSTEM_STATISTICS_TYPE_FAT" }
+            if (-not $stride -or $reply.Length -ne $stride * [Environment]::ProcessorCount) {
+                return "$($reply.Length) bytes of statistics is not one $stride-byte entry a processor"
+            }
+            $true
+        } | Out-Null
+
         Invoke-Step 'listing' -NeedsMount {
             param($log)
             $want = Get-Content $corpusManifest -Raw -Encoding UTF8 | ConvertFrom-Json

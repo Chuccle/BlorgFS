@@ -46,9 +46,8 @@
 //  FSCTL_FILESYSTEM_GET_STATISTICS(_EX) is handled first and separately: it
 //  is a volume-wide query with no node to validate, so it must not fall
 //  through the FCB/DCB type checks the oplock codes need. Answering it in
-//  the documented FILESYSTEM_STATISTICS shape (Statistics.h) is what makes
-//  `fsutil fsinfo statistics B:` work against this volume rather than
-//  needing a bespoke tool. STATUS_BUFFER_OVERFLOW from the fill is a
+//  the documented FILESYSTEM_STATISTICS shape (Statistics.h) lets a caller
+//  that knows only the standard query read it. STATUS_BUFFER_OVERFLOW from the fill is a
 //  success outcome for these FSCTLs, not an error -- callers are expected
 //  to probe with a short buffer and resize -- so the status is returned
 //  as-is alongside the byte count. After FsRtlOplockFsctrl returns, the IRP

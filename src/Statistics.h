@@ -7,9 +7,10 @@
 //
 //  - The standard one. FSCTL_FILESYSTEM_GET_STATISTICS and its _EX
 //    variant, answered in the documented FILESYSTEM_STATISTICS /
-//    FAT_STATISTICS shape, so `fsutil fsinfo statistics B:` and anything
-//    else that already speaks this protocol works against this volume
-//    with no bespoke tooling. FILESYSTEM_STATISTICS_TYPE_FAT is the
+//    FAT_STATISTICS shape, so anything that already speaks this protocol
+//    works against this volume. `fsutil fsinfo statistics` does not: it
+//    refuses, by name, any file system but NTFS, ReFS and the FAT family
+//    before it asks. FILESYSTEM_STATISTICS_TYPE_FAT is the
 //    honest choice of the four documented types: this driver has no
 //    NTFS/ReFS metadata concepts to report, and FAT_STATISTICS's
 //    create/non-cached-read counters map cleanly onto what it does.

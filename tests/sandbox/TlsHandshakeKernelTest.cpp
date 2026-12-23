@@ -914,6 +914,69 @@ TEST_F(TlsHandshakeKernelTest, AFlightArrivingInPiecesIsDrainedOneWorkItemPerRec
     BlorgCloseWskSocketAsync(socket);
 }
 
+//
+// A server sends its NewSessionTicket straight after its Finished, so part
+// of it usually shares the last receive. Those bytes are application-keyed
+// records the handshake cannot read, and the first request drains them: lost
+// here, every sequence number after them would be off by one and the first
+// response would fail to decrypt.
+//
+TEST_F(TlsHandshakeKernelTest, BytesBehindTheServersFinishedAreLeftForTheFirstRequest)
+{
+    FakeTlsServer server;
+    ASSERT_TRUE(server.GenerateKeys());
+
+    UCHAR pin[TLS_HASH_LEN];
+    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSha256(server.Spki, TLS_SPKI_DER_LEN, pin));
+    BlorgTlsSetPin(pin);
+
+    PKSOCKET socket = StartAndCaptureClientHello(&server);
+
+    UCHAR response[2048];
+    ULONG responseLen = server.BuildServerHelloRecord(response);
+    ASSERT_TRUE(server.DeriveHandshakeSecrets());
+    responseLen += server.BuildEncryptedFlightRecord(response + responseLen);
+
+    static const UCHAR ticket[] = { 0x17, 0x03, 0x03, 0x00, 0x20, 0xDE, 0xAD, 0xBE, 0xEF };
+    memcpy(response + responseLen, ticket, sizeof(ticket));
+
+    DeliverServerResponse(response, responseLen + sizeof(ticket));
+
+    ASSERT_EQ(1, Result.Calls);
+    ASSERT_EQ(STATUS_SUCCESS, Result.Status);
+    ASSERT_EQ(sizeof(ticket), socket->TlsRecvLength - socket->TlsRecvOffset);
+    EXPECT_EQ(0, memcmp(ticket, socket->TlsRecvBuffer + socket->TlsRecvOffset, sizeof(ticket)));
+    EXPECT_EQ(0u, socket->Tls.ReadSeq);
+
+    BlorgCloseWskSocketAsync(socket);
+}
+
+//
+// The work item every receive is drained from is allocated before anything
+// is sent, so running out of memory fails the handshake once, here, rather
+// than leaving a completion with nowhere to go.
+//
+TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnceBeforeSendingWithoutAWorkItem)
+{
+    PKSOCKET socket = AcquireSocket();
+    ASSERT_NE(nullptr, socket);
+
+    WSK_MODEL_BEHAVIOUR never = {};
+    never.Completion = WskModelDeferred;
+    never.Status = STATUS_SUCCESS;
+    WskModelSetSendBehaviour(&never);
+
+    ShimFailNextWorkItem();
+    BlorgTlsStartHandshakeAsync(socket, OnHandshakeDone, nullptr);
+
+    EXPECT_EQ(1, Result.Calls);
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, Result.Status);
+    EXPECT_EQ(TlsHandshakeFailed, socket->Tls.State);
+    EXPECT_EQ(0, WskModelDeferredCount()) << "nothing may have been sent";
+
+    BlorgCloseWskSocketAsync(socket);
+}
+
 TEST_F(TlsHandshakeKernelTest, HandshakeFailsWhenServerSendsAlertInsteadOfServerHello)
 {
     FakeTlsServer server;

@@ -309,8 +309,7 @@ if ($runsBuild) {
         @('tests\sandbox\SocketSandbox.vcxproj', 'build:SocketSandbox'),
         @('tests\sandbox\NodeTableSandbox.vcxproj', 'build:NodeTableSandbox'),
         @('tests\sandbox\DispatchSandbox.vcxproj', 'build:DispatchSandbox'),
-        @('tests\sandbox\TlsHandshakeSandbox.vcxproj', 'build:TlsHandshakeSandbox'),
-        @('tests\VolumeTester\VolumeTester.vcxproj', 'build:VolumeTester'))) {
+        @('tests\sandbox\TlsHandshakeSandbox.vcxproj', 'build:TlsHandshakeSandbox'))) {
         $ok = (Invoke-Build $p[0] $p[1]) -and $ok
     }
 
