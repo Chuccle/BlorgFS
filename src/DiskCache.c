@@ -704,20 +704,12 @@ static NTSTATUS DiskCacheOpen(const UNICODE_STRING* Path, ACCESS_MASK Access, UL
 //
 static NTSTATUS DiskCacheCreateParent(const UNICODE_STRING* Path)
 {
-    UNICODE_STRING parent = *Path;
+    UNICODE_STRING parent;
 
-    while (parent.Length > 0 && L'\\' != parent.Buffer[(parent.Length / sizeof(WCHAR)) - 1])
-    {
-        parent.Length -= sizeof(WCHAR);
-    }
-
-    if (parent.Length <= sizeof(WCHAR))
+    if (!BlorgSplitPath(Path, &parent, NULL))
     {
         return STATUS_OBJECT_PATH_INVALID;
     }
-
-    parent.Length -= sizeof(WCHAR);
-    parent.MaximumLength = parent.Length;
 
     HANDLE directory;
     NTSTATUS status = DiskCacheOpen(&parent, FILE_LIST_DIRECTORY, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, &directory);

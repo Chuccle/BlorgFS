@@ -70,10 +70,12 @@ VOID BlorgReleaseDirectoryInfo(PDIRECTORY_INFO DirInfo);
 // NamesOffset on, then Index chains each into the name index, through
 // which Find looks a name up: the first entry, files before
 // subdirectories, whose name equals Name case-insensitively, as *Entry
-// counting files first. PASSIVE_LEVEL.
+// counting files first. GetEntryName gives the name of an entry so counted,
+// aliasing the listing. PASSIVE_LEVEL.
 //
 PDIRECTORY_INFO BlorgAllocateDirectoryInfo(SIZE_T FileCount, SIZE_T SubDirCount, SIZE_T NameBytes);
 VOID BlorgIndexDirectoryInfo(PDIRECTORY_INFO DirInfo);
+VOID BlorgGetDirectoryEntryName(PDIRECTORY_INFO DirInfo, SIZE_T Entry, PUNICODE_STRING Name);
 BOOLEAN BlorgFindDirectoryEntry(PDIRECTORY_INFO DirInfo, const UNICODE_STRING* Name, PSIZE_T Entry);
 PDIRECTORY_DESCENDANT BlorgTakeDescendants(PDIRECTORY_INFO DirInfo, PSIZE_T Count);
 VOID BlorgReleaseDescendants(PDIRECTORY_DESCENDANT Descendants, SIZE_T Count);

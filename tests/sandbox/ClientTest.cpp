@@ -1505,7 +1505,7 @@ TEST_F(HttpClientSubtreeTest, APathWithNoRoomForTheSubtreeQueryIsRefused)
 
 //
 // A decoded listing keeps each name once, after its entries and its name
-// index, NUL-terminated because DirCtrl enumerates it so, and finds every
+// index, NUL-terminated as its Name field promises, and finds every
 // one through the index whatever its case, files first. The root of
 // kSubtreeOutOfOrder lists the file r.bin and the subdirectories a and b.
 // Names laid over one another, a terminator left out, or an index that

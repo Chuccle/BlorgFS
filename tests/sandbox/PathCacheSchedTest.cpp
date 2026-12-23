@@ -5,11 +5,10 @@
 // Each bucket is guarded by its own EX_PUSH_LOCK, so within one bucket the
 // lock already serializes everything -- that is an ordinary instance of
 // the push-lock protocol this project has proven correct elsewhere. The
-// risk specific to sharding is different: PathCache.Count is one counter
-// shared by every bucket, updated via a plain Interlocked op from inside
-// whichever bucket's lock happens to be held, so two threads working
-// entirely different buckets -- different locks, no shared critical
-// section -- must still never lose an update to it.
+// risk specific to sharding is different: the invalidation sequence is one
+// counter shared by every bucket, so threads working entirely different
+// buckets -- different locks, no shared critical section -- still order
+// against each other through it.
 //
 // This drives three threads across the real public API -- an insert, a
 // targeted invalidate of an unrelated path, and a racing lookup -- through
@@ -84,7 +83,7 @@ void LookupThread(void* Parameter)
     PathCacheProof* proof = (PathCacheProof*)Parameter;
 
     DIRECTORY_ENTRY_METADATA out = {};
-    BlorgPathCacheLookup(&proof->Inserted, &out);
+    BlorgPathCacheLookup(&proof->Inserted, &out, nullptr);
 
     InterlockedIncrement(&proof->LookupRan);
 }
@@ -274,7 +273,7 @@ void TicketProofTeardown(void* Parameter)
 
     BlorgReleaseDirectoryInfo(listing);
 
-    if ((PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr)) && !readerCurrent)
+    if ((PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr, nullptr)) && !readerCurrent)
     {
         proof->Violations++;
     }
@@ -391,7 +390,7 @@ void ListingProvenanceTeardown(void* Parameter)
 {
     ListingProvenanceProof* proof = (ListingProvenanceProof*)Parameter;
 
-    if (PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr))
+    if (PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr, nullptr))
     {
         proof->Violations++;
     }
@@ -540,7 +539,7 @@ void StampLookupThread(void* Parameter)
 
     DIRECTORY_ENTRY_METADATA meta = {};
     BlorgPathCacheTakeTicket(&proof->Ticket);
-    proof->Hit = (PathCacheExists == BlorgPathCacheLookupDated(&proof->Path, &meta, &proof->Ticket));
+    proof->Hit = (PathCacheExists == BlorgPathCacheLookup(&proof->Path, &meta, &proof->Ticket));
 
     if (proof->Hit)
     {

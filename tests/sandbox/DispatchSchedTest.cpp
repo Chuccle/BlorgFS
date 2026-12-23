@@ -19,7 +19,7 @@
 // - leaves ShareAccess.OpenCount or the FCB's RefCount inconsistent with
 //   the number of opens that actually reported success.
 //
-// CreateOpenExistingFcb and CreateApplyShareAccess are `static inline` in
+// CreateOpenNode and CreateApplyShareAccess are `static` in
 // Create.c, so they are not reachable from a different translation unit --
 // which is exactly why this drives BlorgCreate itself rather than them: the
 // alternative would be re-declaring driver internals as external, testing
@@ -27,7 +27,7 @@
 //
 // BLIND SPOT, FOUND BY MUTATION, NOT CLOSED. Deleting
 // ExAcquireResourceExclusiveLite(Fcb->Header.Resource, TRUE) /
-// ExReleaseResourceLite from CreateOpenExistingFcb -- removing the lock
+// ExReleaseResourceLite from CreateOpenNode -- removing the lock
 // entirely, the exact class of bug "concurrent dispatch synchronisation"
 // names -- does NOT fail this test. It runs FEWER schedules (252 vs the
 // real code's 3432) and passes clean.
@@ -118,7 +118,7 @@ struct DispatchProof
 
     //
     // The B: symlink's backing disk device object, normally set once by
-    // DriverCreateDiskDeviceObject at mount and read by CreateOpenExistingFcb
+    // DriverCreateDiskDeviceObject at mount and read by CreateOpenNode
     // to wire FileObject->Vpb on a successful open. Modelled here as a bare
     // DEVICE_OBJECT with a VPB, not through the real disk-device creation
     // path -- BlorgVolumeCreate never touches its contents beyond this one

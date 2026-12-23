@@ -147,7 +147,7 @@ protected:
     static PATH_CACHE_RESULT Lookup(const std::wstring& Text)
     {
         UNICODE_STRING path = Path(Text);
-        return BlorgPathCacheLookup(&path, nullptr);
+        return BlorgPathCacheLookup(&path, nullptr, nullptr);
     }
 
     static void PublishListing(const std::wstring& Dir)

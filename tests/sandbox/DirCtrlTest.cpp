@@ -1,8 +1,8 @@
 ﻿//
 // Coverage for the real DirCtrl.c: BlorgVolumeDirectoryControl's
 // QUERY_DIRECTORY enumeration (DirCtrlMatchPattern,
-// DirCtrlEnumerateDirectoryEntries, and all three FILE_*_DIR_INFORMATION
-// fill routines), NOTIFY_CHANGE_DIRECTORY registration, and the
+// DirCtrlEnumerate, and every directory information class's
+// layout), NOTIFY_CHANGE_DIRECTORY registration, and the
 // dispatch-entry device-type routing -- none of which any other sandbox
 // target drives.
 //
@@ -376,7 +376,7 @@ TEST_F(DirCtrlTest, NoFileNameMatchesEveryEntry)
 }
 
 ///////////////////////////////////////////////////////////////////////////
-// DirCtrlEnumerateDirectoryEntries: buffer sizing and resume
+// DirCtrlEnumerate: buffer sizing and resume
 ///////////////////////////////////////////////////////////////////////////
 
 TEST_F(DirCtrlTest, BufferTooSmallForTheFirstEntryOverflows)
@@ -510,26 +510,67 @@ TEST_F(DirCtrlTest, FileFullDirectoryInformationFillsAnEntry)
     EXPECT_EQ(0, memcmp(entry->FileName, L"file0.bin", entry->FileNameLength));
 }
 
-TEST_F(DirCtrlTest, UnimplementedInformationClassesReportNotImplemented)
+//
+// One routine fills every class (DirCtrlFillEntry), told apart only by where
+// the name starts, so each class is read back through its own type: a wrong
+// offset would put the name in the wrong place for exactly one of them. The
+// buffer starts dirty, so a field the routine left unwritten shows.
+//
+TEST_F(DirCtrlTest, EveryInformationClassFillsItsOwnLayout)
 {
-    SeedListing(1, 0);
-    unsigned char buffer[512] = {};
+    SeedListing(1, 1);
 
-    for (FILE_INFORMATION_CLASS cls : { FileDirectoryInformation, FileIdFullDirectoryInformation, FileNamesInformation })
+    const auto check = [&](FILE_INFORMATION_CLASS cls, ULONG nameOffset, bool hasAttributes)
     {
-        QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, cls, buffer, sizeof(buffer));
-        EXPECT_EQ(STATUS_NOT_IMPLEMENTED, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+        unsigned char buffer[512];
+        memset(buffer, 0xCC, sizeof(buffer));
+        QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, cls, buffer, sizeof(buffer), SL_RESTART_SCAN);
+        ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack)) << cls;
 
-        // Fresh CCB state for the next class in the loop -- each iteration
-        // is otherwise a restart-scan-equivalent initial query.
-        Ccb->CurrentIndex = 0;
-        RtlZeroMemory(&Ccb->Flags, sizeof(Ccb->Flags));
-        if (Ccb->SearchPattern.Buffer)
+        const wchar_t* names[] = { L"file0.bin", L"dir0" };
+        const ULONG attributes[] = { FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_DIRECTORY };
+        ULONG offset = 0;
+
+        for (int i = 0; i < 2; ++i)
         {
-            RtlFreeUnicodeString(&Ccb->SearchPattern);
-            RtlZeroMemory(&Ccb->SearchPattern, sizeof(Ccb->SearchPattern));
+            auto* entry = reinterpret_cast<PFILE_DIRECTORY_INFORMATION>(buffer + offset);
+            const ULONG length = hasAttributes
+                ? entry->FileNameLength
+                : reinterpret_cast<PFILE_NAMES_INFORMATION>(entry)->FileNameLength;
+
+            ASSERT_EQ(wcslen(names[i]) * sizeof(WCHAR), length) << cls;
+            EXPECT_EQ(0, memcmp(buffer + offset + nameOffset, names[i], length)) << cls;
+            EXPECT_EQ((ULONG)i, entry->FileIndex) << cls;
+
+            if (hasAttributes)
+            {
+                EXPECT_EQ(attributes[i], entry->FileAttributes) << cls;
+
+                for (ULONG b = FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName); b < nameOffset; ++b)
+                {
+                    EXPECT_EQ(0, buffer[offset + b]) << cls << " left byte " << b << " unwritten";
+                }
+            }
+
+            if (0 == i)
+            {
+                ASSERT_NE(0u, entry->NextEntryOffset) << cls;
+            }
+            else
+            {
+                EXPECT_EQ(0u, entry->NextEntryOffset) << cls;
+            }
+
+            offset += entry->NextEntryOffset;
         }
-    }
+    };
+
+    check(FileDirectoryInformation, FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName), true);
+    check(FileFullDirectoryInformation, FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName), true);
+    check(FileIdFullDirectoryInformation, FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileName), true);
+    check(FileBothDirectoryInformation, FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName), true);
+    check(FileIdBothDirectoryInformation, FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName), true);
+    check(FileNamesInformation, FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName), false);
 }
 
 TEST_F(DirCtrlTest, UnknownInformationClassReturnsInvalidInfoClass)
@@ -700,7 +741,7 @@ TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
     EXPECT_EQ(before + 3, BlorgStatisticsForCurrentProcessor()->ListingsPrefetched);
     UNICODE_STRING rootFile = Path(L"\\media\\r.bin");
     DIRECTORY_ENTRY_METADATA rootMeta = {};
-    ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&rootFile, &rootMeta));
+    ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&rootFile, &rootMeta, nullptr));
     EXPECT_EQ(4096u, rootMeta.Size);
 
     struct ExpectedListing
