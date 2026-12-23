@@ -1,0 +1,63 @@
+name: Generate the FlatBuffers reader
+description: Builds the pinned flatcc and generates the driver's schema reader into generated/
+
+runs:
+  using: composite
+  steps:
+    - name: Get flatcc commit hash
+      id: flatcc
+      shell: pwsh
+      run: |
+        $hash = git -C third_party/flatcc rev-parse HEAD
+        if ($LASTEXITCODE -ne 0) { throw "third_party/flatcc is not checked out" }
+        echo "hash=$hash" >> $env:GITHUB_OUTPUT
+
+    - name: Cache flatcc build
+      id: cache
+      uses: actions/cache@v5
+      with:
+        path: |
+          third_party/flatcc/bin/Release
+          third_party/flatcc/build/MSVC
+        key: ${{ runner.os }}-flatcc-${{ steps.flatcc.outputs.hash }}
+
+    - name: Install build tools
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
+
+    # pwsh, not cmd: a cmd step reports only its last command's exit code.
+    - name: Build flatcc compiler
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        New-Item -ItemType Directory -Force -Path third_party\flatcc\build\MSVC | Out-Null
+        Push-Location third_party\flatcc\build\MSVC
+        try {
+          # Quoted: PowerShell truncates it to "3" otherwise.
+          cmake '-DCMAKE_POLICY_VERSION_MINIMUM=3.5' ..\..
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit code $LASTEXITCODE" }
+
+          cmake --build . --config Release
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed with exit code $LASTEXITCODE" }
+        } finally {
+          Pop-Location
+        }
+
+    - name: Create generated flatbuffer files
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $flatcc = "third_party\flatcc\bin\Release\flatcc.exe"
+        $schema = "third_party\schemas\metadata_flatbuffer.fbs"
+
+        if (-not (Test-Path $flatcc))  { throw "flatcc compiler missing at $flatcc -- the flatcc build step did not produce it" }
+        if (-not (Test-Path $schema))  { throw "schema missing at $schema -- is the schemas submodule checked out?" }
+
+        New-Item -ItemType Directory -Force -Path generated | Out-Null
+        & $flatcc -rv --common_reader -o generated $schema
+        if ($LASTEXITCODE -ne 0) { throw "flatcc codegen failed with exit code $LASTEXITCODE" }
+
+        $reader = "generated\metadata_flatbuffer_reader.h"
+        if (-not (Test-Path $reader)) { throw "flatcc reported success but $reader was not produced" }
