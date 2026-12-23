@@ -28,17 +28,20 @@ protected:
     void SetUp() override
     {
         //
-        // A clean window for every test, through the real Reset() path
-        // rather than a test-only shortcut, without touching the table
-        // allocation or ProcessorCount the environment already set up.
-        // Reset() now clears everything a test can observe, in-flight
-        // depth included, because that depth is derived from the counters
-        // it zeroes rather than held beside them.
+        // A new table, since a reset keeps the fetches in flight and these
+        // tests leave some that never settle.
         //
-        BlorgStatisticsReset();
+        BlorgStatisticsCleanup();
+        ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
 
         Block = BlorgStatisticsForCurrentProcessor();
         ASSERT_NE(nullptr, Block);
+    }
+
+    void TearDown() override
+    {
+        BlorgStatisticsCleanup();
+        ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
     }
 
     PBLORGFS_STATISTICS Block = nullptr;
@@ -194,18 +197,13 @@ TEST_F(StatisticsTest, InFlightCountsAFailedFetchAsSettled)
 ///////////////////////////////////////////////////////////////////////////
 
 //
-// Reset clears the counters, and in-flight goes with them because it is
-// derived from them rather than held separately.
+// Reset clears the counters, but not the fetches in flight: they settle in
+// the new window, so it has to have seen them issued. The depth is not only
+// reported -- the read-ahead policy grows a granule only while the transport
+// is quiet by it -- and one that forgot them would read low by that many for
+// good, which is what the second half of this counts out.
 //
-// That is a real behaviour change from the gauge this replaced, which
-// survived a reset deliberately so a window opened mid-load did not report
-// a negative depth. The derived form cannot go negative -- the difference
-// is clamped at zero -- and a fetch outstanding across a reset now settles
-// into a window that never saw it issued, which reads as zero rather than
-// as a phantom. Zero is the honest answer for a window that did not
-// observe the issue.
-//
-TEST_F(StatisticsTest, ResetZeroesCountersAndTheDepthDerivedFromThem)
+TEST_F(StatisticsTest, ResetZeroesTheCountersAndKeepsTheFetchesInFlight)
 {
     BLORGFS_STAT_ADD(FetchBytes, 999);
     BLORGFS_STAT_INC(FetchesIssued);
@@ -223,15 +221,23 @@ TEST_F(StatisticsTest, ResetZeroesCountersAndTheDepthDerivedFromThem)
     BlorgStatisticsQuery(&after);
 
     EXPECT_EQ(0u, after.Totals.FetchBytes);
-    EXPECT_EQ(0, after.FetchesActive)
-        << "depth is derived from the counters the reset just cleared";
+    EXPECT_EQ(1u, after.Totals.FetchesIssued) << "the one in flight, which settles in this window";
+    EXPECT_EQ(0u, after.Totals.FetchesCompleted);
+    EXPECT_EQ(1, after.FetchesActive);
     EXPECT_GT(after.EpochQpc, before.EpochQpc) << "Reset must restamp the epoch to start a fresh window";
+
+    BLORGFS_STAT_INC(FetchesCompleted);
+    EXPECT_EQ(0, BlorgStatisticsFetchesActive());
+
+    BLORGFS_STAT_INC(FetchesIssued);
+    EXPECT_EQ(1, BlorgStatisticsFetchesActive()) << "a fetch issued after the carried one settled must be seen";
 }
 
 //
 // Settled outrunning issued would make the subtraction wrap into an
-// enormous positive depth, which is exactly the shape a reset mid-load
-// produces.
+// enormous positive depth. A reader summing processors while they count can
+// see that: an issue on one it has passed and the completion on one it has
+// not.
 //
 TEST_F(StatisticsTest, InFlightClampsRatherThanWrappingWhenSettledLeadsIssued)
 {

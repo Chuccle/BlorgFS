@@ -404,7 +404,7 @@ static NTSTATUS TlsImportEccKey(
 NTSTATUS BlorgTlsEcdhGenerateKeyPair(UCHAR PrivateKeyOut[TLS_ECC_COORD_LEN], UCHAR PublicKeyOut[TLS_ECC_PUBKEY_LEN])
 {
     BCRYPT_KEY_HANDLE keyHandle = NULL;
-    TLS_ECC_BLOB blob;
+    TLS_ECC_BLOB blob = { 0 };
     ULONG resultLen;
 
     NTSTATUS status = BCryptGenerateKeyPair(TlsEcdhP256Provider, &keyHandle, TLS_ECC_COORD_LEN * 8, 0);
