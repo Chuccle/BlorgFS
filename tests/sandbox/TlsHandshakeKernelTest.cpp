@@ -43,6 +43,8 @@ extern "C" {
 #include "..\..\src\TlsHandshake.h"
 }
 
+#include "../P256Spki.h"
+
 namespace
 {
 
@@ -228,7 +230,7 @@ struct FakeTlsServer
         ServerLongTermPublic[0] = 0x04;
         memcpy(ServerLongTermPublic + 1, pubBlob + sizeof(BCRYPT_ECCKEY_BLOB), 2 * TLS_ECC_COORD_LEN);
 
-        if (!NT_SUCCESS(BlorgTlsEncodeP256SubjectPublicKeyInfo(ServerLongTermPublic, Spki))) return false;
+        EncodeP256Spki(ServerLongTermPublic, Spki);
 
         LeafCertDerLen = BuildFakeLeafCertificate(Spki, LeafCertDer);
         return LeafCertDerLen > 0;
@@ -845,6 +847,33 @@ TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnUnsupportedServerHelloCipherSuite
 
     EXPECT_EQ(1, Result.Calls);
     EXPECT_FALSE(NT_SUCCESS(Result.Status));
+    EXPECT_EQ(TlsHandshakeFailed, socket->Tls.State);
+
+    BlorgCloseWskSocketAsync(socket);
+}
+
+//
+// The handshake's receive checks the stack before each record. With none
+// left and none to be had, it fails the handshake once, short of the
+// ServerHello it would otherwise have accepted.
+//
+TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnceWhenTheStackCannotGrow)
+{
+    FakeTlsServer server;
+    ASSERT_TRUE(server.GenerateKeys());
+
+    PKSOCKET socket = StartAndCaptureClientHello(&server);
+
+    UCHAR response[256];
+    ULONG responseLen = server.BuildServerHelloRecord(response);
+    ASSERT_GT(responseLen, 0u);
+
+    ShimSetRemainingStack(1024);
+    ShimFailNextStackExpansion();
+    DeliverServerResponse(response, responseLen);
+
+    EXPECT_EQ(1, Result.Calls);
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, Result.Status);
     EXPECT_EQ(TlsHandshakeFailed, socket->Tls.State);
 
     BlorgCloseWskSocketAsync(socket);

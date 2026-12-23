@@ -195,7 +195,6 @@ ULONG WskModelConnects(VOID);
 //
 USHORT WskModelLastLocalFamily(VOID);
 USHORT WskModelLastRemoteFamily(VOID);
-ULONG WskModelSends(VOID);
 ULONG WskModelReceives(VOID);
 ULONG WskModelCloses(VOID);
 

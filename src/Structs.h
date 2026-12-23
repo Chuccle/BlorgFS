@@ -763,7 +763,6 @@ CHECK_PADDING_BETWEEN(CCB, Entries, ReadAheadGranularity);
 CHECK_PADDING_BETWEEN(CCB, ReadAheadGranularity, ReadAheadAgreement);
 CHECK_PADDING_END(CCB, ReadAheadAgreement);
 
-typedef FCB VCB;
 typedef PFCB PVCB;
 
 //

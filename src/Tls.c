@@ -810,31 +810,6 @@ cleanup:
 }
 
 //
-// Fills in the fixed RFC 5480 SubjectPublicKeyInfo template for id-ecPublicKey
-// + prime256v1 (SEQUENCE(89) { SEQUENCE(19) { OID id-ecPublicKey(9), OID
-// prime256v1(10) }, BIT STRING(66) { 0 unused bits, 0x04||X||Y(65) } }) with
-// the given uncompressed public point. Every field has a fixed, known length
-// -- no ASN.1 variable-length integers appear anywhere in a P-256 SPKI, so
-// this is a template fill-in, not a general encoder.
-//
-NTSTATUS BlorgTlsEncodeP256SubjectPublicKeyInfo(const UCHAR PublicKey[TLS_ECC_PUBKEY_LEN], UCHAR DerOut[TLS_SPKI_DER_LEN])
-{
-    static const UCHAR header[] =
-    {
-        0x30, 0x59,
-        0x30, 0x13,
-        0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
-        0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07,
-        0x03, 0x42, 0x00
-    };
-
-    RtlCopyMemory(DerOut, header, sizeof(header));
-    RtlCopyMemory(DerOut + sizeof(header), PublicKey, TLS_ECC_PUBKEY_LEN);
-
-    return STATUS_SUCCESS;
-}
-
-//
 // Validates a DER SubjectPublicKeyInfo against the exact fixed P-256 header
 // and extracts the uncompressed public point. Fails closed on anything that
 // doesn't match this exact shape -- wrong key type, unrecognised OID, or

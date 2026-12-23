@@ -104,12 +104,10 @@ VOID SandboxCleanup(VOID);
 
 VOID SandboxSetPeerScript(const SANDBOX_STEP* Steps, SIZE_T StepCount);
 
-// Fails the next N socket acquisitions, for the connect-failure paths.
-VOID SandboxFailNextAcquires(ULONG Count);
-
 //
-// The same, with the status a failed connect reports: STATUS_IO_TIMEOUT is
-// what the real connect watchdog produces, and the client retries only that.
+// Fails the next N socket acquisitions with Status, for the connect-failure
+// paths: STATUS_IO_TIMEOUT is what the real connect watchdog produces, and
+// the client retries only that.
 //
 VOID SandboxFailNextAcquiresWith(ULONG Count, NTSTATUS Status);
 
@@ -165,9 +163,7 @@ ULONG SandboxSocketsParked(VOID);
 
 // Counters a scenario asserts on.
 ULONG SandboxSocketsCreated(VOID);
-ULONG SandboxSocketsClosed(VOID);
 ULONG SandboxSocketsPooled(VOID);
-ULONG SandboxSocketsLive(VOID);
 
 VOID SandboxSocketsReset(VOID);
 

@@ -17,9 +17,7 @@ static const SANDBOX_STEP* ScriptSteps = NULL;
 static SIZE_T ScriptStepCount = 0;
 
 static ULONG SocketsCreated = 0;
-static ULONG SocketsClosed = 0;
 static ULONG SocketsPooled = 0;
-static ULONG SocketsLive = 0;
 static ULONG AcquireFailuresPending = 0;
 static NTSTATUS AcquireFailureStatus = STATUS_CONNECTION_DISCONNECTED;
 
@@ -146,11 +144,6 @@ VOID SandboxSetPeerScript(const SANDBOX_STEP* Steps, SIZE_T StepCount)
     ScriptStepCount = StepCount;
 }
 
-VOID SandboxFailNextAcquires(ULONG Count)
-{
-    SandboxFailNextAcquiresWith(Count, STATUS_CONNECTION_DISCONNECTED);
-}
-
 VOID SandboxFailNextAcquiresWith(ULONG Count, NTSTATUS Status)
 {
     AcquireFailuresPending = Count;
@@ -158,9 +151,7 @@ VOID SandboxFailNextAcquiresWith(ULONG Count, NTSTATUS Status)
 }
 
 ULONG SandboxSocketsCreated(VOID) { return SocketsCreated; }
-ULONG SandboxSocketsClosed(VOID) { return SocketsClosed; }
 ULONG SandboxSocketsPooled(VOID) { return SocketsPooled; }
-ULONG SandboxSocketsLive(VOID) { return SocketsLive; }
 
 const unsigned char* SandboxLastRequest(SIZE_T* Length)
 {
@@ -175,9 +166,7 @@ const unsigned char* SandboxLastRequest(SIZE_T* Length)
 VOID SandboxSocketsReset(VOID)
 {
     SocketsCreated = 0;
-    SocketsClosed = 0;
     SocketsPooled = 0;
-    SocketsLive = 0;
     AcquireFailuresPending = 0;
     AcquireFailureStatus = STATUS_CONNECTION_DISCONNECTED;
 
@@ -589,7 +578,6 @@ static PKSOCKET SandboxCreateSocket(void)
     BlorgTlsInitializeConnectionState(&socket->Tls);
 
     SocketsCreated++;
-    SocketsLive++;
 
     return socket;
 }
@@ -617,7 +605,6 @@ static VOID SandboxDestroySocket(PKSOCKET Socket)
     SocketStateForget(Socket);
     free(Socket);
 
-    SocketsLive--;
 }
 
 //
@@ -676,7 +663,6 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
     if (PooledSocket)
     {
         SandboxDestroySocket(Socket);
-        SocketsClosed++;
         return STATUS_SUCCESS;
     }
 
@@ -700,7 +686,6 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
     }
 
     SocketState(Socket)->Closed = TRUE;
-    SocketsClosed++;
 
     SandboxDestroySocket(Socket);
 

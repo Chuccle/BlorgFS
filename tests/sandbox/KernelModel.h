@@ -237,7 +237,6 @@ struct _KM_DPC
 
 void KmInitializeDpc(KM_DPC* Dpc, PKM_DPC_ROUTINE Routine, void* Context);
 BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2);
-BOOLEAN KmRemoveQueueDpc(KM_DPC* Dpc);
 
 //
 // Runs every queued DPC at DISPATCH_LEVEL, including ones queued by the
@@ -264,8 +263,6 @@ BOOLEAN KmSetTimer(KM_TIMER* Timer, long long DueTime, KM_DPC* Dpc);
 
 // Returns TRUE if the timer was still armed (so its DPC will not run).
 BOOLEAN KmCancelTimer(KM_TIMER* Timer);
-
-long long KmNow(void);
 
 //
 // Advances the virtual clock and fires every timer that came due, then

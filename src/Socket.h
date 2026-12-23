@@ -89,17 +89,7 @@ typedef struct _KSOCKET
 {
     PWSK_SOCKET	WskSocket;
 
-    union
-    {
-        PVOID WskDispatch;
-
-        PWSK_PROVIDER_CONNECTION_DISPATCH WskConnectionDispatch;
-        PWSK_PROVIDER_LISTEN_DISPATCH WskListenDispatch;
-        PWSK_PROVIDER_DATAGRAM_DISPATCH WskDatagramDispatch;
-#if (NTDDI_VERSION >= NTDDI_WIN10_RS2)
-        PWSK_PROVIDER_STREAM_DISPATCH WskStreamDispatch;
-#endif
-    };
+    const WSK_PROVIDER_CONNECTION_DISPATCH* WskDispatch;
 
     //
     // Address this socket is connected to. Set once at creation time and

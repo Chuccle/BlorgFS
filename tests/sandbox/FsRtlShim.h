@@ -130,10 +130,6 @@ BOOLEAN FsRtlFastCheckLockForRead(
     PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
     ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId);
 
-BOOLEAN FsRtlFastCheckLockForWrite(
-    PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
-    ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId);
-
 NTSTATUS FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING FirstName, PUNICODE_STRING RemainingName);
 
 //

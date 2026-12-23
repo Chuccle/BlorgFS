@@ -24,7 +24,6 @@ extern "C" {
 // real prototypes: without them MSVC assumes "extern int", and a function
 // returning a pointer or a 64-bit value silently truncates.
 //
-VOID KdBreakPoint(VOID);
 
 //
 // Controls for the two branches DispatchModel.c's default stubs made
@@ -170,7 +169,6 @@ BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS Sections, PLARGE_INTEGER Of
 VOID CcSetFileSizes(PFILE_OBJECT F, PCC_FILE_SIZES Sizes);
 BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS Sections, MMFLUSH_TYPE FlushType);
 
-VOID CcSetAdditionalCacheAttributes(PFILE_OBJECT F, BOOLEAN DisableReadAhead, BOOLEAN DisableWriteBehind);
 BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER Offset, ULONG Length, BOOLEAN Wait, PVOID Buffer, PIO_STATUS_BLOCK Status, PETHREAD Thread);
 BOOLEAN FsRtlCopyRead(PFILE_OBJECT F, PLARGE_INTEGER Offset, ULONG Length, BOOLEAN Wait, ULONG LockKey, PVOID Buffer, PIO_STATUS_BLOCK Status, PDEVICE_OBJECT Device);
 VOID CcMdlRead(PFILE_OBJECT F, PLARGE_INTEGER Offset, ULONG Length, PMDL* Mdl, PIO_STATUS_BLOCK Status);
