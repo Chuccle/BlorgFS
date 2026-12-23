@@ -131,6 +131,7 @@
     <ClCompile Include="SandboxSocket.c" />
     <ClCompile Include="..\..\src\Client.c" />
     <ClCompile Include="..\..\src\Tls.c" />
+    <ClCompile Include="..\..\src\TlsRecord.c" />
     <ClCompile Include="..\..\src\DirInfo.c" />
     <ClCompile Include="..\..\src\Statistics.c" />
     <ClCompile Include="NoDriverStub.c" />

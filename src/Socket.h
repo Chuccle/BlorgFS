@@ -64,25 +64,15 @@ typedef struct _KSOCKET
     TLS_CONNECTION_STATE Tls;
 
     //
-    // TLS record-layer receive accumulator (HttpIssueTlsReceive,
-    // Client.c). Per-connection rather than per-request so kept-alive
-    // reuse pays the ~256 KB allocation once per connection instead of
-    // once per request, and so ciphertext received past one response's
-    // boundary (e.g. a late NewSessionTicket) is preserved for the next
-    // request's drain instead of being discarded with the request
-    // context and desyncing the connection's read sequence. Lazily
-    // allocated by the HTTP client on the first TLS receive
-    // (NonPagedPoolNx -- the drain loop reads it at <= DISPATCH_LEVEL);
-    // freed with the socket (SocketFreeKSocket, Socket.c). Zeroed at socket
-    // creation, so a plain (non-TLS) connection never allocates any of
-    // it. TlsRecvLength counts buffered ciphertext bytes; TlsRecvOffset
-    // is the first unconsumed byte within them.
-    //
-    // TlsRecvMdl describes the whole accumulator and is built exactly
-    // once (MmBuildMdlForNonPagedPool -- no probe/lock, nothing to
-    // unlock at completion) so every bulk ciphertext receive goes
-    // through BlorgReceiveWskAsyncMdl instead of paying a fresh
-    // IoAllocateMdl + MmProbeAndLockPages per receive.
+    // The TLS receive accumulator (TlsRecord.h). Per-connection rather
+    // than per-request so kept-alive reuse pays the ~256 KB allocation
+    // once, and so ciphertext received past one response's boundary (e.g.
+    // a late NewSessionTicket) is there for the next request's drain.
+    // Allocated by the connection's first TLS receive and freed with the
+    // socket (SocketFreeKSocket, Socket.c), so a plaintext connection
+    // never has one. TlsRecvLength counts buffered ciphertext bytes;
+    // TlsRecvOffset is the first unconsumed one. TlsRecvMdl describes the
+    // whole buffer.
     //
     PUCHAR TlsRecvBuffer;
     PUCHAR TlsPlaintextScratch;
@@ -90,26 +80,6 @@ typedef struct _KSOCKET
     ULONG  TlsRecvLength;
     ULONG  TlsRecvOffset;
 } KSOCKET, * PKSOCKET;
-
-//
-// Size of each connection's TLS ciphertext accumulator, chosen once at
-// init from MmQuerySystemSize. Read by both users of the buffer -- the
-// handshake's record drain (TlsHandshake.c) and the HTTP record drain
-// (Client.c) -- so the sizing decision lives here, with the field it
-// sizes, rather than in one of the two consumers.
-//
-extern ULONG BlorgSocketTlsRecvCapacity;
-
-//
-// Lazily allocates a connection's TLS ciphertext accumulator (buffer,
-// plaintext scratch, and the prebuilt MDL every bulk receive posts
-// through) if it does not have one yet. Idempotent, and safe to call
-// again after a partial failure: the guard is the MDL, which is built
-// last, so a run that allocated the buffer but failed on the scratch
-// retries cleanly instead of leaving a half-built accumulator that a
-// later caller would mistake for a complete one.
-//
-NTSTATUS BlorgEnsureTlsRecvBuffer(PKSOCKET Socket);
 
 NTSTATUS BlorgInitialiseWskClient(VOID);
 VOID BlorgCleanupWskClient(VOID);

@@ -162,6 +162,12 @@ static bool StripInnerPlaintext(const unsigned char* plaintext, unsigned long pl
 
 int main()
 {
+    if (!NT_SUCCESS(BlorgTlsGlobalInit()))
+    {
+        printf("BlorgTlsGlobalInit failed\n");
+        return 1;
+    }
+
     setvbuf(stdout, NULL, _IONBF, 0); // see output up to the crash point, not lost in a buffer
     printf("=== Stage 3: live TLS 1.3 handshake vs openssl s_server ===\n\n");
 

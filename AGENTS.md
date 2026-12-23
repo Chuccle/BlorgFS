@@ -227,7 +227,7 @@ correct drift when you find it.
   `SIZE_T bodyOffset = Ctx->BodyOffset;` inside.
 - **Functions are `PascalCase` with a module prefix, and the prefix says
   whether the name leaves the file.** A file-static helper takes the bare
-  module name (`ReadClaimStream`, `HttpFail`, `TlsHandshakeFail`). Anything
+  module name (`ReadClaimStream`, `HttpFail`, `TlsHandshakeFinish`). Anything
   with external linkage takes `Blorg`, with no exceptions for layer or
   ancestry -- `BlorgSendWskAsync`, `BlorgTlsSha256`, `BlorgFspDispatch`,
   `BlorgVolumeRead`. The fastfat-inherited names (`FsdPostRequest`,

@@ -189,6 +189,12 @@ static unsigned long Mutate(FUZZ_RNG* Rng, const unsigned char* seed, unsigned l
 
 int main()
 {
+    if (!NT_SUCCESS(BlorgTlsGlobalInit()))
+    {
+        printf("BlorgTlsGlobalInit failed\n");
+        return 1;
+    }
+
     printf("=== TLS parser mutation fuzzer (%d iterations/target, ASan-instrumented) ===\n\n", FUZZ_ITERATIONS);
 
     FUZZ_RNG rng = { 0xC0FFEE01 };
