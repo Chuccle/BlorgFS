@@ -211,6 +211,15 @@ static IO_WORKITEM_ROUTINE DiskCacheFillWorker;
 static IO_COMPLETION_ROUTINE DiskCacheReadDone;
 static IO_COMPLETION_ROUTINE DiskCacheFillDone;
 
+// Counts one piece of work done, and lets teardown go on after the last.
+static VOID DiskCacheLeave(VOID)
+{
+    if (0 == InterlockedDecrement(&DiskCache.Busy))
+    {
+        KeSetEvent(&DiskCache.Idle, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 // Counts one more piece of work, unless the cache is not live.
 static BOOLEAN DiskCacheEnter(VOID)
 {
@@ -223,23 +232,11 @@ static BOOLEAN DiskCacheEnter(VOID)
 
     if (!ReadNoFence(&DiskCache.Live))
     {
-        if (0 == InterlockedDecrement(&DiskCache.Busy))
-        {
-            KeSetEvent(&DiskCache.Idle, IO_NO_INCREMENT, FALSE);
-        }
-
+        DiskCacheLeave();
         return FALSE;
     }
 
     return TRUE;
-}
-
-static VOID DiskCacheLeave(VOID)
-{
-    if (0 == InterlockedDecrement(&DiskCache.Busy))
-    {
-        KeSetEvent(&DiskCache.Idle, IO_NO_INCREMENT, FALSE);
-    }
 }
 
 //

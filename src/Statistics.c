@@ -39,6 +39,13 @@ static LONG64 StatisticsQpcFrequency = 0;
 static LONG64 StatisticsEpochQpc = 0;
 
 //
+// Fetches settled, all processors, when the window began; see
+// BlorgStatisticsReset.
+//
+static ULONG64 StatisticsEpochCompleted = 0;
+static ULONG64 StatisticsEpochFailed = 0;
+
+//
 // The outlier threshold, converted to QPC ticks once at init.
 //
 // Every file-read completion asks "was this one slow?", and the answer has
@@ -105,9 +112,9 @@ PBLORGFS_STATISTICS BlorgStatisticsForCurrentProcessor(VOID)
 // arrangement work here at all, and why the shared interlocked word this
 // replaces was never necessary.
 //
-// Summing every processor is a reader's cost. The only writer-side caller
-// is the outlier record, which by construction runs a handful of times per
-// measurement window.
+// Summing every processor is a reader's cost: the read-ahead policy pays it
+// once per window of a file (ReadAdaptGranularity in Read.c), and the outlier
+// record a handful of times per measurement.
 //
 LONG64 BlorgStatisticsFetchesActive(VOID)
 {
@@ -228,6 +235,8 @@ NTSTATUS BlorgStatisticsInitialize(VOID)
 
     BlorgStatisticsEntryStride = stride;
     BlorgStatisticsProcessorCount = processors;
+    StatisticsEpochCompleted = 0;
+    StatisticsEpochFailed = 0;
 
     LARGE_INTEGER frequency;
     StatisticsEpochQpc = KeQueryPerformanceCounter(&frequency).QuadPart;
@@ -388,6 +397,9 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
         StatisticsAccumulate(&Out->Totals, StatisticsEntry(i));
     }
 
+    Out->Totals.FetchesIssued -= StatisticsEpochCompleted + StatisticsEpochFailed;
+    Out->Totals.FetchesCompleted -= StatisticsEpochCompleted;
+    Out->Totals.FetchesFailed -= StatisticsEpochFailed;
     Out->FetchesActive = BlorgStatisticsFetchesActive();
 
     Out->SlowFetchesSeen = 0;
@@ -443,21 +455,38 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
 }
 
 //
-// FetchesActive is deliberately NOT zeroed: it is a gauge, and a reset
-// that cleared it would make the driver report fewer in-flight fetches
-// than there are, permanently, once the outstanding ones complete and
-// decrement. Only the peak -- a window-scoped high-water mark -- is
-// restarted, from the current depth.
+// The three counters a fetch's life is told by are never zeroed, because the
+// depth derived from them is not only reported: the read-ahead policy takes
+// it for how quiet the transport is. Zeroing them would lose the fetches in
+// flight from it until the next reset, and another processor's increment
+// racing the zero would do as much. The settled ones are recorded instead,
+// and a query takes them off all three, so a fetch in flight here counts as
+// issued in the window it settles in.
 //
 VOID BlorgStatisticsReset(VOID)
 {
+    const SIZE_T fetchCounters = FIELD_OFFSET(BLORGFS_STATISTICS, FetchesIssued);
+    const SIZE_T afterFetchCounters = FIELD_OFFSET(BLORGFS_STATISTICS, FetchBytes);
+    ULONG64 completed = 0;
+    ULONG64 failed = 0;
+
     for (ULONG i = 0; i < BlorgStatisticsProcessorCount; ++i)
     {
-        RtlZeroMemory(StatisticsEntry(i), sizeof(BLORGFS_STATISTICS));
+        PBLORGFS_STATISTICS entry = StatisticsEntry(i);
+
+        completed += entry->FetchesCompleted;
+        failed += entry->FetchesFailed;
+
+        RtlZeroMemory(entry, fetchCounters);
+        RtlZeroMemory(C_CAST(PUCHAR, entry) + afterFetchCounters, sizeof(*entry) - afterFetchCounters);
     }
 
+    StatisticsEpochCompleted = completed;
+    StatisticsEpochFailed = failed;
     StatisticsEpochQpc = BlorgStatisticsNow();
 }
+
+C_ASSERT(FIELD_OFFSET(BLORGFS_STATISTICS, FetchBytes) == FIELD_OFFSET(BLORGFS_STATISTICS, FetchesIssued) + 3 * sizeof(ULONG64));
 
 //
 // Files one outlier into the shared ring.
@@ -493,7 +522,7 @@ VOID BlorgStatisticsRecordSlowFetch(
         return;
     }
 
-    const ULONG64 TotalUs = StatisticsQpcToMicroseconds(TotalQpc);
+    const ULONG64 totalUs = StatisticsQpcToMicroseconds(TotalQpc);
 
     PBLORGFS_STATISTICS statsBlock = BlorgStatisticsForCurrentProcessor();
 
@@ -507,7 +536,7 @@ VOID BlorgStatisticsRecordSlowFetch(
         &statsBlock->SlowFetches[(sequence - 1) % BLORGFS_SLOW_FETCH_PER_CPU];
 
     slot->CompletedQpc = C_CAST(ULONG64, BlorgStatisticsNow());
-    slot->TotalUs = TotalUs;
+    slot->TotalUs = totalUs;
     slot->AcquireUs = StatisticsQpcToMicroseconds(AcquireQpc);
     slot->SendUs = StatisticsQpcToMicroseconds(SendQpc);
     slot->WaitUs = StatisticsQpcToMicroseconds(WaitQpc);

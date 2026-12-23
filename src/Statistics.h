@@ -370,6 +370,7 @@ typedef struct _BLORGFS_STATISTICS
     ULONG64 ReadIdleBuckets[BLORGFS_STATISTICS_LATENCY_BUCKETS];
 
     // --- HTTP chunk fetches --------------------------------------------
+    // The first three are kept across a reset; see BlorgStatisticsReset.
     ULONG64 FetchesIssued;               // every range GET the driver makes
     ULONG64 FetchesCompleted;
     ULONG64 FetchesFailed;
@@ -719,7 +720,7 @@ VOID BlorgStatisticsCleanup(VOID);
 //
 VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out);
 
-// Zeroes every counter and restamps the epoch, starting a fresh window.
+// Starts a fresh window. Fetches in flight count as issued in it.
 VOID BlorgStatisticsReset(VOID);
 
 //

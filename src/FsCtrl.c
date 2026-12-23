@@ -160,8 +160,9 @@ static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
 //
 // Handles IRP_MN_MOUNT_VOLUME: validates the target device is our DDO,
-// creates the volume device object, wires it into the FSDO extension and
-// the mount IRP's VPB (marking it mounted), and releases the DDO
+// creates the volume device object, publishes it as
+// global.VolumeDeviceObject and in the mount IRP's VPB (marking it mounted),
+// and releases the DDO
 // reference the I/O manager took for the mount attempt.
 //
 // Ownership is settled by pointer identity against global.DiskDeviceObject,
