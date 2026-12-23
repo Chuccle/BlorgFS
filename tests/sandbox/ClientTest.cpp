@@ -603,6 +603,64 @@ TEST_F(HttpClientTest, NotFoundMapsToObjectNameNotFound)
 }
 
 //
+// Windows probes for names that are not there all the time, so a 404 whose
+// response is complete keeps its connection: the next request goes out on
+// it rather than paying a connect, and with TLS a handshake.
+//
+TEST_F(HttpClientTest, ACompleteErrorResponseKeepsItsConnection)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnone"),
+        DELIVER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nABCD")
+    };
+
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    unsigned char target[4] = {};
+
+    Read(target, sizeof(target));
+    Drain();
+
+    EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, LastRead.Status);
+    EXPECT_EQ(1u, SandboxSocketsPooled());
+    FreeMdl();
+
+    Read(target, sizeof(target));
+    Drain();
+
+    EXPECT_EQ(STATUS_SUCCESS, LastRead.Status);
+    EXPECT_EQ(0, memcmp(target, "ABCD", sizeof(target)));
+    EXPECT_EQ(1u, SandboxSocketsCreated()) << "the second request opened a connection of its own";
+
+    FreeMdl();
+}
+
+//
+// An error whose body has not all arrived, or that sent more than it
+// declared, would leave those bytes at the head of the next response.
+//
+TEST_F(HttpClientTest, AnErrorResponseOutOfStepClosesItsConnection)
+{
+    static const SANDBOX_STEP partial[] = { DELIVER("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot") };
+    static const SANDBOX_STEP overSent[] = { DELIVER("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\nnot") };
+
+    for (const SANDBOX_STEP* script : { partial, overSent })
+    {
+        SandboxSetPeerScript(script, 1);
+
+        unsigned char target[4] = {};
+
+        Read(target, sizeof(target));
+        Drain();
+
+        EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, LastRead.Status);
+        EXPECT_EQ(0u, SandboxSocketsPooled());
+        FreeMdl();
+    }
+}
+
+//
 // 403 is the server refusing the path (host permissions, or a path that
 // escapes its root): the caller should see "access denied", not "the
 // parameter is incorrect".
@@ -1011,6 +1069,83 @@ TEST_F(HttpClientTest, RequestLineAndRangeAreWellFormed)
     EXPECT_NE(nullptr, strstr(text, "Connection: keep-alive"));
 
     FreeMdl();
+}
+
+//
+// What a zero-copy read allocates before it reaches the socket: its
+// context, the buffer its headers land in and the request, whose path is
+// encoded where it is sent from. Every read off the network pays this, so
+// one more is worth noticing.
+//
+TEST_F(HttpClientTest, AZeroCopyReadMakesThreeAllocations)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nABCD")
+    };
+
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    unsigned char target[4] = {};
+
+    Mdl = ShimCreateMdl(target, sizeof(target));
+
+    wchar_t path[] = L"/a b/\u00FC.bin";
+    UNICODE_STRING pathString = MakePath(path);
+
+    const LONG before = ShimPoolAllocations();
+
+    BlorgHttpGetFileMdl(&pathString, 0, sizeof(target), Mdl, OnFileRead, nullptr);
+
+    Drain();
+
+    EXPECT_EQ(STATUS_SUCCESS, LastRead.Status);
+    EXPECT_EQ(3, ShimPoolAllocations() - before);
+
+    FreeMdl();
+}
+
+//
+// Every character of a path that needs encoding, so its request is the
+// longest its length allows and the UTF-8 it is encoded from sits as close
+// to the output as it can.
+//
+TEST_F(HttpClientTest, APathThatIsAllEscapesIsEncodedInPlaceWhole)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nABCD")
+    };
+
+    for (const size_t length : { 1u, 2u, 3u, 500u })
+    {
+        SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+        unsigned char target[4] = {};
+
+        Mdl = ShimCreateMdl(target, sizeof(target));
+
+        std::wstring path(length, L'\u20AC');
+        UNICODE_STRING pathString = MakePath(&path[0]);
+
+        BlorgHttpGetFileMdl(&pathString, 0, sizeof(target), Mdl, OnFileRead, nullptr);
+
+        Drain();
+
+        std::string expected = "GET /get_file?path=";
+
+        for (size_t i = 0; i < length; ++i)
+        {
+            expected += "%E2%82%AC";
+        }
+
+        SIZE_T sentLength = 0;
+        const char* text = (const char*)SandboxLastRequest(&sentLength);
+
+        EXPECT_EQ(0u, std::string(text, sentLength).find(expected + " HTTP/1.1\r\nHost: ")) << length;
+
+        FreeMdl();
+    }
 }
 
 //
@@ -1490,9 +1625,7 @@ TEST_F(HttpClientSubtreeTest, ARequestThatAskedForNoSubtreeDecodesNone)
 }
 
 //
-// The subtree query is written after the encoded path in the room the
-// encoder left, so the path keeps its escapes and the suffix follows the
-// last of them.
+// The subtree query follows the encoded path, which keeps its escapes.
 //
 TEST_F(HttpClientSubtreeTest, TheSubtreeQueryFollowsTheEncodedPath)
 {
@@ -1517,18 +1650,38 @@ TEST_F(HttpClientSubtreeTest, TheSubtreeQueryFollowsTheEncodedPath)
 }
 
 //
-// A path whose encoding fits a request but leaves no room for the subtree
-// query is refused before anything is sent: 21,840 spaces encode to
-// 65,520 bytes, and the query's room would take the buffer past 64 KB.
+// An encoded path is a counted string, so one past 65,534 bytes is refused
+// before anything is sent: a slash and 21,845 spaces encode to 65,538. One
+// space fewer fits, and the request around it, query included, is sent
+// whole.
 //
-TEST_F(HttpClientSubtreeTest, APathWithNoRoomForTheSubtreeQueryIsRefused)
+TEST_F(HttpClientSubtreeTest, AnEncodedPathPastItsLimitIsRefusedAndOneAtItIsSentWhole)
 {
-    std::wstring path(21840, L' ');
+    std::wstring path(21846, L' ');
     path[0] = L'/';
-    UNICODE_STRING pathString = MakePath(&path[0]);
+    UNICODE_STRING tooLong = MakePath(&path[0]);
 
-    EXPECT_EQ(STATUS_NAME_TOO_LONG, BlorgHttpGetDirectoryInfo(&pathString, 64, OnDirInfo, nullptr));
+    EXPECT_EQ(STATUS_NAME_TOO_LONG, BlorgHttpGetDirectoryInfo(&tooLong, 64, OnDirInfo, nullptr));
     EXPECT_EQ(0, LastDirInfo.Calls);
+    EXPECT_EQ(0u, SandboxSocketsCreated());
+
+    path.pop_back();
+    path.back() = L'a';
+    UNICODE_STRING longest = MakePath(&path[0]);
+
+    static const SANDBOX_STEP script[] = { DELIVER("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n") };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    EXPECT_EQ(STATUS_PENDING, BlorgHttpGetDirectoryInfo(&longest, MAXULONG, OnDirInfo, nullptr));
+    Drain();
+
+    EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, LastDirInfo.Status);
+
+    SIZE_T sentLength = 0;
+    const char* text = (const char*)SandboxLastRequest(&sentLength);
+    ASSERT_GT(sentLength, 65000u);
+    EXPECT_NE(nullptr, strstr(text, "a&subtree=4294967295 HTTP/1.1\r\nHost: "));
+    EXPECT_EQ(0, memcmp(text + sentLength - 4, "\r\n\r\n", 4));
 }
 
 //

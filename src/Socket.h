@@ -6,13 +6,6 @@
 // remote address, and TLS state.
 //
 
-// Synchronous (event-wait) IRP context for a single WSK call.
-typedef struct _KSOCKET_CONTEXT
-{
-    PIRP Irp;
-    KEVENT CompletionEvent;
-} KSOCKET_CONTEXT, * PKSOCKET_CONTEXT;
-
 //
 // Invoked from SocketAsyncCompletionRoutine once an async send/receive
 // completes. Runs at <= DISPATCH_LEVEL -- must not block, must not touch
@@ -41,45 +34,6 @@ typedef VOID(*PKSOCKET_COMPLETION_ROUTINE)(
 #define SOCKET_CONNECT_TIMEOUT_MS  4000
 #define SOCKET_SEND_TIMEOUT_MS     15000
 #define SOCKET_RECEIVE_TIMEOUT_MS  30000
-
-//
-// Per-operation watchdog. A WSK send/receive/connect that never completes
-// (dead peer, half-open connection, server that accepts but never answers)
-// would otherwise leave the issuing IRP -- and the user request behind it,
-// up to and including an Explorer thread -- pending forever. The timer
-// fires IoCancelIrp on the operation's IRP; WSK then completes it with
-// STATUS_CANCELLED, which the completion routine reports as
-// STATUS_IO_TIMEOUT.
-//
-// RefCount coordinates the race between a real completion and the timeout
-// firing: starts at 2 (completion routine + timeout DPC, each releasing one
-// reference at most once). Whichever side drives it to zero owns the free.
-// RefCount/TimedOut need no volatile qualifier -- all writes go through
-// Interlocked* ops, which are already full memory barriers.
-//
-typedef struct _SOCKET_OP_TIMEOUT
-{
-    KTIMER Timer;
-    KDPC Dpc;
-    PIRP Irp;         // IRP cancelled when the timer fires
-    LONG RefCount;    // 2 = completion routine + timeout DPC
-    LONG TimedOut;    // set by the DPC before it cancels the IRP
-} SOCKET_OP_TIMEOUT, * PSOCKET_OP_TIMEOUT;
-
-//
-// One of these is allocated per async send/receive call and freed by
-// SocketAsyncCompletionRoutine (or the timeout DPC -- whichever finishes
-// last) once CompletionRoutine has returned. Never reused across calls --
-// see Socket.c for why.
-//
-typedef struct _KSOCKET_ASYNC_CONTEXT
-{
-    PIRP Irp;
-    PMDL Mdl;
-    PKSOCKET_COMPLETION_ROUTINE CompletionRoutine;
-    PVOID CompletionContext;
-    SOCKET_OP_TIMEOUT Timeout;
-} KSOCKET_ASYNC_CONTEXT, * PKSOCKET_ASYNC_CONTEXT;
 
 //
 // A pooled/connected WSK socket plus its dispatch table, remote address,
@@ -202,8 +156,6 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count);
 
 VOID BlorgDrainWskSocketPrewarm(VOID);
 
-VOID BlorgCleanupWskSocketPool(VOID);
-
 //
 // Fire-and-forget socket close. Never waits, so it is callable from the
 // async completion routines (<= DISPATCH_LEVEL). Returns STATUS_PENDING
@@ -224,7 +176,6 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket);
 //
 NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext);
 NTSTATUS BlorgReceiveWskAsync(PKSOCKET Socket, PVOID Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext);
-NTSTATUS BlorgSendRecvWskAsync(PKSOCKET Socket, PVOID Buffer, ULONG Length, ULONG Flags, BOOLEAN Send, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext);
 
 //
 // Receive directly into a caller-supplied MDL whose pages are already

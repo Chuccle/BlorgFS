@@ -542,21 +542,15 @@ TEST_F(ChangeFeedPollTest, AHeldPollIsWaitedForUntilTheServerAnswers)
 //
 // A poll that cannot even be issued fails without waiting for an answer
 // that will never come, and is backed off and acted on like any other
-// failure. An unterminated Host makes the request impossible to build.
+// failure. A change poll cannot be issued without its work item.
 //
 TEST_F(ChangeFeedPollTest, APollThatCannotBeIssuedFailsWithoutWaiting)
 {
     GoLive();
 
-    char host[BLORGFS_REMOTE_HOST_ANSI_MAX_BYTES];
-    memset(host, 'h', sizeof(host));
-
-    PSTR savedHost = global.RemoteHostAnsi;
-    global.RemoteHostAnsi = host;
+    ShimFailNextWorkItem();
 
     ULONG backoff = BlorgChangeFeedPoll();
-
-    global.RemoteHostAnsi = savedHost;
 
     EXPECT_EQ(1000u, backoff);
     EXPECT_EQ(0, global.ChangeFeedLive);

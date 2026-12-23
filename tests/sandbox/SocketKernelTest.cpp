@@ -29,10 +29,6 @@ extern "C" {
 #include "..\..\src\Socket.h"
 #include "Scheduler.h"
 
-// Diagnostic read of the pump's budget word (Socket.c); used solely by
-// PrewarmChainSurvivesCompletionRacingThePumpLoop.
-ULONG BlorgPrewarmRemainingForDiagnostics(VOID);
-
 // The handshake stub's controls (NoTlsHandshakeStub.c, SandboxSocket.h).
 VOID SandboxFailNextHandshakesWith(ULONG Count, NTSTATUS Status);
 VOID SandboxResetHandshakes(VOID);
@@ -598,7 +594,8 @@ TEST_F(SocketKernelTest, CleanupDrainsThePool)
 
     EXPECT_GT(KmObjectsLive(KmObjectSocket), 0);
 
-    BlorgCleanupWskSocketPool();
+    BlorgCleanupWskClient();
+    ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
 
     EXPECT_EQ(0, KmObjectsLive(KmObjectSocket)) << "the pool did not drain";
 }
@@ -760,7 +757,8 @@ TEST_F(SocketKernelTest, PrewarmChainIssuesExactlyItsBudgetAndTerminates)
     EXPECT_EQ(3u, WskModelConnects());
     EXPECT_EQ(0u, SandboxHandshakesStarted()) << "a plaintext pre-warm must not handshake";
 
-    BlorgCleanupWskSocketPool();
+    BlorgCleanupWskClient();
+    ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
 
     EXPECT_EQ(0, KmObjectsLive(KmObjectSocket)) << "the filled pool did not drain";
 }
@@ -909,7 +907,7 @@ TEST_F(SocketStressTest, TeardownDrainsAPrewarmConnectThatOutlivesIt)
     BlorgPrewarmSocketPool((PSOCKADDR)&address, 1);
     ASSERT_EQ(1, WskModelDeferredCount());
 
-    std::thread cleaner(BlorgCleanupWskSocketPool);
+    std::thread cleaner(BlorgCleanupWskClient);
 
     //
     // Head start for the cleaner so the blocked-in-wait path is the one
@@ -922,6 +920,7 @@ TEST_F(SocketStressTest, TeardownDrainsAPrewarmConnectThatOutlivesIt)
     ShimDrainWorkItems();
 
     cleaner.join();
+    ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
 
     EXPECT_EQ(0, WskModelDeferredCount());
     EXPECT_EQ(0, KmObjectsLive(KmObjectSocket))
@@ -936,10 +935,9 @@ TEST_F(SocketStressTest, TeardownDrainsAPrewarmConnectThatOutlivesIt)
 //
 // A completion that lands while a pump loop is mid-flight cannot issue the
 // next step itself -- that would nest one WSK dispatch frame inside the
-// one that completed (see SocketPrewarmPump). It publishes a token and
-// relies on the holder to pick it up before exiting; the holder's tail is
-// what stands between a completion landing in the consume-to-clear window
-// and a fill that stalls forever with steps still owed.
+// one that completed (see SocketPrewarmPump). It settles its step and
+// relies on the holder to look again before exiting; a holder that did not
+// would leave a fill stalled forever with steps still owed.
 //
 // This runs the two real participants -- a fill's issue loop and a
 // completion draining the deferred connect -- as REAL threads, sampled
@@ -1022,21 +1020,14 @@ TEST_F(SocketStressTest, PrewarmChainSurvivesCompletionRacingThePumpLoop)
         BlorgPrewarmSocketPool(C_CAST(const SOCKADDR*, &proof.Address), 2);
 
         //
-        // Settle: spin until the budget word reaches zero (or the bound),
+        // Settle: spin until both steps have connected (or the bound),
         // THEN verify. Waiting for an empty deferred queue first is wrong:
-        // the fill may not have queued its connect yet, and draining
-        // nothing leaves the budget unconsumed -- a harness artifact that
-        // mimics exactly the stall under proof.
-        //
-        // The invariant is Remaining itself -- a pooled-socket handoff can
-        // satisfy a step without opening a new connection, so
-        // "connects == budget" is not sound; Remaining==0 is: every
-        // decrement chains exactly one further issue or an explicit
-        // refusal this scenario never arms.
+        // the fill may not have queued its connect yet. A pre-warm never
+        // takes a pooled socket, so two steps are two connects exactly.
         //
         int settle = 0;
 
-        while (BlorgPrewarmRemainingForDiagnostics() > 0 && settle < 2000)
+        while (WskModelConnects() < 2 && settle < 2000)
         {
             WskModelReleaseDeferred();
             ShimDrainWorkItems();
@@ -1044,7 +1035,7 @@ TEST_F(SocketStressTest, PrewarmChainSurvivesCompletionRacingThePumpLoop)
             ++settle;
         }
 
-        ULONG remaining = BlorgPrewarmRemainingForDiagnostics();
+        ULONG connects = WskModelConnects();
 
         InterlockedExchange(&proof.Stop, 1);
         completer.join();
@@ -1055,7 +1046,7 @@ TEST_F(SocketStressTest, PrewarmChainSurvivesCompletionRacingThePumpLoop)
             SwitchToThread();
         }
 
-        if (remaining == 0)
+        if (2 == connects)
         {
             InterlockedIncrement(&proof.Healthy);
         }
@@ -1063,8 +1054,8 @@ TEST_F(SocketStressTest, PrewarmChainSurvivesCompletionRacingThePumpLoop)
         {
             InterlockedIncrement(&proof.Stalls);
 
-            printf("[  diag    ] stall (iteration %d): remaining=%lu\n",
-                i, remaining);
+            printf("[  diag    ] stall (iteration %d): connects=%lu\n",
+                i, connects);
         }
 
         BlorgCleanupWskClient();

@@ -87,7 +87,7 @@ typedef struct SANDBOX_PEER
     SIZE_T StepOffset;
 
     // Bytes the client sent, for asserting on the request it built.
-    unsigned char SentBuffer[8192];
+    unsigned char SentBuffer[128 * 1024];
     SIZE_T SentLength;
 
     BOOLEAN Stalled;
