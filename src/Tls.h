@@ -223,7 +223,7 @@ NTSTATUS BlorgTlsEcdsaVerify(
     const UCHAR Signature[64]);
 
 //
-// Minimal, fixed-shape DER encode/decode for a P-256 SubjectPublicKeyInfo
+// Minimal, fixed-shape DER decode for a P-256 SubjectPublicKeyInfo
 // (RFC 5480) -- exactly the ASN.1 shape a real X.509 certificate's SPKI
 // has for an ECDSA P-256 key:
 //   SEQUENCE {
@@ -239,7 +239,6 @@ NTSTATUS BlorgTlsEcdsaVerify(
 //
 #define TLS_SPKI_DER_LEN 91
 
-NTSTATUS BlorgTlsEncodeP256SubjectPublicKeyInfo(const UCHAR PublicKey[TLS_ECC_PUBKEY_LEN], UCHAR DerOut[TLS_SPKI_DER_LEN]);
 NTSTATUS BlorgTlsDecodeP256SubjectPublicKeyInfo(const UCHAR* Der, ULONG DerLen, UCHAR PublicKeyOut[TLS_ECC_PUBKEY_LEN]);
 
 //

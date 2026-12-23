@@ -819,7 +819,7 @@ static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNICODE
     if (!BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_IN_FSP))
     {
         BLORGFS_PRINT("CreateOpenPath: Enqueue to Fsp\n");
-        return BlorgFsdPostRequest(Irp, IrpSp);
+        return BlorgFsdPostRequest(Irp);
     }
 
     BlorgPathCacheCountLookup(PathCacheMiss);

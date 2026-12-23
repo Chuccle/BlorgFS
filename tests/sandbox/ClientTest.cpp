@@ -729,6 +729,33 @@ TEST_F(HttpClientTest, DribbledResponseReassembles)
 }
 
 //
+// The stack is low and the kernel has none to give. The callout has not run
+// then, so the request is still the client's to complete: once, with the
+// failure, and never by receiving on the stack that is left.
+//
+TEST_F(HttpClientTest, StackThatCannotGrowFailsTheRequestOnce)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER("HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\n\r\nABCDEFGH")
+    };
+
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+    ShimSetRemainingStack(4096);
+    ShimFailNextStackExpansion();
+
+    unsigned char target[8] = {};
+
+    Read(target, sizeof(target));
+    Drain();
+
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, LastRead.Status);
+    EXPECT_EQ(1, LastRead.Calls);
+
+    FreeMdl();
+}
+
+//
 // The keep-alive idle-close race: a pooled connection the peer already
 // dropped. A close before any response byte is retryable exactly once on
 // a fresh connection -- without that, every keep-alive race would surface
@@ -1995,6 +2022,22 @@ TEST_F(HttpClientTlsTest, RequestsAreSealedInSequenceOnAKeptAliveConnection)
         EXPECT_EQ(0u, request.find("GET /get_dir_entry_info?path=")) << request;
         EXPECT_NE(std::string::npos, request.find("\r\n\r\n")) << "request " << i << " is not whole";
     }
+}
+
+//
+// The TLS receive has its own stack check, ahead of its own drain loop.
+//
+TEST_F(HttpClientTlsTest, StackThatCannotGrowFailsTheRequestOnce)
+{
+    DeliverInPieces({ SealRecord(0, 0x17, FileInfoResponse()) });
+    ShimSetRemainingStack(4096);
+    ShimFailNextStackExpansion();
+
+    ASSERT_EQ(STATUS_PENDING, GetFileInformation());
+    Drain();
+
+    EXPECT_EQ(1, LastFileInfo.Calls);
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, LastFileInfo.Status);
 }
 
 //

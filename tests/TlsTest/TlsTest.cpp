@@ -10,6 +10,7 @@
 #include <cstring>
 #include "..\..\src\Tls.h"
 #include "Rfc8448Vectors.h"
+#include "../P256Spki.h"
 
 typedef struct _TEST_STATE
 {
@@ -221,7 +222,7 @@ int main()
     // BCrypt directly (not through Tls.c -- the driver only ever
     // verifies server signatures, it never signs, so TlsEcdsaSign doesn't
     // exist and shouldn't), round-trips the public key through
-    // BlorgTlsEncodeP256SubjectPublicKeyInfo/BlorgTlsDecodeP256SubjectPublicKeyInfo,
+    // EncodeP256Spki/BlorgTlsDecodeP256SubjectPublicKeyInfo,
     // and confirms BlorgTlsEcdsaVerify accepts the real signature and rejects
     // a tampered one. This validates the encode/decode/verify plumbing
     // precisely, not "does this match an externally-issued certificate"
@@ -264,7 +265,7 @@ int main()
 
         // DER encode -> decode round trip.
         unsigned char der[TLS_SPKI_DER_LEN];
-        CheckStatus("BlorgTlsEncodeP256SubjectPublicKeyInfo", BlorgTlsEncodeP256SubjectPublicKeyInfo(publicKey, der));
+        EncodeP256Spki(publicKey, der);
 
         unsigned char decodedPublicKey[TLS_ECC_PUBKEY_LEN];
         CheckStatus("BlorgTlsDecodeP256SubjectPublicKeyInfo", BlorgTlsDecodeP256SubjectPublicKeyInfo(der, TLS_SPKI_DER_LEN, decodedPublicKey));

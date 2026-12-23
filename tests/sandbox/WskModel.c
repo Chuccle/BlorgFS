@@ -55,7 +55,6 @@ static volatile LONG Connects = 0;
 //
 static USHORT LastLocalFamily = 0;
 static USHORT LastRemoteFamily = 0;
-static volatile LONG Sends = 0;
 static volatile LONG Receives = 0;
 static volatile LONG Closes = 0;
 static volatile LONG Cancelled = 0;
@@ -307,7 +306,6 @@ static NTSTATUS WskModelSend(PWSK_SOCKET Socket, PWSK_BUF Buffer, ULONG Flags, P
     (void)Socket;
     (void)Flags;
 
-    InterlockedIncrement(&Sends);
 
     LastSendLength = Buffer->Length;
     if (LastSendLength > WSK_MODEL_LAST_SEND_CAPACITY)
@@ -522,7 +520,6 @@ const unsigned char* WskModelLastSendBytes(SIZE_T* LengthOut)
 ULONG WskModelConnects(VOID) { return (ULONG)Connects; }
 USHORT WskModelLastLocalFamily(VOID) { return LastLocalFamily; }
 USHORT WskModelLastRemoteFamily(VOID) { return LastRemoteFamily; }
-ULONG WskModelSends(VOID) { return (ULONG)Sends; }
 ULONG WskModelReceives(VOID) { return (ULONG)Receives; }
 ULONG WskModelCloses(VOID) { return (ULONG)Closes; }
 ULONG WskModelCancelled(VOID) { return (ULONG)Cancelled; }
@@ -544,7 +541,6 @@ VOID WskModelReset(VOID)
     Connects = 0;
     LastLocalFamily = 0;
     LastRemoteFamily = 0;
-    Sends = 0;
     Receives = 0;
     Closes = 0;
     Cancelled = 0;

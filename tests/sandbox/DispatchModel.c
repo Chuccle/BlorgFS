@@ -130,7 +130,6 @@ BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS Sections, MMFLUSH_TYPE Flus
     (void)Sections; (void)FlushType;
     return TRUE;
 }
-VOID CcSetAdditionalCacheAttributes(PFILE_OBJECT F, BOOLEAN NoRa, BOOLEAN NoWb) { (void)F; (void)NoRa; (void)NoWb; }
 
 //
 // A cache miss at PASSIVE with Wait=FALSE is what Cc uses to tell the
@@ -660,7 +659,6 @@ NTSTATUS KeWaitForMultipleObjects(
     return STATUS_TIMEOUT;
 }
 
-VOID KdBreakPoint(VOID) { }
 
 ///////////////////////////////////////////////////////////////////////////
 // Rtl

@@ -968,8 +968,16 @@ NTSTATUS RtlStringCbPrintfA(char* Destination, SIZE_T DestinationBytes, const ch
     return STATUS_SUCCESS;
 }
 
+#define SHIM_DEFAULT_REMAINING_STACK (16 * 1024)
+
+static SIZE_T RemainingStack = SHIM_DEFAULT_REMAINING_STACK;
+static BOOLEAN StackExpansionFailPending = FALSE;
+
 VOID ShimReset(VOID)
 {
+    RemainingStack = SHIM_DEFAULT_REMAINING_STACK;
+    StackExpansionFailPending = FALSE;
+
     ShimSuppressCrashDialogs();
 
     KmReset();
@@ -1285,9 +1293,6 @@ VOID WriteULongToMode(volatile ULONG* Destination, ULONG Value, KPROCESSOR_MODE 
     *Destination = Value;
 }
 
-static SIZE_T RemainingStack = 16 * 1024;
-static BOOLEAN StackExpansionFailPending = FALSE;
-
 SIZE_T IoGetRemainingStackSize(VOID)
 {
     return RemainingStack;
@@ -1493,14 +1498,6 @@ BOOLEAN FsRtlFastCheckLockForRead(
     return TRUE;
 }
 
-BOOLEAN FsRtlFastCheckLockForWrite(
-    PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
-    ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId)
-{
-    (void)FileLock; (void)FileOffset; (void)Length;
-    (void)Key; (void)FileObject; (void)ProcessId;
-    return TRUE;
-}
 
 //
 // The well-known SIDs the driver names, laid out as the kernel's are, so

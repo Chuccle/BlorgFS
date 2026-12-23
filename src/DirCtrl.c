@@ -633,7 +633,7 @@ static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     if (!acquired)
     {
         BLORGFS_PRINT("DirCtrlQuery: Enqueue to Fsp\n");
-        return BlorgFsdPostRequest(Irp, IrpSp);
+        return BlorgFsdPostRequest(Irp);
     }
 
     if (beginScan && !restartScan && DirCtrlHasCriteria(ccb))
@@ -672,7 +672,7 @@ static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             if (!BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_IN_FSP))
             {
                 BLORGFS_PRINT("DirCtrlQuery: Enqueue to Fsp\n");
-                return BlorgFsdPostRequest(Irp, IrpSp);
+                return BlorgFsdPostRequest(Irp);
             }
 
             BLORGFS_STAT_INC(ListingCacheMisses);

@@ -1604,7 +1604,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         {
             BLORGFS_PRINT("BlorgVolumeRead: Enqueue to Fsp\n");
             BLORGFS_STAT_INC(ReadsPosted);
-            return BlorgFsdPostRequest(Irp, IrpSp);
+            return BlorgFsdPostRequest(Irp);
         }
 
         BOOLEAN speculative = FALSE;
@@ -1732,7 +1732,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
                 Irp->Tail.Overlay.Thread))
             {
                 BLORGFS_PRINT("Cached Read could not wait\n");
-                return BlorgFsdPostRequest(Irp, IrpSp);
+                return BlorgFsdPostRequest(Irp);
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)

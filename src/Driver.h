@@ -192,7 +192,6 @@
 #define BLORGFS_DDO_STRING  L"\\Device\\BlorgDrive"
 
 #define BLORGFS_DDO_DEVICE_SDDL_STRING L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;WD)"
-#define BLORGFS_DOS_DRIVELETTER_FORMAT_STRING L"\\DosDevices\\%C:"
 
 #define BLORGFS_REG_HOST_MAX_CHARS 128 // 127-char hostname + NUL, with headroom
 #define BLORGFS_REG_DISK_CACHE_PATH_MAX_CHARS 260 // NT path of the disk cache file + NUL

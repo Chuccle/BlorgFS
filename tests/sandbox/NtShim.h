@@ -426,18 +426,6 @@ static __inline void PushEntryList(PSINGLE_LIST_ENTRY Head, PSINGLE_LIST_ENTRY E
     Head->Next = Entry;
 }
 
-static __inline PSINGLE_LIST_ENTRY PopEntryList(PSINGLE_LIST_ENTRY Head)
-{
-    PSINGLE_LIST_ENTRY first = Head->Next;
-
-    if (first)
-    {
-        Head->Next = first->Next;
-    }
-
-    return first;
-}
-
 static __inline void InsertTailList(PLIST_ENTRY Head, PLIST_ENTRY Entry)
 {
     PLIST_ENTRY last = Head->Blink;

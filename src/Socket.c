@@ -748,7 +748,7 @@ static NTSTATUS SocketCloseWskSocket(PKSOCKET Socket)
         return result;
     }
 
-    result = Socket->WskConnectionDispatch->WskCloseSocket(
+    result = Socket->WskDispatch->WskCloseSocket(
         Socket->WskSocket,
         socketContext.Irp
     );
@@ -857,7 +857,7 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
         TRUE
     );
 
-    Socket->WskConnectionDispatch->WskCloseSocket(
+    Socket->WskDispatch->WskCloseSocket(
         Socket->WskSocket,
         closeCtx->Irp
     );
@@ -1411,7 +1411,7 @@ NTSTATUS BlorgReceiveWskAsyncMdl(
         asyncContext,
         SOCKET_RECEIVE_TIMEOUT_MS);
 
-    Socket->WskConnectionDispatch->WskReceive(
+    Socket->WskDispatch->WskReceive(
         Socket->WskSocket,
         &wskBuffer,
         Flags,
@@ -1494,7 +1494,7 @@ NTSTATUS BlorgSendRecvWskAsync(
 
     if (Send)
     {
-        Socket->WskConnectionDispatch->WskSend(
+        Socket->WskDispatch->WskSend(
             Socket->WskSocket,
             &wskBuffer,
             Flags,
@@ -1503,7 +1503,7 @@ NTSTATUS BlorgSendRecvWskAsync(
     }
     else
     {
-        Socket->WskConnectionDispatch->WskReceive(
+        Socket->WskDispatch->WskReceive(
             Socket->WskSocket,
             &wskBuffer,
             Flags,
@@ -1583,7 +1583,7 @@ static NTSTATUS SocketConnectAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject,
     if (NT_SUCCESS(status))
     {
         connectCtx->NewSocket->WskSocket = C_CAST(PWSK_SOCKET, Irp->IoStatus.Information);
-        connectCtx->NewSocket->WskDispatch = C_CAST(PVOID, connectCtx->NewSocket->WskSocket->Dispatch);
+        connectCtx->NewSocket->WskDispatch = connectCtx->NewSocket->WskSocket->Dispatch;
 
         RtlCopyMemory(
             &connectCtx->NewSocket->RemoteAddress,

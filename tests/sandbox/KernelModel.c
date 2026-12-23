@@ -867,44 +867,6 @@ BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2)
     return TRUE;
 }
 
-BOOLEAN KmRemoveQueueDpc(KM_DPC* Dpc)
-{
-    KmEnsureDpcCs();
-    EnterCriticalSection(&DpcCs);
-
-    if (!Dpc->Queued)
-    {
-        LeaveCriticalSection(&DpcCs);
-        return FALSE;
-    }
-
-    KM_DPC** link = &DpcQueueHead;
-    KM_DPC* previous = NULL;
-
-    while (*link && *link != Dpc)
-    {
-        previous = *link;
-        link = &(*link)->Next;
-    }
-
-    if (*link == Dpc)
-    {
-        *link = Dpc->Next;
-
-        if (DpcQueueTail == Dpc)
-        {
-            DpcQueueTail = previous;
-        }
-    }
-
-    Dpc->Queued = 0;
-    Dpc->Next = NULL;
-
-    LeaveCriticalSection(&DpcCs);
-
-    return TRUE;
-}
-
 int KmDrainDpcs(void)
 {
     int ran = 0;
@@ -968,10 +930,6 @@ void KmResetClock(void)
     LeaveCriticalSection(&DpcCs);
 }
 
-long long KmNow(void)
-{
-    return VirtualNow;
-}
 
 void KmInitializeTimer(KM_TIMER* Timer)
 {

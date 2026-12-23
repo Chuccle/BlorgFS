@@ -97,25 +97,14 @@ static PIRP FspCsqPeekNextIrp(IO_CSQ* Csq, PIRP Irp, PVOID PeekContext)
     UNREFERENCED_PARAMETER(Csq);
     UNREFERENCED_PARAMETER(PeekContext);
 
-    PLIST_ENTRY nextEntry;
+    PLIST_ENTRY nextEntry = Irp ? Irp->Tail.Overlay.ListEntry.Flink : FspQueue.IrpQueue.Flink;
 
-    if (!Irp)
-    {
-        nextEntry = FspQueue.IrpQueue.Flink;
-    }
-    else
-    {
-        nextEntry = Irp->Tail.Overlay.ListEntry.Flink;
-    }
-
-    if (nextEntry != &FspQueue.IrpQueue)
-    {
-        return CONTAINING_RECORD(nextEntry, IRP, Tail.Overlay.ListEntry);
-    }
-    else
+    if (nextEntry == &FspQueue.IrpQueue)
     {
         return NULL;
     }
+
+    return CONTAINING_RECORD(nextEntry, IRP, Tail.Overlay.ListEntry);
 }
 
 _IRQL_raises_(DISPATCH_LEVEL)
@@ -193,6 +182,23 @@ static VOID FspCsqCompleteCanceledIrp(IO_CSQ* Csq, PIRP Irp)
 }
 
 //
+// Takes the next pending IRP, or NULL when there is none, and counts it as
+// dispatched. Teardown counts what it cancels too, so FspPosts and
+// FspDispatches balance.
+//
+static PIRP FspRemoveNextIrp(VOID)
+{
+    PIRP irp = IoCsqRemoveNextIrp(&FspQueue.Csq, NULL);
+
+    if (irp)
+    {
+        BLORGFS_STAT_INC(FspDispatches);
+    }
+
+    return irp;
+}
+
+//
 // The FSP worker thread: waits for posted IRPs and dispatches each one
 // until the queue is torn down. StartContext is unused.
 //
@@ -203,8 +209,7 @@ static VOID FspCsqCompleteCanceledIrp(IO_CSQ* Csq, PIRP Irp)
 // previous IRP's status, and a previous STATUS_PENDING then skipped
 // completion entirely -- stranding an IRP already removed from the CSQ,
 // where not even BlorgDestroyWorkQueue's drain can reach it. Only
-// CREATE/READ/DIRECTORY_CONTROL are posted today, but BlorgPrePostIrp
-// already prepares WRITE and the EA majors.
+// CREATE/READ/DIRECTORY_CONTROL are posted today.
 //
 // Each worker drops its own base priority to 7, one below the system
 // process base it inherits. Worker CPU time (cache copies, parsing) sits
@@ -242,22 +247,11 @@ VOID BlorgFspDispatch(_In_ PVOID StartContext)
             break;
         }
 
-        PIRP irp = IoCsqRemoveNextIrp(&FspQueue.Csq, NULL);
-
-        if (irp)
-        {
-            BLORGFS_STAT_INC(FspDispatches);
-        }
-
-        while (irp)
+        for (PIRP irp = FspRemoveNextIrp(); irp; irp = FspRemoveNextIrp())
         {
             NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
-            ULONG_PTR flags = C_CAST(ULONG_PTR, irp->Tail.Overlay.DriverContext[0]);
-
-            SetFlag(flags, IRP_CONTEXT_FLAG_WAIT | IRP_CONTEXT_FLAG_IN_FSP);
-
-            irp->Tail.Overlay.DriverContext[0] = C_CAST(PVOID, flags);
+            BlorgSetIrpContextFlag(irp, IRP_CONTEXT_FLAG_WAIT | IRP_CONTEXT_FLAG_IN_FSP);
 
             PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(irp);
 
@@ -304,13 +298,6 @@ VOID BlorgFspDispatch(_In_ PVOID StartContext)
             }
 
             IoSetTopLevelIrp(NULL);
-
-            irp = IoCsqRemoveNextIrp(&FspQueue.Csq, NULL);
-
-            if (irp)
-            {
-                BLORGFS_STAT_INC(FspDispatches);
-            }
         }
     }
 
@@ -341,6 +328,11 @@ static VOID FspAddToWorkQueue(
     BLORGFS_STAT_INC(FspPosts);
 }
 
+//
+// Locks the caller's buffer in the caller's context, for the requests that
+// have one, since a worker runs in another process. Also the PrePostIrp
+// shape the oplock package wants, hence the unused Context and the NULL Irp.
+//
 NTSTATUS BlorgPrePostIrp(
     PVOID Context,
     PIRP Irp
@@ -355,47 +347,14 @@ NTSTATUS BlorgPrePostIrp(
 
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
 
-    switch (irpSp->MajorFunction)
+    if (IRP_MJ_READ == irpSp->MajorFunction && !FlagOn(irpSp->MinorFunction, IRP_MN_MDL))
     {
-        case IRP_MJ_READ:
-        case IRP_MJ_WRITE:
-        {
-            if (!FlagOn(irpSp->MinorFunction, IRP_MN_MDL))
-            {
-                return BlorgLockUserBuffer(Irp,
-                    (IRP_MJ_READ == irpSp->MajorFunction) ?
-                    IoWriteAccess : IoReadAccess,
-                    (IRP_MJ_READ == irpSp->MajorFunction) ?
-                    irpSp->Parameters.Read.Length : irpSp->Parameters.Write.Length);
-            }
-            break;
-        }
-        case IRP_MJ_DIRECTORY_CONTROL:
-        {
-            if (IRP_MN_QUERY_DIRECTORY == irpSp->MinorFunction)
-            {
-                return BlorgLockUserBuffer(Irp,
-                    IoWriteAccess,
-                    irpSp->Parameters.QueryDirectory.Length);
-            }
-            break;
-        }
-        case IRP_MJ_QUERY_EA:
-        {
-            return BlorgLockUserBuffer(Irp,
-                IoWriteAccess,
-                irpSp->Parameters.QueryEa.Length);
-        }
-        case IRP_MJ_SET_EA:
-        {
-            return BlorgLockUserBuffer(Irp,
-                IoReadAccess,
-                irpSp->Parameters.SetEa.Length);
-        }
-        default:
-        {
-            break;
-        }
+        return BlorgLockUserBuffer(Irp, IoWriteAccess, irpSp->Parameters.Read.Length);
+    }
+
+    if (IRP_MJ_DIRECTORY_CONTROL == irpSp->MajorFunction && IRP_MN_QUERY_DIRECTORY == irpSp->MinorFunction)
+    {
+        return BlorgLockUserBuffer(Irp, IoWriteAccess, irpSp->Parameters.QueryDirectory.Length);
     }
 
     return STATUS_SUCCESS;
@@ -443,12 +402,10 @@ VOID BlorgOplockPrePostIrp(PVOID Context, PIRP Irp)
 // the gate needs no atomicity with the queue insert that follows it.
 //
 NTSTATUS BlorgFsdPostRequest(
-    PIRP Irp,
-    PIO_STACK_LOCATION IrpSp
+    PIRP Irp
 )
 {
     NT_ASSERT(ARGUMENT_PRESENT(Irp));
-    UNREFERENCED_PARAMETER(IrpSp);
 
     if (!ReadAcquire(&FspQueue.ThreadsActive))
     {
@@ -661,23 +618,9 @@ VOID BlorgDestroyWorkQueue(VOID)
 {
     FspStopWorkQueueThreads(FspQueue.ThreadCount);
 
-    PIRP irp = IoCsqRemoveNextIrp(&FspQueue.Csq, NULL);
-
-    if (irp)
-    {
-        BLORGFS_STAT_INC(FspDispatches);
-    }
-
-    while (irp)
+    for (PIRP irp = FspRemoveNextIrp(); irp; irp = FspRemoveNextIrp())
     {
         FspDiscardPendingIrpContext(irp);
-
         FspCompleteRequest(irp, STATUS_CANCELLED, IO_NO_INCREMENT);
-        irp = IoCsqRemoveNextIrp(&FspQueue.Csq, NULL);
-
-        if (irp)
-        {
-            BLORGFS_STAT_INC(FspDispatches);
-        }
     }
 }

@@ -104,7 +104,7 @@ DWORD WINAPI ProducerThreadMain(LPVOID param)
         // the queue's own insert/dispatch/complete mechanics from Read.c's
         // logic, which already has its own coverage.
         //
-        NTSTATUS status = BlorgFsdPostRequest(&slot->Irp, &slot->Stack);
+        NTSTATUS status = BlorgFsdPostRequest(&slot->Irp);
 
         if (STATUS_PENDING != status)
         {
@@ -342,8 +342,8 @@ TEST_F(FspWorkQueueStressTest, UnhandledMajorFunctionIsCompletedRatherThanStrand
     writeSlot.Stack.Parameters.Write.Length = 0;
     writeSlot.Irp.StackLocation = &writeSlot.Stack;
 
-    ASSERT_EQ(STATUS_PENDING, BlorgFsdPostRequest(&readSlot.Irp, &readSlot.Stack));
-    ASSERT_EQ(STATUS_PENDING, BlorgFsdPostRequest(&writeSlot.Irp, &writeSlot.Stack));
+    ASSERT_EQ(STATUS_PENDING, BlorgFsdPostRequest(&readSlot.Irp));
+    ASSERT_EQ(STATUS_PENDING, BlorgFsdPostRequest(&writeSlot.Irp));
 
     HANDLE worker = CreateThread(NULL, 0, WorkerThreadMain, NULL, 0, NULL);
     ASSERT_NE((HANDLE)NULL, worker);
