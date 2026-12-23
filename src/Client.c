@@ -1987,11 +1987,11 @@ static VOID HttpIssueReceiveDispatch(HTTP_CONTEXT* Ctx)
 //
 // Both can complete inline and come back here, so the stack is checked first
 // and expanded if low (see the stack-safety discussion above). Wait is FALSE
-// because TRUE is refused at DISPATCH_LEVEL. A callout that ran may have
-// completed the request and freed Ctx; one that could not be made did not
-// touch it. The same goes for a receive that returned STATUS_PENDING, which
-// HttpOnReceive may already have finished, and one that returned anything
-// else, for which it never runs.
+// because TRUE is refused at DISPATCH_LEVEL.
+//
+// Ctx may be freed once the callout has run or the receive has returned
+// STATUS_PENDING, since the request may have completed inside either. After
+// any other result nothing has touched it, and it is completed here.
 //
 static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
 {

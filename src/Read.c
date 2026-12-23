@@ -1448,8 +1448,7 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 // same function on the same IRP -- so counting unconditionally scored every
 // posted read twice, and when every non-paging non-cached read posted, both
 // counters read 2x reality for them. That matters beyond this driver's own
-// telemetry: NonCachedReads feeds the standard FAT_STATISTICS surface that
-// fsutil reports.
+// telemetry: NonCachedReads feeds the standard FAT_STATISTICS surface.
 //
 // The cached path delays CcInitializeCacheMap until the first read, in
 // case the caller never does any I/O to the file (FileObject->
@@ -1464,9 +1463,8 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 // direct-fetch site because it is the same event named by the standard:
 // FILESYSTEM_STATISTICS means by it a read that had to leave the cache to
 // be answered, and UserFileReadBytes over it is the average size the cache
-// manager asked this filesystem for. That is what makes
-// `fsutil fsinfo statistics` on this volume comparable with the same
-// command on NTFS; reporting zero made the standard surface useless and
+// manager asked this filesystem for. That is what makes this volume's
+// figures comparable with what NTFS answers to the same query; reporting zero made the standard surface useless and
 // sent the only comparison that needed it through the vendor IOCTL.
 //
 // The read-ahead granularity override is applied at cache-map time, where
