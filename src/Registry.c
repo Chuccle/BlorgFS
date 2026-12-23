@@ -81,7 +81,7 @@ static NTSTATUS RegistryReadValue(
 // Accepts a registry-supplied RemotePort only if it is all digits and
 // parses to 1..65535. Anything else -- empty, non-numeric, too long, out
 // of range -- is rejected so the caller keeps the scheme-default port: a
-// garbage port fed to BlorgGetHttpAddrInfo would otherwise surface only as an
+// garbage port fed to BlorgGetWskAddrInfo would otherwise surface only as an
 // opaque resolve/connect failure at driver load. The 5-character cap is
 // "65535"'s length, which also keeps the accumulator far from overflow.
 //

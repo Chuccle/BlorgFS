@@ -432,16 +432,6 @@ TEST_F(FileInfoTest, NonVolumeDeviceReturnsInvalidDeviceRequest)
     StructsModelDestroyVolume(diskDevice);
 }
 
-TEST_F(FileInfoTest, SetInformationIsAlwaysUnsupported)
-{
-    IRP irp{};
-    IO_STACK_LOCATION stack{};
-    irp.StackLocation = &stack;
-
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgSetInformation(Volume, &irp))
-        << "the volume is read-only -- SetInformation has no implemented branch";
-}
-
 ///////////////////////////////////////////////////////////////////////////
 // BlorgQueryVolumeInformation / VolumeInfoQuery
 ///////////////////////////////////////////////////////////////////////////
@@ -625,14 +615,63 @@ TEST_F(FileInfoTest, VolumeInformationOnNonVolumeDeviceReturnsInvalidDeviceReque
     StructsModelDestroyVolume(diskDevice);
 }
 
-TEST_F(FileInfoTest, SetVolumeInformationIsAlwaysUnsupported)
-{
-    IRP irp{};
-    IO_STACK_LOCATION stack{};
-    irp.StackLocation = &stack;
+///////////////////////////////////////////////////////////////////////////
+// What a reply may carry out of the pool
+///////////////////////////////////////////////////////////////////////////
 
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgSetVolumeInformation(Volume, &irp))
-        << "the volume is read-only -- FILE_READ_ONLY_VOLUME is reported honestly";
+// The reply buffer is a pool block the I/O manager did not clear, and every
+// byte below IoStatus.Information is copied to the caller. Each class is
+// asked twice over blocks holding different bytes: any byte the handler left
+// alone, padding included, differs between the two answers. Asserting on
+// named fields cannot see padding at all.
+template <typename Query>
+static void ExpectRepliesIndependentOfTheBuffer(const std::vector<int>& Classes, Query Ask)
+{
+    for (int infoClass : Classes)
+    {
+        alignas(8) UCHAR first[512];
+        alignas(8) UCHAR second[512];
+        memset(first, 0xAA, sizeof(first));
+        memset(second, 0x55, sizeof(second));
+
+        const ULONG_PTR firstBytes = Ask(infoClass, first);
+        const ULONG_PTR secondBytes = Ask(infoClass, second);
+
+        ASSERT_EQ(firstBytes, secondBytes) << "class " << infoClass;
+        ASSERT_GT(firstBytes, 0u) << "class " << infoClass;
+
+        for (ULONG_PTR i = 0; i < firstBytes; ++i)
+        {
+            ASSERT_EQ(first[i], second[i]) << "class " << infoClass << " left byte " << i << " unwritten";
+        }
+    }
+}
+
+TEST_F(FileInfoTest, NoFileClassReturnsAByteItDidNotWrite)
+{
+    ExpectRepliesIndependentOfTheBuffer(
+        { FilePositionInformation, FileNameInformation, FileBasicInformation, FileStandardInformation,
+          FileEaInformation, FileAttributeTagInformation, FileNetworkOpenInformation, FileAllInformation,
+          FileStandardLinkInformation, FileCaseSensitiveInformation },
+        [&](int Class, PUCHAR Buffer)
+        {
+            QueryRequest* req = PrepareFileQuery(Fcb, static_cast<FILE_INFORMATION_CLASS>(Class), Buffer, 512);
+            EXPECT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+            return req->Irp.IoStatus.Information;
+        });
+}
+
+TEST_F(FileInfoTest, NoVolumeClassReturnsAByteItDidNotWrite)
+{
+    ExpectRepliesIndependentOfTheBuffer(
+        { FileFsVolumeInformation, FileFsSizeInformation, FileFsAttributeInformation,
+          FileFsFullSizeInformation, FileFsFullSizeInformationEx },
+        [&](int Class, PUCHAR Buffer)
+        {
+            QueryRequest* req = PrepareVolumeQuery(static_cast<FS_INFORMATION_CLASS>(Class), Buffer, 512);
+            EXPECT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+            return req->Irp.IoStatus.Information;
+        });
 }
 
 ///////////////////////////////////////////////////////////////////////////

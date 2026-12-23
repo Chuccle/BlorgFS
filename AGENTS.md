@@ -94,7 +94,7 @@ a task needs it.
 |---|---|---|
 | Guest looks completely frozen | `vmrun`/VIX host-side flakiness (often low host RAM), or a `KdBreakPoint()` trap in a **Debug** build | A real bugcheck — confirm via KD: is `System Uptime` advancing? |
 | `sc stop BlorgFS` hangs in `STOP_PENDING` | No `IRP_MN_DISMOUNT_VOLUME` handler (known, unfixed) — reboot the guest | A refcount leak (already ruled out) |
-| `B:\` gives "semaphore timeout period has expired" | Backend unreachable — the INF's default `RemoteHost` resolves to a dead host; use `10.0.50.17:8080` | A filesystem bug |
+| `B:\` gives "semaphore timeout period has expired" | Backend unreachable — check `Parameters\RemoteHost` and that server-rs is up on `10.0.50.17:8080` | A filesystem bug |
 | Bugcheck `0x80 NMI_HARDWARE_FAILURE` | Known environmental false alarm (correlates with host memory pressure) — confirm bucket via `Get-CrashVerdict.ps1` | A BlorgFS defect |
 | `cmd.exe` via `runProgramInGuest` hangs or returns exit 1 on a healthy guest | A known VIX quirk — drive the guest with `powershell.exe` only | A guest health problem |
 
@@ -344,19 +344,12 @@ correct drift when you find it.
 powershell -File tools/Invoke-BlorgChecks.ps1 -Tier Fast
 ```
 
-Tiers, cheapest first:
-
-| Tier | What it does | Needs |
-|---|---|---|
-| `Build` | Compile + link everything with PREfast | nothing |
-| `Fast` (default) | Build, plus RFC 8448 crypto vectors and the fuzz corpus | nothing |
-| `Perf` | Fast, plus PerfHarness workloads compared to a stored baseline | driver loaded, backend reachable |
-| `All` | every tier | as above |
-
-Exit code is 0 only if everything in the tier passed, so it gates cleanly.
-
-Run `-Tier Fast` before calling any change done — the crypto tests are what
-catch a `Tls.c` regression, and cheaper tiers do not run them.
+[README.md](README.md#building-and-testing) has the table of tiers and what
+each needs. `Fast` leaves out the exhaustive interleaving explorations
+(`*SchedTest.*`, `*StressTest.*`) and most of the fuzz corpus, which take
+minutes; `-Tier Proof` runs exactly those, so run it too before landing
+anything that touches node lifetime, dispatch, the path cache, the socket
+watchdog or the HTTP parser.
 
 (In Claude Code specifically, a `Stop` hook in a local `.claude/settings.json`
 — a personal, gitignored setup, not something checked into this repo — may
@@ -1269,17 +1262,18 @@ Enumerating `B:\` failing with *"The semaphore timeout period has expired"*
 (an `IOException` from `Get-ChildItem`) means the driver loaded and mounted
 fine and is simply not reaching its HTTP backend.
 
-The INF-seeded default `RemoteHost` is `blorgfs.blorg.lan`, which **resolves
-in this environment to `10.0.60.10` and is not reachable on port 8080**. The
-working backend is **`10.0.50.17:8080`**. Deploy with `-RemoteHost
-10.0.50.17` (or fix `HKLM:\SYSTEM\CurrentControlSet\Services\BlorgFS\Parameters\RemoteHost`
-and restart the service).
+The INF seeds `Parameters\RemoteHost` with the driver's own default,
+**`10.0.50.17`**, and the port defaults to 8080. A guest installed before the
+two were made to match still holds `blorgfs.blorg.lan`, which resolves to a
+host that does not answer. Deploy with `-RemoteHost 10.0.50.17` (or fix
+`HKLM:\SYSTEM\CurrentControlSet\Services\BlorgFS\Parameters\RemoteHost`
+and reboot the guest, since the driver cannot be restarted).
 
 Confirm which side is at fault from inside the guest before touching driver
 code:
 
 ```powershell
-Resolve-DnsName blorgfs.blorg.lan
+(Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\BlorgFS\Parameters).RemoteHost
 Test-NetConnection -ComputerName 10.0.50.17 -Port 8080
 ```
 

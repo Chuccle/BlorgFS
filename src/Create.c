@@ -684,7 +684,9 @@ static NTSTATUS CreateIssueLookup(PIRP Irp, const UNICODE_STRING* Path)
 //  checked before that, so a mismatch costs no node; CreateOpenNode checks
 //  again, against a node that may be of the other type than Meta if the
 //  server replaced one with the other. Such a node is not refreshed from
-//  metadata that does not describe it.
+//  metadata that does not describe it. A directory takes its times here
+//  rather than when it is inserted, because one inserted as an ancestor of
+//  something else is only known by name until it is opened itself.
 //
 //  Only a fully successful open publishes the node into the table --
 //  STATUS_SUCCESS exactly, not NT_SUCCESS, which would also pass an
@@ -730,7 +732,13 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
         }
     }
 
-    if (!Meta->IsDirectory && (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node)))
+    if (Meta->IsDirectory && (BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)))
+    {
+        node->CreationTime = Meta->CreationTime;
+        node->LastAccessedTime = Meta->LastAccessedTime;
+        node->LastModifiedTime = Meta->LastModifiedTime;
+    }
+    else if (!Meta->IsDirectory && (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node)))
     {
         CreateFcbRefresh(C_CAST(PFCB, node), Meta, Ticket, IrpSp->FileObject);
     }

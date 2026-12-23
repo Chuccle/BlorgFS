@@ -165,12 +165,9 @@
     <ClCompile Include="..\..\src\FileInfo.c" />
     <ClCompile Include="..\..\src\FlushBuffers.c" />
     <ClCompile Include="..\..\src\FsCtrl.c" />
-    <ClCompile Include="..\..\src\LockCtrl.c" />
     <ClCompile Include="..\..\src\Read.c" />
     <ClCompile Include="..\..\src\Security.c" />
-    <ClCompile Include="..\..\src\Shutdown.c" />
     <ClCompile Include="..\..\src\VolumeInfo.c" />
-    <ClCompile Include="..\..\src\Write.c" />
     <ClCompile Include="..\..\src\TlsHandshake.c" />
     <ClCompile Include="..\..\src\Structs.c" />
     <ClCompile Include="..\..\src\Client.c" />

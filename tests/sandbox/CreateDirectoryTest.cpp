@@ -319,6 +319,45 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbSucceedsWithReadOnlyAccessMask)
 }
 
 //
+// Times reached a file's node and never a directory's, so asking an open
+// directory for them answered 1601. The parent here is on the tree only as
+// the child's ancestor, known by name alone: opened itself, it must take the
+// times too rather than keep the zeroes it was inserted with.
+//
+TEST_F(CreateDirectoryTest, AColdDirectoryOpenTakesTheTimesTheServerReported)
+{
+    const struct
+    {
+        const wchar_t* Name;
+        ULONGLONG Created;
+    } directories[] = { { L"\\media\\movies", 40 }, { L"\\media", 10 } };
+
+    for (const auto& directory : directories)
+    {
+        DIRECTORY_ENTRY_METADATA meta = {};
+        meta.IsDirectory = TRUE;
+        meta.CreationTime = directory.Created;
+        meta.LastAccessedTime = directory.Created + 1;
+        meta.LastModifiedTime = directory.Created + 2;
+
+        UNICODE_STRING path = Path(directory.Name);
+        BlorgPathCacheInsertExists(&path, &meta, nullptr);
+
+        CreateOpener opener;
+        PrepareOpener(&opener, path, FILE_LIST_DIRECTORY, kShareAll, 0);
+        BlorgCreate(Volume, &opener.CreateIrp);
+        ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
+
+        const COMMON_CONTEXT* node = static_cast<const COMMON_CONTEXT*>(opener.FileObject.FsContext);
+        EXPECT_EQ(meta.CreationTime, (ULONGLONG)node->CreationTime);
+        EXPECT_EQ(meta.LastAccessedTime, (ULONGLONG)node->LastAccessedTime);
+        EXPECT_EQ(meta.LastModifiedTime, (ULONGLONG)node->LastModifiedTime);
+
+        CloseOpener(&opener);
+    }
+}
+
+//
 // The entire reason CreateIsAccessPermitted asks whether the node is a
 // directory: a directory's read-only mask additionally permits
 // FILE_ADD_SUBDIRECTORY/FILE_ADD_FILE/FILE_DELETE_CHILD, because adding or

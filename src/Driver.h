@@ -110,8 +110,8 @@
 // churn is excluded (100% pool reuse, no fresh connects, retries or
 // timeouts), and 51.2 ms over four slices is about 12.8 ms each, which is
 // serial. Two processors cannot run four simultaneous WSK receives and
-// HTTP parses at once. Removed; see README for why it will look attractive
-// again.
+// HTTP parses at once. Removed; see "Reverted experiments" in AGENTS.md for
+// why it will look attractive again.
 //
 #define READ_AHEAD_GRANULARITY (PAGE_SIZE * 32)
 
@@ -128,12 +128,8 @@
 //   2 MB     28.38        4
 //   4 MB     27.91        5
 //
-// 4 MB buys nothing, so growth stops at 2 MB. It was written up as
-// reaching 99.8% of the link and that was wrong: the two figures came
-// from different sessions, and the path is WiFi. Alternating the driver
-// against a usermode client within one session puts it at 0.79-0.83 of
-// what that client gets, so about 20% is still on the table (README).
-// gain reproduces even where the host's drift moves the absolute figure.
+// 4 MB buys nothing, so growth stops at 2 MB. Only the arms compare with
+// each other: the link's own ceiling drifts between sessions.
 //
 // The sparse demux and random patterns fetched identical byte counts
 // at every one of those caps with zero grows, which is the check that this
@@ -278,24 +274,17 @@ BOOLEAN BlorgFastIoRead(
 // before any read can arrive.
 VOID BlorgReadInit(VOID);
 
-_Dispatch_type_(IRP_MJ_WRITE)                    DRIVER_DISPATCH BlorgWrite;
 _Dispatch_type_(IRP_MJ_QUERY_INFORMATION)        DRIVER_DISPATCH BlorgQueryInformation;
-_Dispatch_type_(IRP_MJ_SET_INFORMATION)          DRIVER_DISPATCH BlorgSetInformation;
 _Dispatch_type_(IRP_MJ_QUERY_EA)                 DRIVER_DISPATCH BlorgQueryEa;
-_Dispatch_type_(IRP_MJ_SET_EA)                   DRIVER_DISPATCH BlorgSetEa;
 _Dispatch_type_(IRP_MJ_FLUSH_BUFFERS)            DRIVER_DISPATCH BlorgFlushBuffers;
 _Dispatch_type_(IRP_MJ_QUERY_VOLUME_INFORMATION) DRIVER_DISPATCH BlorgQueryVolumeInformation;
-_Dispatch_type_(IRP_MJ_SET_VOLUME_INFORMATION)   DRIVER_DISPATCH BlorgSetVolumeInformation;
 _Dispatch_type_(IRP_MJ_DIRECTORY_CONTROL)        DRIVER_DISPATCH BlorgDirectoryControl;
 _Dispatch_type_(IRP_MJ_FILE_SYSTEM_CONTROL)      DRIVER_DISPATCH BlorgFileSystemControl;
 _Dispatch_type_(IRP_MJ_DEVICE_CONTROL)           DRIVER_DISPATCH BlorgDeviceControl;
 
-_Dispatch_type_(IRP_MJ_SHUTDOWN)                 DRIVER_DISPATCH BlorgShutdown;
-_Dispatch_type_(IRP_MJ_LOCK_CONTROL)             DRIVER_DISPATCH BlorgLockControl;
 _Dispatch_type_(IRP_MJ_CLEANUP)                  DRIVER_DISPATCH BlorgCleanup;
 
 _Dispatch_type_(IRP_MJ_QUERY_SECURITY)           DRIVER_DISPATCH BlorgQuerySecurity;
-_Dispatch_type_(IRP_MJ_SET_SECURITY)             DRIVER_DISPATCH BlorgSetSecurity;
 
 NTSTATUS BlorgInitializeSecurityDescriptor(VOID);
 VOID BlorgFreeSecurityDescriptor(VOID);
@@ -313,7 +302,7 @@ extern struct GLOBAL
     //  The mounted volume device object, or NULL before FsCtrlMountVolume
     //  has run. Held here rather than in an FSDO device extension because
     //  these three pointers are jointly what identifies an incoming
-    //  DEVICE_OBJECT (BlorgDeviceKind, Structs.h) -- keeping one of them
+    //  DEVICE_OBJECT (BlorgDeviceKind, below) -- keeping one of them
     //  behind a dereference of the very thing being identified would defeat
     //  that. BlorgFS mounts exactly one volume, which is what makes a
     //  single pointer sufficient.
@@ -346,26 +335,21 @@ extern struct GLOBAL
     ULONG ReadAheadGranularity;
 
     //
-    // Whether the adaptive policy may grow the granule for a consumer that
-    // never idles, as well as for a loaded transport.
+    // Whether the adaptive policy may grow the granule at all, which it does
+    // only for a consumer that never idles on a quiet transport
+    // (READ_AHEAD_ADAPT_QUIET_DEPTH, Read.c).
     //
     // A file copy and a lone player are identical in every other signal the
     // policy has -- both sequential, both amplification 1.0, both alone on
     // the transport -- and they want opposite granules, so without this the
     // policy assumes player and the copy pays 27.4 MB/s down to 19.5.
     //
-    // Consulted only while the transport is quiet -- see
-    // READ_AHEAD_ADAPT_QUIET_DEPTH. Once it is busy the loaded rule has sole
-    // authority, because a stream starving at the link ceiling stops idling
-    // and would read as greedy exactly when a larger granule would hurt it.
-    //
-    // On by default, and still switchable at runtime through the
-    // ReadAheadSlackGrowth registry value, because the only comparison shape
-    // that has held up on this host is alternating the two with a guest
-    // reboot between each. Measured that way with the arm order alternating
-    // as well: a greedy sequential reader goes 19.04 to 22.52 MB/s with the
-    // arms not overlapping, while paced playback misses no deadline in
-    // either arm and never grows at all.
+    // On by default, and switchable through the ReadAheadSlackGrowth
+    // registry value, because the only comparison shape that has held up is
+    // alternating the two with a guest reboot between each. Measured that
+    // way with the arm order alternating as well: a greedy sequential reader
+    // goes 19.04 to 22.52 MB/s with the arms not overlapping, while paced
+    // playback misses no deadline in either arm and never grows at all.
     //
     BOOLEAN ReadAheadSlackGrowth;
 
@@ -374,13 +358,10 @@ extern struct GLOBAL
     // ReadAheadAdapt registry value, which pins it at whatever
     // ReadAheadGranularity holds.
     //
-    // This exists to make one question answerable. The policy's loaded rule
-    // grows the granule when the transport is busy, and the case for it was
-    // made on readers going flat out; the paced multi-stream runs hint that
-    // more growth goes with more missed deadlines. Adaptation is a feedback
-    // loop, so that cannot be separated while the granule is free to move --
-    // a starving run grows, and a grown run may starve. Pinning it turns the
-    // correlation into an experiment.
+    // Adaptation is a feedback loop, so what a granule does to a workload
+    // cannot be measured while the granule is free to move: a starving run
+    // changes it, and a changed granule may starve the run. Pinning it is
+    // how each arm of such a comparison is held still.
     //
     BOOLEAN ReadAheadAdapt;
 
@@ -404,7 +385,7 @@ extern struct GLOBAL
     //      (REG_DWORD). This also picks the default remote port (443 if
     //      TRUE, 8080 if FALSE, unless Parameters\RemotePort explicitly
     //      overrides it) -- the port is resolved once, at load time, via
-    //      BlorgGetHttpAddrInfo.
+    //      BlorgGetWskAddrInfo.
     //
     //    * The debugger, live, no rebuild or reload needed:
     //

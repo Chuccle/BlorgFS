@@ -115,6 +115,25 @@ inline VOID BlorgClearIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
 }
 
 //
+// Copies as much of a name as fits to the end of an information reply whose
+// name starts at NameOffset. One that does not fit is truncated and answered
+// with STATUS_BUFFER_OVERFLOW: the I/O manager copies back only BytesWritten
+// bytes on that status, so the caller puts the whole length in the reply's
+// own length field for the requester to size its retry with. The reply holds
+// at least NameOffset bytes.
+//
+inline NTSTATUS BlorgAppendReplyName(PVOID Reply, ULONG ReplyBytes, ULONG NameOffset, const WCHAR* Name, ULONG NameBytes, PULONG_PTR BytesWritten)
+{
+    const ULONG available = ReplyBytes - NameOffset;
+    const ULONG copied = (available < NameBytes) ? available : NameBytes;
+
+    RtlCopyMemory(C_CAST(PUCHAR, Reply) + NameOffset, Name, copied);
+    *BytesWritten = C_CAST(ULONG_PTR, NameOffset) + copied;
+
+    return (copied < NameBytes) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+//
 // Completes Irp with Status, if there is one. On an error status for an
 // input operation Information is zeroed first, since IopCompleteRequest
 // would otherwise copy that many bytes to the caller's buffer.

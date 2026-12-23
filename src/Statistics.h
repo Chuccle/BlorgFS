@@ -138,8 +138,8 @@
 // slow in every phase or slow in one, nor what else was in flight beside
 // it. That distinction is the whole question, because contention between
 // concurrent fetches accounts for the spread up to roughly four times the
-// base latency and does not account for the far tail (README, "Playback lag
-// is seek latency").
+// base latency and does not account for the far tail ("Evidence trail" in
+// AGENTS.md).
 //
 // So the outliers are kept individually. They are rare enough to afford it
 // -- four fetches over 250 ms in a 49-second playback window.
