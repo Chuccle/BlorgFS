@@ -46,9 +46,6 @@
     <ClCompile Include="Read.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="Write.c">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="FileInfo.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -67,9 +64,6 @@
     <ClCompile Include="FsCtrl.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="LockCtrl.c">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="Cleanup.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -80,9 +74,6 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="DevIoCtrl.c">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="Shutdown.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="Socket.c">

@@ -16,38 +16,13 @@
 //
 
 //
-//  Whether a read at Offset continues any tracked stream, evaluated
-//  against the tracker array before ReadTrackStream advances it. Unrolled
-//  by the compiler over one cache line; the OR-accumulate keeps it
-//  branch-free.
-//
-//  This is all that remains of the old DBG-only read-pattern block. The
-//  window it used to print every 256 reads -- sequential share, mean/min/max
-//  length, peak in-flight fetches -- is now carried by the always-on
-//  counters in Statistics.h, which report the same shape without a checked
-//  build and without a DbgPrint on the read path perturbing the very
-//  timings being characterized.
-//
-static BOOLEAN ReadIsSequential(const FCB* Fcb, ULONG64 Offset)
-{
-    BOOLEAN sequential = FALSE;
-
-    for (ULONG i = 0; i < READ_STREAM_TRACKER_COUNT; ++i)
-    {
-        sequential |= (Offset == Fcb->Streams[i].End);
-    }
-
-    return sequential;
-}
-
-//
 // Finds the tracker whose last read ended exactly at Offset -- this
 // reader's own trail -- or claims the coldest tracker for a new or seeked
 // stream. One unconditional pass over the FCB's single-cache-line tracker
 // array: the match test and the coldest scan share the loop, with no early
 // exit to mispredict.
 //
-static ULONG ReadClaimStream(FCB* Fcb, ULONG64 Offset)
+static ULONG ReadClaimStream(const FCB* Fcb, ULONG64 Offset)
 {
     ULONG match = READ_STREAM_TRACKER_COUNT;
     ULONG coldest = 0;
@@ -62,25 +37,25 @@ static ULONG ReadClaimStream(FCB* Fcb, ULONG64 Offset)
 }
 
 //
-// Advances this reader's tracker past the read being dispatched. Moved
-// here when the prefetch ring was removed: the ring was the original
-// consumer of the streak, but ReadsSequential is measured from these
-// trackers and an on-disk hot cache will want the same signal to decide
-// what to admit.
+// Advances this reader's tracker past the read being dispatched, and says
+// whether the read continued a tracked stream.
 //
 // PASSIVE_LEVEL only (the FCB is paged), and deliberately unlocked --
 // concurrent readers of one file can lose an update here, which costs
 // detection accuracy and nothing else.
 //
-static VOID ReadTrackStream(FCB* Fcb, ULONG64 Offset, ULONG Length)
+static BOOLEAN ReadTrackStream(FCB* Fcb, ULONG64 Offset, ULONG Length)
 {
     const ULONG index = ReadClaimStream(Fcb, Offset);
     READ_STREAM_TRACKER* stream = &Fcb->Streams[index];
+    const BOOLEAN sequential = (Offset == stream->End);
 
-    stream->Streak = (Offset == stream->End) ? stream->Streak + 1 : 1;
+    stream->Streak = sequential ? stream->Streak + 1 : 1;
     stream->End = Offset + Length;
 
     Fcb->ReadLastStreamIndex = index;
+
+    return sequential;
 }
 
 //
@@ -201,27 +176,22 @@ static ULONG64 ReadCurrentStreak(const FCB* Fcb)
 // Fetches in flight below which a greedy consumer is taken to be alone on
 // the transport, and above which slack is not consulted at all.
 //
-// Slack exists to catch the lone reader that is a file copy. It has nothing
-// to say once the transport is busy, where the loaded rule already decides,
-// and consulting it there is actively harmful: a stream starving at the
-// link ceiling stops idling, so it reads as greedy exactly when it is a
-// player that can least afford a larger granule. Measured, that is not
-// hypothetical -- with slack ungated the paced eight-stream case grew 13.2
-// times a run against 5.8 with it off.
+// Slack exists to catch the lone reader that is a file copy. On a busy
+// transport it misleads: a stream starving at the link ceiling stops
+// idling, so it reads as greedy exactly when it is a player that can least
+// afford a larger granule. Measured, that is not hypothetical -- with slack
+// ungated the paced eight-stream case grew 13.2 times a run against 5.8
+// with it off.
 //
-// Sized from the measured depths rather than from LOAD_DEPTH: a single
-// stream puts about 4 fetches in flight and averages 2.7, while sixteen
-// concurrent streams put 21-28. Six separates those with room on both
-// sides, and leaves a band between it and LOAD_DEPTH where neither rule
-// fires, which is the conservative direction.
+// Sized from the measured depths: a single stream puts about 4 fetches in
+// flight and averages 2.7, while sixteen concurrent streams put 21-28. Six
+// separates those with room on both sides.
 //
 #define READ_AHEAD_ADAPT_QUIET_DEPTH 6
 
 //
-// The granule the policy may grow to.
-//
-// There used to be a second reason to grow, and it was wrong. The policy
-// also grew whenever the transport was busy, on the argument that a
+// Transport load is not a reason to grow. There used to be a rule that said
+// it was, and it was wrong. The policy grew whenever the transport was busy, on the argument that a
 // saturated link makes a small granule's extra waits visible while a large
 // one makes fewer reads wait at all -- measured as 28.9% of reads over a
 // frame at 128 KB against 13.7% at 512 KB, eight streams.
@@ -551,38 +521,47 @@ static VOID ReadFairIssueHeld(PLIST_ENTRY Released)
 }
 
 //
-// Settles an admitted fetch, whether it completed or failed to issue, and
-// admits held reads into the room it leaves (ReadFairAdmitHeld). A read
-// that was never admitted carries no flag and settles nothing.
+// Returns Fetches fetches of Bytes bytes in all to the link and admits held
+// reads into the room they leave (ReadFairAdmitHeld). Node is the file whose
+// in-flight count they held, or NULL for fetches reserved beside an
+// admission (ReadFairReserve). <= DISPATCH_LEVEL.
 //
-// <= DISPATCH_LEVEL: called from ReadComplete on the WSK completion chain.
-//
-static VOID ReadFairSettle(PIRP Irp)
+static VOID ReadFairRelease(PNON_PAGED_NODE Node, ULONG Fetches, ULONG Bytes)
 {
-    if (!BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_FETCH_ADMITTED))
-    {
-        return;
-    }
-
-    BlorgClearIrpContextFlag(Irp, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
-
     LIST_ENTRY released;
     InitializeListHead(&released);
 
     KIRQL oldIrql;
     KeAcquireSpinLock(&ReadFair.Lock, &oldIrql);
 
-    PNON_PAGED_NODE node = ReadFairNode(Irp);
+    ReadFair.InFlightBytes -= Bytes;
+    ReadFair.InFlightFetches -= Fetches;
 
-    ReadFair.InFlightBytes -= IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length;
-    ReadFair.InFlightFetches--;
-    node->ReadFetchesInFlight--;
+    if (Node)
+    {
+        Node->ReadFetchesInFlight -= Fetches;
+    }
 
     ReadFairAdmitHeld(&released);
 
     KeReleaseSpinLock(&ReadFair.Lock, oldIrql);
 
     ReadFairIssueHeld(&released);
+}
+
+//
+// Settles an admitted fetch, whether it completed or failed to issue. A
+// read that was never admitted carries no flag and settles nothing.
+//
+// <= DISPATCH_LEVEL: called from ReadComplete on the WSK completion chain.
+//
+static VOID ReadFairSettle(PIRP Irp)
+{
+    if (BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_FETCH_ADMITTED))
+    {
+        BlorgClearIrpContextFlag(Irp, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
+        ReadFairRelease(ReadFairNode(Irp), 1, IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length);
+    }
 }
 
 //
@@ -611,24 +590,10 @@ static ULONG ReadFairReserve(ULONG Fetches)
 
 static VOID ReadFairGiveBack(ULONG Fetches)
 {
-    if (0 == Fetches)
+    if (0 != Fetches)
     {
-        return;
+        ReadFairRelease(NULL, Fetches, 0);
     }
-
-    LIST_ENTRY released;
-    InitializeListHead(&released);
-
-    KIRQL oldIrql;
-    KeAcquireSpinLock(&ReadFair.Lock, &oldIrql);
-
-    ReadFair.InFlightFetches -= Fetches;
-
-    ReadFairAdmitHeld(&released);
-
-    KeReleaseSpinLock(&ReadFair.Lock, oldIrql);
-
-    ReadFairIssueHeld(&released);
 }
 
 //
@@ -652,20 +617,11 @@ static VOID ReadFairGiveBack(ULONG Fetches)
 // be larger, 0 that this window says neither; an undecided window clears
 // the tally rather than leaving half a pair behind.
 //
-// WASTE IS TESTED FIRST, and the ordering is load-bearing. It was the
-// other way round for one commit, so that growth could be freed from the
-// amplification gate, and that reordering was a defect: a bursty reader
-// inheriting a grown granule stayed greedy, and the streak test took
-// the maximum across trackers while ReadClaimStream evicts the coldest, so
-// the streak left behind by the sequential half is the last thing ever
-// evicted and never decays. The grow arm therefore stayed true and the
-// else-if meant waste was never evaluated at all -- 56 grow votes and zero
-// shrink votes across 89 windows, at 2.82x amplification.
-//
-// Testing waste first does not put the old gate back. What blocked growth
-// was the EARNED comparison, which a reader consuming everything sits
-// exactly on; the WASTE comparison is a bar at two and a half times, and a
-// sequential reader measures 1.04x.
+// WASTE IS TESTED FIRST, and the ordering is load-bearing. The other way
+// round, a bursty reader inheriting a grown granule kept the grow arm true
+// and waste was never evaluated: 56 grow votes and no shrink vote across 89
+// windows, at 2.82x amplification. It does not hold growth back, since the
+// bar is at two and a half times and a sequential reader measures 1.04x.
 //
 // GROWTH -- one reader qualifies, and three things must hold together.
 //
@@ -677,15 +633,13 @@ static VOID ReadFairGiveBack(ULONG Fetches)
 // because a stream starving at the link ceiling stops idling and would
 // read as greedy exactly when a larger granule would hurt it most.
 //
-// Growth is tested BEFORE amplification and is deliberately not subject to
-// it. The amplification comparison used to gate this and was costing the
-// throughput it was meant to protect: a reader that consumes everything it
-// is given has an amplification of 1.0 by construction, so the only thing
-// the comparison could detect on it was read-ahead's own lead running past
-// the window, which it does irregularly. Each time it did, the window
-// voted zero and reset the agreement and growth stalled wherever it had
-// reached -- measured, the same workload grew four times in one run and
-// twice in another, 28.58 MB/s against 25.05.
+// Nothing below the waste bar gates growth. A reader that consumes
+// everything it is given has an amplification of 1.0 by construction, so a
+// finer comparison could only detect read-ahead's own lead running past the
+// window, which it does irregularly. When it was made, each such window
+// reset the agreement and growth stalled wherever it had reached: the same
+// workload grew four times in one run and twice in another, 28.58 MB/s
+// against 25.05.
 //
 // Growth also stops once Cc declines to honour the granule, which is what
 // makes the ceiling portable rather than fitted to one link. Cc caps its
@@ -695,7 +649,7 @@ static VOID ReadFairGiveBack(ULONG Fetches)
 // 16 MB. Comparing the window's largest paging read against the granule
 // asked for is two byte counts, which is why it works where measuring
 // throughput did not -- a rate-based ceiling was built twice and reverted
-// both times (README), because the marginal gain per doubling is about 11%
+// both times (AGENTS.md), because the marginal gain per doubling is about 11%
 // and the link moves by tens of percent.
 //
 // SHRINKING is what guards every other pattern, and it consults
@@ -715,7 +669,7 @@ static VOID ReadFairGiveBack(ULONG Fetches)
 // PASSIVE_LEVEL, on a file object whose cache map is initialised -- the
 // caller is the cached-read path, which has both. CcSetReadAheadGranularity
 // is re-callable on a live file object; that is not documented and was
-// measured before this was built (README, "The granularity sweep").
+// measured before this was built ("Evidence trail" in AGENTS.md).
 //
 static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
 {
@@ -827,6 +781,7 @@ static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
     }
 }
 
+//
 // Files the application-visible latency of one non-paging read, and the
 // gap since the previous one on the same file.
 //
@@ -889,6 +844,17 @@ static VOID ReadRecordUserLatency(FCB* Fcb, LONG64 ArrivedQpc)
 }
 
 //
+// The FCB a read's file object names, or NULL when it names anything else,
+// for the idle half of ReadRecordUserLatency.
+//
+static PFCB ReadFileFcb(const FILE_OBJECT* FileObject)
+{
+    PFCB fcb = FileObject ? FileObject->FsContext : NULL;
+
+    return (fcb && BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(fcb)) ? fcb : NULL;
+}
+
+//
 // The fast-I/O read path, timed.
 //
 // FsRtlCopyRead does the whole read inline: it takes the FCB's resource,
@@ -927,12 +893,7 @@ BOOLEAN BlorgFastIoRead(
 
     if (handled)
     {
-        PFCB fcb = FileObject->FsContext;
-
-        if (fcb && BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(fcb))
-        {
-            fcb = NULL;
-        }
+        PFCB fcb = ReadFileFcb(FileObject);
 
         ReadRecordUserLatency(fcb, arrivedQpc);
 
@@ -947,28 +908,38 @@ BOOLEAN BlorgFastIoRead(
 }
 
 //
+//  Counts a non-paging read that succeeded, cached or not, advances the
+//  file position of a synchronous file object past it, and marks the file
+//  read, which updates its last-access time on close. IoStatus.Information
+//  is set. <= DISPATCH_LEVEL.
+//
+static VOID ReadNoteUserRead(PIRP Irp)
+{
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fileObject = irpSp->FileObject;
+
+    BLORGFS_STAT_INC(UserFileReads);
+    BLORGFS_STAT_ADD(UserFileReadBytes, Irp->IoStatus.Information);
+
+    if (BooleanFlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO))
+    {
+        fileObject->CurrentByteOffset.QuadPart =
+            irpSp->Parameters.Read.ByteOffset.QuadPart + Irp->IoStatus.Information;
+    }
+
+    SetFlag(fileObject->Flags, FO_FILE_FAST_IO_READ);
+}
+
+//
 //  Completes a non-cached read whose bytes are in its buffer and whose
 //  IoStatus.Information is set, fetched or served from the disk cache
-//  alike. For non-paging reads, this mirrors the post-read bookkeeping the
-//  synchronous path used to do: advance the file position for synchronous
-//  file objects and note that a fast-IO read happened. <= DISPATCH_LEVEL.
+//  alike. <= DISPATCH_LEVEL.
 //
 static VOID ReadSucceeded(PIRP Irp, LONG64 ArrivedQpc)
 {
     if (!BooleanFlagOn(Irp->Flags, IRP_PAGING_IO))
     {
-        BLORGFS_STAT_INC(UserFileReads);
-        BLORGFS_STAT_ADD(UserFileReadBytes, Irp->IoStatus.Information);
-
-        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-
-        if (BooleanFlagOn(irpSp->FileObject->Flags, FO_SYNCHRONOUS_IO))
-        {
-            irpSp->FileObject->CurrentByteOffset.QuadPart =
-                irpSp->Parameters.Read.ByteOffset.QuadPart + Irp->IoStatus.Information;
-        }
-
-        SetFlag(irpSp->FileObject->Flags, FO_FILE_FAST_IO_READ);
+        ReadNoteUserRead(Irp);
     }
 
     ReadRecordUserLatency(NULL, ArrivedQpc);
@@ -1177,7 +1148,8 @@ static READ_FILE_VERSION ReadSnapshotFile(PFCB Fcb)
 //
 static NTSTATUS ReadTrimToFileSize(LARGE_INTEGER FileSize, LARGE_INTEGER StartingByte, ULONG BytesLength, PIRP Irp, PULONG RealLengthOut)
 {
-    if (StartingByte.QuadPart >= FileSize.QuadPart)
+    if (StartingByte.QuadPart >= FileSize.QuadPart ||
+        StartingByte.QuadPart > MAXLONGLONG - C_CAST(LONGLONG, BytesLength))
     {
         BLORGFS_PRINT("Read beyond file size - file size = %llu, requested starting byte = %llu, requested length = %lu\n",
             FileSize.QuadPart,
@@ -1189,32 +1161,7 @@ static NTSTATUS ReadTrimToFileSize(LARGE_INTEGER FileSize, LARGE_INTEGER Startin
         return STATUS_END_OF_FILE;
     }
 
-    if (StartingByte.QuadPart > MAXLONGLONG - C_CAST(LONGLONG, BytesLength))
-    {
-        BLORGFS_PRINT("Read end unrepresentable - file size = %llu, requested starting byte = %llu, requested length = %lu\n",
-            FileSize.QuadPart,
-            StartingByte.QuadPart,
-            BytesLength);
-
-        Irp->IoStatus.Information = 0;
-        BLORGFS_STAT_INC(ReadsEndOfFile);
-        return STATUS_END_OF_FILE;
-    }
-
-    if (StartingByte.QuadPart + BytesLength > FileSize.QuadPart)
-    {
-        BLORGFS_PRINT("Read beyond file size - file size = %llu, requested starting byte = %llu, requested length = %lu\n",
-            FileSize.QuadPart,
-            StartingByte.QuadPart,
-            BytesLength);
-
-        ULONG trimLength = C_CAST(ULONG, (StartingByte.QuadPart + BytesLength) - FileSize.QuadPart);
-        *RealLengthOut = BytesLength - trimLength;
-    }
-    else
-    {
-        *RealLengthOut = BytesLength;
-    }
+    *RealLengthOut = C_CAST(ULONG, min(C_CAST(LONGLONG, BytesLength), FileSize.QuadPart - StartingByte.QuadPart));
 
     return STATUS_SUCCESS;
 }
@@ -1450,9 +1397,7 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 // and lands in the paging IRP's MDL with no copy. Tracking applies to
 // paging reads only: they carry none of the
 // post-read bookkeeping (file-position advance, fast-IO flag) that
-// non-paging reads get in ReadComplete. The ReadIsSequential
-// sample is taken before ReadTrackStream advances the trackers, so it
-// characterizes the read against the stream's prior position.
+// non-paging reads get in ReadComplete.
 //
 // The direct fetch below returns STATUS_PENDING out of a dispatch
 // routine that nothing else has marked pending: a paging read bypasses
@@ -1478,8 +1423,8 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 // that ReadComplete turns into the chunk-latency histogram (READ
 // IRPs do not otherwise use DriverContext[2]), and this is the one
 // direct-fetch issue site for every non-cached read (paging misses and
-// posted non-paging reads alike), so it is where FetchesIssued and the
-// in-flight gauge are raised, paired with the completion accounting in
+// posted non-paging reads alike), so it is where FetchesIssued and
+// UserDiskReads are raised, paired with the completion accounting in
 // ReadComplete. With the prefetch ring gone these count every fetch
 // the driver makes, so FetchesIssued is now simply the request rate against
 // the backend.
@@ -1641,9 +1586,9 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         const READ_FILE_VERSION version = ReadSnapshotFile(fcb);
         NTSTATUS trimStatus = ReadTrimToFileSize(version.Size, startingByte, bytesLength, Irp, &realLength);
 
-        if (STATUS_END_OF_FILE == trimStatus)
+        if (!NT_SUCCESS(trimStatus))
         {
-            return STATUS_END_OF_FILE;
+            return trimStatus;
         }
 
         BOOLEAN alreadyInFsp =
@@ -1679,12 +1624,10 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
                 BLORGFS_STAT_INC(ReadsDemand);
             }
 
-            if (ReadIsSequential(fcb, C_CAST(ULONG64, startingByte.QuadPart)))
+            if (ReadTrackStream(fcb, C_CAST(ULONG64, startingByte.QuadPart), realLength))
             {
                 BLORGFS_STAT_INC(ReadsSequential);
             }
-
-            ReadTrackStream(fcb, C_CAST(ULONG64, startingByte.QuadPart), realLength);
 
             fcb->ReadAheadFetchedBytes += realLength;
 
@@ -1743,128 +1686,94 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         return fetchStatus;
     }
 
+    if (!IrpSp->FileObject->PrivateCacheMap)
+    {
+        BLORGFS_PRINT("Initialize cache mapping.\n");
+
+        CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, fcb);
+
+        if (0 != global.ReadAheadGranularity)
+        {
+            PCCB ccb = IrpSp->FileObject->FsContext2;
+
+            CcSetReadAheadGranularity(IrpSp->FileObject, global.ReadAheadGranularity);
+            ccb->ReadAheadGranularity = global.ReadAheadGranularity;
+            fcb->ReadAheadFetchedBytes = 0;
+            fcb->ReadAheadConsumedBytes = 0;
+        }
+    }
+
+    NTSTATUS trimStatus = ReadTrimToFileSize(fcb->Header.FileSize, startingByte, bytesLength, Irp, &realLength);
+
+    if (!NT_SUCCESS(trimStatus))
+    {
+        return trimStatus;
+    }
+
+    BLORGFS_PRINT("Cached read.\n");
+
+    if (!FlagOn(IrpSp->MinorFunction, IRP_MN_MDL))
+    {
+        PVOID systemBuffer = (!Irp->MdlAddress) ? Irp->UserBuffer : MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+
+        if (!systemBuffer)
+        {
+           return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        __try
+        {
+            if (!CcCopyReadEx(IrpSp->FileObject,
+                &startingByte,
+                realLength,
+                BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_WAIT),
+                systemBuffer,
+                &Irp->IoStatus,
+                Irp->Tail.Overlay.Thread))
+            {
+                BLORGFS_PRINT("Cached Read could not wait\n");
+                return BlorgFsdPostRequest(Irp, IrpSp);
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
+            return GetExceptionCode();
+        }
+    }
     else
     {
-        if (!IrpSp->FileObject->PrivateCacheMap)
+        BLORGFS_PRINT("MDL read.\n");
+
+        __try
         {
-            BLORGFS_PRINT("Initialize cache mapping.\n");
-
-            CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, fcb);
-
-            if (0 != global.ReadAheadGranularity)
-            {
-                PCCB ccb = IrpSp->FileObject->FsContext2;
-
-                CcSetReadAheadGranularity(IrpSp->FileObject, global.ReadAheadGranularity);
-                ccb->ReadAheadGranularity = global.ReadAheadGranularity;
-                fcb->ReadAheadFetchedBytes = 0;
-                fcb->ReadAheadConsumedBytes = 0;
-            }
+            CcMdlRead(IrpSp->FileObject,
+                &startingByte,
+                realLength,
+                &Irp->MdlAddress,
+                &Irp->IoStatus);
         }
-
-        NTSTATUS trimStatus = ReadTrimToFileSize(fcb->Header.FileSize, startingByte, bytesLength, Irp, &realLength);
-
-        if (STATUS_END_OF_FILE == trimStatus)
+        __except (EXCEPTION_EXECUTE_HANDLER)
         {
-            return STATUS_END_OF_FILE;
+            BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
+            return GetExceptionCode();
         }
-
-        BLORGFS_PRINT("Cached read.\n");
-
-        if (!FlagOn(IrpSp->MinorFunction, IRP_MN_MDL))
-        {
-            PVOID systemBuffer = (!Irp->MdlAddress) ? Irp->UserBuffer : MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
-
-            if (!systemBuffer)
-            {
-               return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            __try
-            {
-                if (!CcCopyReadEx(IrpSp->FileObject,
-                    &startingByte,
-                    realLength,
-                    BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_WAIT),
-                    systemBuffer,
-                    &Irp->IoStatus,
-                    Irp->Tail.Overlay.Thread))
-                {
-                    BLORGFS_PRINT("Cached Read could not wait\n");
-                    return BlorgFsdPostRequest(Irp, IrpSp);
-                }
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
-                return GetExceptionCode();
-            }
-
-            result = Irp->IoStatus.Status;
-
-            NT_ASSERT(NT_SUCCESS(result));
-        }
-        else
-        {
-            BLORGFS_PRINT("MDL read.\n");
-
-            __try
-            {
-                CcMdlRead(IrpSp->FileObject,
-                    &startingByte,
-                    realLength,
-                    &Irp->MdlAddress,
-                    &Irp->IoStatus);
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
-                return GetExceptionCode();
-            }
-
-            result = Irp->IoStatus.Status;
-            NT_ASSERT(NT_SUCCESS(result));
-        }
-
-        BLORGFS_STAT_INC(ReadsCached);
-
-        fcb->ReadAheadConsumedBytes += realLength;
-        ReadAdaptGranularity(fcb, IrpSp->FileObject);
     }
+
+    result = Irp->IoStatus.Status;
+    NT_ASSERT(NT_SUCCESS(result));
+
+    BLORGFS_STAT_INC(ReadsCached);
+
+    fcb->ReadAheadConsumedBytes += realLength;
+    ReadAdaptGranularity(fcb, IrpSp->FileObject);
 
     if (!BooleanFlagOn(Irp->Flags, IRP_PAGING_IO))
     {
-        BLORGFS_STAT_INC(UserFileReads);
-        BLORGFS_STAT_ADD(UserFileReadBytes, Irp->IoStatus.Information);
-
-        if (BooleanFlagOn(IrpSp->FileObject->Flags, FO_SYNCHRONOUS_IO))
-        {
-            IrpSp->FileObject->CurrentByteOffset.QuadPart = startingByte.QuadPart + Irp->IoStatus.Information;
-        }
-
-        if (NT_SUCCESS(result))
-        {
-            SetFlag(IrpSp->FileObject->Flags, FO_FILE_FAST_IO_READ);
-        }
+        ReadNoteUserRead(Irp);
     }
 
     return result;
-}
-
-//
-// The FCB a read's file object names, or NULL when it names anything else,
-// for the idle half of ReadRecordUserLatency.
-//
-static PFCB ReadFileFcb(PIO_STACK_LOCATION IrpSp)
-{
-    PFCB fcb = IrpSp->FileObject ? IrpSp->FileObject->FsContext : NULL;
-
-    if (fcb && BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(fcb))
-    {
-        fcb = NULL;
-    }
-
-    return fcb;
 }
 
 //
@@ -1882,7 +1791,7 @@ NTSTATUS BlorgFspRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
     if (STATUS_PENDING != result)
     {
-        ReadRecordUserLatency(ReadFileFcb(IrpSp), arrivedQpc);
+        ReadRecordUserLatency(ReadFileFcb(IrpSp->FileObject), arrivedQpc);
     }
 
     return result;
@@ -1949,7 +1858,7 @@ NTSTATUS BlorgRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
             if (STATUS_PENDING != result)
             {
-                ReadRecordUserLatency(ReadFileFcb(irpSp), arrivedQpc);
+                ReadRecordUserLatency(ReadFileFcb(irpSp->FileObject), arrivedQpc);
                 BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
             }
 

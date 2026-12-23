@@ -59,7 +59,7 @@ AddReg         = BlorgFS.Service.AddReg
 [BlorgFS.Service.AddReg]
 ; Seeds the one override worth setting out of the box. The value must stay
 ; identical to BLORGFS_DEFAULT_REMOTE_HOST in Driver.c, which is what
-; ReadBlorgfsRegistryConfig falls back to when this registry value is
+; DriverEntry falls back to when this registry value is
 ; absent -- then an INF install and a bare driver load reach the same
 ; backend, and this line only decides whether operators have a
 ; ready-to-edit value or have to go looking for where the override lives.

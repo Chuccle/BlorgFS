@@ -1,9 +1,9 @@
 ﻿#include "Driver.h"
 
 //
-//  Global security descriptor setup/teardown, and IRP_MJ_QUERY_SECURITY /
-//  IRP_MJ_SET_SECURITY handling. All files/directories share one
-//  self-relative SD; set-security is unimplemented.
+//  Global security descriptor setup/teardown, and IRP_MJ_QUERY_SECURITY
+//  handling. All files/directories share one self-relative SD; setting it
+//  has no handler.
 //
 
 NTSTATUS BlorgInitializeSecurityDescriptor(VOID)
@@ -118,62 +118,16 @@ static NTSTATUS SecurityQueryVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 }
 
 //
-// IRP_MJ_QUERY_SECURITY dispatch entry point: routes to
-// SecurityQueryVolume for the volume device object and completes the
-// IRP with the result (disk/FS-control device objects are unimplemented).
+// IRP_MJ_QUERY_SECURITY dispatch entry point: only the volume device
+// answers. Always completes the IRP synchronously.
 //
 NTSTATUS BlorgQuerySecurity(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
-    switch (BlorgDeviceKind(DeviceObject))
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject))
     {
-        case BlorgDeviceVolume:
-        {
-            result = SecurityQueryVolume(Irp, irpSp);
-            break;
-        }
-        case BlorgDeviceDisk:
-        {
-            break;
-        }
-        case BlorgDeviceFileSystem:
-        {
-            break;
-        }
-    }
-
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
-}
-
-//
-// IRP_MJ_SET_SECURITY dispatch entry point: unimplemented for every device
-// object type, always completes with STATUS_INVALID_DEVICE_REQUEST.
-//
-NTSTATUS BlorgSetSecurity(PDEVICE_OBJECT DeviceObject, PIRP Irp)
-{
-    UNREFERENCED_PARAMETER(DeviceObject);
-
-    NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
-
-    switch (BlorgDeviceKind(DeviceObject))
-    {
-        case BlorgDeviceVolume:
-        {
-            break;
-        }
-        case BlorgDeviceDisk:
-        {
-            break;
-        }
-        case BlorgDeviceFileSystem:
-        {
-            break;
-        }
+        result = SecurityQueryVolume(Irp, IoGetCurrentIrpStackLocation(Irp));
     }
 
     Irp->IoStatus.Status = result;

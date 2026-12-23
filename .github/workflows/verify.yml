@@ -19,7 +19,7 @@ name: Exhaustive verification
 #
 # What is NOT here: the Perf tier. It needs a mounted BlorgFS volume and a
 # reachable HTTP backend, neither of which a hosted runner has, so it stays
-# a local/VM activity. See the performance section in README.md.
+# a local/VM activity. See "Measuring performance" in AGENTS.md.
 
 on:
   schedule:

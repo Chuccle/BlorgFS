@@ -14,10 +14,7 @@
 VOID BlorgDrainHttpClient(VOID);
 
 NTSTATUS BlorgInitialiseHttpClient(VOID);
-VOID BlorgCleanupHttpClient(VOID);
 
-NTSTATUS BlorgGetHttpAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo);
-VOID BlorgFreeHttpAddrInfo(PADDRINFOEXW AddrInfo);
 
 //
 // Completion callback signatures per operation. Exactly one of these is

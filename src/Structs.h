@@ -482,10 +482,8 @@ CHECK_PADDING_END(COMMON_CONTEXT, TableBucketIndex);
 // each keep their own streak instead of resetting a single shared one --
 // see ReadClaimStream (Read.c) for the claim/replace policy.
 //
-// These outlived the prefetch ring they were built for. They feed the
-// ReadsSequential statistic, which is what established that this driver's
-// paging reads are ~100% sequential, and an on-disk hot cache will want the
-// same signal to decide what to admit (see the design note in README.md).
+// They feed the ReadsSequential statistic, and the run length that decides
+// whether the read-ahead granule may grow (ReadAdaptGranularity).
 //
 typedef struct _READ_STREAM_TRACKER
 {

@@ -195,7 +195,7 @@ function Invoke-TestExe {
     # Newest hit across BOTH build roots, not the first enumeration hit:
     # a solution build writes to the repo root while a project-by-project
     # build writes under tests\<project>, both roots persist, and they can
-    # hold binaries of different ages (README, "Build output lands in two
+    # hold binaries of different ages (AGENTS.md, "Build output lands in two
     # different places"). Enumeration order is directory order, so taking
     # the first hit has already run one stale exe past this gate.
     #
@@ -348,29 +348,18 @@ if ($runsBuild) {
         $ok = (Invoke-TestExe 'SocketSandbox.exe' 'test:kernel-socket' 120 $FastFilter 'build:SocketSandbox') -and $ok
 
         #
-
-        #
         # FCB/DCB lifetime: the claim that a node handed back by
         # BlorgNodeTableLookupPin is never freed while pinned. Driven with
         # real threads pinning and unpinning while the reap worker runs
         # underneath, so a premature free lands on the guarded pool rather
         # than on a corrupted list days later.
         #
-        # The budget is generous because the revival proof inside is a
-        # full exhaustive exploration (~150k replays, several minutes):
-        # its schedule space grew when lock claims moved under the baton
-        # and contenders started genuinely blocking. A timeout here means
-        # the machine slowed or the space exploded, not a test failure.
-        #
         $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'test:kernel-nodetable' 120 $FastFilter 'build:NodeTableSandbox') -and $ok
 
         #
-        # Every remaining driver translation unit -- all of IRP dispatch,
-        # the FSP work queue, the path cache, the statistics counters --
-        # compiled and linked against the kernel model. Building it is
-        # itself the check today: a dispatch handler that stops compiling
-        # here has drifted from the shim, and a test cannot be written for
-        # a file that does not build.
+        # Every remaining driver translation unit but Driver.c -- all of
+        # IRP dispatch, the FSP work queue, the path cache, the statistics
+        # counters -- compiled and linked against the kernel model.
         #
         $ok = (Invoke-TestExe 'DispatchSandbox.exe' 'test:kernel-dispatch' 120 $FastFilter 'build:DispatchSandbox') -and $ok
 
@@ -421,7 +410,7 @@ if ($runsProofs) {
     $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'proof:nodetable' 1800 $proofFilter 'build:NodeTableSandbox') -and $ok
 
     #
-    # The full corpus rather than the 500-iteration smoke Fast runs.
+    # The full corpus rather than the 200-iteration smoke Fast runs.
     #
     $ok = (Invoke-TestExe 'ClientFuzz.exe' 'proof:client-fuzz' 900 '50000' 'build:ClientFuzz') -and $ok
 }
