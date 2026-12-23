@@ -785,50 +785,24 @@ BOOLEAN RtlEqualString(const STRING* String1, const STRING* String2, BOOLEAN Cas
     return TRUE;
 }
 
-NTSTATUS RtlUnicodeStringToUTF8String(PUTF8_STRING Destination, const UNICODE_STRING* Source, BOOLEAN AllocateDestination)
+//
+// A NULL Destination asks for the size, as the kernel's does.
+//
+NTSTATUS RtlUnicodeToUTF8N(PCHAR Destination, ULONG MaxBytes, PULONG ActualBytes, PCWCH Source, ULONG SourceBytes)
 {
-    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlUnicodeStringToUTF8String");
+    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlUnicodeToUTF8N");
 
-    if (!AllocateDestination)
+    const int chars = (int)(SourceBytes / sizeof(WCHAR));
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, Source, chars, Destination, Destination ? (int)MaxBytes : 0, NULL, NULL);
+
+    if (0 == bytes && chars > 0)
     {
-        return STATUS_INVALID_PARAMETER;
+        return STATUS_BUFFER_TOO_SMALL;
     }
 
-    int chars = (int)(Source->Length / sizeof(WCHAR));
-    int needed = WideCharToMultiByte(CP_UTF8, 0, Source->Buffer, chars, NULL, 0, NULL, NULL);
-
-    if (needed < 0 || needed > 0xFFFF)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    char* buffer = (char*)malloc((size_t)needed + 1);
-
-    if (!buffer)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    if (needed > 0)
-    {
-        WideCharToMultiByte(CP_UTF8, 0, Source->Buffer, chars, buffer, needed, NULL, NULL);
-    }
-
-    buffer[needed] = '\0';
-
-    Destination->Buffer = buffer;
-    Destination->Length = (USHORT)needed;
-    Destination->MaximumLength = (USHORT)(needed + 1);
+    *ActualBytes = (ULONG)bytes;
 
     return STATUS_SUCCESS;
-}
-
-VOID RtlFreeUTF8String(PUTF8_STRING Utf8String)
-{
-    free(Utf8String->Buffer);
-    Utf8String->Buffer = NULL;
-    Utf8String->Length = 0;
-    Utf8String->MaximumLength = 0;
 }
 
 NTSTATUS RtlUTF8ToUnicodeN(PWSTR Destination, ULONG MaxBytes, PULONG ActualBytes, const CHAR* Source, ULONG SourceBytes)
@@ -854,118 +828,35 @@ NTSTATUS RtlStringCbLengthA(const char* Source, SIZE_T MaxLength, SIZE_T* Length
 }
 
 //
-// %wZ is kernel-only, so the format is rewritten as it is walked: each
-// %wZ consumes a PUNICODE_STRING and expands to its UTF-8 bytes. Client.c
-// builds every request line through this, so a wrong expansion here would
-// invalidate every request-shape assertion in the suite.
+// The kernel's holds to PASSIVE_LEVEL because a %wZ or %S in its format
+// touches paged code.
 //
 NTSTATUS RtlStringCbPrintfA(char* Destination, SIZE_T DestinationBytes, const char* Format, ...)
 {
-    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlStringCbPrintfA(%wZ)");
+    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlStringCbPrintfA");
 
     va_list args;
     va_start(args, Format);
 
-    char* out = Destination;
-    SIZE_T remaining = DestinationBytes;
-    const char* cursor = Format;
+    int written = _vsnprintf_s(Destination, DestinationBytes, _TRUNCATE, Format, args);
 
-    while (*cursor)
-    {
-        if (cursor[0] == '%' && cursor[1] == 'w' && cursor[2] == 'Z')
-        {
-            const UNICODE_STRING* value = va_arg(args, const UNICODE_STRING*);
-            UTF8_STRING utf8;
-
-            if (!NT_SUCCESS(RtlUnicodeStringToUTF8String(&utf8, value, TRUE)))
-            {
-                va_end(args);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            if (utf8.Length + 1u > remaining)
-            {
-                RtlFreeUTF8String(&utf8);
-                va_end(args);
-                return STATUS_BUFFER_OVERFLOW;
-            }
-
-            memcpy(out, utf8.Buffer, utf8.Length);
-            out += utf8.Length;
-            remaining -= utf8.Length;
-
-            RtlFreeUTF8String(&utf8);
-            cursor += 3;
-            continue;
-        }
-
-        if (cursor[0] == '%')
-        {
-            char spec[16] = { 0 };
-            int specLen = 0;
-
-            spec[specLen++] = *cursor++;
-
-            while (*cursor && specLen < 15 && !strchr("diouxXeEfgGaAcspn%", *cursor))
-            {
-                spec[specLen++] = *cursor++;
-            }
-
-            if (*cursor && specLen < 15)
-            {
-                spec[specLen++] = *cursor++;
-            }
-
-            int written = 0;
-
-            if (0 == strcmp(spec, "%%"))
-            {
-                written = _snprintf_s(out, remaining, _TRUNCATE, "%%");
-            }
-            else if (strstr(spec, "s"))
-            {
-                written = _snprintf_s(out, remaining, _TRUNCATE, spec, va_arg(args, const char*));
-            }
-            else if (strstr(spec, "z") || strstr(spec, "I"))
-            {
-                written = _snprintf_s(out, remaining, _TRUNCATE, spec, va_arg(args, size_t));
-            }
-            else
-            {
-                written = _snprintf_s(out, remaining, _TRUNCATE, spec, va_arg(args, int));
-            }
-
-            if (written < 0)
-            {
-                va_end(args);
-                return STATUS_BUFFER_OVERFLOW;
-            }
-
-            out += written;
-            remaining -= (SIZE_T)written;
-            continue;
-        }
-
-        if (remaining <= 1)
-        {
-            va_end(args);
-            return STATUS_BUFFER_OVERFLOW;
-        }
-
-        *out++ = *cursor++;
-        remaining--;
-    }
-
-    if (0 == remaining)
-    {
-        va_end(args);
-        return STATUS_BUFFER_OVERFLOW;
-    }
-
-    *out = '\0';
     va_end(args);
 
-    return STATUS_SUCCESS;
+    return (written < 0) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+NTSTATUS RtlStringCbPrintfExA(char* Destination, SIZE_T DestinationBytes, char** End, SIZE_T* Remaining, ULONG Flags, const char* Format, ...)
+{
+    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlStringCbPrintfExA");
+
+    va_list args;
+    va_start(args, Format);
+
+    const HRESULT result = StringCbVPrintfExA(Destination, DestinationBytes, End, Remaining, Flags, Format, args);
+
+    va_end(args);
+
+    return SUCCEEDED(result) ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
 }
 
 #define SHIM_DEFAULT_REMAINING_STACK (16 * 1024)

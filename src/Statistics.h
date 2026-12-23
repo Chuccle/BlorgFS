@@ -249,7 +249,7 @@ typedef struct _BLORGFS_STATISTICS
     // queue entirely. The pool is used by the metadata path -- Create and
     // DirCtrl -- which no read benchmark exercises.
     //
-    // SocketMaxPoolSize was in this state once. A flat 32 justified by an
+    // SOCKET_MAX_POOL_SIZE was in this state once. A flat 32 justified by an
     // internal notion of pipeline depth cost 35-47 fresh connects a run at
     // 473-660 ms each, and was replaced by a number sized from measured peak
     // concurrency. These are what let the same be done here: how deep the

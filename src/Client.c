@@ -26,7 +26,6 @@
 
 #define HTTP_TAG 'PTTH'
 #define HTTP_REQUEST_TAG 'qHPB'
-#define HTTP_URL_TAG 'uHPB'
 
 //
 // How many response headers picohttpparser is given room to report. This is
@@ -352,18 +351,10 @@ typedef struct _HTTP_CONTEXT
 
     //
     // TLS-encrypted record wrapping RequestBuffer, sent instead of it
-    // when Socket->Tls.State == TlsHandshakeComplete. Lazily allocated in
-    // HttpEncryptRequestRecord, sized for one record (requests are always
-    // small). TlsSendPlaintext is a separate staging buffer holding
-    // RequestBuffer's bytes plus the trailing TLS inner content-type
-    // byte; kept apart from TlsSendRecord because BlorgTlsAeadEncryptKeyed's
-    // Plaintext/CiphertextOut parameters are restrict-qualified
-    // (non-aliasing).
+    // when Socket->Tls.State == TlsHandshakeComplete. Allocated on the
+    // first encryption and reused by a retry, whose request is the same.
     //
     PCHAR TlsSendRecord;
-    PCHAR TlsSendPlaintext;
-    ULONG TlsSendRecordCapacity;
-    ULONG TlsSendPlaintextCapacity;
 
     // Streaming receive buffer; grows via realloc-on-overflow.
     PCHAR Buffer;
@@ -393,8 +384,6 @@ typedef struct _HTTP_CONTEXT
     //
     SIZE_T BodyEndOffset;
 
-    SIZE_T HeaderCount;
-
     //
     // HttpOpFileRead only: exact byte count requested via the Range
     // header. A 206 response's Content-Length must equal this exactly,
@@ -402,27 +391,13 @@ typedef struct _HTTP_CONTEXT
     //
     SIZE_T ExpectedContentLength;
 
+    // Which one is set follows Operation.
     union
     {
-        struct
-        {
-            PBLORG_DIRINFO_COMPLETION Routine;
-        } DirInfo;
-
-        struct
-        {
-            PBLORG_FILEINFO_COMPLETION Routine;
-        } FileInfo;
-
-        struct
-        {
-            PBLORG_FILEREAD_COMPLETION Routine;
-        } FileRead;
-
-        struct
-        {
-            PBLORG_CHANGES_COMPLETION Routine;
-        } Changes;
+        PBLORG_DIRINFO_COMPLETION DirInfo;
+        PBLORG_FILEINFO_COMPLETION FileInfo;
+        PBLORG_FILEREAD_COMPLETION FileRead;
+        PBLORG_CHANGES_COMPLETION Changes;
     } Completion;
 
     PVOID CallerContext;
@@ -438,7 +413,6 @@ typedef struct _HTTP_CONTEXT
     NTSTATUS FinalStatus;
     HTTP_CONNECTION_SOURCE ConnectionSource;
     HTTP_OPERATION Operation;
-    int MinorVersion;
     int StatusCode;
     int ExpectedStatusCode; // 200 for dir/file-info, 206 for ranged file read
     ULONG RequestLength;
@@ -870,135 +844,43 @@ static BOOLEAN HttpIsCharacterSafeForUrl(UCHAR C)
 }
 
 //
-// Percent-encodes a path into a NUL-terminated ANSI (in practice, UTF-8)
-// string the request formatter can drop straight in.
+// Percent-encodes Length bytes of UTF-8 at Utf8 to Cursor and returns where
+// the output ends. An unreserved byte passes through and any other becomes
+// three, so the output is ASCII.
 //
-// The output is ASCII by construction -- an unreserved byte passes through,
-// anything else becomes '%' plus two hex digits -- which is why it does not
-// go back through UTF-16. It used to build a UNICODE_STRING that
-// HttpBuildRequest then handed to RtlStringCbPrintfA as %wZ, so every
-// character was widened here and narrowed again there: twice the
-// allocation, an extra conversion pass per request, and a %wZ on a path
-// this driver otherwise takes trouble to keep clear of.
+// The two may share a buffer if Utf8 starts at least 2 * Length past Cursor:
+// byte i is read there before anything at or past it is written, since what
+// it and those before it encode to ends by Cursor + 3 * (i + 1).
 //
-// Reserve bytes are left free after the terminator, so a caller can append
-// to the encoded path in place rather than copy it to a larger buffer.
-//
-// Caller owns OutputString->Buffer on success and frees it with ExFreePool;
-// on failure the buffer is freed here and nulled, so a failed call leaves
-// nothing to clean up.
-//
-static NTSTATUS HttpUrlEncodePathToAnsi(const UNICODE_STRING* InputString, SIZE_T Reserve, PANSI_STRING OutputString)
+static PCHAR HttpEncodePath(PCHAR Cursor, const CHAR* Utf8, ULONG Length)
 {
-    UTF8_STRING utf8String;
-
-    NTSTATUS status = RtlUnicodeStringToUTF8String(&utf8String, InputString, TRUE);
-    if (!NT_SUCCESS(status))
+    for (ULONG i = 0; i < Length; i++)
     {
-        return status;
-    }
-
-    PUCHAR utf8Buffer = C_CAST(PUCHAR, utf8String.Buffer);
-    ULONG utf8Length = utf8String.Length;
-    SIZE_T encodedLength = 0;
-
-    for (ULONG i = 0; i < utf8Length; i++)
-    {
-        UCHAR c = utf8Buffer[i];
-        encodedLength += HttpIsCharacterSafeForUrl(c) ? 1 : 3;
-    }
-
-    if (Reserve > MAXUSHORT || encodedLength + Reserve + 1 > MAXUSHORT)
-    {
-        RtlFreeUTF8String(&utf8String);
-        return STATUS_NAME_TOO_LONG;
-    }
-
-    OutputString->Buffer = C_CAST(PCHAR, ExAllocatePoolUninitialized(
-        NonPagedPoolNx,
-        encodedLength + Reserve + 1,
-        HTTP_URL_TAG
-    ));
-
-    if (NULL == OutputString->Buffer)
-    {
-        RtlFreeUTF8String(&utf8String);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    OutputString->MaximumLength = C_CAST(USHORT, encodedLength + Reserve + 1);
-
-    ULONG j = 0;
-    status = STATUS_SUCCESS;
-
-    for (ULONG i = 0; i < utf8Length; i++)
-    {
-        UCHAR c = utf8Buffer[i];
+        const UCHAR c = C_CAST(UCHAR, Utf8[i]);
 
         if (HttpIsCharacterSafeForUrl(c))
         {
-            if (j + 1 > C_CAST(ULONG, encodedLength))
-            {
-                status = STATUS_BUFFER_OVERFLOW;
-                break;
-            }
-
-            OutputString->Buffer[j++] = C_CAST(CHAR, c);
+            *Cursor++ = C_CAST(CHAR, c);
         }
         else
         {
-            if (j + 3 > C_CAST(ULONG, encodedLength))
-            {
-                status = STATUS_BUFFER_OVERFLOW;
-                break;
-            }
-
-            OutputString->Buffer[j++] = '%';
-            OutputString->Buffer[j++] = C_CAST(CHAR, HEX_TO_CHAR((c >> 4) & 0xF));
-            OutputString->Buffer[j++] = C_CAST(CHAR, HEX_TO_CHAR(c & 0xF));
+            *Cursor++ = '%';
+            *Cursor++ = C_CAST(CHAR, HEX_TO_CHAR((c >> 4) & 0xF));
+            *Cursor++ = C_CAST(CHAR, HEX_TO_CHAR(c & 0xF));
         }
     }
 
-    OutputString->Buffer[j] = '\0';
-    OutputString->Length = C_CAST(USHORT, j);
-
-    RtlFreeUTF8String(&utf8String);
-
-    if (!NT_SUCCESS(status))
-    {
-        ExFreePool(OutputString->Buffer);
-        OutputString->Buffer = NULL;
-    }
-
-    return status;
+    return Cursor;
 }
 
 ///////////////////////////////////////////////////////////////////////////
 // FlatBuffer deserialization
 ///////////////////////////////////////////////////////////////////////////
-
 //
-// Give flatcc's verifier an 8-byte-aligned view of the body. The streaming
-// buffer base is pool-aligned, but BodyOffset can leave the body sub-region
-// misaligned. Alignment is fixed in place, allocation-free: the body is
-// slid down by the misalignment (at most 7 bytes) over the tail of the
-// already-consumed headers -- Ctx->Headers' pointers into Buffer are
-// single-shot and dead before dispatch runs (see the Headers field
-// comment), and this is only called from the deserializers, after header
-// parsing is long done. Cannot fail, so the callers carry no
-// alignment-failure cleanup path.
+// flatcc reads a buffer aligned to 8 bytes. HttpReadResponse leaves the body
+// at such an offset in the pool-aligned receive buffer, and the verifier
+// rejects a buffer that is empty or is not aligned.
 //
-static PCHAR HttpAlignBodyInPlace(PCHAR Body, SIZE_T BodyLen)
-{
-    SIZE_T misalignment = C_CAST(UINT_PTR, Body) & 0x7;
-
-    if (misalignment)
-    {
-        RtlMoveMemory(Body - misalignment, Body, BodyLen);
-    }
-
-    return Body - misalignment;
-}
 
 //
 // Converts one listed name into the names area of a listing being
@@ -1254,15 +1136,7 @@ static NTSTATUS HttpDeserializeDirectoryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_INFO*
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
     SIZE_T bodyLen = Ctx->ContentLength;
 
-    if (0 == bodyLen)
-    {
-        BLORGFS_PRINT("HttpDeserializeDirectoryInfo() - empty body\n");
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    PCHAR alignedBuffer = HttpAlignBodyInPlace(body, bodyLen);
-
-    int verifyCode = BlorgMetaFlat_Directory_verify_as_root(alignedBuffer, bodyLen);
+    int verifyCode = BlorgMetaFlat_Directory_verify_as_root(body, bodyLen);
 
     if (flatcc_verify_ok != verifyCode)
     {
@@ -1270,7 +1144,7 @@ static NTSTATUS HttpDeserializeDirectoryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_INFO*
         return STATUS_INVALID_PARAMETER;
     }
 
-    BlorgMetaFlat_Directory_table_t directory = BlorgMetaFlat_Directory_as_root(alignedBuffer);
+    BlorgMetaFlat_Directory_table_t directory = BlorgMetaFlat_Directory_as_root(body);
 
     if (!directory)
     {
@@ -1301,15 +1175,7 @@ static NTSTATUS HttpDeserializeDirectoryEntryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
     SIZE_T bodyLen = Ctx->ContentLength;
 
-    if (0 == bodyLen)
-    {
-        BLORGFS_PRINT("HttpDeserializeDirectoryEntryInfo() - empty body\n");
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    PCHAR alignedBuffer = HttpAlignBodyInPlace(body, bodyLen);
-
-    int verifyCode = BlorgMetaFlat_DirectoryEntryMetadata_verify_as_root(alignedBuffer, bodyLen);
+    int verifyCode = BlorgMetaFlat_DirectoryEntryMetadata_verify_as_root(body, bodyLen);
 
     if (flatcc_verify_ok != verifyCode)
     {
@@ -1317,7 +1183,7 @@ static NTSTATUS HttpDeserializeDirectoryEntryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_
         return STATUS_INVALID_PARAMETER;
     }
 
-    BlorgMetaFlat_DirectoryEntryMetadata_table_t dirEntMeta = BlorgMetaFlat_DirectoryEntryMetadata_as_root(alignedBuffer);
+    BlorgMetaFlat_DirectoryEntryMetadata_table_t dirEntMeta = BlorgMetaFlat_DirectoryEntryMetadata_as_root(body);
 
     if (!dirEntMeta)
     {
@@ -1358,21 +1224,14 @@ static NTSTATUS HttpDeserializeChangeBatch(HTTP_CONTEXT* Ctx, PCHANGE_BATCH* Out
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
     SIZE_T bodyLen = Ctx->ContentLength;
 
-    if (0 == bodyLen)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    PCHAR alignedBuffer = HttpAlignBodyInPlace(body, bodyLen);
-
-    int verifyCode = BlorgMetaFlat_ChangeBatch_verify_as_root(alignedBuffer, bodyLen);
+    int verifyCode = BlorgMetaFlat_ChangeBatch_verify_as_root(body, bodyLen);
 
     if (flatcc_verify_ok != verifyCode)
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    BlorgMetaFlat_ChangeBatch_table_t flatBatch = BlorgMetaFlat_ChangeBatch_as_root(alignedBuffer);
+    BlorgMetaFlat_ChangeBatch_table_t flatBatch = BlorgMetaFlat_ChangeBatch_as_root(body);
 
     if (!flatBatch)
     {
@@ -1528,11 +1387,6 @@ static VOID HttpFreeContext(HTTP_CONTEXT* Ctx)
         ExFreePool(Ctx->TlsSendRecord);
     }
 
-    if (Ctx->TlsSendPlaintext)
-    {
-        ExFreePool(Ctx->TlsSendPlaintext);
-    }
-
     ExFreePool(Ctx);
 
     HttpReleaseActive();
@@ -1578,68 +1432,27 @@ static NTSTATUS HttpGrowBufferIfNeeded(HTTP_CONTEXT* Ctx, SIZE_T RequiredCapacit
 }
 
 //
-// Wraps Ctx->RequestBuffer/RequestLength in a single TLS
-// application-data record (Ctx->TlsSendRecord), using the write
-// application traffic key TlsHandshakeSendClientFinished cached into
-// Socket->Tls.WriteKeyHandle. One record is always enough: a request
-// this driver builds (GET/HEAD line + headers) is always far under the
-// 2^14-byte TLSInnerPlaintext limit -- there is no multi-record loop
-// here the way there is on the receive side; the innerLen bound below is
-// therefore unreachable in practice, but is kept as a hard policy check
-// (consistent with HttpCheckedAddSizeT elsewhere) rather than assumed
-// away. TlsSendPlaintext/TlsSendRecord are grown on demand rather than
-// allocated once, since a retried request runs through this function
-// again on a fresh connection and must not assume a previously-cached
-// buffer is still big enough (same principle as HttpGrowBufferIfNeeded).
-// The inner plaintext's trailing byte is the TLS inner content-type
-// marker (0x17 == application_data), appended with no padding.
-// recordAllocSize's own wraparound check (recordAllocSize < 5) is likewise
-// unreachable in practice, since recordLen is already bounded well under
-// that by the TLS_RECORD_CIPHERTEXT_MAX check above, but is kept
-// self-contained right where the addition happens.
+// Wraps the request in a single TLS application-data record
+// (Ctx->TlsSendRecord) under the connection's write key. One record is
+// always enough: a request line and its headers are far under the 2^14-byte
+// TLSInnerPlaintext limit, which is checked all the same. The inner
+// plaintext is the request followed by the TLS inner content type (0x17,
+// application_data), which takes the place of the request's terminating NUL,
+// so the request is encrypted from where it was built.
 //
 static NTSTATUS HttpEncryptRequestRecord(HTTP_CONTEXT* Ctx, PCHAR* SendBufferOut, ULONG* SendLengthOut)
 {
-    ULONG innerLen = Ctx->RequestLength + 1;
-    ULONG recordLen = innerLen + TLS_TAG_LEN;
+    const ULONG innerLen = Ctx->RequestLength + 1;
+    const ULONG recordLen = innerLen + TLS_TAG_LEN;
 
-    if (innerLen > TLS_RECORD_CIPHERTEXT_MAX - TLS_TAG_LEN)
+    if (recordLen > TLS_RECORD_CIPHERTEXT_MAX)
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (Ctx->TlsSendPlaintextCapacity < innerLen)
+    if (!Ctx->TlsSendRecord)
     {
-        if (Ctx->TlsSendPlaintext)
-        {
-            ExFreePool(Ctx->TlsSendPlaintext);
-        }
-
-        Ctx->TlsSendPlaintext = ExAllocatePoolZero(NonPagedPoolNx, innerLen, HTTP_TAG);
-        Ctx->TlsSendPlaintextCapacity = Ctx->TlsSendPlaintext ? innerLen : 0;
-
-        if (!Ctx->TlsSendPlaintext)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    ULONG recordAllocSize = 5 + recordLen;
-
-    if (recordAllocSize < 5)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (Ctx->TlsSendRecordCapacity < recordAllocSize)
-    {
-        if (Ctx->TlsSendRecord)
-        {
-            ExFreePool(Ctx->TlsSendRecord);
-        }
-
-        Ctx->TlsSendRecord = ExAllocatePoolZero(NonPagedPoolNx, recordAllocSize, HTTP_TAG);
-        Ctx->TlsSendRecordCapacity = Ctx->TlsSendRecord ? recordAllocSize : 0;
+        Ctx->TlsSendRecord = ExAllocatePoolUninitialized(NonPagedPoolNx, 5 + recordLen, HTTP_TAG);
 
         if (!Ctx->TlsSendRecord)
         {
@@ -1647,20 +1460,21 @@ static NTSTATUS HttpEncryptRequestRecord(HTTP_CONTEXT* Ctx, PCHAR* SendBufferOut
         }
     }
 
-    RtlCopyMemory(Ctx->TlsSendPlaintext, Ctx->RequestBuffer, Ctx->RequestLength);
-    Ctx->TlsSendPlaintext[Ctx->RequestLength] = 0x17;
+    Ctx->RequestBuffer[Ctx->RequestLength] = 0x17;
 
-    Ctx->TlsSendRecord[0] = 0x17;
-    Ctx->TlsSendRecord[1] = 0x03;
-    Ctx->TlsSendRecord[2] = 0x03;
-    Ctx->TlsSendRecord[3] = C_CAST(UCHAR, recordLen >> 8);
-    Ctx->TlsSendRecord[4] = C_CAST(UCHAR, recordLen & 0xFF);
+    PUCHAR record = C_CAST(PUCHAR, Ctx->TlsSendRecord);
+
+    record[0] = 0x17;
+    record[1] = 0x03;
+    record[2] = 0x03;
+    record[3] = C_CAST(UCHAR, recordLen >> 8);
+    record[4] = C_CAST(UCHAR, recordLen & 0xFF);
 
     NTSTATUS status = BlorgTlsAeadEncryptKeyed(
         Ctx->Socket->Tls.WriteKeyHandle, Ctx->Socket->Tls.WriteIv, Ctx->Socket->Tls.WriteSeq,
-        C_CAST(PUCHAR, Ctx->TlsSendRecord), 5,
-        C_CAST(PUCHAR, Ctx->TlsSendPlaintext), innerLen,
-        C_CAST(PUCHAR, Ctx->TlsSendRecord) + 5, C_CAST(PUCHAR, Ctx->TlsSendRecord) + 5 + innerLen);
+        record, 5,
+        C_CAST(PUCHAR, Ctx->RequestBuffer), innerLen,
+        record + 5, record + 5 + innerLen);
 
     if (!NT_SUCCESS(status))
     {
@@ -1943,7 +1757,6 @@ static BOOLEAN HttpTryRetryReusedConnection(HTTP_CONTEXT* Ctx)
     Ctx->BodyOffset = 0;
     Ctx->ContentLength = 0;
     Ctx->BodyEndOffset = 0;
-    Ctx->HeaderCount = 0;
     Ctx->StatusCode = 0;
 
     Ctx->Stage = HttpStageAcquireSocket;
@@ -2655,8 +2468,7 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
 // an early close, otherwise accounts the newly arrived ciphertext and
 // re-enters the drain loop. Failure and 0-byte handling mirror
 // HttpOnReceive -- a failure or close on a reused pooled connection
-// before any response byte was delivered is the idle-close race
-// (HttpTryRetryReusedConnection also resets the ciphertext accumulator).
+// before any response byte was delivered is the idle-close race.
 // Unlike HttpOnReceive there is no complete-response carve-out for the
 // 0-byte case: a bulk receive is only ever posted while the drain loop
 // still needs plaintext, so a close here is always premature.
@@ -2716,6 +2528,14 @@ static NTSTATUS HttpStatusToNtStatus(int StatusCode)
 // sits entirely behind the HttpDispatch and HttpComplete gates (see
 // HttpMustBounceToPassive), so those ops pay exactly one PASSIVE hop per
 // request there, instead of one per receive completion here.
+//
+// A status the request did not expect fails it, but says nothing against
+// the connection: a 404 is how the server answers most of the names Windows
+// probes for. When the whole of its body arrived with the headers -- the
+// server's error answers have none -- the socket goes back to the pool, so
+// the next request does not pay a connect and a handshake for it. A body
+// still to come, or an over-sent one, leaves the socket to HttpComplete,
+// which closes it.
 //
 // A HttpOpFileRead 206 response whose Content-Length doesn't match
 // ExpectedContentLength is checked independently of, and in addition to,
@@ -2783,6 +2603,12 @@ static VOID HttpReadResponse(HTTP_CONTEXT* Ctx)
 
         if (Ctx->StatusCode != Ctx->ExpectedStatusCode)
         {
+            if (Ctx->Length == Ctx->BodyEndOffset)
+            {
+                BlorgReleaseReusableWskSocket(Ctx->Socket);
+                Ctx->Socket = NULL;
+            }
+
             HttpFail(Ctx, HttpStatusToNtStatus(Ctx->StatusCode));
             return;
         }
@@ -2920,11 +2746,12 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
     const char* msg;
     SIZE_T msgLen;
     SIZE_T headerCount = HTTP_MAX_HEADERS;
+    int minorVersion;
 
     int bytesProcessed = phr_parse_response(
         Ctx->Buffer,
         Ctx->Length,
-        &Ctx->MinorVersion,
+        &minorVersion,
         &Ctx->StatusCode,
         &msg,
         &msgLen,
@@ -2944,11 +2771,10 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
         return STATUS_INVALID_PARAMETER;
     }
 
-    Ctx->HeaderCount = headerCount;
     Ctx->BodyOffset = C_CAST(SIZE_T, bytesProcessed);
 
     SIZE_T contentLength = 0;
-    NTSTATUS status = HttpGetContentLengthFromHeaders(Ctx->Headers, Ctx->HeaderCount, &contentLength);
+    NTSTATUS status = HttpGetContentLengthFromHeaders(Ctx->Headers, headerCount, &contentLength);
 
     if (!NT_SUCCESS(status))
     {
@@ -2976,17 +2802,17 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
     Ctx->ContentLength = contentLength;
     Ctx->BodyEndOffset = bodyEndOffset;
     Ctx->NoStore = (HttpOpDirInfo == Ctx->Operation || HttpOpFileInfo == Ctx->Operation) &&
-        HttpForbidsStoring(Ctx->Headers, Ctx->HeaderCount);
+        HttpForbidsStoring(Ctx->Headers, headerCount);
     Ctx->HasVersion = (HttpOpFileRead == Ctx->Operation) &&
-        HttpParseFileVersion(Ctx->Headers, Ctx->HeaderCount, &Ctx->VersionSize, &Ctx->VersionTime);
+        HttpParseFileVersion(Ctx->Headers, headerCount, &Ctx->VersionSize, &Ctx->VersionTime);
 
     return STATUS_SUCCESS;
 }
 
 //
 // Deserializes the response body per Ctx->Operation and fires the caller's
-// completion callback on success, clearing Completion.*.Routine so
-// HttpComplete does not invoke it a second time (dirInfo ownership
+// completion callback on success; HttpComplete invokes it only for a
+// failure, so it runs once either way (dirInfo ownership
 // transfers to the caller with one reference, dropped with
 // BlorgReleaseDirectoryInfo). Must run at PASSIVE (see
 // HttpDispatch/HttpMustBounceToPassive) since flatcc and the callbacks
@@ -3010,8 +2836,7 @@ static VOID HttpDispatchInline(HTTP_CONTEXT* Ctx)
 
         if (NT_SUCCESS(result))
         {
-            Ctx->Completion.DirInfo.Routine(STATUS_SUCCESS, dirInfo, Ctx->CallerContext);
-            Ctx->Completion.DirInfo.Routine = NULL;
+            Ctx->Completion.DirInfo(STATUS_SUCCESS, dirInfo, Ctx->CallerContext);
         }
 
         break;
@@ -3024,8 +2849,7 @@ static VOID HttpDispatchInline(HTTP_CONTEXT* Ctx)
 
         if (NT_SUCCESS(result))
         {
-            Ctx->Completion.FileInfo.Routine(STATUS_SUCCESS, &dirEntInfo, Ctx->CallerContext);
-            Ctx->Completion.FileInfo.Routine = NULL;
+            Ctx->Completion.FileInfo(STATUS_SUCCESS, &dirEntInfo, Ctx->CallerContext);
         }
 
         break;
@@ -3043,8 +2867,7 @@ static VOID HttpDispatchInline(HTTP_CONTEXT* Ctx)
             .HasVersion = Ctx->HasVersion
         };
 
-        Ctx->Completion.FileRead.Routine(STATUS_SUCCESS, &fileBuffer, Ctx->CallerContext);
-        Ctx->Completion.FileRead.Routine = NULL;
+        Ctx->Completion.FileRead(STATUS_SUCCESS, &fileBuffer, Ctx->CallerContext);
 
         break;
     }
@@ -3056,8 +2879,7 @@ static VOID HttpDispatchInline(HTTP_CONTEXT* Ctx)
 
         if (NT_SUCCESS(result))
         {
-            Ctx->Completion.Changes.Routine(STATUS_SUCCESS, batch, Ctx->CallerContext);
-            Ctx->Completion.Changes.Routine = NULL;
+            Ctx->Completion.Changes(STATUS_SUCCESS, batch, Ctx->CallerContext);
         }
 
         break;
@@ -3129,14 +2951,11 @@ static VOID HttpCompleteWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 // must not invoke its completion callback yet: those callbacks take push
 // locks inside KeEnterCriticalRegion (PathCache, DCB listing), which is
 // APC_LEVEL-or-below work, so this hops to PASSIVE first as the
-// failure-path counterpart of HttpReadResponse's bounce. On failure, the
-// appropriate callback is fired here because HttpDispatch only clears
-// Completion.*.Routine on the success path, so on any failure path
-// (including ones that bypassed HttpDispatch entirely, e.g.
-// socket/send/receive errors) the routine is still set and must be
-// invoked exactly once. Any failure path that still holds a socket
-// reference did not go through the request/response cycle cleanly, so the
-// socket is closed rather than pooled.
+// failure-path counterpart of HttpReadResponse's bounce. HttpDispatchInline
+// calls the callback for a success and moves on to HttpStageComplete, so a
+// failure status here always means it has not run yet. Any failure path
+// that still holds a socket did not go through the request/response cycle
+// cleanly, so the socket is closed rather than pooled.
 //
 // The per-phase spans are computed once here and used twice: for the
 // latency sums, and for the outlier record. Whether that record is kept at
@@ -3302,38 +3121,22 @@ static VOID HttpComplete(HTTP_CONTEXT* Ctx, NTSTATUS Status)
         {
             case HttpOpDirInfo:
             {
-                if (Ctx->Completion.DirInfo.Routine)
-                {
-                    Ctx->Completion.DirInfo.Routine(Status, NULL, Ctx->CallerContext);
-                }
-
+                Ctx->Completion.DirInfo(Status, NULL, Ctx->CallerContext);
                 break;
             }
             case HttpOpFileInfo:
             {
-                if (Ctx->Completion.FileInfo.Routine)
-                {
-                    Ctx->Completion.FileInfo.Routine(Status, NULL, Ctx->CallerContext);
-                }
-
+                Ctx->Completion.FileInfo(Status, NULL, Ctx->CallerContext);
                 break;
             }
             case HttpOpFileRead:
             {
-                if (Ctx->Completion.FileRead.Routine)
-                {
-                    Ctx->Completion.FileRead.Routine(Status, NULL, Ctx->CallerContext);
-                }
-
+                Ctx->Completion.FileRead(Status, NULL, Ctx->CallerContext);
                 break;
             }
             case HttpOpChanges:
             {
-                if (Ctx->Completion.Changes.Routine)
-                {
-                    Ctx->Completion.Changes.Routine(Status, NULL, Ctx->CallerContext);
-                }
-
+                Ctx->Completion.Changes(Status, NULL, Ctx->CallerContext);
                 break;
             }
         }
@@ -3351,170 +3154,6 @@ static VOID HttpComplete(HTTP_CONTEXT* Ctx, NTSTATUS Status)
 ///////////////////////////////////////////////////////////////////////////
 // Public entry points
 ///////////////////////////////////////////////////////////////////////////
-
-//
-// Formats a request line + headers into Ctx->RequestBuffer from a caller
-// -supplied format string.
-//
-// PASSIVE_LEVEL only, and still so after the path stopped being formatted
-// as %wZ: HttpUrlEncodePathToAnsi's RtlUnicodeStringToUTF8String is itself
-// paged-code, so no request may ever be issued above PASSIVE. Today every
-// issue path (create/dir-control/read FSP workers)
-// already is, and the driver's issuance rule names this conversion as the
-// reason. What changed is only that the format string no longer adds a
-// second reason of its own.
-//
-// The buffer-size budget counts the format string (whose specifier
-// characters cover their own replacement overhead), the URL-encoded path's
-// length -- now its exact byte count rather than twice it, since the
-// encoder emits the ANSI the formatter consumes -- the caller's digit
-// budget, and global.RemoteHostAnsi (bounded by
-// BLORGFS_REMOTE_HOST_ANSI_MAX_BYTES, Driver.h).
-//
-// Target is the request target's encoded path or query, NUL-terminated.
-// The request holds its own copy, so the caller frees Target as soon as
-// this returns rather than keeping it for the life of the request.
-//
-
-//
-// Bounds RtlStringCbLengthA's scan of a caller-supplied FormatString
-// literal in HttpBuildRequest below; every request format in this file is
-// well under 256 bytes.
-//
-#define HTTP_BUILD_REQUEST_FORMAT_STRING_MAX_BYTES 256
-
-static NTSTATUS HttpBuildRequest(
-    const ANSI_STRING* Target,
-    const char* FormatString,
-    SIZE_T ExtraDigitsBudget,
-    SIZE_T StartOffset,
-    SIZE_T EndOffsetInclusive,
-    BOOLEAN IsRangedRequest,
-    HTTP_CONTEXT* Ctx
-)
-{
-    size_t remoteHostLength;
-    NTSTATUS result = RtlStringCbLengthA(global.RemoteHostAnsi, BLORGFS_REMOTE_HOST_ANSI_MAX_BYTES, &remoteHostLength);
-
-    if (!NT_SUCCESS(result))
-    {
-        return result;
-    }
-
-    size_t formatStringLength;
-    result = RtlStringCbLengthA(FormatString, HTTP_BUILD_REQUEST_FORMAT_STRING_MAX_BYTES, &formatStringLength);
-
-    if (!NT_SUCCESS(result))
-    {
-        return result;
-    }
-
-    ULONG sendBufferSize = C_CAST(ULONG, formatStringLength) + 1 + Target->Length + C_CAST(ULONG, ExtraDigitsBudget) + C_CAST(ULONG, remoteHostLength);
-
-    Ctx->RequestBuffer = ExAllocatePoolZero(NonPagedPoolNx, sendBufferSize, HTTP_REQUEST_TAG);
-
-    if (!Ctx->RequestBuffer)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    if (IsRangedRequest)
-    {
-        result = RtlStringCbPrintfA(Ctx->RequestBuffer, sendBufferSize, FormatString, Target->Buffer, global.RemoteHostAnsi, StartOffset, EndOffsetInclusive);
-    }
-    else
-    {
-        result = RtlStringCbPrintfA(Ctx->RequestBuffer, sendBufferSize, FormatString, Target->Buffer, global.RemoteHostAnsi);
-    }
-
-    size_t requestLength = 0;
-
-    if (NT_SUCCESS(result))
-    {
-        result = RtlStringCbLengthA(Ctx->RequestBuffer, sendBufferSize, &requestLength);
-    }
-
-    if (!NT_SUCCESS(result))
-    {
-        ExFreePool(Ctx->RequestBuffer);
-        Ctx->RequestBuffer = NULL;
-        return result;
-    }
-
-    Ctx->RequestLength = C_CAST(ULONG, requestLength);
-
-    return STATUS_SUCCESS;
-}
-
-//
-// Builds a request whose target is Path, URL-encoded. The encoded path is
-// freed once the request is built.
-//
-static NTSTATUS HttpBuildPathRequest(
-    const UNICODE_STRING* Path,
-    const char* FormatString,
-    SIZE_T ExtraDigitsBudget,
-    SIZE_T StartOffset,
-    SIZE_T EndOffsetInclusive,
-    BOOLEAN IsRangedRequest,
-    HTTP_CONTEXT* Ctx
-)
-{
-    ANSI_STRING encoded;
-    NTSTATUS result = HttpUrlEncodePathToAnsi(Path, 0, &encoded);
-
-    if (!NT_SUCCESS(result))
-    {
-        return result;
-    }
-
-    result = HttpBuildRequest(&encoded, FormatString, ExtraDigitsBudget, StartOffset, EndOffsetInclusive, IsRangedRequest, Ctx);
-
-    ExFreePool(encoded.Buffer);
-
-    return result;
-}
-
-//
-// Room for "&subtree=" and a ULONG's digits after the encoded path.
-//
-#define HTTP_SUBTREE_QUERY_SUFFIX_BYTES 24
-
-//
-// Builds a listing request whose query asks for the subtree too: the
-// encoded path with "&subtree=<Entries>" written after it in the room the
-// encoder reserved, so the plain listing's format serves both.
-//
-static NTSTATUS HttpBuildSubtreeRequest(const UNICODE_STRING* Path, ULONG Entries, const char* FormatString, HTTP_CONTEXT* Ctx)
-{
-    ANSI_STRING encoded;
-    NTSTATUS result = HttpUrlEncodePathToAnsi(Path, HTTP_SUBTREE_QUERY_SUFFIX_BYTES, &encoded);
-
-    if (!NT_SUCCESS(result))
-    {
-        return result;
-    }
-
-    const size_t suffixRoom = C_CAST(size_t, encoded.MaximumLength) - encoded.Length;
-    size_t suffixLength = 0;
-
-    result = RtlStringCbPrintfA(encoded.Buffer + encoded.Length, suffixRoom, "&subtree=%lu", Entries);
-
-    if (NT_SUCCESS(result))
-    {
-        result = RtlStringCbLengthA(encoded.Buffer + encoded.Length, suffixRoom, &suffixLength);
-    }
-
-    if (NT_SUCCESS(result))
-    {
-        encoded.Length += C_CAST(USHORT, suffixLength);
-        result = HttpBuildRequest(&encoded, FormatString, 0, 0, 0, FALSE, Ctx);
-    }
-
-    ExFreePool(encoded.Buffer);
-
-    return result;
-}
 
 //
 // Allocates and initializes an HTTP_CONTEXT: the context struct, its
@@ -3571,13 +3210,136 @@ static HTTP_CONTEXT* HttpAllocateContext(HTTP_OPERATION Operation, int ExpectedS
 }
 
 //
-// Issues an async GET for a directory listing; CompletionRoutine is invoked
-// exactly once with the deserialized result. On a HttpBuildRequest failure,
-// cleanup always goes through HttpFreeContext rather than manual frees
-// since the context also owns a preallocated work item; FinalStatus is set
-// to the failure first because the zeroed default is a success status,
-// which for a file read would make HttpFreeContext treat Buffer as
-// caller-owned and leak it.
+// Room for a request's own text: the request line, header names, the
+// endpoint, a query and a Range header at their longest, about 200 bytes.
+// The path and the Host are added to it.
+//
+#define HTTP_REQUEST_FIXED_BYTES 256
+
+// The longest encoded path sent: a request line past 64 KB is refused by
+// the server, whose URI lengths are 16 bits.
+#define HTTP_MAX_ENCODED_PATH_BYTES (MAXUSHORT - 1)
+
+// Room for a query or a Range header holding two numbers at their widest.
+#define HTTP_REQUEST_PART_BYTES 64
+
+//
+// Builds the request into Ctx->RequestBuffer: a GET of Endpoint, then Path
+// URL-encoded if there is one, then Query, with RangeHeader (a whole line,
+// or empty) after the headers every request carries.
+//
+// The buffer is the only allocation. It has room for every byte of the path
+// to encode to three, so the path is converted to UTF-8 at its end and
+// encoded from there to where it belongs, as HttpEncodePath allows.
+//
+// PASSIVE_LEVEL only: RtlUnicodeToUTF8N and the formatting are paged code,
+// so no request may be issued above PASSIVE. A failure leaves the buffer,
+// if there is one, to HttpFreeContext.
+//
+static NTSTATUS HttpBuildRequest(
+    HTTP_CONTEXT* Ctx,
+    const char* Endpoint,
+    const UNICODE_STRING* Path,
+    const char* Query,
+    const char* RangeHeader
+)
+{
+    ULONG utf8Length = 0;
+    NTSTATUS result = Path ? RtlUnicodeToUTF8N(NULL, 0, &utf8Length, Path->Buffer, Path->Length) : STATUS_SUCCESS;
+
+    if (!NT_SUCCESS(result))
+    {
+        return result;
+    }
+
+    const SIZE_T capacity = HTTP_REQUEST_FIXED_BYTES + BLORGFS_REMOTE_HOST_ANSI_MAX_BYTES + (C_CAST(SIZE_T, utf8Length) * 3);
+
+    Ctx->RequestBuffer = ExAllocatePoolUninitialized(NonPagedPoolNx, capacity, HTTP_REQUEST_TAG);
+
+    if (!Ctx->RequestBuffer)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    PCHAR cursor;
+    result = RtlStringCbPrintfExA(Ctx->RequestBuffer, capacity, &cursor, NULL, 0, "GET /%hs", Endpoint);
+
+    if (!NT_SUCCESS(result))
+    {
+        return result;
+    }
+
+    if (Path)
+    {
+        PCHAR utf8 = Ctx->RequestBuffer + capacity - utf8Length;
+        result = RtlUnicodeToUTF8N(utf8, utf8Length, &utf8Length, Path->Buffer, Path->Length);
+
+        if (!NT_SUCCESS(result))
+        {
+            return result;
+        }
+
+        PCHAR encoded = cursor;
+        cursor = HttpEncodePath(encoded, utf8, utf8Length);
+
+        if (cursor - encoded > HTTP_MAX_ENCODED_PATH_BYTES)
+        {
+            return STATUS_NAME_TOO_LONG;
+        }
+    }
+
+    result = RtlStringCbPrintfExA(
+        cursor,
+        capacity - C_CAST(SIZE_T, cursor - Ctx->RequestBuffer),
+        &cursor,
+        NULL,
+        0,
+        "%hs HTTP/1.1\r\n"
+        "Host: %hs\r\n"
+        "Connection: keep-alive\r\n"
+        "%hs"
+        "\r\n",
+        Query,
+        global.RemoteHostAnsi,
+        RangeHeader);
+
+    Ctx->RequestLength = C_CAST(ULONG, cursor - Ctx->RequestBuffer);
+
+    return result;
+}
+
+//
+// Builds the request (HttpBuildRequest) and starts it, returning
+// STATUS_PENDING. A request that could not be built is freed and its status
+// returned, and its completion routine never runs. FinalStatus is set first
+// because the zeroed default is a success, on which HttpFreeContext leaves
+// a file read's Buffer to a caller that never received it.
+//
+static NTSTATUS HttpIssueRequest(
+    HTTP_CONTEXT* Ctx,
+    const char* Endpoint,
+    const UNICODE_STRING* Path,
+    const char* Query,
+    const char* RangeHeader
+)
+{
+    NTSTATUS result = HttpBuildRequest(Ctx, Endpoint, Path, Query, RangeHeader);
+
+    if (!NT_SUCCESS(result))
+    {
+        Ctx->FinalStatus = result;
+        HttpFreeContext(Ctx);
+        return result;
+    }
+
+    HttpKick(Ctx);
+    return STATUS_PENDING;
+}
+
+//
+// Issues an async GET for a directory listing, and the listings beneath it
+// up to SubtreeEntries entries unless that is zero; CompletionRoutine is
+// invoked exactly once with the deserialized result.
 //
 NTSTATUS BlorgHttpGetDirectoryInfo(
     const UNICODE_STRING* Path,
@@ -3598,39 +3360,26 @@ NTSTATUS BlorgHttpGetDirectoryInfo(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ctx->Completion.DirInfo.Routine = CompletionRoutine;
+    ctx->Completion.DirInfo = CompletionRoutine;
     ctx->CallerContext = CallerContext;
     ctx->SubtreeEntries = SubtreeEntries;
 
     BLORGFS_STAT_INC(DirInfoRequests);
     BLORGFS_STAT_INC(MetaDataDiskReads);
 
-    static const char requestFormat[] =
-        "GET /get_dir_info?path=%hs HTTP/1.1\r\n"
-        "Host: %hs\r\n"
-        "Connection: keep-alive\r\n"
-        "\r\n";
+    CHAR query[HTTP_REQUEST_PART_BYTES] = "";
 
-    NTSTATUS result = (0 == SubtreeEntries) ?
-        HttpBuildPathRequest(Path, requestFormat, 0, 0, 0, FALSE, ctx) :
-        HttpBuildSubtreeRequest(Path, SubtreeEntries, requestFormat, ctx);
-
-    if (!NT_SUCCESS(result))
+    if (0 != SubtreeEntries)
     {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
+        C_CAST(VOID, RtlStringCbPrintfA(query, sizeof(query), "&subtree=%lu", SubtreeEntries));
     }
 
-    HttpKick(ctx);
-    return STATUS_PENDING;
+    return HttpIssueRequest(ctx, "get_dir_info?path=", Path, query, "");
 }
 
 //
 // Issues an async GET for a single file/dir's stat metadata;
 // CompletionRoutine is invoked exactly once with the deserialized result.
-// See BlorgHttpGetDirectoryInfo for the HttpBuildRequest failure cleanup
-// rationale.
 //
 NTSTATUS BlorgHttpGetFileInformation(
     const UNICODE_STRING* Path,
@@ -3650,43 +3399,18 @@ NTSTATUS BlorgHttpGetFileInformation(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ctx->Completion.FileInfo.Routine = CompletionRoutine;
+    ctx->Completion.FileInfo = CompletionRoutine;
     ctx->CallerContext = CallerContext;
 
     BLORGFS_STAT_INC(FileInfoRequests);
     BLORGFS_STAT_INC(MetaDataDiskReads);
 
-    static const char requestFormat[] =
-        "GET /get_dir_entry_info?path=%hs HTTP/1.1\r\n"
-        "Host: %hs\r\n"
-        "Connection: keep-alive\r\n"
-        "\r\n";
-
-    NTSTATUS result = HttpBuildPathRequest(Path, requestFormat, 0, 0, 0, FALSE, ctx);
-
-    if (!NT_SUCCESS(result))
-    {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
-    }
-
-    HttpKick(ctx);
-    return STATUS_PENDING;
+    return HttpIssueRequest(ctx, "get_dir_entry_info?path=", Path, "", "");
 }
 
 //
-// Room for the change-feed query, "epoch=E&since=G" with both at their
-// widest (twenty digits each), and its terminator.
-//
-#define HTTP_CHANGES_QUERY_MAX_BYTES 64
-
-//
 // Issues the change-feed long-poll; CompletionRoutine is invoked exactly
-// once, with a batch it owns on success. The request names no path, so its
-// query is formatted on the stack and is the request's target. See
-// BlorgHttpGetDirectoryInfo for the HttpBuildRequest failure cleanup
-// rationale.
+// once, with a batch it owns on success.
 //
 NTSTATUS BlorgHttpGetChanges(
     ULONG64 Epoch,
@@ -3707,47 +3431,13 @@ NTSTATUS BlorgHttpGetChanges(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ctx->Completion.Changes.Routine = CompletionRoutine;
+    ctx->Completion.Changes = CompletionRoutine;
     ctx->CallerContext = CallerContext;
 
-    CHAR queryBuffer[HTTP_CHANGES_QUERY_MAX_BYTES];
-    size_t queryLength = 0;
-    NTSTATUS result = RtlStringCbPrintfA(queryBuffer, sizeof(queryBuffer), "epoch=%I64u&since=%I64u", Epoch, Since);
+    CHAR query[HTTP_REQUEST_PART_BYTES];
+    C_CAST(VOID, RtlStringCbPrintfA(query, sizeof(query), "epoch=%I64u&since=%I64u", Epoch, Since));
 
-    if (NT_SUCCESS(result))
-    {
-        result = RtlStringCbLengthA(queryBuffer, sizeof(queryBuffer), &queryLength);
-    }
-
-    if (!NT_SUCCESS(result))
-    {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
-    }
-
-    ANSI_STRING query;
-    query.Buffer = queryBuffer;
-    query.Length = C_CAST(USHORT, queryLength);
-    query.MaximumLength = C_CAST(USHORT, sizeof(queryBuffer));
-
-    static const char requestFormat[] =
-        "GET /get_changes?%hs HTTP/1.1\r\n"
-        "Host: %hs\r\n"
-        "Connection: keep-alive\r\n"
-        "\r\n";
-
-    result = HttpBuildRequest(&query, requestFormat, 0, 0, 0, FALSE, ctx);
-
-    if (!NT_SUCCESS(result))
-    {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
-    }
-
-    HttpKick(ctx);
-    return STATUS_PENDING;
+    return HttpIssueRequest(ctx, "get_changes?", NULL, query, "");
 }
 
 //
@@ -3763,9 +3453,7 @@ NTSTATUS BlorgHttpGetChanges(
 // put body bytes in Buffer, so headers-only sizing suffices; buffer mode
 // adds the body, whose length the 206 must match exactly, so it lands
 // without a regrow. It used to be floored at 256 KB as well, which held
-// 256 KB of NonPagedPoolNx per in-flight 4 KB fault. On a HttpBuildRequest
-// failure, see BlorgHttpGetDirectoryInfo for the HttpFreeContext/FinalStatus
-// cleanup rationale.
+// 256 KB of NonPagedPoolNx per in-flight 4 KB fault.
 //
 static NTSTATUS HttpGetFileCommon(
     const UNICODE_STRING* Path,
@@ -3803,37 +3491,14 @@ static NTSTATUS HttpGetFileCommon(
     }
 
     ctx->TargetMdl = TargetMdl;
-    ctx->Completion.FileRead.Routine = CompletionRoutine;
+    ctx->Completion.FileRead = CompletionRoutine;
     ctx->CallerContext = CallerContext;
     ctx->ExpectedContentLength = Length;
 
-    static const char requestFormat[] =
-        "GET /get_file?path=%hs HTTP/1.1\r\n"
-        "Host: %hs\r\n"
-        "Connection: keep-alive\r\n"
-        "Range: bytes=%zu-%zu\r\n"
-        "\r\n";
+    CHAR range[HTTP_REQUEST_PART_BYTES];
+    C_CAST(VOID, RtlStringCbPrintfA(range, sizeof(range), "Range: bytes=%zu-%zu\r\n", StartOffset, endOffsetExclusive - 1));
 
-    const SIZE_T ULLONG_MAX_DIGITS = 20;
-
-    NTSTATUS result = HttpBuildPathRequest(
-        Path,
-        requestFormat,
-        ULLONG_MAX_DIGITS * 2,
-        StartOffset,
-        endOffsetExclusive - 1,
-        TRUE,
-        ctx);
-
-    if (!NT_SUCCESS(result))
-    {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
-    }
-
-    HttpKick(ctx);
-    return STATUS_PENDING;
+    return HttpIssueRequest(ctx, "get_file?path=", Path, "", range);
 }
 
 NTSTATUS BlorgHttpGetFile(
