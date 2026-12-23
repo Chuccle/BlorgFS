@@ -36,6 +36,24 @@ VOID BlorgTlsStartHandshakeAsync(
     PVOID CallerContext);
 
 //
+// Pushes a new TLS certificate pin (32-byte SHA-256 of the leaf's DER
+// SubjectPublicKeyInfo -- see BlorgTlsSetPin, below) without a driver
+// reload, handled in DevIoCtrl.c. 0x800 is the first function
+// code in Microsoft's reserved-for-vendor-use range. METHOD_BUFFERED:
+// fixed 32-byte payload. FILE_WRITE_ACCESS: this changes what the driver
+// trusts, so it requires the same access an admin-only write would; also
+// enforced by the FSDO device SDDL (BLORGFS_FSDO_DEVICE_SDDL_STRING in
+// Driver.h), which grants World no write access. Device type is
+// FILE_DEVICE_UNKNOWN, not FILE_DEVICE_FILE_SYSTEM: the latter makes the
+// I/O manager route the request as IRP_MJ_FILE_SYSTEM_CONTROL instead of
+// the IRP_MJ_DEVICE_CONTROL this is handled under, so it would never reach
+// DevIoCtrlFsdo at all (see the same note on the statistics IOCTLs in
+// Statistics.h).
+//
+#define IOCTL_BLORGFS_SET_TLS_PIN \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+//
 // Runtime-updatable certificate pin (SHA-256 of the leaf's DER-encoded
 // SubjectPublicKeyInfo, matching the SPKI-pinning convention e.g. curl
 // --pinnedpubkey uses -- not a compile-time constant, since the

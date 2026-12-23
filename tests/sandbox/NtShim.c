@@ -1411,6 +1411,10 @@ POBJECT_TYPE* PsThreadType = &PsThreadTypeObject;
 static OBJECT_TYPE* IoFileObjectTypeObject = (OBJECT_TYPE*)&IoFileObjectTypeObject;
 POBJECT_TYPE* IoFileObjectType = &IoFileObjectTypeObject;
 
+ULONG KeGetCurrentProcessorIndex(VOID) { return 0; }
+ULONG KeQueryActiveProcessorCountEx(USHORT G) { (void)G; return 1; }
+ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return 1; }
+
 //
 // A monotonic counter with a fixed frequency. Statistics.c divides by the
 // frequency, so it must never be zero.

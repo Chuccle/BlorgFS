@@ -27,6 +27,22 @@ typedef VOID(*PKSOCKET_COMPLETION_ROUTINE)(
     );
 
 //
+// Per-operation timeouts. Generous but bounded -- the point is to fail a
+// stuck request in seconds rather than hang forever, not to police latency.
+// connect/send rarely block on a healthy LAN peer; receive is given more
+// room because the server may legitimately take longer to produce a chunk.
+//
+// Connect is the shortest because a timed-out connect is retried on a new
+// socket (HTTP_CONNECT_ATTEMPTS in Client.c) rather than failing the
+// request. 4 s covers the SYN and its first two retransmissions (sent at
+// 0, 1 and 3 s with Windows' 1 s initial RTO), so a connect that a
+// retransmission would have rescued is not cut short.
+//
+#define SOCKET_CONNECT_TIMEOUT_MS  4000
+#define SOCKET_SEND_TIMEOUT_MS     15000
+#define SOCKET_RECEIVE_TIMEOUT_MS  30000
+
+//
 // Per-operation watchdog. A WSK send/receive/connect that never completes
 // (dead peer, half-open connection, server that accepts but never answers)
 // would otherwise leave the issuing IRP -- and the user request behind it,

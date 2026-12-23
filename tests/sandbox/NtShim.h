@@ -536,6 +536,11 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MOD
 //
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
 
+// One processor, always the current one.
+ULONG KeGetCurrentProcessorIndex(VOID);
+ULONG KeQueryActiveProcessorCountEx(USHORT Group);
+ULONG KeQueryMaximumProcessorCountEx(USHORT Group);
+
 #define IO_NO_INCREMENT   0
 #define EVENT_INCREMENT   1
 #define IO_DISK_INCREMENT 1
@@ -813,15 +818,18 @@ PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext);
 typedef NTSTATUS DRIVER_DISPATCH(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 typedef DRIVER_DISPATCH* PDRIVER_DISPATCH;
 
+struct _DRIVER_OBJECT;
 typedef VOID DRIVER_UNLOAD(struct _DRIVER_OBJECT* DriverObject);
 typedef DRIVER_UNLOAD* PDRIVER_UNLOAD;
+
+typedef NTSTATUS DRIVER_INITIALIZE(struct _DRIVER_OBJECT* DriverObject, PUNICODE_STRING RegistryPath);
 
 #define IRP_MJ_MAXIMUM_FUNCTION 0x1b
 
 typedef struct _DRIVER_OBJECT
 {
     PDRIVER_UNLOAD DriverUnload;
-    PVOID FastIoDispatch;
+    struct _FAST_IO_DISPATCH* FastIoDispatch;
     PDRIVER_DISPATCH MajorFunction[IRP_MJ_MAXIMUM_FUNCTION + 1];
 } DRIVER_OBJECT, * PDRIVER_OBJECT;
 

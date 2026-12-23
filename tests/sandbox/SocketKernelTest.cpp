@@ -39,21 +39,12 @@ VOID SandboxResetHandshakes(VOID);
 ULONG SandboxHandshakesStarted(VOID);
 ULONG SandboxHandshakesAbovePassive(VOID);
 
-// NoStatisticsStub.c's counter block.
-extern BLORGFS_STATISTICS ShimStatistics;
 }
+
+#include "StatisticsEnvironment.h"
 
 namespace
 {
-
-//
-// The driver's own timeouts, from Socket.c. Duplicated deliberately: if
-// someone changes them there, the timing tests here should be re-read
-// rather than silently keep passing against a stale assumption.
-//
-const long long kConnectTimeoutMs = 4000;
-const long long kSendTimeoutMs = 15000;
-const long long kReceiveTimeoutMs = 30000;
 
 struct CompletionRecord
 {
@@ -191,7 +182,7 @@ TEST_F(SocketKernelTest, ReceiveThatNeverCompletesTimesOut)
     EXPECT_EQ(0, LastCompletion.Calls) << "an operation that never completed must not have called back";
 
     // Just short of the deadline: still nothing.
-    KmAdvanceTime(kReceiveTimeoutMs - 1);
+    KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS - 1);
     WskModelPumpCancellations();
 
     EXPECT_EQ(0, LastCompletion.Calls) << "watchdog fired early";
@@ -228,7 +219,7 @@ TEST_F(SocketKernelTest, SendUsesItsOwnTimeout)
 
     ASSERT_EQ(STATUS_PENDING, BlorgSendWskAsync(socket, buffer, sizeof(buffer), 0, RecordCompletion, nullptr));
 
-    KmAdvanceTime(kSendTimeoutMs - 1);
+    KmAdvanceTime(SOCKET_SEND_TIMEOUT_MS - 1);
     WskModelPumpCancellations();
     EXPECT_EQ(0, LastCompletion.Calls);
 
@@ -271,7 +262,7 @@ TEST_F(SocketKernelTest, NormalCompletionDisarmsTheWatchdog)
     // Well past every deadline. A watchdog left armed would fire here and
     // touch a freed context; the model would report it.
     //
-    int fired = KmAdvanceTime(kReceiveTimeoutMs * 4);
+    int fired = KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS * 4);
     EXPECT_EQ(0, fired) << "a completed operation left its watchdog armed";
     EXPECT_EQ(1, LastCompletion.Calls) << "completion delivered twice";
 
@@ -307,7 +298,7 @@ TEST_F(SocketKernelTest, CompletionRacingAnExpiredTimerFreesTheContextOnce)
     // the IRP -- but the transport has not noticed yet, so the operation is
     // still outstanding with a cancel pending.
     //
-    EXPECT_EQ(1, KmAdvanceTime(kReceiveTimeoutMs + 1));
+    EXPECT_EQ(1, KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS + 1));
 
     //
     // Now the real completion lands, ahead of the transport processing the
@@ -348,14 +339,14 @@ TEST_F(SocketKernelTest, CompletionBeforeExpiryOwnsTheFree)
 
     ASSERT_EQ(STATUS_PENDING, BlorgReceiveWskAsync(socket, buffer, sizeof(buffer), 0, RecordCompletion, nullptr));
 
-    KmAdvanceTime(kReceiveTimeoutMs / 2);
+    KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS / 2);
 
     WskModelReleaseDeferred();
 
     EXPECT_EQ(1, LastCompletion.Calls);
     EXPECT_EQ(STATUS_SUCCESS, LastCompletion.Status);
 
-    EXPECT_EQ(0, KmAdvanceTime(kReceiveTimeoutMs * 2)) << "timer was not disarmed by the completion";
+    EXPECT_EQ(0, KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS * 2)) << "timer was not disarmed by the completion";
 
     BlorgCloseWskSocketAsync(socket);
 }
@@ -387,7 +378,7 @@ TEST_F(SocketKernelTest, ConcurrentWatchdogsAreIndependent)
 
     EXPECT_EQ(0, LastCompletion.Calls);
 
-    EXPECT_EQ(kOperations, KmAdvanceTime(kReceiveTimeoutMs + 1))
+    EXPECT_EQ(kOperations, KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS + 1))
         << "every outstanding operation should have its own armed watchdog";
 
     WskModelPumpCancellations();
@@ -1113,7 +1104,7 @@ TEST_F(SocketKernelTest, ConnectThatNeverCompletesTimesOut)
         BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, TRUE, RecordAcquire, nullptr));
     EXPECT_EQ(0, LastAcquire.Calls);
 
-    KmAdvanceTime(kConnectTimeoutMs - 1);
+    KmAdvanceTime(SOCKET_CONNECT_TIMEOUT_MS - 1);
     WskModelPumpCancellations();
 
     EXPECT_EQ(0, LastAcquire.Calls) << "connect watchdog fired early";
@@ -1137,13 +1128,13 @@ TEST_F(SocketKernelTest, ConnectThatNeverCompletesTimesOut)
 //
 TEST_F(SocketKernelTest, ReleaseIntoAFullPoolClosesTheSocket)
 {
-    const ULONG64 turnedAwayBefore = ShimStatistics.ConnectionsClosedPoolFull;
-    const ULONG64 pooledBefore = ShimStatistics.ConnectionsReleasedToPool;
+    const ULONG64 turnedAwayBefore = BlorgStatisticsForCurrentProcessor()->ConnectionsClosedPoolFull;
+    const ULONG64 pooledBefore = BlorgStatisticsForCurrentProcessor()->ConnectionsReleasedToPool;
 
     ULONG released = 0;
     ULONG closesBeforeLast = 0;
 
-    while (turnedAwayBefore == ShimStatistics.ConnectionsClosedPoolFull)
+    while (turnedAwayBefore == BlorgStatisticsForCurrentProcessor()->ConnectionsClosedPoolFull)
     {
         ASSERT_LT(released, 1024u) << "the pool took every socket released into it";
 
@@ -1157,7 +1148,7 @@ TEST_F(SocketKernelTest, ReleaseIntoAFullPoolClosesTheSocket)
 
     EXPECT_EQ(closesBeforeLast + 1, WskModelCloses())
         << "a socket the pool had no room for was not closed";
-    EXPECT_EQ(released - 1, ShimStatistics.ConnectionsReleasedToPool - pooledBefore);
+    EXPECT_EQ(released - 1, BlorgStatisticsForCurrentProcessor()->ConnectionsReleasedToPool - pooledBefore);
     EXPECT_EQ(C_CAST(long, released - 1), KmObjectsLive(KmObjectSocket));
 }
 

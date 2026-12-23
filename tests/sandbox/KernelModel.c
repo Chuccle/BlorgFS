@@ -1121,7 +1121,7 @@ void KmObjectDestroyed(KM_OBJECT Kind)
 
 long KmObjectsLive(KM_OBJECT Kind)
 {
-    return ObjectCounts[Kind];
+    return ObjectCounts[Kind] - ObjectFloor[Kind];
 }
 
 void KmAssertQuiescent(const char* Where)

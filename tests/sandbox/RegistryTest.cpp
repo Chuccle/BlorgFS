@@ -52,6 +52,8 @@ protected:
 
     void Dword(PCWSTR Name, ULONG Value, ULONG Length = sizeof(ULONG))
     {
+        // The model keeps the pointer, so the last call's value goes with it.
+        RegistryModelReset();
         RegistryModelValue(Name, REG_DWORD, &Value, Length);
         Read();
     }

@@ -61,6 +61,9 @@
     <ClCompile Include="DirCtrl.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="DirInfo.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="FsCtrl.c">
       <Filter>Source Files</Filter>
     </ClCompile>

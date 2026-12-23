@@ -253,22 +253,6 @@ static VOID SocketFreeKSocket(PKSOCKET Socket)
 }
 
 //
-// Per-operation timeouts. Generous but bounded -- the point is to fail a
-// stuck request in seconds rather than hang forever, not to police latency.
-// connect/send rarely block on a healthy LAN peer; receive is given more
-// room because the server may legitimately take longer to produce a chunk.
-//
-// Connect is the shortest because a timed-out connect is retried on a new
-// socket (HTTP_CONNECT_ATTEMPTS in Client.c) rather than failing the
-// request. 4 s covers the SYN and its first two retransmissions (sent at
-// 0, 1 and 3 s with Windows' 1 s initial RTO), so a connect that a
-// retransmission would have rescued is not cut short.
-//
-#define SOCKET_CONNECT_TIMEOUT_MS  4000
-#define SOCKET_SEND_TIMEOUT_MS     15000
-#define SOCKET_RECEIVE_TIMEOUT_MS  30000
-
-//
 // Arm a per-operation watchdog. Must be called *before* the WSK op is
 // issued, so the operation's completion can never observe an un-armed
 // timer. Initializes every SOCKET_OP_TIMEOUT field itself (no caller

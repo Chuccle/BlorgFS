@@ -111,14 +111,6 @@ NTSTATUS FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING FirstName, PUNICO
     return STATUS_SUCCESS;
 }
 
-//
-// Driver.h declares the driver-wide global as extern; Driver.c defines it,
-// and Driver.c is not one of the translation units under test. One
-// definition here serves every sandbox target, and it is the driver's own
-// struct rather than a stand-in, so a field added to it appears here too.
-//
-struct GLOBAL global;
-
 ///////////////////////////////////////////////////////////////////////////
 // Volume scaffolding
 ///////////////////////////////////////////////////////////////////////////
@@ -152,14 +144,8 @@ PDEVICE_OBJECT StructsModelCreateVolume(VOID)
 
     ModelDevice->Object.DeviceExtension = &ModelDevice->Extension;
 
-    BLORGFS_VDO_DEVICE_EXTENSION* extension = &ModelDevice->Extension;
-
-    ExInitializeNPagedLookasideList(&extension->NonPagedNodeLookasideList, NULL, NULL, 0, sizeof(NON_PAGED_NODE), 'NPN', 0);
-    ExInitializePagedLookasideList(&extension->FcbLookasideList, NULL, NULL, 0, sizeof(FCB), 'FCB', 0);
-    ExInitializePagedLookasideList(&extension->DcbLookasideList, NULL, NULL, 0, sizeof(DCB), 'DCB', 0);
-    ExInitializePagedLookasideList(&extension->CcbLookasideList, NULL, NULL, 0, sizeof(CCB), 'CCB', 0);
-
-    InitializeListHead(&extension->NotifyList);
+    BlorgInitializeNodeLookasides((PDEVICE_OBJECT)ModelDevice);
+    InitializeListHead(&ModelDevice->Extension.NotifyList);
 
     return (PDEVICE_OBJECT)ModelDevice;
 }
@@ -173,10 +159,7 @@ VOID StructsModelDestroyVolume(PDEVICE_OBJECT VolumeDeviceObject)
         return;
     }
 
-    ExDeleteNPagedLookasideList(&device->Extension.NonPagedNodeLookasideList);
-    ExDeletePagedLookasideList(&device->Extension.FcbLookasideList);
-    ExDeletePagedLookasideList(&device->Extension.DcbLookasideList);
-    ExDeletePagedLookasideList(&device->Extension.CcbLookasideList);
+    BlorgDeleteNodeLookasides(VolumeDeviceObject);
 
     free(device);
     ModelDevice = NULL;

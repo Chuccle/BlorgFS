@@ -23,8 +23,9 @@
 extern "C" {
 #include "SandboxSocket.h"
 
-extern BLORGFS_STATISTICS ShimStatistics;
 }
+
+#include "StatisticsEnvironment.h"
 
 namespace
 {
@@ -869,7 +870,7 @@ TEST_F(HttpClientTest, TimedOutConnectIsRetriedOnANewSocket)
     SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
     SandboxFailNextAcquiresWith(3, STATUS_IO_TIMEOUT);
 
-    const ULONG64 retries = ShimStatistics.ConnectRetries;
+    const ULONG64 retries = BlorgStatisticsForCurrentProcessor()->ConnectRetries;
 
     unsigned char target[4] = {};
     Read(target, sizeof(target));
@@ -879,7 +880,7 @@ TEST_F(HttpClientTest, TimedOutConnectIsRetriedOnANewSocket)
     ASSERT_EQ(STATUS_SUCCESS, LastRead.Status)
         << "a timed-out connect failed the read instead of being retried";
     EXPECT_EQ(0, memcmp(target, "GOOD", sizeof(target)));
-    EXPECT_EQ(retries + 3, ShimStatistics.ConnectRetries);
+    EXPECT_EQ(retries + 3, BlorgStatisticsForCurrentProcessor()->ConnectRetries);
 
     FreeMdl();
 }
@@ -1768,14 +1769,14 @@ TEST_F(HttpClientTest, AnAlertOnAPooledTlsConnectionIsRetriedOnceOnAFreshOne)
 
     LastRead = {};
     const ULONG createdBefore = SandboxSocketsCreated();
-    const ULONG64 retriesBefore = ShimStatistics.KeepAliveRetries;
+    const ULONG64 retriesBefore = BlorgStatisticsForCurrentProcessor()->KeepAliveRetries;
 
     unsigned char second[4] = {};
     Read(second, sizeof(second));
     Drain();
 
     EXPECT_EQ(createdBefore + 1, SandboxSocketsCreated()) << "an alert on a pooled connection was not retried on a fresh one";
-    EXPECT_EQ(retriesBefore + 1, ShimStatistics.KeepAliveRetries);
+    EXPECT_EQ(retriesBefore + 1, BlorgStatisticsForCurrentProcessor()->KeepAliveRetries);
     EXPECT_EQ(1, LastRead.Calls);
     EXPECT_EQ(STATUS_CONNECTION_RESET, LastRead.Status);
 
@@ -2022,7 +2023,7 @@ TEST_F(HttpClientTlsTest, RecordsSplitAcrossReceivesAndPackedTogetherAreReassemb
         std::vector<unsigned char>(stream.begin() + firstCut, stream.begin() + secondCut),
         std::vector<unsigned char>(stream.begin() + secondCut, stream.end()) });
 
-    const ULONG64 decryptedBefore = ShimStatistics.TlsRecordsDecrypted;
+    const ULONG64 decryptedBefore = BlorgStatisticsForCurrentProcessor()->TlsRecordsDecrypted;
 
     unsigned char target[12 + 16];
     memset(target, 0xEE, sizeof(target));
@@ -2034,7 +2035,7 @@ TEST_F(HttpClientTlsTest, RecordsSplitAcrossReceivesAndPackedTogetherAreReassemb
     EXPECT_EQ(STATUS_SUCCESS, LastRead.Status);
     EXPECT_EQ(12u, LastRead.Bytes);
     EXPECT_EQ(0, memcmp(target, "ABCDEFGHIJKL", 12));
-    EXPECT_EQ(decryptedBefore + 4, ShimStatistics.TlsRecordsDecrypted);
+    EXPECT_EQ(decryptedBefore + 4, BlorgStatisticsForCurrentProcessor()->TlsRecordsDecrypted);
 
     for (size_t i = 12; i < sizeof(target); ++i)
     {
@@ -2137,7 +2138,7 @@ TEST_F(HttpClientTlsTest, PooledConnectionThePeerClosedIsRetriedWithAFreshHandsh
     Drain();
     ASSERT_EQ(1u, SandboxSocketsPooled());
 
-    const ULONG64 retriesBefore = ShimStatistics.KeepAliveRetries;
+    const ULONG64 retriesBefore = BlorgStatisticsForCurrentProcessor()->KeepAliveRetries;
 
     ASSERT_EQ(STATUS_PENDING, GetFileInformation());
     Drain();
@@ -2145,7 +2146,7 @@ TEST_F(HttpClientTlsTest, PooledConnectionThePeerClosedIsRetriedWithAFreshHandsh
     ASSERT_EQ(2, LastFileInfo.Calls);
     EXPECT_EQ(STATUS_SUCCESS, LastFileInfo.Status);
     EXPECT_EQ(4096u, LastFileInfo.Meta.Size);
-    EXPECT_EQ(retriesBefore + 1, ShimStatistics.KeepAliveRetries);
+    EXPECT_EQ(retriesBefore + 1, BlorgStatisticsForCurrentProcessor()->KeepAliveRetries);
     EXPECT_EQ(2u, SandboxSocketsCreated());
     EXPECT_EQ(2u, SandboxHandshakesStarted());
 
@@ -2172,7 +2173,7 @@ TEST_F(HttpClientTlsTest, PooledConnectionClosedWithCloseNotifyIsRetriedOnAFresh
     Drain();
     ASSERT_EQ(1u, SandboxSocketsPooled());
 
-    const ULONG64 retriesBefore = ShimStatistics.KeepAliveRetries;
+    const ULONG64 retriesBefore = BlorgStatisticsForCurrentProcessor()->KeepAliveRetries;
 
     ASSERT_EQ(STATUS_PENDING, GetFileInformation());
     Drain();
@@ -2180,7 +2181,7 @@ TEST_F(HttpClientTlsTest, PooledConnectionClosedWithCloseNotifyIsRetriedOnAFresh
     ASSERT_EQ(2, LastFileInfo.Calls);
     EXPECT_EQ(STATUS_SUCCESS, LastFileInfo.Status);
     EXPECT_EQ(4096u, LastFileInfo.Meta.Size);
-    EXPECT_EQ(retriesBefore + 1, ShimStatistics.KeepAliveRetries);
+    EXPECT_EQ(retriesBefore + 1, BlorgStatisticsForCurrentProcessor()->KeepAliveRetries);
     EXPECT_EQ(2u, SandboxSocketsCreated());
     EXPECT_EQ(2u, SandboxHandshakesStarted());
 }

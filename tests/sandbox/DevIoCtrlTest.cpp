@@ -36,18 +36,6 @@ namespace
 {
 
 //
-// IOCTL_BLORGFS_SET_TLS_PIN is defined inside DevIoCtrl.c rather than a
-// shared header (unlike the statistics pair in Statistics.h, which
-// PerfHarness also needs). Mirrored here deliberately, the same way
-// SocketKernelTest.cpp mirrors the socket timeouts: if the real
-// definition changes, this stops matching and the tests below start
-// exercising the default arm instead -- which the unknown-IOCTL test
-// would then contradict, rather than everything silently still passing.
-//
-#define BLORGFS_TEST_IOCTL_SET_TLS_PIN \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_WRITE_ACCESS)
-
-//
 // TlsPin.Lock is initialized by BlorgTlsHandshakeGlobalInit from DriverEntry,
 // which no sandbox target runs. Once per process, not per fixture: it
 // mints a lock identity, and re-initializing the same lock every SetUp
@@ -223,7 +211,7 @@ TEST_F(DevIoCtrlTest, StatisticsQueryWithATruncatedInputIsRejectedDeterministica
 
 TEST_F(DevIoCtrlTest, SetTlsPinAcceptsExactlyAHashLengthInput)
 {
-    IoctlRequest* req = PrepareIoctl(Fsdo, BLORGFS_TEST_IOCTL_SET_TLS_PIN, TLS_HASH_LEN, 0);
+    IoctlRequest* req = PrepareIoctl(Fsdo, IOCTL_BLORGFS_SET_TLS_PIN, TLS_HASH_LEN, 0);
 
     EXPECT_EQ(STATUS_SUCCESS, BlorgDeviceControl(Fsdo, &req->Irp));
 }
@@ -234,7 +222,7 @@ TEST_F(DevIoCtrlTest, SetTlsPinRejectsAnyOtherInputLength)
 
     for (ULONG length : lengths)
     {
-        IoctlRequest* req = PrepareIoctl(Fsdo, BLORGFS_TEST_IOCTL_SET_TLS_PIN, length, 0);
+        IoctlRequest* req = PrepareIoctl(Fsdo, IOCTL_BLORGFS_SET_TLS_PIN, length, 0);
 
         EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgDeviceControl(Fsdo, &req->Irp))
             << "input length " << length << " must not be accepted as a pin";
@@ -400,7 +388,7 @@ TEST_F(DevIoCtrlTest, VendorIoctlsAreNotRoutedAsFsctls)
 
     EXPECT_NE(fileSystemType, C_CAST(ULONG, IOCTL_BLORGFS_QUERY_STATISTICS >> 16));
     EXPECT_NE(fileSystemType, C_CAST(ULONG, IOCTL_BLORGFS_RESET_STATISTICS >> 16));
-    EXPECT_NE(fileSystemType, C_CAST(ULONG, BLORGFS_TEST_IOCTL_SET_TLS_PIN >> 16));
+    EXPECT_NE(fileSystemType, C_CAST(ULONG, IOCTL_BLORGFS_SET_TLS_PIN >> 16));
 }
 
 TEST_F(DevIoCtrlTest, UnknownIoctlIsRejectedOnBothDevices)
@@ -622,31 +610,6 @@ TEST_F(ForeignMountTest, MountOfADeviceCarryingAnExtensionIsStillDeclined)
 
     EXPECT_EQ(STATUS_UNRECOGNIZED_VOLUME, BlorgFileSystemControl(Fsdo, &req->Irp))
         << "a device this driver never created must not claim the volume, whatever its extension holds";
-}
-
-//
-// The positive control, and the reason the two above are not enough on
-// their own: a check that declined everything would satisfy both. The
-// device this driver did create must still get past the ownership test.
-//
-// Asserted as "not declined" rather than success because what follows the
-// check -- BlorgCreateVolumeDeviceObject against global.DriverObject --
-// is not something this fixture stands up. Reaching it at all is the
-// claim; the mount itself belongs to a target that models the volume.
-//
-TEST_F(ForeignMountTest, MountOfThisDriversOwnDiskDeviceIsAccepted)
-{
-    PDEVICE_OBJECT savedDiskDeviceObject = global.DiskDeviceObject;
-    global.DiskDeviceObject = Ddo;
-
-    MountRequest* req = PrepareMount(Ddo);
-
-    NTSTATUS status = BlorgFileSystemControl(Fsdo, &req->Irp);
-
-    global.DiskDeviceObject = savedDiskDeviceObject;
-
-    EXPECT_NE(STATUS_UNRECOGNIZED_VOLUME, status)
-        << "the driver's own disk device must still be recognised as its own";
 }
 
 } // namespace

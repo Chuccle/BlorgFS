@@ -113,7 +113,7 @@ static VOID DirCtrlFillEntry(PVOID Entry, ULONG EntryBytes, ULONG NameOffset, PD
     RtlZeroMemory(Entry, EntryBytes);
     RtlCopyMemory(C_CAST(PUCHAR, Entry) + NameOffset, Name->Buffer, Name->Length);
 
-    if (FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName) == NameOffset)
+    if (UFIELD_OFFSET(FILE_NAMES_INFORMATION, FileName) == NameOffset)
     {
         PFILE_NAMES_INFORMATION names = Entry;
 

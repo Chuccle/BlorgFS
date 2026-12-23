@@ -707,10 +707,40 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
     return STATUS_PENDING;
 }
 
+static NTSTATUS ClientInitStatus = STATUS_SUCCESS;
+
+VOID SandboxFailNextClientInitWith(NTSTATUS Status)
+{
+    ClientInitStatus = Status;
+}
+
 NTSTATUS BlorgInitialiseWskClient(void)
 {
-    return STATUS_SUCCESS;
+    const NTSTATUS status = ClientInitStatus;
+
+    ClientInitStatus = STATUS_SUCCESS;
+    return status;
 }
+
+//
+// Socket.c's pre-warm is not modelled: a scenario scripts each connection
+// it wants (SocketSandbox tests the pump itself). How many were asked for
+// is kept.
+//
+static ULONG PrewarmRequested;
+
+ULONG SandboxPrewarmRequested(VOID)
+{
+    return PrewarmRequested;
+}
+
+VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
+{
+    (void)RemoteAddress;
+    PrewarmRequested = Count;
+}
+
+VOID BlorgDrainWskSocketPrewarm(VOID) {}
 
 void BlorgCleanupWskClient(void)
 {
@@ -719,25 +749,6 @@ void BlorgCleanupWskClient(void)
         SandboxDestroySocket(PooledSocket);
         PooledSocket = NULL;
     }
-}
-
-//
-// Address resolution is DNS, not driver logic, and the sandbox hands the
-// client a fixed loopback address at init instead.
-//
-NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
-{
-    (void)NodeName;
-    (void)ServiceName;
-    (void)Hints;
-
-    *RemoteAddrInfo = global.RemoteAddressInfo;
-    return STATUS_SUCCESS;
-}
-
-void BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
-{
-    (void)AddrInfo;
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -754,10 +765,38 @@ static SOCKADDR_IN SandboxRemoteAddress;
 static ADDRINFOEXW SandboxAddrInfo;
 static char SandboxHostAnsi[] = "sandbox.blorg.lan";
 
-VOID SandboxInitialize(VOID)
-{
-    ShimReset();
+//
+// Address resolution is DNS, not driver logic: every name resolves to the
+// scripted loopback address. What was asked for is kept, and the next
+// resolution can be made to fail.
+//
+static WCHAR ResolvedHost[260];
+static WCHAR ResolvedPort[16];
+static NTSTATUS ResolveStatus = STATUS_SUCCESS;
 
+VOID SandboxFailNextResolveWith(NTSTATUS Status)
+{
+    ResolveStatus = Status;
+}
+
+PCWSTR SandboxResolvedHost(VOID)
+{
+    return ResolvedHost;
+}
+
+PCWSTR SandboxResolvedPort(VOID)
+{
+    return ResolvedPort;
+}
+
+static VOID SandboxKeepName(PWCH Buffer, SIZE_T Bytes, const UNICODE_STRING* Name)
+{
+    memset(Buffer, 0, Bytes);
+    memcpy(Buffer, Name->Buffer, min(Name->Length, Bytes - sizeof(WCHAR)));
+}
+
+static VOID SandboxInitializeAddress(VOID)
+{
     memset(&SandboxRemoteAddress, 0, sizeof(SandboxRemoteAddress));
     SandboxRemoteAddress.sin_family = AF_INET;
     SandboxRemoteAddress.sin_port = htons(80);
@@ -767,6 +806,45 @@ VOID SandboxInitialize(VOID)
     SandboxAddrInfo.ai_family = AF_INET;
     SandboxAddrInfo.ai_addrlen = sizeof(SOCKADDR_IN);
     SandboxAddrInfo.ai_addr = (struct sockaddr*)&SandboxRemoteAddress;
+}
+
+NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
+{
+    (void)Hints;
+
+    const NTSTATUS status = ResolveStatus;
+
+    ResolveStatus = STATUS_SUCCESS;
+    SandboxKeepName(ResolvedHost, sizeof(ResolvedHost), NodeName);
+    SandboxKeepName(ResolvedPort, sizeof(ResolvedPort), ServiceName);
+
+    if (NT_SUCCESS(status))
+    {
+        SandboxInitializeAddress();
+        *RemoteAddrInfo = &SandboxAddrInfo;
+    }
+
+    return status;
+}
+
+void BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
+{
+    (void)AddrInfo;
+}
+
+VOID SandboxInitialize(VOID)
+{
+    static BOOLEAN clientInitialised;
+
+    ShimReset();
+
+    if (!clientInitialised)
+    {
+        BlorgInitialiseHttpClient();
+        clientInitialised = TRUE;
+    }
+
+    SandboxInitializeAddress();
 
     global.RemoteHostAnsi = SandboxHostAnsi;
     global.RemoteHostSniAnsi = SandboxHostAnsi;
