@@ -330,7 +330,7 @@ static struct
     ULONG64 VirtualTime;        // Start tag of the latest fetch admitted
     ULONG InFlightFetches;      // Admitted fetches not yet settled
     LIST_ENTRY Held;            // Held read-ahead IRPs, in arrival order
-    LIST_ENTRY Waiting;         // Demand held for the fetch limit, in arrival order
+    LIST_ENTRY Waiting;         // Files with demand held for the fetch limit (NON_PAGED_NODE.ReadWaiting)
 } ReadFair;
 
 VOID BlorgReadInit(VOID)
@@ -445,7 +445,13 @@ static NTSTATUS ReadFairAdmit(PIRP Irp, ULONG Valid, BOOLEAN MayHold)
         Irp->Tail.Overlay.DriverContext[1] = C_CAST(PVOID, C_CAST(ULONG_PTR, start));
         Irp->Tail.Overlay.DriverContext[2] = workItem;
         Irp->IoStatus.Information = Valid;
-        InsertTailList(MayHold ? &ReadFair.Held : &ReadFair.Waiting, &Irp->Tail.Overlay.ListEntry);
+
+        if (!MayHold && IsListEmpty(&node->ReadWaiting))
+        {
+            InsertTailList(&ReadFair.Waiting, &node->ReadWaitingLink);
+        }
+
+        InsertTailList(MayHold ? &ReadFair.Held : &node->ReadWaiting, &Irp->Tail.Overlay.ListEntry);
     }
     else
     {
@@ -475,26 +481,31 @@ static NTSTATUS ReadFairAdmit(PIRP Irp, ULONG Valid, BOOLEAN MayHold)
 
 //
 // Admits every held read that need wait no longer (ReadFairMustHold), lowest
-// start tag first. Demand is held in arrival order and only its first is
-// looked at, since a mapped file can have thousands waiting. Called under
-// the lock; what it admits is moved to Released, for ReadFairIssueHeld once
-// the lock is dropped.
+// start tag first. Only the first of a file's demand is looked at: it has the
+// lowest tag of them, and a mapped file can have thousands waiting. Every
+// file's first is, or a file with nothing in flight would wait out another's
+// faults. Called under the lock; what it admits is moved to Released, for
+// ReadFairIssueHeld once the lock is dropped.
 //
 static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
 {
     for (;;)
     {
         PIRP next = NULL;
+        PNON_PAGED_NODE nextWaiting = NULL;
         ULONG64 nextStart = MAXULONG64;
 
-        if (!IsListEmpty(&ReadFair.Waiting))
+        for (PLIST_ENTRY entry = ReadFair.Waiting.Flink; entry != &ReadFair.Waiting; entry = entry->Flink)
         {
-            PIRP waiting = CONTAINING_RECORD(ReadFair.Waiting.Flink, IRP, Tail.Overlay.ListEntry);
+            PNON_PAGED_NODE node = CONTAINING_RECORD(entry, NON_PAGED_NODE, ReadWaitingLink);
+            PIRP waiting = CONTAINING_RECORD(node->ReadWaiting.Flink, IRP, Tail.Overlay.ListEntry);
+            const ULONG64 start = C_CAST(ULONG64, C_CAST(ULONG_PTR, waiting->Tail.Overlay.DriverContext[1]));
 
-            if (!ReadFairMustHold(ReadFairNode(waiting), FALSE))
+            if (start < nextStart && !ReadFairMustHold(node, FALSE))
             {
                 next = waiting;
-                nextStart = C_CAST(ULONG64, C_CAST(ULONG_PTR, waiting->Tail.Overlay.DriverContext[1]));
+                nextWaiting = node;
+                nextStart = start;
             }
         }
 
@@ -506,6 +517,7 @@ static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
             if (start < nextStart && !ReadFairMustHold(ReadFairNode(held), TRUE))
             {
                 next = held;
+                nextWaiting = NULL;
                 nextStart = start;
             }
         }
@@ -516,6 +528,11 @@ static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
         }
 
         RemoveEntryList(&next->Tail.Overlay.ListEntry);
+
+        if (nextWaiting && IsListEmpty(&nextWaiting->ReadWaiting))
+        {
+            RemoveEntryList(&nextWaiting->ReadWaitingLink);
+        }
 
         if (nextStart > ReadFair.VirtualTime)
         {

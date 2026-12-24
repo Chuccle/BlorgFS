@@ -102,6 +102,7 @@ static NTSTATUS NodeInitialize(PCOMMON_CONTEXT Node, CSHORT NodeType, CSHORT Nod
         Node->FullPath.MaximumLength = Path->Length;
     }
 
+    InitializeListHead(&nonPaged->ReadWaiting);
     ExInitializeFastMutex(&nonPaged->HdrFastMutex);
     FsRtlInitializeOplock(&Node->Header.Oplock);
     FsRtlSetupAdvancedHeader(&Node->Header, &nonPaged->HdrFastMutex);

@@ -1375,6 +1375,65 @@ TEST_F(ReadFairTest, WaitingFetchesTakeFairTurnsAtTheLimit)
 }
 
 //
+// Demand that waits at the limit waits for its own file's turn, not for
+// whatever faulted first. A mapped read can leave thousands of faults waiting,
+// and another file's second read once queued behind every one of them, though
+// by then that file had nothing in flight.
+//
+// The busy file's fetches stall, so nothing but the other file's own
+// completion can release anything.
+//
+TEST_F(ReadFairTest, DemandDoesNotQueueBehindAnotherFilesFaults)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    static const SANDBOX_STEP stalled[] =
+    {
+        { SandboxStepStall, nullptr, 0, STATUS_SUCCESS, FALSE },
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+
+    std::vector<ReadRequest*> faults;
+
+    SandboxSetPeerScript(stalled, RTL_NUMBER_OF(stalled));
+
+    for (ULONG i = 0; i < READ_FAIR_FETCHES + 2; i++)
+    {
+        ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+        ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &fault->Irp));
+        faults.push_back(fault);
+    }
+
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    ReadRequest* first = PrepareRead(CopyFcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+    ReadRequest* second = PrepareRead(CopyFcb, 4, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &first->Irp));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &second->Irp));
+    ASSERT_EQ(READ_FAIR_FETCHES + 1u, OnTheLink());
+
+    SandboxDrainCompletions();
+    ASSERT_EQ(1, first->Irp.CompletionCount);
+    ShimDrainWorkItems();
+    SandboxDrainCompletions();
+
+    EXPECT_EQ(1, second->Irp.CompletionCount)
+        << "a file with nothing in flight waited behind another file's faults";
+    EXPECT_EQ(STATUS_SUCCESS, second->Irp.IoStatus.Status);
+
+    SandboxResumeStalled();
+    Settle();
+
+    for (ReadRequest* fault : faults)
+    {
+        EXPECT_EQ(1, fault->Irp.CompletionCount);
+        EXPECT_EQ(STATUS_SUCCESS, fault->Irp.IoStatus.Status);
+    }
+}
+
+//
 // A file with nothing in flight goes past the limit, but not past the most:
 // a tree of small files opened at once would otherwise connect once for each.
 //
