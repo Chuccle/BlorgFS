@@ -646,8 +646,6 @@ NTSTATUS PsCreateSystemThread(PHANDLE T, ULONG A, POBJECT_ATTRIBUTES Ob, HANDLE 
 
 NTSTATUS PsTerminateSystemThread(NTSTATUS S) { return S; }
 
-PVOID KeGetCurrentThread(VOID) { return PsGetCurrentThread(); }
-
 //
 // KeQueryPerformanceCounter's backing counter ticks once per call, not
 // with wall-clock time, so a TTL measured in seconds of real interrupt

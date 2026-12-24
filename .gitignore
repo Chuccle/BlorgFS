@@ -372,8 +372,7 @@ FodyWeavers.xsd
 .claude/
 
 # Guest diagnostic scratch written to the repo root by deploy/debug sessions
-# (listings, perf reports, service state, install logs). Root-anchored, so
-# real test data such as TlsTest/testdata/rfc8448.txt is unaffected.
+# (listings, perf reports, service state, install logs).
 #
 # dbgsettings_out.txt in particular holds the guest's KDNET debug key, which
 # is a credential for attaching a kernel debugger to that VM -- it must never

@@ -1,9 +1,8 @@
 ﻿#pragma once
 
-// Extracted programmatically from RFC 8448 section 3 (Simple 1-RTT
-// Handshake, x25519 example) -- see extract_vectors.ps1. Values are used
-// only as opaque byte strings feeding the (curve-agnostic) HKDF key
-// schedule and AES-128-GCM record layer under test; the fact that the
+// From RFC 8448 section 3 (Simple 1-RTT Handshake, x25519 example).
+// Values are used only as opaque byte strings feeding the
+// (curve-agnostic) HKDF key schedule and AES-128-GCM record layer under test; the fact that the
 // source example uses x25519 rather than this driver's P-256 doesn't
 // matter here, since Stage 1 doesn't touch ECDH at all. Namespaced under
 // one Rfc8448 struct instance rather than per-vector g_ globals -- use
