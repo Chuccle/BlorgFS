@@ -1482,6 +1482,89 @@ TEST_F(FcbReopenTest, AnExclusiveOplockCountsHandlesNotYetCleanedUp)
 }
 
 //
+// An open that has to wait for an oplock break is the package's until the
+// holder answers, then runs again from the top on a worker. Nothing holds
+// the node meanwhile, so it is reaped and the second pass resolves the path
+// again.
+//
+TEST_F(FcbReopenTest, AnOpenWaitsForAnOplockBreakAndThenRuns)
+{
+    ServerChanged(4096, 0);
+
+    CreateOpener opener;
+    PrepareOpener(&opener, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
+
+    ShimForceNextOplockCheck(STATUS_PENDING);
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+    EXPECT_EQ(nullptr, opener.FileObject.FsContext);
+
+    ShimAcknowledgeOplockBreak();
+    EXPECT_EQ(0u, opener.CreateIrp.CompletionCount) << "the open ran on the thread that acknowledged the break";
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
+    ASSERT_NE(nullptr, opener.FileObject.FsContext);
+
+    CloseOpener(&opener);
+}
+
+//
+// An open refused by a handle that caches the file waits for that handle to
+// close, and has to be marked pending the same way.
+//
+TEST_F(FcbReopenTest, AnOpenRefusedByACachedHandleWaitsForItToClose)
+{
+    ServerChanged(4096, 0);
+
+    CreateOpener holder;
+    PrepareOpener(&holder, Path(L"\\media\\clip.bin"), FILE_READ_DATA, 0, 0);
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &holder.CreateIrp));
+
+    CreateOpener opener;
+    PrepareOpener(&opener, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
+
+    ShimForceNextOplockHandleBreak(STATUS_PENDING);
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+
+    CloseOpener(&holder);
+    ShimAcknowledgeOplockBreak();
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
+
+    CloseOpener(&opener);
+}
+
+//
+// A caller that asked not to wait for the break is opened all the same, and
+// told one is under way. That status is a success, so a handle returned
+// with it and no file behind it is used and bugchecks.
+//
+TEST_F(FcbReopenTest, AnOpenThatWillNotWaitForABreakIsStillOpened)
+{
+    DIRECTORY_ENTRY_METADATA meta = {};
+    meta.Size = 4096;
+    UNICODE_STRING unopened = Path(L"\\media\\unopened.bin");
+    BlorgPathCacheInsertExists(&unopened, &meta, nullptr);
+
+    for (const wchar_t* path : { L"\\media\\clip.bin", L"\\media\\unopened.bin" })
+    {
+        CreateOpener opener;
+        PrepareOpener(&opener, Path(path), FILE_READ_DATA, kShareAll, FILE_COMPLETE_IF_OPLOCKED);
+
+        ShimForceNextOplockCheck(STATUS_OPLOCK_BREAK_IN_PROGRESS);
+        EXPECT_EQ(STATUS_OPLOCK_BREAK_IN_PROGRESS, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+
+        ASSERT_NE(nullptr, opener.FileObject.FsContext);
+        EXPECT_NE(nullptr, opener.FileObject.FsContext2);
+
+        CloseOpener(&opener);
+    }
+}
+
+//
 // A refused request has already been completed, so its answer is the
 // refusal. The driver used to say STATUS_PENDING whatever came back, and
 // the caller waited on a request that no one would finish.

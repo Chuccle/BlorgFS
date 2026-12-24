@@ -58,6 +58,8 @@ typedef enum _SHIM_CC_ASYNC
 // mattered.
 //
 VOID ShimForceNextOplockCheck(NTSTATUS Status);
+VOID ShimForceNextOplockHandleBreak(NTSTATUS Status);
+VOID ShimAcknowledgeOplockBreak(VOID);
 VOID ShimForceNextOplockRequestExclusive(VOID);
 VOID ShimRefuseNextOplockRequest(VOID);
 VOID ShimForceNextCcCopyReadMiss(VOID);
@@ -151,10 +153,13 @@ VOID RtlInitUnicodeString(PUNICODE_STRING Destination, PCWSTR Source);
 BOOLEAN RtlPrefixUnicodeString(PCUNICODE_STRING Prefix, PCUNICODE_STRING String, BOOLEAN IgnoreCase);
 NTSTATUS RtlUpcaseUnicodeString(PUNICODE_STRING Destination, PCUNICODE_STRING Source, BOOLEAN Allocate);
 
-NTSTATUS FsRtlCheckOplock(POPLOCK Oplock, PIRP Irp, PVOID Context, PVOID Waiter, PVOID Prepost);
+typedef VOID (*POPLOCK_WAIT_COMPLETE_ROUTINE)(PVOID Context, PIRP Irp);
+typedef VOID (*POPLOCK_FS_PREPOST_IRP)(PVOID Context, PIRP Irp);
+
+NTSTATUS FsRtlCheckOplock(POPLOCK Oplock, PIRP Irp, PVOID Context, POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine, POPLOCK_FS_PREPOST_IRP PostIrpRoutine);
 BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK Oplock);
 BOOLEAN FsRtlOplockIsSharedRequest(PIRP Irp);
-NTSTATUS FsRtlOplockBreakH(POPLOCK Oplock, PIRP Irp, ULONG Flags, PVOID Context, PVOID Callback, PVOID Prepost);
+NTSTATUS FsRtlOplockBreakH(POPLOCK Oplock, PIRP Irp, ULONG Flags, PVOID Context, POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine, POPLOCK_FS_PREPOST_IRP PostIrpRoutine);
 BOOLEAN FsRtlFastUnlockAll(PFILE_LOCK FileLock, PFILE_OBJECT FileObject, PEPROCESS Process, PVOID Context);
 BOOLEAN FsRtlCheckLockForReadAccess(PFILE_LOCK FileLock, PIRP Irp);
 VOID FsRtlNotifyCleanup(PNOTIFY_SYNC Sync, PLIST_ENTRY List, PVOID Context);

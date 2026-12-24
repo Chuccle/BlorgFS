@@ -386,25 +386,59 @@ VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 ///////////////////////////////////////////////////////////////////////////
 
 //
-// STATUS_PENDING here means the oplock package took ownership of the IRP
-// and will re-drive the caller from BlorgOplockComplete -- the single most
-// dangerous status this file returns, per Create.c's own comment above
-// CreateOpenNode. An always-SUCCESS stub makes every oplock-pending path
-// in Create.c (three call sites) and Read.c permanently unreachable: not
-// merely untested today, but incapable of ever being tested against this
-// stub. ShimForceNextOplockCheck makes the branch reachable.
+// The oplock package grants every request unless a test forces the next
+// answer. STATUS_PENDING means it took the IRP: it calls the driver's
+// PostIrp routine, parks the IRP and hands it back through the completion
+// routine once the holder acknowledges the break
+// (ShimAcknowledgeOplockBreak).
 //
 static volatile LONG OplockForcedStatus = STATUS_SUCCESS;
+static volatile LONG OplockForcedHandleBreak = STATUS_SUCCESS;
+
+static struct
+{
+    PIRP Irp;
+    PVOID Context;
+    POPLOCK_WAIT_COMPLETE_ROUTINE Complete;
+} OplockParked;
 
 VOID ShimForceNextOplockCheck(NTSTATUS Status)
 {
     InterlockedExchange(&OplockForcedStatus, Status);
 }
 
-NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, PVOID W, PVOID P)
+VOID ShimForceNextOplockHandleBreak(NTSTATUS Status)
 {
-    (void)O; (void)I; (void)C; (void)W; (void)P;
-    return InterlockedExchange(&OplockForcedStatus, STATUS_SUCCESS);
+    InterlockedExchange(&OplockForcedHandleBreak, Status);
+}
+
+VOID ShimAcknowledgeOplockBreak(VOID)
+{
+    PIRP irp = OplockParked.Irp;
+
+    OplockParked.Irp = NULL;
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    OplockParked.Complete(OplockParked.Context, irp);
+}
+
+static NTSTATUS OplockAnswer(NTSTATUS Status, PIRP Irp, PVOID Context,
+    POPLOCK_WAIT_COMPLETE_ROUTINE Complete, POPLOCK_FS_PREPOST_IRP PostIrp)
+{
+    if (STATUS_PENDING == Status)
+    {
+        PostIrp(Context, Irp);
+        OplockParked.Irp = Irp;
+        OplockParked.Context = Context;
+        OplockParked.Complete = Complete;
+    }
+
+    return Status;
+}
+
+NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, POPLOCK_WAIT_COMPLETE_ROUTINE W, POPLOCK_FS_PREPOST_IRP P)
+{
+    (void)O;
+    return OplockAnswer(InterlockedExchange(&OplockForcedStatus, STATUS_SUCCESS), I, C, W, P);
 }
 
 BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK O) { (void)O; return TRUE; }
@@ -426,10 +460,10 @@ BOOLEAN FsRtlOplockIsSharedRequest(PIRP I)
     return (BOOLEAN)(0 == InterlockedExchange(&OplockNextExclusive, 0));
 }
 
-NTSTATUS FsRtlOplockBreakH(POPLOCK O, PIRP I, ULONG F, PVOID C, PVOID Cb, PVOID P)
+NTSTATUS FsRtlOplockBreakH(POPLOCK O, PIRP I, ULONG F, PVOID C, POPLOCK_WAIT_COMPLETE_ROUTINE W, POPLOCK_FS_PREPOST_IRP P)
 {
-    (void)O; (void)I; (void)F; (void)C; (void)Cb; (void)P;
-    return STATUS_SUCCESS;
+    (void)O; (void)F;
+    return OplockAnswer(InterlockedExchange(&OplockForcedHandleBreak, STATUS_SUCCESS), I, C, W, P);
 }
 
 BOOLEAN FsRtlFastUnlockAll(PFILE_LOCK L, PFILE_OBJECT F, PEPROCESS P, PVOID C)
