@@ -17,7 +17,8 @@
 //   recursive acquisition -- each already a fatal model violation, so a
 //   run that hits one aborts rather than reporting a count),
 // - leaves ShareAccess.OpenCount or the FCB's RefCount inconsistent with
-//   the number of opens that actually reported success.
+//   the number of opens that actually reported success,
+// - lets two openers touch the share access with nothing ordering them.
 //
 // CreateOpenNode and CreateApplyShareAccess are `static` in
 // Create.c, so they are not reachable from a different translation unit --
@@ -42,6 +43,7 @@ extern "C" {
 
 #include "ListingBuilder.h"
 #include "InsertUnderVcb.h"
+#include "SchedProof.h"
 
 namespace
 {
@@ -134,6 +136,11 @@ void PrepareOpener(OpenerState* opener, DispatchProof* proof)
     opener->CloseIrp.StackLocation = &opener->CloseStack;
 }
 
+bool Opened(const OpenerState* opener)
+{
+    return 0 != opener->CreateIrp.CompletionCount && NT_SUCCESS(opener->CreateIrp.IoStatus.Status);
+}
+
 void OpenerThreadA(void* Parameter)
 {
     DispatchProof* proof = (DispatchProof*)Parameter;
@@ -152,10 +159,8 @@ void OpenerThreadB(void* Parameter)
     InterlockedIncrement(&proof->OpenerB.Ran);
 }
 
-void DispatchProofSetup(void* Parameter)
+void DispatchBuild(DispatchProof* proof)
 {
-    DispatchProof* proof = (DispatchProof*)Parameter;
-
     ShimReset();
 
     proof->Volume = StructsModelCreateVolume();
@@ -209,6 +214,13 @@ void DispatchProofSetup(void* Parameter)
 
     PrepareOpener(&proof->OpenerA, proof);
     PrepareOpener(&proof->OpenerB, proof);
+}
+
+void DispatchProofSetup(void* Parameter)
+{
+    DispatchProof* proof = (DispatchProof*)Parameter;
+
+    DispatchBuild(proof);
 
     KmSchedSpawn(OpenerThreadA, proof);
     KmSchedSpawn(OpenerThreadB, proof);
@@ -225,8 +237,8 @@ void DispatchProofTeardown(void* Parameter)
     // actually succeeded" and "what the node's own counters say" can be
     // compared without racing either.
     //
-    const bool succeededA = NT_SUCCESS(proof->OpenerA.CreateIrp.IoStatus.Status);
-    const bool succeededB = NT_SUCCESS(proof->OpenerB.CreateIrp.IoStatus.Status);
+    const bool succeededA = Opened(&proof->OpenerA);
+    const bool succeededB = Opened(&proof->OpenerB);
     const LONG expectedOpens = (succeededA ? 1 : 0) + (succeededB ? 1 : 0);
 
     if (proof->Node)
@@ -310,8 +322,14 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
 
     proof = {};
 
+    KmSchedSetRaceDetection(1);
+
     KM_SCHED_RESULT result =
         KmExploreInterleavings(DispatchProofSetup, DispatchProofTeardown, &proof, 20000);
+
+    KmSchedSetRaceDetection(0);
+
+    EXPECT_EQ(0, KmSchedRaceCount()) << "two openers' share access updates were not ordered";
 
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving left ShareAccess/RefCount inconsistent with "
@@ -330,6 +348,287 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
         << "hit the schedule cap -- sampled, not exhausted";
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
+}
+
+//
+// An open parked by the oplock package, whose holder answers from another
+// thread before the check that parked it has returned. The second pass then
+// runs on a worker while the first still holds the node's resource and pin.
+// The open must be completed once, by the second pass, and the first pass
+// must not touch the IRP again, which the model reports. Nothing holds the
+// node once the first pass lets go of it, so it may be reaped before the
+// second gets to it, which then opens another. The teardown checks the counts
+// of whichever was opened, as it does above.
+//
+struct ParkedOpenProof
+{
+    DispatchProof Dispatch;
+
+    long Unfinished;
+    long AnsweredFirst;
+    long Reaped;
+};
+
+int OpenParked(void* Parameter)
+{
+    (void)Parameter;
+
+    return ShimOplockParked();
+}
+
+void NothingToClaim(void* Parameter)
+{
+    (void)Parameter;
+}
+
+void OplockHolderThread(void* Parameter)
+{
+    ParkedOpenProof* proof = (ParkedOpenProof*)Parameter;
+
+    KmSchedWaitUntilClaim(OpenParked, nullptr, NothingToClaim, nullptr, "an open to be parked");
+
+    ShimAcknowledgeOplockBreak();
+    ShimDrainWorkItems();
+
+    KmSchedNoteFootprint((const void*)&proof->Dispatch.OpenerA.Ran, sizeof(long), 0);
+    proof->AnsweredFirst += (0 == proof->Dispatch.OpenerA.Ran);
+}
+
+void ParkedOpenSetup(void* Parameter)
+{
+    ParkedOpenProof* proof = (ParkedOpenProof*)Parameter;
+
+    DispatchBuild(&proof->Dispatch);
+
+    DIRECTORY_ENTRY_METADATA meta = {};
+    meta.Size = 4096;
+    BlorgPathCacheInsertExists(&proof->Dispatch.Path, &meta, nullptr);
+
+    ShimForceNextOplockCheck(STATUS_PENDING);
+
+    KmSchedSpawn(OpenerThreadA, &proof->Dispatch);
+    KmSchedSpawn(OplockHolderThread, proof);
+}
+
+void ParkedOpenTeardown(void* Parameter)
+{
+    ParkedOpenProof* proof = (ParkedOpenProof*)Parameter;
+    const IRP* irp = &proof->Dispatch.OpenerA.CreateIrp;
+    PCOMMON_CONTEXT opened = C_CAST(PCOMMON_CONTEXT, proof->Dispatch.OpenerA.FileObject.FsContext);
+
+    proof->Reaped += (opened != proof->Dispatch.Node);
+    proof->Dispatch.Node = opened;
+    proof->Unfinished += (1 != irp->CompletionCount || STATUS_SUCCESS != irp->IoStatus.Status);
+
+    DispatchProofTeardown(&proof->Dispatch);
+    BlorgPathCacheCleanup();
+    BlorgPathCacheInit();
+}
+
+TEST_F(DispatchSchedTest, AnOpenParkedByAnOplockIsFinishedOnceHoweverSoonTheHolderAnswers)
+{
+    static ParkedOpenProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(ParkedOpenSetup, ParkedOpenTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Unfinished) << "a parked open was lost, failed or finished twice";
+    EXPECT_EQ(0, proof.Dispatch.Violations) << "the node's counts disagree with the open that succeeded";
+    EXPECT_GT(proof.AnsweredFirst, 0) << "no schedule ran the second pass before the first had returned";
+    EXPECT_GT(proof.Reaped, 0) << "no schedule reaped the node between the passes";
+}
+
+//
+// An oplock request against another open of the same file. The oplock package
+// has the request from the moment the driver hands it over: a refusal
+// finishes it before the call returns, and a grant may be broken, which
+// finishes it too, just as soon. Either way it is finished once and by the
+// package, the caller is told what became of it (ShimCallDriver checks the
+// status against the request), and the driver does not touch it again, which
+// the model reports.
+//
+struct OplockRequestProof
+{
+    DispatchProof Dispatch;
+    IO_STACK_LOCATION Stack;
+    IRP Request;
+    bool Refuse;
+    volatile long Returned;
+
+    long Unfinished;
+    long BrokenFirst;
+    long AloneCounted;
+    long BothCounted;
+};
+
+void OplockRequestThread(void* Parameter)
+{
+    OplockRequestProof* proof = (OplockRequestProof*)Parameter;
+
+    ShimForceNextOplockRequestExclusive();
+    ShimCallDriver(BlorgFileSystemControl, proof->Dispatch.Volume, &proof->Request);
+
+    proof->AloneCounted += (1 == ShimLastOplockOpenCount());
+    proof->BothCounted += (2 == ShimLastOplockOpenCount());
+
+    InterlockedIncrement(&proof->Returned);
+}
+
+int OplockGranted(void* Parameter)
+{
+    (void)Parameter;
+
+    return ShimOplockGranted();
+}
+
+void OplockBreakerThread(void* Parameter)
+{
+    OplockRequestProof* proof = (OplockRequestProof*)Parameter;
+
+    KmSchedWaitUntilClaim(OplockGranted, nullptr, NothingToClaim, nullptr, "an oplock to be granted");
+
+    ShimBreakGrantedOplock();
+
+    KmSchedNoteFootprint((const void*)&proof->Returned, sizeof(proof->Returned), 0);
+    proof->BrokenFirst += (0 == proof->Returned);
+}
+
+void OplockRequestSetup(void* Parameter)
+{
+    OplockRequestProof* proof = (OplockRequestProof*)Parameter;
+
+    DispatchBuild(&proof->Dispatch);
+    ShimCallDriver(BlorgCreate, proof->Dispatch.Volume, &proof->Dispatch.OpenerA.CreateIrp);
+
+    memset(&proof->Stack, 0, sizeof(proof->Stack));
+    memset(&proof->Request, 0, sizeof(proof->Request));
+    proof->Returned = 0;
+
+    proof->Stack.MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
+    proof->Stack.MinorFunction = IRP_MN_USER_FS_REQUEST;
+    proof->Stack.DeviceObject = proof->Dispatch.Volume;
+    proof->Stack.FileObject = &proof->Dispatch.OpenerA.FileObject;
+    proof->Stack.Parameters.FileSystemControl.FsControlCode = FSCTL_REQUEST_BATCH_OPLOCK;
+    proof->Request.StackLocation = &proof->Stack;
+
+    if (proof->Refuse)
+    {
+        ShimRefuseNextOplockRequest();
+    }
+    else
+    {
+        KmSchedSpawn(OplockBreakerThread, proof);
+    }
+
+    KmSchedSpawn(OplockRequestThread, proof);
+    KmSchedSpawn(OpenerThreadB, &proof->Dispatch);
+}
+
+void OplockRequestTeardown(void* Parameter)
+{
+    OplockRequestProof* proof = (OplockRequestProof*)Parameter;
+    const NTSTATUS expected = proof->Refuse ? STATUS_OPLOCK_NOT_GRANTED : STATUS_SUCCESS;
+
+    proof->Unfinished += (1 != proof->Request.CompletionCount || expected != proof->Request.IoStatus.Status);
+
+    DispatchProofTeardown(&proof->Dispatch);
+}
+
+void ProveOplockRequest(OplockRequestProof* proof)
+{
+    ASSERT_NO_FATAL_FAILURE(Prove(OplockRequestSetup, OplockRequestTeardown, proof));
+
+    EXPECT_EQ(0, proof->Unfinished) << "an oplock request was lost, or finished twice or with another answer";
+    EXPECT_EQ(0, proof->Dispatch.Violations) << "the node's counts disagree with the opens that succeeded";
+    EXPECT_GT(proof->AloneCounted, 0) << "no schedule asked before the other open";
+    EXPECT_GT(proof->BothCounted, 0) << "no schedule asked after it";
+}
+
+TEST_F(DispatchSchedTest, ARefusedOplockRequestIsFinishedOnceAndSaysSo)
+{
+    static OplockRequestProof proof;
+
+    proof = {};
+    proof.Refuse = true;
+
+    ProveOplockRequest(&proof);
+}
+
+TEST_F(DispatchSchedTest, AGrantedOplockRequestIsFinishedOnceHoweverSoonItIsBroken)
+{
+    static OplockRequestProof proof;
+
+    proof = {};
+
+    ProveOplockRequest(&proof);
+    EXPECT_GT(proof.BrokenFirst, 0) << "no schedule broke the oplock before the request returned";
+}
+
+//
+// Two opens that will not wait for an oplock break, one of which is told that
+// one is under way. That status is a success, so whichever gets it must have
+// been opened, and counted, like the other: the teardown checks both against
+// the node's counts and closes them.
+//
+struct UnwaitingOpenProof
+{
+    DispatchProof Dispatch;
+
+    long Unopened;
+    long ToldA;
+    long ToldB;
+};
+
+void UnwaitingOpenSetup(void* Parameter)
+{
+    UnwaitingOpenProof* proof = (UnwaitingOpenProof*)Parameter;
+
+    DispatchBuild(&proof->Dispatch);
+
+    proof->Dispatch.OpenerA.CreateStack.Parameters.Create.Options |= FILE_COMPLETE_IF_OPLOCKED;
+    proof->Dispatch.OpenerB.CreateStack.Parameters.Create.Options |= FILE_COMPLETE_IF_OPLOCKED;
+
+    ShimForceNextOplockCheck(STATUS_OPLOCK_BREAK_IN_PROGRESS);
+
+    KmSchedSpawn(OpenerThreadA, &proof->Dispatch);
+    KmSchedSpawn(OpenerThreadB, &proof->Dispatch);
+}
+
+void UnwaitingOpenTeardown(void* Parameter)
+{
+    UnwaitingOpenProof* proof = (UnwaitingOpenProof*)Parameter;
+    const OpenerState* openers[] = { &proof->Dispatch.OpenerA, &proof->Dispatch.OpenerB };
+    long told[] = { 0, 0 };
+
+    for (int i = 0; i < 2; ++i)
+    {
+        const NTSTATUS status = openers[i]->CreateIrp.IoStatus.Status;
+
+        told[i] = (STATUS_OPLOCK_BREAK_IN_PROGRESS == status);
+        proof->Unopened += (!Opened(openers[i]) || proof->Dispatch.Node != openers[i]->FileObject.FsContext ||
+            nullptr == openers[i]->FileObject.FsContext2);
+    }
+
+    proof->Unopened += (1 != told[0] + told[1]);
+    proof->ToldA += told[0];
+    proof->ToldB += told[1];
+
+    DispatchProofTeardown(&proof->Dispatch);
+}
+
+TEST_F(DispatchSchedTest, AnOpenThatWillNotWaitForABreakIsOpenedWhateverRunsBesideIt)
+{
+    static UnwaitingOpenProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(UnwaitingOpenSetup, UnwaitingOpenTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Unopened) << "an open reported success with no file behind it";
+    EXPECT_EQ(0, proof.Dispatch.Violations) << "the node's counts disagree with the opens that succeeded";
+    EXPECT_GT(proof.ToldA, 0) << "the first open was never the one told of the break";
+    EXPECT_GT(proof.ToldB, 0) << "nor was the second";
 }
 
 //
