@@ -3,10 +3,6 @@
 VOID BlorgDrainHttpClient(VOID);
 
 NTSTATUS BlorgInitialiseHttpClient(VOID);
-VOID BlorgCleanupHttpClient(VOID);
-
-NTSTATUS BlorgGetHttpAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo);
-VOID BlorgFreeHttpAddrInfo(PADDRINFOEXW AddrInfo);
 
 // File read completions run at <= DISPATCH_LEVEL on the WSK completion chain,
 // the rest at PASSIVE_LEVEL.

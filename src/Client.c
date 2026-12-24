@@ -2675,16 +2675,6 @@ VOID BlorgFreeChangeBatch(PCHANGE_BATCH Batch)
     }
 }
 
-NTSTATUS BlorgGetHttpAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
-{
-    return BlorgGetWskAddrInfo(NodeName, ServiceName, Hints, RemoteAddrInfo);
-}
-
-VOID BlorgFreeHttpAddrInfo(PADDRINFOEXW AddrInfo)
-{
-    BlorgFreeWskAddrInfo(AddrInfo);
-}
-
 NTSTATUS BlorgInitialiseHttpClient(VOID)
 {
     KeInitializeSpinLock(&HttpRequests.Lock);
@@ -2713,9 +2703,4 @@ VOID BlorgDrainHttpClient(VOID)
     }
 
     KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
-}
-
-VOID BlorgCleanupHttpClient(VOID)
-{
-    BlorgCleanupWskClient();
 }
