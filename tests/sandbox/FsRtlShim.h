@@ -79,13 +79,12 @@ VOID FsRtlUninitializeOplock(POPLOCK Oplock);
 NTSTATUS FsRtlOplockFsctrl(POPLOCK Oplock, PIRP Irp, ULONG OpenCount);
 ULONG ShimLastOplockOpenCount(VOID);
 
+BOOLEAN ShimOplockGranted(VOID);
+VOID ShimBreakGrantedOplock(VOID);
+
 BOOLEAN FsRtlCheckLockForOplockRequest(PFILE_LOCK FileLock, PLARGE_INTEGER AllocationSize);
 
 BOOLEAN FsRtlFastCheckLockForRead(
-    PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
-    ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId);
-
-BOOLEAN FsRtlFastCheckLockForWrite(
     PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
     ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId);
 

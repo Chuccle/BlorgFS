@@ -15,7 +15,7 @@ VOID ExInitializePushLock(PEX_PUSH_LOCK Lock)
 {
     KmSchedNoteFootprint(Lock, 1, 1);
 
-    Lock->Id = KmRenewLockId(Lock->Initialized ? Lock->Id : 0);
+    Lock->Id = KmRenewLockId(Lock, Lock->Initialized ? Lock->Id : 0);
 
     InitializeSRWLock(&Lock->Lock);
     Lock->Initialized = 1;
@@ -66,8 +66,11 @@ static void PushLockSharedClaim(void* Context)
 
 VOID ExAcquirePushLockExclusive(PEX_PUSH_LOCK Lock)
 {
+    KmSchedAtomicYield();
+
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockExclusive");
+    ShimRequireApcsDisabled("ExAcquirePushLockExclusive");
 
     if (Lock->ExclusiveOwner == KmSchedThreadId())
     {
@@ -126,8 +129,11 @@ VOID ExReleasePushLockExclusive(PEX_PUSH_LOCK Lock)
 
 VOID ExAcquirePushLockShared(PEX_PUSH_LOCK Lock)
 {
+    KmSchedAtomicYield();
+
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockShared");
+    ShimRequireApcsDisabled("ExAcquirePushLockShared");
 
     KmNoteLockAcquire(Lock->Id, "push-lock");
 
@@ -168,7 +174,7 @@ NTSTATUS ExInitializeResourceLite(PERESOURCE Resource)
 {
     KmSchedNoteFootprint(Resource, 1, 1);
 
-    Resource->Id = KmRenewLockId(Resource->Initialized ? Resource->Id : 0);
+    Resource->Id = KmRenewLockId(Resource, Resource->Initialized ? Resource->Id : 0);
 
     InitializeSRWLock(&Resource->Lock);
     Resource->Initialized = 1;
@@ -240,9 +246,17 @@ NTSTATUS ExDeleteResourceLite(PERESOURCE Resource)
     return STATUS_SUCCESS;
 }
 
+BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource)
+{
+    return (BOOLEAN)(Resource->ExclusiveOwner == KmSchedThreadId());
+}
+
 BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 {
+    KmSchedAtomicYield();
+
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceExclusiveLite");
+    ShimRequireApcsDisabled("ExAcquireResourceExclusiveLite");
 
     if (Resource->ExclusiveOwner == KmSchedThreadId())
     {
@@ -300,7 +314,10 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 
 BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
 {
+    KmSchedAtomicYield();
+
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceSharedLite");
+    ShimRequireApcsDisabled("ExAcquireResourceSharedLite");
 
     if (KmSchedActive())
     {
@@ -507,17 +524,16 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLA
 
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeDelayExecutionThread");
 
+    if (0 <= KmSchedSelfIndex())
+    {
+        KmSchedDelay();
+        return STATUS_SUCCESS;
+    }
+
     ShimDrainWorkItems();
 
     LONGLONG hundredNs = Interval ? -Interval->QuadPart : 0;
     DWORD milliseconds = (DWORD)(hundredNs / 10000);
-
-    if (KmSchedActive())
-    {
-        (void)milliseconds;
-        KmSchedYield();
-        return STATUS_SUCCESS;
-    }
 
     Sleep(milliseconds ? milliseconds : 1);
 

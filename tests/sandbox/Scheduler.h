@@ -55,6 +55,8 @@ void KmSchedSpawn(KM_SCHED_BODY Routine, void* Context);
 
 void KmSchedYield(void);
 
+void KmSchedDelay(void);
+
 int KmSchedActive(void);
 
 int KmSchedSelfIndex(void);
@@ -71,6 +73,8 @@ void KmSchedWaitUntilClaim(KM_SCHED_PREDICATE Predicate, void* PredicateContext,
     KM_SCHED_CLAIM Claim, void* ClaimContext, const char* What);
 
 void KmSchedSetAtomicYields(int Enabled);
+
+void KmSchedAtomicYield(void);
 
 #define KM_ORDER_RELAXED  0
 #define KM_ORDER_ACQUIRE  1
