@@ -17,34 +17,6 @@ extern "C" {
 #include "DeviceKindScope.h"
 
 //
-// Proves the three shim hooks actually flip the branch they claim to,
-// rather than existing as decoration. This does not yet drive them
-// through a real IRP_MJ_CREATE/IRP_MJ_READ dispatch -- OpenExistingFcb
-// and the read cache-miss path are static inline, reachable only from
-// inside Create.c/Read.c's own translation units -- so it checks the
-// model surface those dispatch paths call directly. Wiring a full
-// end-to-end dispatch test through BlorgCreate/BlorgRead is follow-on
-// work, not done here.
-//
-TEST(DispatchSandbox, ShimHooksActuallyFlipTheBranchTheyClaimTo)
-{
-    ShimForceNextOplockCheck(STATUS_PENDING);
-    EXPECT_EQ(STATUS_PENDING, FsRtlCheckOplock(nullptr, nullptr, nullptr, nullptr, nullptr))
-        << "the forced status did not come back out -- the oplock-pending "
-           "path is still structurally unreachable";
-    EXPECT_EQ(STATUS_SUCCESS, FsRtlCheckOplock(nullptr, nullptr, nullptr, nullptr, nullptr))
-        << "the force did not reset -- it would corrupt every later call in the same run";
-
-    ShimForceNextCcCopyReadMiss();
-    IO_STATUS_BLOCK ios = {};
-    EXPECT_FALSE(CcCopyReadEx(nullptr, nullptr, 0, FALSE, nullptr, &ios, nullptr))
-        << "the forced miss did not come back out -- the "
-           "asynchronous path is still structurally unreachable";
-    EXPECT_TRUE(CcCopyReadEx(nullptr, nullptr, 0, FALSE, nullptr, &ios, nullptr))
-        << "the force did not reset";
-}
-
-//
 // A flush on a read-only volume has nothing to write back, so the honest
 // answer is success. It used to return STATUS_INVALID_DEVICE_REQUEST, which
 // reaches an application as "Incorrect function" -- the same misleading

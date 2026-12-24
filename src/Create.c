@@ -131,7 +131,10 @@ static NTSTATUS CreateBreakHandleOplockOnSharingViolation(POPLOCK Oplock, PIRP I
 //  pending break it posts the IRP and returns STATUS_PENDING;
 //  BlorgOplockComplete posts it (Fsp.c), and the create runs again
 //  from the top, releasing the resource so the re-drive starts from a clean
-//  slate.
+//  slate. STATUS_OPLOCK_BREAK_IN_PROGRESS is a success, given to a caller that
+//  asked not to wait (FILE_COMPLETE_IF_OPLOCKED): its handle is opened, and
+//  that is the status it gets. Returned without opening, it left the caller a
+//  handle with no node behind it.
 //
 //  The node must not be reapable meanwhile: pinned by the warm path, held by
 //  the VCB resource on the cold one, or the root, which is never reaped.
@@ -179,17 +182,17 @@ static NTSTATUS CreateOpenNode(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTE
 
     ExAcquireResourceExclusiveLite(Node->Header.Resource, TRUE);
 
-    NTSTATUS result = FsRtlCheckOplock(&Node->Header.Oplock, Irp, NULL, BlorgOplockComplete, BlorgOplockPrePostIrp);
+    const NTSTATUS oplockStatus = FsRtlCheckOplock(&Node->Header.Oplock, Irp, NULL, BlorgOplockComplete, BlorgOplockPrePostIrp);
 
-    if (STATUS_SUCCESS != result)
+    if (STATUS_SUCCESS != oplockStatus && STATUS_OPLOCK_BREAK_IN_PROGRESS != oplockStatus)
     {
         ExReleaseResourceLite(Node->Header.Resource);
-        return result;
+        return oplockStatus;
     }
 
     PCCB ccb;
 
-    result = BlorgCreateCCB(&ccb, VolumeDeviceObject);
+    NTSTATUS result = BlorgCreateCCB(&ccb, VolumeDeviceObject);
 
     if (!NT_SUCCESS(result))
     {
@@ -227,7 +230,7 @@ static NTSTATUS CreateOpenNode(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTE
     fileObject->FsContext2 = ccb;
     Irp->IoStatus.Information = FILE_OPENED;
 
-    return STATUS_SUCCESS;
+    return oplockStatus;
 }
 
 //
@@ -717,7 +720,7 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
 
     result = CreateOpenNode(Irp, IrpSp, node, VolumeDeviceObject);
 
-    if (STATUS_SUCCESS == result)
+    if (NT_SUCCESS(result) && STATUS_PENDING != result)
     {
         BlorgNodeTablePublish(node);
     }

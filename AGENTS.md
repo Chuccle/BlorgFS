@@ -303,7 +303,9 @@ correct drift when you find it.
   the only caller of `IoCompleteRequest`. A package that takes the IRP over,
   as `FsRtlOplockFsctrl` does, has its own status returned: `FsCtrlUser` once
   said `STATUS_PENDING` for every oplock request, so a refused one, already
-  completed, left its caller waiting for good.
+  completed, left its caller waiting for good. A success that is not
+  `STATUS_SUCCESS` still has work to do: `STATUS_OPLOCK_BREAK_IN_PROGRESS`
+  once ended a create that had opened nothing.
 - **IRP rules are checked, not only stated.** A sandbox test sends a request
   through `ShimCallDriver`, never by calling the dispatch routine. It and
   `IoCompleteRequest` in `NtShim.c` report an IRP marked but not answered
