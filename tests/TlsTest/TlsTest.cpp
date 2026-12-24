@@ -3,6 +3,7 @@
 #include <cstring>
 #include "..\..\src\Tls.h"
 #include "Rfc8448Vectors.h"
+#include "../P256Spki.h"
 
 typedef struct _TEST_STATE
 {
@@ -40,6 +41,12 @@ static void CheckStatus(const char* label, NTSTATUS status)
 
 int main()
 {
+    if (!NT_SUCCESS(BlorgTlsGlobalInit()))
+    {
+        printf("BlorgTlsGlobalInit failed\n");
+        return 1;
+    }
+
     printf("=== Stage 1: HKDF key schedule + AES-128-GCM vs RFC 8448 ===\n\n");
 
     unsigned char zero32[32] = { 0 };
@@ -201,7 +208,7 @@ int main()
         CheckStatus("BCryptSignHash", status);
 
         unsigned char der[TLS_SPKI_DER_LEN];
-        CheckStatus("BlorgTlsEncodeP256SubjectPublicKeyInfo", BlorgTlsEncodeP256SubjectPublicKeyInfo(publicKey, der));
+        EncodeP256Spki(publicKey, der);
 
         unsigned char decodedPublicKey[TLS_ECC_PUBKEY_LEN];
         CheckStatus("BlorgTlsDecodeP256SubjectPublicKeyInfo", BlorgTlsDecodeP256SubjectPublicKeyInfo(der, TLS_SPKI_DER_LEN, decodedPublicKey));

@@ -30,6 +30,29 @@
 extern "C" {
 #endif
 
+inline USHORT BlorgTlsGetUint16(const UCHAR* Buffer)
+{
+    return C_CAST(USHORT, (Buffer[0] << 8) | Buffer[1]);
+}
+
+inline ULONG BlorgTlsGetUint24(const UCHAR* Buffer)
+{
+    return (C_CAST(ULONG, Buffer[0]) << 16) | (C_CAST(ULONG, Buffer[1]) << 8) | Buffer[2];
+}
+
+inline VOID BlorgTlsPutUint16(UCHAR* Buffer, USHORT Value)
+{
+    Buffer[0] = C_CAST(UCHAR, Value >> 8);
+    Buffer[1] = C_CAST(UCHAR, Value & 0xFF);
+}
+
+inline VOID BlorgTlsPutUint24(UCHAR* Buffer, ULONG Value)
+{
+    Buffer[0] = C_CAST(UCHAR, (Value >> 16) & 0xFF);
+    Buffer[1] = C_CAST(UCHAR, (Value >> 8) & 0xFF);
+    Buffer[2] = C_CAST(UCHAR, Value & 0xFF);
+}
+
 NTSTATUS BlorgTlsSha256(const UCHAR* TLS_RESTRICT Data, ULONG DataLen, UCHAR Out[TLS_HASH_LEN]);
 
 NTSTATUS BlorgTlsHmacSha256(
@@ -42,17 +65,14 @@ NTSTATUS BlorgTlsHkdfExtract(
     const UCHAR* TLS_RESTRICT Ikm, ULONG IkmLen,
     UCHAR Out[TLS_HASH_LEN]);
 
-NTSTATUS BlorgTlsHkdfExpand(
-    const UCHAR* TLS_RESTRICT Prk, ULONG PrkLen,
-    const UCHAR* TLS_RESTRICT Info, ULONG InfoLen,
-    UCHAR* TLS_RESTRICT Out, ULONG OutLen);
-
 NTSTATUS BlorgTlsHkdfExpandLabel(
     const UCHAR* TLS_RESTRICT Secret, ULONG SecretLen,
     const char* TLS_RESTRICT Label,
     const UCHAR* TLS_RESTRICT Context, ULONG ContextLen,
     ULONG Length,
     UCHAR* TLS_RESTRICT Out);
+
+NTSTATUS BlorgTlsDeriveTrafficKey(const UCHAR TrafficSecret[TLS_HASH_LEN], UCHAR KeyOut[TLS_KEY_LEN], UCHAR IvOut[TLS_IV_LEN]);
 
 NTSTATUS BlorgTlsAeadEncrypt(
     const UCHAR Key[TLS_KEY_LEN], const UCHAR StaticIv[TLS_IV_LEN], ULONGLONG SeqNum,
@@ -102,7 +122,6 @@ NTSTATUS BlorgTlsEcdsaVerify(
 
 #define TLS_SPKI_DER_LEN 91
 
-NTSTATUS BlorgTlsEncodeP256SubjectPublicKeyInfo(const UCHAR PublicKey[TLS_ECC_PUBKEY_LEN], UCHAR DerOut[TLS_SPKI_DER_LEN]);
 NTSTATUS BlorgTlsDecodeP256SubjectPublicKeyInfo(const UCHAR* Der, ULONG DerLen, UCHAR PublicKeyOut[TLS_ECC_PUBKEY_LEN]);
 
 #define TLS_HANDSHAKE_RANDOM_LEN 32
@@ -164,6 +183,28 @@ typedef struct _TLS_CONNECTION_STATE
 } TLS_CONNECTION_STATE, *PTLS_CONNECTION_STATE;
 
 #define TLS_RECORD_CIPHERTEXT_MAX (16384 + 1 + TLS_TAG_LEN)
+
+#define TLS_RECORD_HEADER_LEN 5
+
+#define TLS_CONTENT_CHANGE_CIPHER_SPEC 0x14
+#define TLS_CONTENT_ALERT              0x15
+#define TLS_CONTENT_HANDSHAKE          0x16
+#define TLS_CONTENT_APPLICATION_DATA   0x17
+
+#define TLS_MESSAGE_CLIENT_HELLO         0x01
+#define TLS_MESSAGE_SERVER_HELLO         0x02
+#define TLS_MESSAGE_ENCRYPTED_EXTENSIONS 0x08
+#define TLS_MESSAGE_CERTIFICATE          0x0B
+#define TLS_MESSAGE_CERTIFICATE_VERIFY   0x0F
+#define TLS_MESSAGE_FINISHED             0x14
+
+inline VOID BlorgTlsPutRecordHeader(UCHAR Header[TLS_RECORD_HEADER_LEN], UCHAR ContentType, ULONG PayloadLength)
+{
+    Header[0] = ContentType;
+    Header[1] = 0x03;
+    Header[2] = 0x03;
+    BlorgTlsPutUint16(Header + 3, C_CAST(USHORT, PayloadLength));
+}
 
 VOID BlorgTlsInitializeConnectionState(PTLS_CONNECTION_STATE State);
 
