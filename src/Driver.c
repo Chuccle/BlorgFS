@@ -1,8 +1,7 @@
 ﻿//
 // Driver load/unload: device object creation/teardown, FastIO and cache
-// manager callback wiring, mount-manager volume-arrival notification, and
-// registry-based TLS config (TlsEnabled/TlsPin/RemotePort) read at
-// DriverEntry.
+// manager callback wiring, and mount-manager volume-arrival notification.
+// The settings DriverEntry applies are read by Registry.c.
 //
 
 #include "Driver.h"
@@ -147,13 +146,54 @@ static NTSTATUS DriverCreateDiskDeviceObject(PDRIVER_OBJECT DriverObject, PDEVIC
     return result;
 }
 
-// Tears down the disk device object created by DriverCreateDiskDeviceObject.
-static VOID DriverDeleteDiskDeviceObject(PDEVICE_OBJECT DiskDeviceObject)
+//
+// Frees every node remaining in the FCB/DCB tree under RootDcb, leaf-first:
+// descend to a leaf-most node (an FCB, or a DCB with no children), free it
+// (BlorgFreeFileContext unlinks it from its parent's ChildrenList), and
+// restart from the root until the tree is empty. Runs only at volume
+// teardown, when no handle or request remains, so no
+// locking is needed. Without this walk, any nodes still cached in the
+// tree would outlive the lookaside lists they were allocated from.
+//
+static VOID DriverFreeFileContextTree(PDCB RootDcb, PDEVICE_OBJECT VolumeDeviceObject)
 {
-    if (DiskDeviceObject)
+    while (!IsListEmpty(&RootDcb->ChildrenList))
     {
-        IoDeleteDevice(DiskDeviceObject);
+        PCOMMON_CONTEXT node = CONTAINING_RECORD(RootDcb->ChildrenList.Flink, COMMON_CONTEXT, Links);
+
+        while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)) &&
+               !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
+        {
+            node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
+        }
+
+        BlorgFreeFileContext(node, VolumeDeviceObject);
     }
+}
+
+//
+// Frees what the volume device object owns before its node table exists,
+// and the device itself: the VCB, the node tree and root DCB, then the
+// lookaside lists they came from. Serves a creation that failed part way as
+// well as the teardown, so either node may be missing.
+//
+static VOID DriverDeleteVolumeNodes(PDEVICE_OBJECT VolumeDeviceObject)
+{
+    PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
+
+    if (devExt->Vcb)
+    {
+        BlorgFreeFileContext(devExt->Vcb, VolumeDeviceObject);
+    }
+
+    if (devExt->RootDcb)
+    {
+        DriverFreeFileContextTree(devExt->RootDcb, VolumeDeviceObject);
+        BlorgFreeFileContext(devExt->RootDcb, VolumeDeviceObject);
+    }
+
+    BlorgDeleteNodeLookasides(VolumeDeviceObject);
+    IoDeleteDevice(VolumeDeviceObject);
 }
 
 //
@@ -197,64 +237,25 @@ NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJE
 
     RtlZeroMemory(devExt, sizeof(BLORGFS_VDO_DEVICE_EXTENSION));
 
-    ExInitializeNPagedLookasideList(&devExt->NonPagedNodeLookasideList, NULL, NULL, POOL_NX_ALLOCATION, sizeof(NON_PAGED_NODE), 'NPN', 0);
-    ExInitializePagedLookasideList(&devExt->FcbLookasideList, NULL, NULL, 0, sizeof(FCB), 'FCB', 0);
-    ExInitializePagedLookasideList(&devExt->DcbLookasideList, NULL, NULL, 0, sizeof(DCB), 'DCB', 0);
-    ExInitializePagedLookasideList(&devExt->CcbLookasideList, NULL, NULL, 0, sizeof(CCB), 'CCB', 0);
+    BlorgInitializeNodeLookasides(volumeDeviceObject);
 
     UNICODE_STRING rootDcbPath = RTL_CONSTANT_STRING(L"\\");
 
     result = BlorgCreateDCB(&devExt->RootDcb, BLORGFS_ROOT_DCB_SIGNATURE, &rootDcbPath, volumeDeviceObject);
 
-    if (!NT_SUCCESS(result))
+    if (NT_SUCCESS(result))
     {
-        ExDeleteNPagedLookasideList(&devExt->NonPagedNodeLookasideList);
-        ExDeletePagedLookasideList(&devExt->FcbLookasideList);
-        ExDeletePagedLookasideList(&devExt->DcbLookasideList);
-        ExDeletePagedLookasideList(&devExt->CcbLookasideList);
-        IoDeleteDevice(volumeDeviceObject);
-        return result;
+        result = BlorgCreateFCB(&devExt->Vcb, BLORGFS_VCB_SIGNATURE, NULL, volumeDeviceObject, 0);
     }
 
-    result = BlorgCreateFCB(&devExt->Vcb, BLORGFS_VCB_SIGNATURE, NULL, volumeDeviceObject, 0);
-
-    if (!NT_SUCCESS(result))
+    if (NT_SUCCESS(result))
     {
-        BlorgFreeFileContext(devExt->RootDcb, volumeDeviceObject);
-        ExDeleteNPagedLookasideList(&devExt->NonPagedNodeLookasideList);
-        ExDeletePagedLookasideList(&devExt->FcbLookasideList);
-        ExDeletePagedLookasideList(&devExt->DcbLookasideList);
-        ExDeletePagedLookasideList(&devExt->CcbLookasideList);
-        IoDeleteDevice(volumeDeviceObject);
-        return result;
+        result = BlorgNodeTableInit(volumeDeviceObject);
     }
 
-    result = BlorgNodeTableInit(volumeDeviceObject);
-
     if (!NT_SUCCESS(result))
     {
-        BlorgFreeFileContext(devExt->Vcb, volumeDeviceObject);
-        BlorgFreeFileContext(devExt->RootDcb, volumeDeviceObject);
-        ExDeleteNPagedLookasideList(&devExt->NonPagedNodeLookasideList);
-        ExDeletePagedLookasideList(&devExt->FcbLookasideList);
-        ExDeletePagedLookasideList(&devExt->DcbLookasideList);
-        ExDeletePagedLookasideList(&devExt->CcbLookasideList);
-        IoDeleteDevice(volumeDeviceObject);
-        return result;
-    }
-
-    result = BlorgCreateWorkQueue();
-
-    if (!NT_SUCCESS(result))
-    {
-        BlorgNodeTableTeardown();
-        BlorgFreeFileContext(devExt->Vcb, volumeDeviceObject);
-        BlorgFreeFileContext(devExt->RootDcb, volumeDeviceObject);
-        ExDeleteNPagedLookasideList(&devExt->NonPagedNodeLookasideList);
-        ExDeletePagedLookasideList(&devExt->FcbLookasideList);
-        ExDeletePagedLookasideList(&devExt->DcbLookasideList);
-        ExDeletePagedLookasideList(&devExt->CcbLookasideList);
-        IoDeleteDevice(volumeDeviceObject);
+        DriverDeleteVolumeNodes(volumeDeviceObject);
         return result;
     }
 
@@ -270,34 +271,9 @@ NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJE
 }
 
 //
-// Frees every node remaining in the FCB/DCB tree under RootDcb, leaf-first:
-// descend to a leaf-most node (an FCB, or a DCB with no children), free it
-// (BlorgFreeFileContext unlinks it from its parent's ChildrenList), and
-// restart from the root until the tree is empty. Runs only at volume
-// teardown, after the FSP queue is drained and no handles remain, so no
-// locking is needed. Without this walk, any nodes still cached in the
-// tree would outlive the lookaside lists they were allocated from.
-//
-static VOID DriverFreeFileContextTree(PDCB RootDcb, PDEVICE_OBJECT VolumeDeviceObject)
-{
-    while (!IsListEmpty(&RootDcb->ChildrenList))
-    {
-        PCOMMON_CONTEXT node = CONTAINING_RECORD(RootDcb->ChildrenList.Flink, COMMON_CONTEXT, Links);
-
-        while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)) &&
-               !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
-        {
-            node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
-        }
-
-        BlorgFreeFileContext(node, VolumeDeviceObject);
-    }
-}
-
-//
 // Tears down the volume device object: stops the change feed, which
 // reports into the notify package, completes/frees the notify sync
-// object, destroys the work queue, retires the node table and its reap
+// object, retires the node table and its reap
 // worker (before the tree walk, so no work item can race the frees),
 // releases the VCB, the remaining node tree, and the root DCB, deletes
 // the lookaside lists, and deletes the device -- mirrors the init order
@@ -305,35 +281,20 @@ static VOID DriverFreeFileContextTree(PDCB RootDcb, PDEVICE_OBJECT VolumeDeviceO
 // completes any still-pending NOTIFY_CHANGE_DIRECTORY IRPs and frees the
 // notify sync object; safe even if no notifies were ever registered.
 //
-// The work queue is destroyed before the node frees below, and that order
-// is not free: freeing a node runs FsRtlUninitializeOplock, which hands
-// every IRP the oplock package still holds to BlorgOplockComplete -- after
-// the queue has been stopped and drained. BlorgOplockComplete checks the
-// ThreadsActive gate for that reason and completes those IRPs rather than
-// queueing them where nothing would ever pick them up. Reversing the order
-// here instead would run oplock-released IRPs through live workers against
-// a volume already mid-teardown, which is worse; the gate keeps the
-// teardown sequence as it is and makes the late completions safe.
+// Freeing a node completes every IRP its oplock still parks through
+// BlorgOplockComplete, so the caller clears global.VolumeDeviceObject first:
+// that is how the callback knows to fail them rather than post them.
 //
 static VOID DriverDeleteVolumeDeviceObject(PDEVICE_OBJECT VolumeDeviceObject)
 {
     if (VolumeDeviceObject)
     {
-        PBLORGFS_VDO_DEVICE_EXTENSION pDevExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
-
         BlorgChangeFeedStop();
-        FsRtlNotifyUninitializeSync(&pDevExt->NotifySync);
+        FsRtlNotifyUninitializeSync(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NotifySync);
 
         BlorgDestroyWorkQueue();
         BlorgNodeTableTeardown();
-        BlorgFreeFileContext(pDevExt->Vcb, VolumeDeviceObject);
-        DriverFreeFileContextTree(pDevExt->RootDcb, VolumeDeviceObject);
-        BlorgFreeFileContext(pDevExt->RootDcb, VolumeDeviceObject);
-        ExDeleteNPagedLookasideList(&pDevExt->NonPagedNodeLookasideList);
-        ExDeletePagedLookasideList(&pDevExt->FcbLookasideList);
-        ExDeletePagedLookasideList(&pDevExt->DcbLookasideList);
-        ExDeletePagedLookasideList(&pDevExt->CcbLookasideList);
-        IoDeleteDevice(VolumeDeviceObject);
+        DriverDeleteVolumeNodes(VolumeDeviceObject);
     }
 }
 
@@ -405,9 +366,9 @@ static VOID DriverDeleteFileSystemDeviceObject(PDEVICE_OBJECT FileSystemDeviceOb
 
         if (volumeDeviceObject)
         {
+            global.VolumeDeviceObject = NULL;
             ObDereferenceObject(volumeDeviceObject);
             DriverDeleteVolumeDeviceObject(volumeDeviceObject);
-            global.VolumeDeviceObject = NULL;
         }
 
         IoUnregisterFileSystem(FileSystemDeviceObject);
@@ -416,16 +377,20 @@ static VOID DriverDeleteFileSystemDeviceObject(PDEVICE_OBJECT FileSystemDeviceOb
 }
 
 //
-// Driver unload callback: releases the FSDO and DDO (dereference then
-// delete, mirroring the reference taken in DriverEntry), then tears down
-// the HTTP client, path cache, TLS globals, and security descriptor.
+// Undoes DriverEntry once the HTTP client is up, for the unload and for a
+// load that fails after that point, so anything set up later may be missing:
+// releases the FSDO and DDO (dereference then delete, mirroring the
+// reference taken in DriverEntry), then tears down the HTTP client, path
+// cache, TLS globals, and security descriptor. A failed load needs the full
+// order as much as an unload does: once the FSDO is registered a volume can
+// mount, and its change feed is a client of the HTTP client.
 // Mostly the reverse of DriverEntry init order, with two deliberate
 // exceptions around the HTTP client's inputs: RemoteAddressInfo must be
-// freed while WSK is still registered (BlorgFreeHttpAddrInfo goes through
-// WskFreeAddressInfo, so it has to precede BlorgCleanupHttpClient), while
+// freed while WSK is still registered (BlorgFreeWskAddrInfo goes through
+// WskFreeAddressInfo, so it has to precede BlorgCleanupWskClient), while
 // RemoteHostAnsi -- read by HttpBuildRequest on every request-issue
 // path -- and RemoteHostSniAnsi -- read by BlorgTlsStartHandshakeAsync on
-// every fresh TLS connection -- are only freed after BlorgCleanupHttpClient
+// every fresh TLS connection -- are only freed after BlorgCleanupWskClient
 // has drained the client.
 //
 // The drains run before anything is torn down: the HTTP client's, then
@@ -442,24 +407,33 @@ static VOID DriverDeleteFileSystemDeviceObject(PDEVICE_OBJECT FileSystemDeviceOb
 // a live prefetch ring would otherwise keep issuing into a drained client.
 // With the ring gone there is one issuer and one gate.
 //
-VOID BlorgDriverUnload(PDRIVER_OBJECT DriverObject)
+static VOID DriverTeardown(VOID)
 {
-    UNREFERENCED_PARAMETER(DriverObject);
     BlorgDrainHttpClient();
     BlorgDrainWskSocketPrewarm();
     BlorgDiskCacheCleanup();
 
-    ObDereferenceObject(global.FileSystemDeviceObject);
-    DriverDeleteFileSystemDeviceObject(global.FileSystemDeviceObject);
-    global.FileSystemDeviceObject = NULL;
+    if (global.FileSystemDeviceObject)
+    {
+        ObDereferenceObject(global.FileSystemDeviceObject);
+        DriverDeleteFileSystemDeviceObject(global.FileSystemDeviceObject);
+        global.FileSystemDeviceObject = NULL;
+    }
 
-    ObDereferenceObject(global.DiskDeviceObject);
-    DriverDeleteDiskDeviceObject(global.DiskDeviceObject);
-    global.DiskDeviceObject = NULL;
+    if (global.DiskDeviceObject)
+    {
+        ObDereferenceObject(global.DiskDeviceObject);
+        IoDeleteDevice(global.DiskDeviceObject);
+        global.DiskDeviceObject = NULL;
+    }
 
-    BlorgFreeHttpAddrInfo(global.RemoteAddressInfo);
+    if (global.RemoteAddressInfo)
+    {
+        BlorgFreeWskAddrInfo(global.RemoteAddressInfo);
+        global.RemoteAddressInfo = NULL;
+    }
 
-    BlorgCleanupHttpClient();
+    BlorgCleanupWskClient();
 
     if (global.RemoteHostAnsi)
     {
@@ -480,6 +454,13 @@ VOID BlorgDriverUnload(PDRIVER_OBJECT DriverObject)
     BlorgStatisticsCleanup();
 
     BlorgFreeSecurityDescriptor();
+}
+
+VOID BlorgDriverUnload(PDRIVER_OBJECT DriverObject)
+{
+    UNREFERENCED_PARAMETER(DriverObject);
+
+    DriverTeardown();
 }
 
 //
@@ -585,12 +566,102 @@ static BOOLEAN DriverHostStringIsIpLiteral(PCUNICODE_STRING HostString)
 }
 
 //
+// Settles everything a mount reads out of `global` before the filesystem is
+// registered: the compiled-in defaults, the registry's overrides of them,
+// and the backend's address with the Host and SNI strings that name it.
+// *DiskCachePath gets the cache file's path in the caller's buffer, or
+// points at the default.
+//
+// TLS/port config (TlsEnabled, TlsPin, an optional RemotePort override)
+// is read from the registry before resolving the backend address, so the
+// default port can depend on whatever TlsEnabled ends up being -- see
+// BlorgReadRegistryConfig. With no explicit RemotePort override, the
+// default port tracks TlsEnabled exactly (a plaintext server can't parse
+// a ClientHello, and a TLS-speaking one won't understand plaintext HTTP):
+// 443 if TRUE, 8080 if FALSE. RemoteHost works the same way --
+// Parameters\RemoteHost if present, else BLORGFS_DEFAULT_REMOTE_HOST --
+// and the same resolved UNICODE_STRING both drives BlorgGetWskAddrInfo and
+// (via DriverBuildRemoteHostAnsiString) becomes global.RemoteHostAnsi, so the
+// Host header always names whatever address the driver actually
+// resolved/connected to, never a stale literal. The Host header carries
+// an explicit :port whenever the resolved port isn't the scheme default
+// (80 plaintext / 443 TLS) -- see DriverBuildRemoteHostAnsiString.
+//
+// What a failure leaves set is DriverTeardown's to free.
+//
+static NTSTATUS DriverConfigure(PUNICODE_STRING RegistryPath, PUNICODE_STRING DiskCachePath)
+{
+    WCHAR portBuffer[BLORGFS_REG_PORT_MAX_CHARS];
+    UNICODE_STRING portString = { 0, sizeof(portBuffer), portBuffer };
+    WCHAR hostBuffer[BLORGFS_REG_HOST_MAX_CHARS];
+    UNICODE_STRING hostString = { 0, sizeof(hostBuffer), hostBuffer };
+
+    global.ReadAheadGranularity = READ_AHEAD_GRANULARITY;
+    global.ReadAheadSlackGrowth = TRUE;
+    global.ReadAheadAdapt = TRUE;
+    global.ReadAheadMaxGranularity = READ_AHEAD_MAX_GRANULARITY;
+    global.ReadFairBudget = READ_FAIR_BUDGET;
+    global.ChangeFeed = TRUE;
+    global.SubtreeEntries = SUBTREE_ENTRIES;
+    global.DiskCacheMb = 0;
+
+    BlorgReadRegistryConfig(RegistryPath, &portString, &hostString, DiskCachePath);
+
+    if (0 == DiskCachePath->Length)
+    {
+        RtlInitUnicodeString(DiskCachePath, DISK_CACHE_DEFAULT_PATH);
+    }
+
+    if (0 == portString.Length)
+    {
+        RtlInitUnicodeString(&portString, global.TlsEnabled ? L"443" : L"8080");
+    }
+
+    if (0 == hostString.Length)
+    {
+        RtlInitUnicodeString(&hostString, BLORGFS_DEFAULT_REMOTE_HOST);
+    }
+
+    ADDRINFOEXW hints = { .ai_flags = AI_CANONNAME, .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
+
+    NTSTATUS result = BlorgGetWskAddrInfo(&hostString, &portString, &hints, &global.RemoteAddressInfo);
+
+    if (!NT_SUCCESS(result))
+    {
+        return result;
+    }
+
+    UNICODE_STRING schemeDefaultPort;
+    RtlInitUnicodeString(&schemeDefaultPort, global.TlsEnabled ? L"443" : L"80");
+
+    BOOLEAN portIsSchemeDefault = RtlEqualUnicodeString(&portString, &schemeDefaultPort, FALSE);
+
+    global.RemoteHostAnsi = DriverBuildRemoteHostAnsiString(&hostString, portIsSchemeDefault ? NULL : &portString);
+
+    if (!global.RemoteHostAnsi)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    if (global.TlsEnabled && !DriverHostStringIsIpLiteral(&hostString))
+    {
+        global.RemoteHostSniAnsi = DriverBuildRemoteHostAnsiString(&hostString, NULL);
+
+        if (!global.RemoteHostSniAnsi)
+        {
+            BLORGFS_LOG("DriverConfigure() - SNI host string allocation failed; ClientHello will omit SNI\n");
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+//
 // Driver load entry point: initializes the path cache and TLS globals,
 // wires up the major function table, FastIO dispatch, and cache manager
-// callbacks, then creates the FSDO and DDO device objects and the HTTP
-// client in order, reads TLS/port config from the registry, resolves the
-// backend address (defaulting the port by TlsEnabled), and finally
-// announces the volume to the mount manager. Any device/client/address
+// callbacks, brings up the HTTP client, settles the configuration
+// (DriverConfigure), then creates the FSDO and DDO device objects, and
+// finally announces the volume to the mount manager. Any device/client/address
 // creation step failing unwinds everything created so far and returns
 // STATUS_FAILED_DRIVER_ENTRY; the final mount-manager notification is
 // best-effort and does not fail the load.
@@ -601,23 +672,6 @@ static BOOLEAN DriverHostStringIsIpLiteral(PCUNICODE_STRING HostString)
 // HTTP path doesn't touch this at all. See Tls.h's BlorgTlsGlobalInit comment
 // for why this one-time, driver-lifetime provider handle exists.
 //
-// TLS/port config (TlsEnabled, TlsPin, an optional RemotePort override)
-// is read from the registry before resolving the backend address, so the
-// default port can depend on whatever TlsEnabled ends up being -- see
-// BlorgReadRegistryConfig. With no explicit RemotePort override, the
-// default port tracks TlsEnabled exactly (a plaintext server can't parse
-// a ClientHello, and a TLS-speaking one won't understand plaintext HTTP):
-// 443 if TRUE, 8080 if FALSE. RTL_CONSTANT_STRING only expands to a valid
-// initializer, not a general expression, hence if/else rather than a
-// ternary for picking the default. RemoteHost works the same way --
-// Parameters\RemoteHost if present, else BLORGFS_DEFAULT_REMOTE_HOST --
-// and the same resolved UNICODE_STRING both drives BlorgGetHttpAddrInfo and
-// (via DriverBuildRemoteHostAnsiString) becomes global.RemoteHostAnsi, so the
-// Host header always names whatever address the driver actually
-// resolved/connected to, never a stale literal. The Host header carries
-// an explicit :port whenever the resolved port isn't the scheme default
-// (80 plaintext / 443 TLS) -- see DriverBuildRemoteHostAnsiString.
-//
 // The mount-manager volume-arrival notification runs last, only once the
 // FS is registered, the disk device + B: symlink are up, and the HTTP
 // client is ready -- processing the arrival can make the manager open the
@@ -627,8 +681,8 @@ static BOOLEAN DriverHostStringIsIpLiteral(PCUNICODE_STRING HostString)
 // costs executable launch from the volume (the kernel needs the
 // mount-manager volume identity to resolve B: during image activation).
 //
-// The HTTP/WSK client comes up before the filesystem is registered, and that
-// order is load bearing rather than tidy.
+// The HTTP/WSK client comes up, and the configuration is settled, before the
+// filesystem is registered, and that order is load bearing rather than tidy.
 //
 // Not because of DO_DEVICE_INITIALIZING -- an ordinary device object
 // receives nothing until the load completes. IoRegisterFileSystem is the one
@@ -645,18 +699,21 @@ static BOOLEAN DriverHostStringIsIpLiteral(PCUNICODE_STRING HostString)
 // not harmless: IsListEmpty tests Flink against the list head, and a zeroed
 // head has Flink NULL, so the pool reads as NOT empty and the next acquire
 // runs RemoveHeadList on a NULL Flink. WskProviderNpi.Dispatch is NULL over
-// the same window, and every early return from there on therefore tears the
-// client back down.
+// the same window. The configuration read afterwards left a second one, once
+// the DDO existed: a volume mounted in it read the change feed setting before
+// it was set, so ran without a feed until the next load, and its first
+// request found no backend address.
 //
 // The fast-I/O table is zeroed before it is published, not after: nothing
 // can dispatch yet, since no device object exists, but publishing a pointer
 // to uninitialised storage and filling it lines later is an ordering one
 // future edit away from mattering.
 //
-// Every load-failure exit frees what DriverEntry allocated ahead of the
-// failing step, including the two allocations whose own initialisation is
-// tolerant of failure and are therefore the easy ones to forget: the
-// per-processor statistics table and the TLS provider handles.
+// Every load failure past the HTTP client's own unwinds through
+// DriverTeardown. A major function this driver leaves unset -- writes, locks,
+// setting information, EAs or security, shutdown -- keeps the entry the I/O
+// manager filled the table with, which fails the request with
+// STATUS_INVALID_DEVICE_REQUEST.
 //
 // The keep-alive pool is filled last, before anything asks for it. The
 // address is resolved by that point and the filesystem is already
@@ -732,13 +789,22 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return STATUS_FAILED_DRIVER_ENTRY;
     }
 
+    WCHAR diskCachePathBuffer[BLORGFS_REG_DISK_CACHE_PATH_MAX_CHARS];
+    UNICODE_STRING diskCachePath = { 0, sizeof(diskCachePathBuffer), diskCachePathBuffer };
+
+    result = DriverConfigure(RegistryPath, &diskCachePath);
+
+    if (!NT_SUCCESS(result))
+    {
+        DriverTeardown();
+        return STATUS_FAILED_DRIVER_ENTRY;
+    }
+
     result = BlorgInitializeSecurityDescriptor();
 
     if (!NT_SUCCESS(result))
     {
-        BlorgCleanupHttpClient();
-        BlorgStatisticsCleanup();
-        BlorgTlsGlobalCleanup();
+        DriverTeardown();
         return STATUS_FAILED_DRIVER_ENTRY;
     }
 
@@ -747,10 +813,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     if (!NT_SUCCESS(result))
     {
-        BlorgFreeSecurityDescriptor();
-        BlorgCleanupHttpClient();
-        BlorgStatisticsCleanup();
-        BlorgTlsGlobalCleanup();
+        DriverTeardown();
         return STATUS_FAILED_DRIVER_ENTRY;
     }
 
@@ -762,135 +825,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     if (!NT_SUCCESS(result))
     {
-        ObDereferenceObject(global.FileSystemDeviceObject);
-        DriverDeleteFileSystemDeviceObject(global.FileSystemDeviceObject);
-        global.FileSystemDeviceObject = NULL;
-        BlorgFreeSecurityDescriptor();
-        BlorgCleanupHttpClient();
-        BlorgStatisticsCleanup();
-        BlorgTlsGlobalCleanup();
+        DriverTeardown();
         return STATUS_FAILED_DRIVER_ENTRY;
     }
 
     ObReferenceObject(diskDeviceObject);
     global.DiskDeviceObject = diskDeviceObject;
-
-    WCHAR portBuffer[BLORGFS_REG_PORT_MAX_CHARS];
-    UNICODE_STRING portString;
-    portString.Length = 0;
-    portString.MaximumLength = sizeof(portBuffer);
-    portString.Buffer = portBuffer;
-
-    WCHAR hostBuffer[BLORGFS_REG_HOST_MAX_CHARS];
-    UNICODE_STRING hostString;
-    hostString.Length = 0;
-    hostString.MaximumLength = sizeof(hostBuffer);
-    hostString.Buffer = hostBuffer;
-
-    global.ReadAheadGranularity = READ_AHEAD_GRANULARITY;
-    global.ReadAheadSlackGrowth = TRUE;
-    global.ReadAheadAdapt = TRUE;
-    global.ReadAheadMaxGranularity = READ_AHEAD_MAX_GRANULARITY;
-    global.ReadFairBudget = READ_FAIR_BUDGET;
-    global.ChangeFeed = TRUE;
-    global.SubtreeEntries = SUBTREE_ENTRIES;
-    global.DiskCacheMb = 0;
-
-    WCHAR diskCachePathBuffer[BLORGFS_REG_DISK_CACHE_PATH_MAX_CHARS];
-    UNICODE_STRING diskCachePath;
-    diskCachePath.Length = 0;
-    diskCachePath.MaximumLength = sizeof(diskCachePathBuffer);
-    diskCachePath.Buffer = diskCachePathBuffer;
-
-    BlorgReadRegistryConfig(RegistryPath, &portString, &hostString, &diskCachePath);
-
-    if (0 == diskCachePath.Length)
-    {
-        UNICODE_STRING defaultDiskCachePath = RTL_CONSTANT_STRING(DISK_CACHE_DEFAULT_PATH);
-        RtlCopyUnicodeString(&diskCachePath, &defaultDiskCachePath);
-    }
-
-    if (0 == portString.Length)
-    {
-        if (global.TlsEnabled)
-        {
-            UNICODE_STRING defaultPort = RTL_CONSTANT_STRING(L"443");
-            RtlCopyUnicodeString(&portString, &defaultPort);
-        }
-        else
-        {
-            UNICODE_STRING defaultPort = RTL_CONSTANT_STRING(L"8080");
-            RtlCopyUnicodeString(&portString, &defaultPort);
-        }
-    }
-
-    if (0 == hostString.Length)
-    {
-        UNICODE_STRING defaultHost = RTL_CONSTANT_STRING(BLORGFS_DEFAULT_REMOTE_HOST);
-        RtlCopyUnicodeString(&hostString, &defaultHost);
-    }
-
-    ADDRINFOEXW hints = { .ai_flags = AI_CANONNAME, .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
-
-    result = BlorgGetHttpAddrInfo(&hostString, &portString, &hints, &global.RemoteAddressInfo);
-
-    if (!NT_SUCCESS(result))
-    {
-        BlorgCleanupHttpClient();
-        ObDereferenceObject(global.FileSystemDeviceObject);
-        DriverDeleteFileSystemDeviceObject(global.FileSystemDeviceObject);
-        global.FileSystemDeviceObject = NULL;
-        ObDereferenceObject(global.DiskDeviceObject);
-        DriverDeleteDiskDeviceObject(global.DiskDeviceObject);
-        global.DiskDeviceObject = NULL;
-        BlorgFreeSecurityDescriptor();
-        BlorgStatisticsCleanup();
-        BlorgTlsGlobalCleanup();
-        return STATUS_FAILED_DRIVER_ENTRY;
-    }
-
-    UNICODE_STRING schemeDefaultPort;
-
-    if (global.TlsEnabled)
-    {
-        UNICODE_STRING tlsDefaultPort = RTL_CONSTANT_STRING(L"443");
-        schemeDefaultPort = tlsDefaultPort;
-    }
-    else
-    {
-        UNICODE_STRING plaintextDefaultPort = RTL_CONSTANT_STRING(L"80");
-        schemeDefaultPort = plaintextDefaultPort;
-    }
-
-    BOOLEAN portIsSchemeDefault = RtlEqualUnicodeString(&portString, &schemeDefaultPort, FALSE);
-
-    global.RemoteHostAnsi = DriverBuildRemoteHostAnsiString(&hostString, portIsSchemeDefault ? NULL : &portString);
-
-    if (!global.RemoteHostAnsi)
-    {
-        BlorgFreeHttpAddrInfo(global.RemoteAddressInfo);
-        BlorgCleanupHttpClient();
-        ObDereferenceObject(global.FileSystemDeviceObject);
-        DriverDeleteFileSystemDeviceObject(global.FileSystemDeviceObject);
-        global.FileSystemDeviceObject = NULL;
-        ObDereferenceObject(global.DiskDeviceObject);
-        DriverDeleteDiskDeviceObject(global.DiskDeviceObject);
-        global.DiskDeviceObject = NULL;
-        BlorgFreeSecurityDescriptor();
-        BlorgStatisticsCleanup();
-        BlorgTlsGlobalCleanup();
-        return STATUS_FAILED_DRIVER_ENTRY;
-    }
-
-    if (global.TlsEnabled && !DriverHostStringIsIpLiteral(&hostString))
-    {
-        global.RemoteHostSniAnsi = DriverBuildRemoteHostAnsiString(&hostString, NULL);
-
-        if (!global.RemoteHostSniAnsi)
-        {
-            BLORGFS_LOG("DriverEntry() - SNI host string allocation failed; ClientHello will omit SNI\n");
-        }
-    }
 
     BlorgDiskCacheInitialize(&diskCachePath, global.DiskCacheMb);
 
@@ -898,14 +838,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         C_CAST(const SOCKADDR*, global.RemoteAddressInfo->ai_addr),
         BLORGFS_SOCKET_PREWARM_COUNT);
 
-    {
-        UNICODE_STRING diskDeviceName = RTL_CONSTANT_STRING(BLORGFS_DDO_STRING);
-        NTSTATUS mountMgrStatus = DriverNotifyMountManagerVolumeArrival(&diskDeviceName);
+    UNICODE_STRING diskDeviceName = RTL_CONSTANT_STRING(BLORGFS_DDO_STRING);
+    result = DriverNotifyMountManagerVolumeArrival(&diskDeviceName);
 
-        if (!NT_SUCCESS(mountMgrStatus))
-        {
-            BLORGFS_LOG("DriverEntry() - mount manager volume-arrival notification failed: 0x%X\n", mountMgrStatus);
-        }
+    if (!NT_SUCCESS(result))
+    {
+        BLORGFS_LOG("DriverEntry() - mount manager volume-arrival notification failed: 0x%X\n", result);
     }
 
     return STATUS_SUCCESS;

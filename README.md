@@ -55,8 +55,8 @@ powershell -File tools/Invoke-BlorgChecks.ps1 -Tier Fast -Configuration Debug -C
 
 The output directory must be empty, and the manifest beside the report names
 the head and the submodule pins it measured. Coverage counts the `src` files
-linked into the sandbox and TLS binaries, so `Driver.c` and anything only the
-guest reaches are not in it. Besides the Fast tests it runs the socket and
+linked into the sandbox and TLS binaries, so anything only the guest reaches is
+not in it. Besides the Fast tests it runs the socket and
 dispatch scheduling tests and 2,000 client-fuzz iterations. A `build.yml` run
 dispatched with `coverage` set uploads the same report.
 

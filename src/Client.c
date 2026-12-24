@@ -3758,22 +3758,6 @@ VOID BlorgFreeChangeBatch(PCHANGE_BATCH Batch)
 }
 
 //
-// Thin wrapper over BlorgGetWskAddrInfo; exposes DNS resolution to callers
-// outside Socket.c under the Client-facing naming.
-//
-NTSTATUS BlorgGetHttpAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
-{
-    return BlorgGetWskAddrInfo(NodeName, ServiceName, Hints, RemoteAddrInfo);
-}
-
-// Thin wrapper over BlorgFreeWskAddrInfo; frees results from
-// BlorgGetHttpAddrInfo.
-VOID BlorgFreeHttpAddrInfo(PADDRINFOEXW AddrInfo)
-{
-    BlorgFreeWskAddrInfo(AddrInfo);
-}
-
-//
 // Thin wrapper over BlorgInitialiseWskClient; driver-load-time setup of the WSK
 // transport this client runs on.
 //
@@ -3815,13 +3799,4 @@ VOID BlorgDrainHttpClient(VOID)
     }
 
     KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
-}
-
-//
-// Thin wrapper over BlorgCleanupWskClient; driver-unload-time teardown of the
-// WSK transport.
-//
-VOID BlorgCleanupHttpClient(VOID)
-{
-    BlorgCleanupWskClient();
 }

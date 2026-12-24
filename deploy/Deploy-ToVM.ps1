@@ -47,7 +47,7 @@
 .PARAMETER RemoteHost
     Overrides Parameters\RemoteHost -- the backend hostname/IP the driver's HTTP client
     connects to. Passed straight through to Install-BlorgFS.ps1; leave unset to keep the
-    INF-seeded default (blorgfs.blorg.lan).
+    INF-seeded default (10.0.50.17).
 
 .EXAMPLE
     .\Deploy-ToVM.ps1 -VmxPath "D:\VMs\Win11\Win11.vmx" -GuestUser dev -GuestPassword "hunter2" -SnapshotName clean
@@ -58,7 +58,7 @@
 .EXAMPLE
     .\Deploy-ToVM.ps1 -VmxPath "D:\VMs\Win11\Win11.vmx" -GuestUser dev -GuestPassword $pw -RemoteHost "192.168.1.50"
     Deploys against a different backend than the driver's compiled-in default
-    (blorgfs.blorg.lan), without touching TLS.
+    (10.0.50.17), without touching TLS.
 #>
 [CmdletBinding()]
 param(
