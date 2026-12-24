@@ -434,7 +434,6 @@ CHECK_PADDING_BETWEEN(CCB, Entries, ReadAheadGranularity);
 CHECK_PADDING_BETWEEN(CCB, ReadAheadGranularity, ReadAheadAgreement);
 CHECK_PADDING_END(CCB, ReadAheadAgreement);
 
-typedef FCB VCB;
 typedef PFCB PVCB;
 
 _Success_(return >= 0)
@@ -460,8 +459,14 @@ inline ULONG BlorgNodeChildBucket(const DCB* Parent, const UNICODE_STRING* Name)
     return ((BlorgHashPath(Name) ^ parent) * 0x9E3779B1u) >> (32u - NODE_CHILD_BUCKET_BITS);
 }
 
+_Success_(return)
+BOOLEAN BlorgSplitPath(const UNICODE_STRING* Path, _Out_opt_ PUNICODE_STRING Parent, _Out_opt_ PUNICODE_STRING Leaf);
+BOOLEAN BlorgAppendPathComponent(PUNICODE_STRING Path, const WCHAR* Name, SIZE_T NameLength);
 PCOMMON_CONTEXT BlorgSearchByPath(const DCB* RootDcb, const UNICODE_STRING* Path);
 NTSTATUS BlorgInsertByPath(PDCB RootDcb, const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* DirEntryInfo, const DEVICE_OBJECT* VolumeDeviceObject, PCOMMON_CONTEXT* Out);
+
+VOID BlorgInitializeNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject);
+VOID BlorgDeleteNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject);
 
 NTSTATUS BlorgNodeTableInit(PDEVICE_OBJECT VolumeDeviceObject);
 VOID BlorgNodeTableTeardown(VOID);

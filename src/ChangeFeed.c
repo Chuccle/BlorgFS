@@ -22,18 +22,6 @@ typedef struct _CHANGE_FEED_STATE
 
 static CHANGE_FEED_STATE ChangeFeed;
 
-static USHORT ChangeFeedNameOffset(const UNICODE_STRING* Path)
-{
-    USHORT chars = Path->Length / sizeof(WCHAR);
-
-    while (chars > 0 && L'\\' != Path->Buffer[chars - 1])
-    {
-        chars--;
-    }
-
-    return (chars * sizeof(WCHAR) == Path->Length) ? 0 : C_CAST(USHORT, chars * sizeof(WCHAR));
-}
-
 static VOID ChangeFeedNotify(const CHANGE_BATCH* Batch)
 {
     if (!ChangeFeed.Volume)
@@ -46,9 +34,9 @@ static VOID ChangeFeedNotify(const CHANGE_BATCH* Batch)
     for (SIZE_T i = 0; i < Batch->Count; ++i)
     {
         const CHANGE_ENTRY* entry = &Batch->Entries[i];
-        USHORT nameOffset = ChangeFeedNameOffset(&entry->Path);
+        UNICODE_STRING name;
 
-        if (0 == nameOffset)
+        if (!BlorgSplitPath(&entry->Path, NULL, &name))
         {
             continue;
         }
@@ -70,7 +58,7 @@ static VOID ChangeFeedNotify(const CHANGE_BATCH* Batch)
             devExt->NotifySync,
             &devExt->NotifyList,
             C_CAST(PSTRING, &entry->Path),
-            nameOffset,
+            C_CAST(USHORT, entry->Path.Length - name.Length),
             NULL,
             NULL,
             filter,
