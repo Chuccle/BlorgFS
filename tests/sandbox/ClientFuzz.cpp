@@ -370,6 +370,12 @@ int main(int argc, char** argv)
         iterations = strtoul(argv[1], nullptr, 10);
     }
 
+    if (0 == iterations || argc > 2)
+    {
+        fprintf(stderr, "Usage: ClientFuzz [iterations], at least 1\n");
+        return 1;
+    }
+
     printf("=== BlorgFS HTTP client fuzz ===\n");
     printf("  %lu iterations over %zu seeds\n\n", iterations, sizeof(kSeeds) / sizeof(kSeeds[0]));
 
