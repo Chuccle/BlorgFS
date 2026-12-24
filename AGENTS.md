@@ -623,7 +623,8 @@ non-ASCII names; deep and empty directories) is served and reachable from
 the guest; `Install-BlorgFS.ps1` installs and `B:` mounts; the volume names
 its file system, says it is read-only and answers a statistics query
 (`volume`); the tree on `B:` matches the corpus path for path and size for
-size;
+size; 32 overlapped `FileStream`s read a file nothing has cached yet
+(`overlapped`);
 `Test-BlorgCorrectness.ps1` passes; server errors reach a program as the
 Win32 error it expects (a missing file is `FileNotFound`, a missing
 directory `DirectoryNotFound`, reading past the end returns 0 bytes);
@@ -652,6 +653,7 @@ in `tools/blorg`. Guest code runs in Windows PowerShell 5.1: no PowerShell
 | Run a local script in it | `blorg guest ps ./thing.ps1 -Arg value` |
 | Copy in / out | `blorg guest push ./dir C:/x/dir`, `blorg guest pull C:/x/file .` |
 | Reboot and wait | `blorg guest reboot` |
+| Settle it for a measurement | `blorg guest quiet` |
 | Checkpoint / go back | `blorg guest snapshot clean`, `blorg guest revert clean` |
 | See the screen (bugcheck?) | `blorg guest screenshot screen.png` |
 | SSH is down, Windows is not | `blorg guest qga-exec 'Get-NetAdapter'` |
@@ -726,7 +728,8 @@ job succeeded, whatever its guest tests said), without Driver Verifier
 afterwards, with `blorg` on `PATH` and `$SESSION_OUT`
 (`guest-results/session/`) for files to bring back. This is how to work in
 a guest without a KVM host of your own. The script never changes the
-verdict above it.
+verdict above it. With `compare_run_id` it also finds a second build's
+package in `$COMPARE_PACKAGE`, to load both drivers in one guest.
 
 To run the pipeline for a pushed commit from a shell, use the GitHub CLI:
 `gh workflow run build.yml --ref <branch>` builds, packages and guest-tests
@@ -1525,6 +1528,45 @@ counter reset does not touch it. A second run against the same files is
 served from RAM at thousands of MB/s with no paging reads at all, so a sweep
 without a real reset measures that from the second row onward. `sc stop` cannot provide that
 reset -- it wedges in `STOP_PENDING` (see "Debugging the VM" above).
+
+**Mixed readers are reported apart.** `blend` runs players, copies, random
+and overlapped readers and file opens together, each with its own p1, p50,
+p90, p95, p99 and max; pooled, a copy's reads would hide the player's. It
+needs one file of 64 MB or more per reader and enough smaller ones for the
+opens, none read since boot. A p99 over fewer than 1000 samples is flagged. A
+player's missed deadlines count against the driver only when `late wakes` is
+near zero: otherwise the guest's scheduler held the thread.
+Opens are timed from when each was due, one after another, so at a rate the
+guest cannot keep up with their latency is a growing queue; `open alone` is
+what one open took.
+
+```bash
+PerfHarness.exe blend B:\bench 12 player=2 copy=1 random=1 overlapped=8 open=20
+PerfHarness.exe overlapped B:\bench\1.bin 64 32 5
+```
+
+The other workloads each hold one pattern: `seq`, `rand`, `demux` (a
+container's interleaved tracks), `mixed` (sequential, then seeking, on one
+handle), `compete` (two handles on one file) and `meta` (enumerate and open).
+`streams <dir> 1 <secs> pace=<KBps>` is a lone player. `PerfHarness.exe` with
+no arguments prints the usage of each.
+
+**Quiet the test guest first.** `blorg guest quiet` turns off Defender,
+search indexing and scheduled maintenance, then waits for five idle seconds;
+it exits 1 if the guest will not settle or Driver Verifier is on. Boot with
+`GUEST_CPUS` below `nproc` and it also gives the vCPUs processors of their
+own. Coefficient of variation over repeated runs in one guest, before and
+after, quiet always second:
+
+| | as booted | quiet |
+|---|---|---|
+| Overlapped reads, depth 16, MB/s | 15.3% | 7.6% |
+| Opens under load, p50 | 62.0% | 11.3% |
+| Opens under load, p99 | 77.3% | 13.9% |
+
+**Compare two drivers in one guest,** alternating them (`compare_run_id`,
+[The guest in CI](#the-guest-in-ci)), with no other run active. GitHub's
+runners differ by up to 2x, so runs on two of them do not compare.
 
 Workload commands reset the counters first, so the numbers are attributable to
 the workload. `--report` writes flat `key=value` metrics for
