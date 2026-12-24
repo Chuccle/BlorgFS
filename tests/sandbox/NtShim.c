@@ -878,6 +878,10 @@ static void RequireCompletable(PIRP Irp)
 // Only the IRPs the driver allocates have a completion routine here. It must
 // keep the IRP, which has nowhere further to go, and may have freed it.
 //
+// The I/O manager frees any other once it is completed. The test keeps the
+// IRP to look at its result, so what a driver still holding the stack
+// location could follow is poisoned instead.
+//
 VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
 {
     (void)PriorityBoost;
@@ -893,6 +897,15 @@ VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
     }
 
     RequireCompletable(Irp);
+
+    if (Irp->Dispatched)
+    {
+        KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+
+        memset(&Irp->StackLocation->FileObject, 0xDD, sizeof(Irp->StackLocation->FileObject));
+        memset(&Irp->StackLocation->DeviceObject, 0xDD, sizeof(Irp->StackLocation->DeviceObject));
+        memset(&Irp->StackLocation->Parameters, 0xDD, sizeof(Irp->StackLocation->Parameters));
+    }
 
     Irp->Completed = TRUE;
     Irp->Outstanding = FALSE;

@@ -94,6 +94,8 @@
                        the holder answers, and a refused oplock is answered
           turns        plaintext pass only, while nothing has cached the file:
                        a file's reads finish ahead of the backlog of another
+          closing      overlapped handles closed by another thread mid-read:
+                       every read finishes and the guest survives
           correctness  tools\Test-BlorgCorrectness.ps1 (size, hash, range,
                        reread, tail) against the same server
           errors       what the server answers reaches a program as the
@@ -1084,6 +1086,129 @@ public static class BlorgOverlapped {
             $same = [System.Linq.Enumerable]::SequenceEqual($got, $want)
             "32 overlapped streams over $($want.Length) bytes: same=$same" | Write-StepLog -Log $log
             if (-not $same) { return 'overlapped reads returned other bytes than the server' }
+            $true
+        } | Out-Null
+
+        # Overlapped handles closed by another thread while their reads are
+        # being issued and are still outstanding, on a file nothing has cached.
+        # Each round moves the close a little later, across the eight reads.
+        # Every read must finish, with the right bytes or refused because the
+        # handle was closed first; the guest must survive it.
+        Invoke-Step 'closing' -NeedsMount {
+            param($log)
+            if (-not ('BlorgClosing' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class BlorgClosing {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(IntPtr file, IntPtr buffer, uint length, IntPtr read, IntPtr overlapped);
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    const int Reads = 8;
+    const int Block = 65536;
+    const int ErrorInvalidHandle = 6;
+    const int ErrorIoPending = 997;
+    const uint StatusFileClosed = 0xC0000128;
+
+    public static string Run(string path, byte[] want) {
+        int blocks = want.Length / Block, rounds = blocks / Reads;
+        int size = Marshal.SizeOf(typeof(NativeOverlapped));
+        int served = 0, refused = 0, late = 0;
+        var events = new ManualResetEvent[Reads];
+        var overlapped = new IntPtr[Reads];
+        var buffers = new IntPtr[Reads];
+        var issued = new bool[Reads];
+        var got = new byte[Block];
+        for (int i = 0; i < Reads; i++) {
+            events[i] = new ManualResetEvent(false);
+            overlapped[i] = Marshal.AllocHGlobal(size);
+            buffers[i] = Marshal.AllocHGlobal(Block);
+        }
+
+        // A read left outstanding owns its memory, so nothing is freed when
+        // this throws.
+        for (int round = 0; round < rounds; round++) {
+            IntPtr file = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+            if (file == new IntPtr(-1)) { throw new Win32Exception(); }
+            int go = 0, outstanding = 0, spin = round * 100;
+            var closer = new Thread(() => {
+                while (Volatile.Read(ref go) == 0) { }
+                Thread.SpinWait(spin);
+                CloseHandle(file);
+                for (int i = 0; i < Reads; i++) { if (Volatile.Read(ref issued[i]) && !events[i].WaitOne(0)) { outstanding++; } }
+            });
+            for (int i = 0; i < Reads; i++) { issued[i] = false; events[i].Reset(); }
+            closer.Start();
+            Volatile.Write(ref go, 1);
+            for (int i = 0; i < Reads; i++) {
+                long offset = (long)Position(round, i, blocks) * Block;
+                var request = new NativeOverlapped {
+                    OffsetLow = (int)offset, OffsetHigh = 0, EventHandle = events[i].SafeWaitHandle.DangerousGetHandle()
+                };
+                Marshal.StructureToPtr(request, overlapped[i], false);
+                if (ReadFile(file, buffers[i], Block, IntPtr.Zero, overlapped[i])) { Volatile.Write(ref issued[i], true); continue; }
+                int error = Marshal.GetLastWin32Error();
+                if (error == ErrorIoPending) { Volatile.Write(ref issued[i], true); }
+                else if (error != ErrorInvalidHandle) { throw new Win32Exception(error); }
+            }
+            closer.Join();
+            late += outstanding;
+            for (int i = 0; i < Reads; i++) {
+                if (!issued[i]) { refused++; continue; }
+                if (!events[i].WaitOne(60000)) { throw new TimeoutException("a read of a closed handle never finished"); }
+                var result = (NativeOverlapped)Marshal.PtrToStructure(overlapped[i], typeof(NativeOverlapped));
+                uint status = (uint)result.InternalLow.ToInt64();
+                if (status == StatusFileClosed) { refused++; continue; }
+                if (status != 0 || result.InternalHigh.ToInt64() != Block) {
+                    throw new IOException("a read finished with status 0x" + status.ToString("X8") + " and " + result.InternalHigh + " bytes");
+                }
+                Marshal.Copy(buffers[i], got, 0, Block);
+                int at = Position(round, i, blocks) * Block;
+                for (int b = 0; b < Block; b++) {
+                    if (got[b] != want[at + b]) { throw new IOException("wrong byte at " + (at + b)); }
+                }
+                served++;
+            }
+        }
+
+        for (int i = 0; i < Reads; i++) {
+            events[i].Dispose();
+            Marshal.FreeHGlobal(overlapped[i]);
+            Marshal.FreeHGlobal(buffers[i]);
+        }
+        if (late == 0) { throw new InvalidOperationException("no read was outstanding when its handle closed"); }
+        return rounds + " handles: " + served + " reads served, " + refused + " refused, " + late + " outstanding at the close";
+    }
+
+    // Scattered, so that read-ahead has not already cached the next.
+    static int Position(int round, int read, int blocks) {
+        return (round * Reads + read) * 167 % blocks;
+    }
+}
+'@
+            }
+
+            $req = [System.Net.HttpWebRequest]::Create("$backendUrl/get_file?path=/large/closing.bin")
+            $req.Timeout = 120000
+            $req.ReadWriteTimeout = 120000
+            $resp = $req.GetResponse()
+            try {
+                $ms = New-Object System.IO.MemoryStream
+                $resp.GetResponseStream().CopyTo($ms)
+                $want = $ms.ToArray()
+            } finally { $resp.Close() }
+
+            [BlorgClosing]::Run("${Drive}:\large\closing.bin", $want) | Write-StepLog -Log $log
             $true
         } | Out-Null
 

@@ -242,6 +242,7 @@ NTSTATUS BlorgCreateCCB(_Outptr_result_nullonfailure_ CCB** Ccb, const DEVICE_OB
     ccb->NodeTypeCode = BLORGFS_CCB_SIGNATURE;
     ccb->NodeByteSize = sizeof(CCB);
     ccb->SearchPattern.Buffer = NULL;
+    ExInitializeRundownProtection(&ccb->CacheMapRundown);
 
     *Ccb = ccb;
 

@@ -136,8 +136,15 @@ typedef struct _MODEL_DEVICE_OBJECT
 
 static MODEL_DEVICE_OBJECT* ModelDevice = NULL;
 
+//
+// The one oplock request granted on the volume and not yet broken.
+//
+static PIRP OplockGranted = NULL;
+
 PDEVICE_OBJECT StructsModelCreateVolume(VOID)
 {
+    OplockGranted = NULL;
+
     ModelDevice = (MODEL_DEVICE_OBJECT*)calloc(1, sizeof(MODEL_DEVICE_OBJECT));
 
     KmSchedNoteAllocation(ModelDevice, sizeof(MODEL_DEVICE_OBJECT));
@@ -180,6 +187,29 @@ VOID ShimRefuseNextOplockRequest(VOID)
     InterlockedExchange(&OplockRefused, 1);
 }
 
+BOOLEAN ShimOplockGranted(VOID)
+{
+    KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 0);
+
+    return NULL != OplockGranted;
+}
+
+//
+// Breaks it, which completes its IRP, as another handle's open would. That
+// can be before FsRtlOplockFsctrl has returned to the driver.
+//
+VOID ShimBreakGrantedOplock(VOID)
+{
+    KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 1);
+
+    PIRP irp = OplockGranted;
+
+    OplockGranted = NULL;
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+}
+
 //
 // Grants a request by holding its IRP until a break, and refuses one by
 // completing the IRP there and then, under the lock its caller holds.
@@ -191,6 +221,7 @@ NTSTATUS FsRtlOplockFsctrl(POPLOCK Oplock, PIRP Irp, ULONG OpenCount)
 
     if (InterlockedExchange(&OplockRefused, 0))
     {
+        KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
         Irp->IoStatus.Status = STATUS_OPLOCK_NOT_GRANTED;
         Irp->Completed = TRUE;
         Irp->CompletionCount++;
@@ -198,6 +229,12 @@ NTSTATUS FsRtlOplockFsctrl(POPLOCK Oplock, PIRP Irp, ULONG OpenCount)
     }
 
     IoMarkIrpPending(Irp);
+
+    KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 1);
+    OplockGranted = Irp;
+
+    KmSchedYield();
+
     return STATUS_PENDING;
 }
 

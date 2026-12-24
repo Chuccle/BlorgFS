@@ -766,6 +766,8 @@ typedef struct _CCB
     // changed.
     //
     LONG ReadAheadAgreement;
+
+    EX_RUNDOWN_REF CacheMapRundown; // Held by each use of the handle's cache map, waited for by cleanup (Read.c)
 } CCB, * PCCB;
 
 #define CCB_FLAG_MATCH_ALL 0x0001
@@ -777,7 +779,8 @@ CHECK_PADDING_BETWEEN(CCB, CurrentIndex, SearchPattern);
 CHECK_PADDING_BETWEEN(CCB, SearchPattern, Entries);
 CHECK_PADDING_BETWEEN(CCB, Entries, ReadAheadGranularity);
 CHECK_PADDING_BETWEEN(CCB, ReadAheadGranularity, ReadAheadAgreement);
-CHECK_PADDING_END(CCB, ReadAheadAgreement);
+CHECK_PADDING_BETWEEN(CCB, ReadAheadAgreement, CacheMapRundown);
+CHECK_PADDING_END(CCB, CacheMapRundown);
 
 typedef PFCB PVCB;
 

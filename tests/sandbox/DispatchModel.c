@@ -37,22 +37,39 @@
 VOID CcInitializeCacheMap(PFILE_OBJECT F, PCC_FILE_SIZES S, BOOLEAN P, PCACHE_MANAGER_CALLBACKS C, PVOID Ctx)
 {
     (void)S; (void)P; (void)C; (void)Ctx;
+    KmSchedNoteAccess(&F->PrivateCacheMap, 1);
     F->PrivateCacheMap = F;
 }
 
 BOOLEAN CcUninitializeCacheMap(PFILE_OBJECT F, PLARGE_INTEGER T, PVOID E)
 {
     (void)T; (void)E;
+    KmSchedNoteAccess(&F->PrivateCacheMap, 1);
     F->PrivateCacheMap = NULL;
     return TRUE;
+}
+
+//
+// The real copies go through PrivateCacheMap without looking for one. The
+// caller must also keep it from being torn down meanwhile, so the access is
+// registered: an exploration with race detection on reports a teardown that
+// nothing orders against the copy.
+//
+static VOID CcUseCacheMap(PFILE_OBJECT F, const char* Api)
+{
+    KmSchedNoteAccess(&F->PrivateCacheMap, 0);
+
+    if (!F->PrivateCacheMap)
+    {
+        KmReportViolation(KmViolationLifetime, "%s on a file object with no cache map", Api);
+    }
 }
 
 //
 // Cc keeps the read-ahead granule in each file object's private cache map,
 // which the model does not have, so what the driver last told it is kept
 // here instead, for the first eight file objects a test reads through. The
-// real one writes through PrivateCacheMap without looking, so a call without
-// a cache map is reported.
+// real one writes through PrivateCacheMap too (CcUseCacheMap).
 //
 #define SHIM_READ_AHEAD_FILES 8
 
@@ -68,10 +85,7 @@ VOID CcSetReadAheadGranularity(PFILE_OBJECT F, ULONG G)
 {
     InterlockedIncrement(&ShimReadAheadGranularitySetCount);
 
-    if (!F->PrivateCacheMap)
-    {
-        KmReportViolation(KmViolationLifetime, "CcSetReadAheadGranularity on a file object with no cache map");
-    }
+    CcUseCacheMap(F, "CcSetReadAheadGranularity");
 
     for (ULONG i = 0; i < SHIM_READ_AHEAD_FILES; ++i)
     {
@@ -177,10 +191,8 @@ VOID ShimSetNextCcCopyReadInformation(ULONG Information)
     InterlockedExchange(&CcCopyReadInformation, (LONG)Information);
 }
 
-BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T)
+static BOOLEAN CcCopy(BOOLEAN W, PIO_STATUS_BLOCK S)
 {
-    (void)F; (void)O; (void)L; (void)B; (void)T;
-
     if (!W && InterlockedCompareExchange(&CcCopyReadForceMiss, 0, 1))
     {
         return FALSE;
@@ -197,11 +209,22 @@ BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID
     return TRUE;
 }
 
+BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T)
+{
+    (void)O; (void)L; (void)B; (void)T;
+
+    CcUseCacheMap(F, "CcCopyReadEx");
+
+    return CcCopy(W, S);
+}
+
 //
 // Cc's asynchronous copy, as measured on the kernel: TRUE means taken, and
 // the callback runs later at PASSIVE_LEVEL on another thread, with the MDL
-// still locked. The work item stands in for that thread; the IoStatus is written before the callback, as Cc writes it, so a
-// completion that ignores a failure is caught.
+// still locked. The work item stands in for that thread; the IoStatus is
+// written before the callback, as Cc writes it, so a completion that ignores a
+// failure is caught. The callback can also finish before the call returns, so
+// the return is a step of its own that depends on the IRP S is in.
 //
 static SHIM_CC_ASYNC CcAsyncNext = ShimCcAsyncPends;
 static NTSTATUS CcAsyncStatus = STATUS_SUCCESS;
@@ -221,6 +244,12 @@ VOID ShimForceNextCcAsyncCopyRead(SHIM_CC_ASYNC How, NTSTATUS Status)
     CcAsyncStatus = Status;
 }
 
+VOID ShimClearCcMisses(VOID)
+{
+    InterlockedExchange(&CcCopyReadForceMiss, 0);
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncPends, STATUS_SUCCESS);
+}
+
 static VOID CcAsyncWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 {
     (void)DeviceObject;
@@ -238,6 +267,8 @@ static VOID CcAsyncWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 BOOLEAN CcAsyncCopyRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T, PCC_ASYNC_READ_CONTEXT C)
 {
     (void)O; (void)W; (void)B; (void)T;
+
+    CcUseCacheMap(F, "CcAsyncCopyRead");
 
     const SHIM_CC_ASYNC how = CcAsyncNext;
     const NTSTATUS status = CcAsyncStatus;
@@ -263,16 +294,21 @@ BOOLEAN CcAsyncCopyRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PV
     pended->Length = L;
 
     IoQueueWorkItem(pended->WorkItem, CcAsyncWorker, DelayedWorkQueue, pended);
+
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(S, sizeof(*S), 0);
+
     return TRUE;
 }
 
 //
 // FsRtlCopyRead is the real fast-I/O read helper, which takes the FCB
 // resource and calls CcCopyRead. The driver wraps it only to time the
-// wait, so the model reproduces the part the wrapper depends on -- the
-// TRUE/FALSE contract -- and routes the copy through the same
-// CcCopyReadEx stub above so ShimForceNextCcCopyReadMiss still steers
-// both paths from one place.
+// wait, so the model reproduces what the wrapper and cleanup depend on --
+// the TRUE/FALSE contract, and that the cache map is looked for and used
+// under the resource -- and routes the copy through the same CcCopy as
+// CcCopyReadEx so ShimForceNextCcCopyReadMiss still steers both paths from
+// one place.
 //
 BOOLEAN FsRtlCopyRead(
     PFILE_OBJECT FileObject,
@@ -284,14 +320,31 @@ BOOLEAN FsRtlCopyRead(
     PIO_STATUS_BLOCK IoStatus,
     PDEVICE_OBJECT DeviceObject)
 {
-    (void)LockKey; (void)DeviceObject;
+    (void)FileOffset; (void)Length; (void)LockKey; (void)Buffer; (void)DeviceObject;
 
-    return CcCopyReadEx(FileObject, FileOffset, Length, Wait, Buffer, IoStatus, NULL);
+    const PERESOURCE resource = ((PFSRTL_ADVANCED_FCB_HEADER)FileObject->FsContext)->Resource;
+    BOOLEAN handled = FALSE;
+
+    FsRtlEnterFileSystem();
+
+    if (ExAcquireResourceSharedLite(resource, Wait))
+    {
+        KmSchedNoteAccess(&FileObject->PrivateCacheMap, 0);
+
+        handled = (NULL != FileObject->PrivateCacheMap) && CcCopy(Wait, IoStatus);
+        ExReleaseResourceLite(resource);
+    }
+
+    FsRtlExitFileSystem();
+
+    return handled;
 }
 
 VOID CcMdlRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, PMDL* M, PIO_STATUS_BLOCK S)
 {
-    (void)F; (void)O; (void)L;
+    (void)O; (void)L;
+
+    CcUseCacheMap(F, "CcMdlRead");
 
     if (M)
     {

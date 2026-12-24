@@ -1575,6 +1575,7 @@ TEST_F(ReadTest, FastIoReadCountsOnlyHandledReads)
     unsigned char buffer[64] = {};
 
     file.FsContext = Fcb;
+    file.PrivateCacheMap = &file;
 
     const ULONG64 samples = BlorgStatisticsForCurrentProcessor()->UserReadSamples;
     const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
@@ -1831,6 +1832,32 @@ TEST_F(ReadAheadHandleTest, AReadFinishingAfterCleanupDoesNotTouchTheCacheMap)
     EXPECT_EQ(STATUS_SUCCESS, late->Irp.IoStatus.Status);
     EXPECT_EQ(votes + 1, stats->ReadAdaptVotesShrink) << "the late read did not close the window this test is about";
     EXPECT_EQ(sets, ShimReadAheadGranularitySets());
+}
+
+//
+// An oplock break can let a read go after its handle was closed. Cleanup has
+// run by then, so a cache map made for that read would never be torn down, and
+// would hold the file open for good.
+//
+TEST_F(ReadAheadHandleTest, AReadReleasedAfterCleanupIsRefusedACacheMap)
+{
+    Fcb->UncleanCount = 1;
+
+    ShimForceNextOplockCheck(STATUS_PENDING);
+    ReadRequest* parked = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &parked->Irp));
+
+    ReadRequest* cleanup = PrepareRead(Fcb, 0, 0, 0);
+    cleanup->Stack.MajorFunction = IRP_MJ_CLEANUP;
+    cleanup->Stack.FileObject = &parked->FileObject;
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCleanup, Volume, &cleanup->Irp));
+
+    ShimAcknowledgeOplockBreak();
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, parked->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_FILE_CLOSED, parked->Irp.IoStatus.Status);
+    EXPECT_EQ(nullptr, parked->FileObject.PrivateCacheMap);
 }
 
 ///////////////////////////////////////////////////////////////////////////

@@ -46,6 +46,9 @@ extern "C" {
 #ifndef STATUS_NO_MORE_FILES
 #define STATUS_NO_MORE_FILES             ((NTSTATUS)0x80000006L)
 #endif
+#ifndef STATUS_FILE_CLOSED
+#define STATUS_FILE_CLOSED               ((NTSTATUS)0xC0000128L)
+#endif
 #ifndef STATUS_END_OF_FILE
 #define STATUS_END_OF_FILE               ((NTSTATUS)0xC0000011L)
 #endif
