@@ -151,14 +151,8 @@ PDEVICE_OBJECT StructsModelCreateVolume(VOID)
 
     ModelDevice->Object.DeviceExtension = &ModelDevice->Extension;
 
-    BLORGFS_VDO_DEVICE_EXTENSION* extension = &ModelDevice->Extension;
-
-    ExInitializeNPagedLookasideList(&extension->NonPagedNodeLookasideList, NULL, NULL, 0, sizeof(NON_PAGED_NODE), 'NPN', 0);
-    ExInitializePagedLookasideList(&extension->FcbLookasideList, NULL, NULL, 0, sizeof(FCB), 'FCB', 0);
-    ExInitializePagedLookasideList(&extension->DcbLookasideList, NULL, NULL, 0, sizeof(DCB), 'DCB', 0);
-    ExInitializePagedLookasideList(&extension->CcbLookasideList, NULL, NULL, 0, sizeof(CCB), 'CCB', 0);
-
-    InitializeListHead(&extension->NotifyList);
+    BlorgInitializeNodeLookasides((PDEVICE_OBJECT)ModelDevice);
+    InitializeListHead(&ModelDevice->Extension.NotifyList);
 
     return (PDEVICE_OBJECT)ModelDevice;
 }
@@ -172,10 +166,7 @@ VOID StructsModelDestroyVolume(PDEVICE_OBJECT VolumeDeviceObject)
         return;
     }
 
-    ExDeleteNPagedLookasideList(&device->Extension.NonPagedNodeLookasideList);
-    ExDeletePagedLookasideList(&device->Extension.FcbLookasideList);
-    ExDeletePagedLookasideList(&device->Extension.DcbLookasideList);
-    ExDeletePagedLookasideList(&device->Extension.CcbLookasideList);
+    BlorgDeleteNodeLookasides(VolumeDeviceObject);
 
     free(device);
     ModelDevice = NULL;

@@ -82,23 +82,6 @@ typedef struct _CHANGE_FEED_STATE
 static CHANGE_FEED_STATE ChangeFeed;
 
 //
-// The final component's offset within Path, in bytes: what
-// FsRtlNotifyFullReportChange is told separates the directory from the
-// name. Zero for the root itself, which has no parent to report into.
-//
-static USHORT ChangeFeedNameOffset(const UNICODE_STRING* Path)
-{
-    USHORT chars = Path->Length / sizeof(WCHAR);
-
-    while (chars > 0 && L'\\' != Path->Buffer[chars - 1])
-    {
-        chars--;
-    }
-
-    return (chars * sizeof(WCHAR) == Path->Length) ? 0 : C_CAST(USHORT, chars * sizeof(WCHAR));
-}
-
-//
 // Reports each change to the volume's directory-change notification
 // package, which completes the NOTIFY_CHANGE_DIRECTORY IRPs watching its
 // parent (DirCtrl.c). The kind of a created or removed path is not known
@@ -116,9 +99,9 @@ static VOID ChangeFeedNotify(const CHANGE_BATCH* Batch)
     for (SIZE_T i = 0; i < Batch->Count; ++i)
     {
         const CHANGE_ENTRY* entry = &Batch->Entries[i];
-        USHORT nameOffset = ChangeFeedNameOffset(&entry->Path);
+        UNICODE_STRING name;
 
-        if (0 == nameOffset)
+        if (!BlorgSplitPath(&entry->Path, NULL, &name))
         {
             continue;
         }
@@ -140,7 +123,7 @@ static VOID ChangeFeedNotify(const CHANGE_BATCH* Batch)
             devExt->NotifySync,
             &devExt->NotifyList,
             C_CAST(PSTRING, &entry->Path),
-            nameOffset,
+            C_CAST(USHORT, entry->Path.Length - name.Length),
             NULL,
             NULL,
             filter,

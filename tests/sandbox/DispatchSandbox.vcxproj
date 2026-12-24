@@ -181,6 +181,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="SubtreeResponse.h" />
+    <ClInclude Include="InsertUnderVcb.h" />
     <ClInclude Include="KernelModel.h" />
     <ClInclude Include="NtShim.h" />
     <ClInclude Include="FsRtlShim.h" />
