@@ -65,6 +65,9 @@ VOID ShimForceNextOplockRequestExclusive(VOID);
 VOID ShimRefuseNextOplockRequest(VOID);
 VOID ShimForceNextCcCopyReadMiss(VOID);
 VOID ShimForceNextCcAsyncCopyRead(SHIM_CC_ASYNC How, NTSTATUS Status);
+
+// Takes back a miss or an asynchronous outcome that no read used up.
+VOID ShimClearCcMisses(VOID);
 VOID ShimSetNextCcCopyReadInformation(ULONG Information);
 VOID ShimSetCcCopyReadTicks(LONG64 Ticks);
 

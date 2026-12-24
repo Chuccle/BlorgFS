@@ -15,6 +15,9 @@
 // Two reads only: a third would go out on the empty link and its completion
 // would release a stranded one.
 //
+// The others close a handle while each kind of cached read of it is running
+// (ReadAcquireCacheMap in Read.c, CleanupVolume in Cleanup.c).
+//
 
 #include <gtest/gtest.h>
 
@@ -24,6 +27,7 @@ extern "C" {
 }
 
 #include "DeviceKindScope.h"
+#include "SchedProof.h"
 
 namespace
 {
@@ -169,6 +173,299 @@ void FairTeardown(void* Parameter)
     StructsModelDestroyVolume(proof->Volume);
 }
 
+//
+// How a cached read uses the handle's cache map.
+//
+enum CloseKind
+{
+    CloseCopied,    // copied by CcCopyReadEx, on a map it makes itself
+    CloseMdl,       // CcMdlRead, on a map it makes itself
+    ClosePosted,    // the same as CloseCopied, on a system worker
+    CloseRefused,   // refused by the cache manager, and fetched uncached
+    CloseAsync,     // finished later by the cache manager, on another thread
+    CloseAsyncTwo,  // the same, beside a copied read of the same handle
+    CloseFastIo     // FsRtlCopyRead, which holds the FCB resource
+};
+
+struct CloseRead
+{
+    IO_STACK_LOCATION Stack;
+    IRP Irp;
+    unsigned char Buffer[kLength];
+};
+
+//
+// One handle, read by one thread and cleaned up by another, as when a program
+// closes an overlapped handle while it reads. The third thread is the system's
+// worker.
+//
+struct CloseProof
+{
+    CloseKind Kind;
+    PDEVICE_OBJECT Volume;
+    PFCB Fcb;
+    CCB Ccb;
+    FILE_OBJECT FileObject;
+    CloseRead First;
+    CloseRead Read;
+    CloseRead Second;
+    IO_STACK_LOCATION CleanupStack;
+    IRP CleanupIrp;
+    IO_STATUS_BLOCK FastStatus;
+    BOOLEAN FastHandled;
+    LONG GranuleSets;
+
+    long Served;
+    long Refused;
+    long Wrong;
+    long GranuleMoved;
+};
+
+void PrepareCloseRead(CloseProof* proof, CloseRead* read, BOOLEAN Mdl)
+{
+    memset(read, 0, sizeof(*read));
+    read->Stack.MajorFunction = IRP_MJ_READ;
+    read->Stack.MinorFunction = Mdl ? IRP_MN_MDL : 0;
+    read->Stack.FileObject = &proof->FileObject;
+    read->Stack.DeviceObject = proof->Volume;
+    read->Stack.Parameters.Read.Length = kLength;
+    read->Irp.StackLocation = &read->Stack;
+
+    if (!Mdl)
+    {
+        read->Irp.MdlAddress = IoAllocateMdl(read->Buffer, kLength, FALSE, FALSE, nullptr);
+    }
+}
+
+//
+// A thread starts after everything CloseSetup did, which race detection does
+// not know: setup releases the proof itself, and each thread acquires it.
+//
+CloseProof* CloseThreadStart(void* Parameter)
+{
+    KmSchedNoteAcquire(Parameter);
+
+    return (CloseProof*)Parameter;
+}
+
+void CloseReadThread(void* Parameter)
+{
+    CloseProof* proof = CloseThreadStart(Parameter);
+
+    if (CloseFastIo == proof->Kind)
+    {
+        LARGE_INTEGER offset = {};
+
+        proof->FastHandled = BlorgFastIoRead(&proof->FileObject, &offset, kLength, TRUE, 0,
+            proof->Read.Buffer, &proof->FastStatus, proof->Volume);
+        return;
+    }
+
+    ShimCallDriver(BlorgRead, proof->Volume, &proof->Read.Irp);
+}
+
+void CloseSecondThread(void* Parameter)
+{
+    CloseProof* proof = CloseThreadStart(Parameter);
+
+    ShimCallDriver(BlorgRead, proof->Volume, &proof->Second.Irp);
+}
+
+void CloseCleanupThread(void* Parameter)
+{
+    CloseProof* proof = CloseThreadStart(Parameter);
+
+    ShimCallDriver(BlorgCleanup, proof->Volume, &proof->CleanupIrp);
+}
+
+void CloseWorkerThread(void* Parameter)
+{
+    CloseThreadStart(Parameter);
+
+    ShimDrainWorkItems();
+}
+
+void CloseSetup(void* Parameter)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        { SandboxStepDeliver, (const unsigned char*)"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ",
+          sizeof("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ") - 1, STATUS_SUCCESS, FALSE }
+    };
+
+    CloseProof* proof = (CloseProof*)Parameter;
+
+    SandboxInitialize();
+    BlorgReadInit();
+    BlorgStatisticsReset();
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+    ShimReadAheadGranularityReset();
+    global.ReadFairFetches = READ_FAIR_FETCHES;
+    global.ReadAheadGranularity = READ_AHEAD_GRANULARITY;
+    global.ReadAheadMaxGranularity = READ_AHEAD_MAX_GRANULARITY;
+    global.ReadAheadAdapt = TRUE;
+
+    proof->Volume = StructsModelCreateVolume();
+    global.VolumeDeviceObject = proof->Volume;
+
+    UNICODE_STRING name;
+    name.Buffer = const_cast<PWSTR>(L"\\media\\clip.bin");
+    name.Length = (USHORT)(wcslen(name.Buffer) * sizeof(wchar_t));
+    name.MaximumLength = name.Length;
+
+    BlorgCreateFCB(&proof->Fcb, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, proof->Volume, 4096);
+    InitializeListHead(&proof->Fcb->Links);
+    proof->Fcb->UncleanCount = 1;
+
+    memset(&proof->Ccb, 0, sizeof(proof->Ccb));
+    proof->Ccb.NodeTypeCode = BLORGFS_CCB_SIGNATURE;
+    proof->Ccb.NodeByteSize = sizeof(CCB);
+    ExInitializeRundownProtection(&proof->Ccb.CacheMapRundown);
+
+    memset(&proof->FileObject, 0, sizeof(proof->FileObject));
+    proof->FileObject.FsContext = proof->Fcb;
+    proof->FileObject.FsContext2 = &proof->Ccb;
+    proof->FileObject.DeviceObject = proof->Volume;
+    proof->FileObject.SectionObjectPointer = &proof->Fcb->NonPaged->SectionObjectPointers;
+
+    PrepareCloseRead(proof, &proof->First, FALSE);
+    PrepareCloseRead(proof, &proof->Read, CloseMdl == proof->Kind);
+    PrepareCloseRead(proof, &proof->Second, FALSE);
+    proof->FastHandled = FALSE;
+
+    memset(&proof->CleanupStack, 0, sizeof(proof->CleanupStack));
+    memset(&proof->CleanupIrp, 0, sizeof(proof->CleanupIrp));
+    proof->CleanupStack.MajorFunction = IRP_MJ_CLEANUP;
+    proof->CleanupStack.FileObject = &proof->FileObject;
+    proof->CleanupStack.DeviceObject = proof->Volume;
+    proof->CleanupIrp.StackLocation = &proof->CleanupStack;
+
+    //
+    // A handle that has been read before has its map, and the read under
+    // proof is the one that shrinks its read-ahead granule.
+    //
+    if (CloseAsync == proof->Kind || CloseAsyncTwo == proof->Kind || CloseFastIo == proof->Kind)
+    {
+        ShimCallDriver(BlorgRead, proof->Volume, &proof->First.Irp);
+
+        proof->Ccb.ReadAheadAgreement = 1;
+        proof->Fcb->ReadAheadConsumedBytes = 4ull * READ_AHEAD_GRANULARITY;
+        proof->Fcb->ReadAheadFetchedBytes = 64ull * READ_AHEAD_GRANULARITY;
+    }
+
+    proof->GranuleSets = ShimReadAheadGranularitySets();
+
+    if (CloseRefused == proof->Kind)
+    {
+        ShimForceNextCcCopyReadMiss();
+        ShimForceNextCcAsyncCopyRead(ShimCcAsyncRefuses, STATUS_SUCCESS);
+    }
+    else if (CloseAsync == proof->Kind || CloseAsyncTwo == proof->Kind)
+    {
+        ShimForceNextCcCopyReadMiss();
+    }
+
+    KmSchedNoteRelease(proof);
+
+    if (ClosePosted == proof->Kind)
+    {
+        BlorgFsdPostRequest(&proof->Read.Irp);
+    }
+    else
+    {
+        KmSchedSpawn(CloseReadThread, proof);
+    }
+
+    if (CloseAsyncTwo == proof->Kind)
+    {
+        KmSchedSpawn(CloseSecondThread, proof);
+    }
+
+    KmSchedSpawn(CloseCleanupThread, proof);
+
+    if (ClosePosted == proof->Kind || CloseAsync == proof->Kind || CloseAsyncTwo == proof->Kind)
+    {
+        KmSchedSpawn(CloseWorkerThread, proof);
+    }
+}
+
+//
+// Every read completes once, with its bytes or refused, and leaves no map on a
+// handle that is closed. A forced miss a refused read did not use up is
+// cleared for the next schedule.
+//
+void CloseTeardown(void* Parameter)
+{
+    CloseProof* proof = (CloseProof*)Parameter;
+
+    do
+    {
+        SandboxDrainCompletions();
+    } while (ShimDrainWorkItems() > 0);
+
+    BOOLEAN served = proof->FastHandled;
+
+    if (CloseFastIo != proof->Kind)
+    {
+        CloseRead* reads[] = { &proof->Read, &proof->Second };
+
+        for (int i = 0; i < ((CloseAsyncTwo == proof->Kind) ? 2 : 1); ++i)
+        {
+            const NTSTATUS status = reads[i]->Irp.IoStatus.Status;
+
+            proof->Wrong += 1 != reads[i]->Irp.CompletionCount ||
+                (STATUS_SUCCESS != status && STATUS_FILE_CLOSED != status);
+        }
+
+        served = (STATUS_SUCCESS == proof->Read.Irp.IoStatus.Status);
+    }
+
+    proof->Served += served;
+    proof->Refused += !served;
+    proof->Wrong += (nullptr != proof->FileObject.PrivateCacheMap) || 1 != proof->CleanupIrp.CompletionCount;
+    proof->GranuleMoved += (ShimReadAheadGranularitySets() != proof->GranuleSets);
+
+    ShimClearCcMisses();
+
+    for (CloseRead* read : { &proof->First, &proof->Read, &proof->Second })
+    {
+        if (read->Irp.MdlAddress)
+        {
+            IoFreeMdl(read->Irp.MdlAddress);
+        }
+    }
+
+    global.VolumeDeviceObject = nullptr;
+
+    BlorgCleanupWskClient();
+    BlorgFreeFileContext(proof->Fcb, proof->Volume);
+    StructsModelDestroyVolume(proof->Volume);
+}
+
+//
+// The cache map is a registered access, so a teardown that nothing orders
+// against a use of it is reported as a race.
+//
+void ProveClose(CloseKind Kind, CloseProof* proof)
+{
+    const ULONG granularity = global.ReadAheadGranularity;
+    const ULONG maxGranularity = global.ReadAheadMaxGranularity;
+    const BOOLEAN adapt = global.ReadAheadAdapt;
+
+    *proof = {};
+    proof->Kind = Kind;
+
+    Prove(CloseSetup, CloseTeardown, proof);
+
+    global.ReadAheadGranularity = granularity;
+    global.ReadAheadMaxGranularity = maxGranularity;
+    global.ReadAheadAdapt = adapt;
+
+    EXPECT_EQ(0, proof->Wrong) << "a read finished wrongly, or left a cache map behind";
+    EXPECT_GT(proof->Served, 0) << "no schedule served the read";
+    EXPECT_GT(proof->Refused, 0) << "no schedule ran the cleanup first";
+}
+
 class ReadSchedTest : public ::testing::Test
 {
 protected:
@@ -205,6 +502,61 @@ TEST_F(ReadSchedTest, NoInterleavingStrandsAHeldRead)
     EXPECT_GT(proof.Held, 0) << "no schedule held a read";
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
+}
+
+TEST_F(ReadSchedTest, NoInterleavingTakesTheCacheMapFromACopiedRead)
+{
+    static CloseProof proof;
+
+    ProveClose(CloseCopied, &proof);
+}
+
+TEST_F(ReadSchedTest, NoInterleavingTakesTheCacheMapFromAMdlRead)
+{
+    static CloseProof proof;
+
+    ProveClose(CloseMdl, &proof);
+}
+
+TEST_F(ReadSchedTest, NoInterleavingTakesTheCacheMapFromAPostedRead)
+{
+    static CloseProof proof;
+
+    ProveClose(ClosePosted, &proof);
+}
+
+TEST_F(ReadSchedTest, NoInterleavingTakesTheCacheMapFromARefusedRead)
+{
+    static CloseProof proof;
+
+    ProveClose(CloseRefused, &proof);
+}
+
+TEST_F(ReadSchedTest, NoInterleavingTakesTheCacheMapFromAReadTheCacheManagerFinishes)
+{
+    static CloseProof proof;
+
+    ProveClose(CloseAsync, &proof);
+
+    EXPECT_GT(proof.GranuleMoved, 0) << "no schedule moved the read-ahead granule";
+}
+
+TEST_F(ReadSchedTest, NoInterleavingTakesTheCacheMapFromAPairOfReads)
+{
+    static CloseProof proof;
+
+    ProveClose(CloseAsyncTwo, &proof);
+
+    EXPECT_GT(proof.GranuleMoved, 0) << "no schedule moved the read-ahead granule";
+}
+
+TEST_F(ReadSchedTest, NoInterleavingTakesTheCacheMapFromAFastRead)
+{
+    static CloseProof proof;
+
+    ProveClose(CloseFastIo, &proof);
+
+    EXPECT_GT(proof.GranuleMoved, 0) << "no schedule moved the read-ahead granule";
 }
 
 } // namespace

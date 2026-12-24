@@ -658,20 +658,32 @@ static VOID ReadFairGiveBack(ULONG Fetches)
 }
 
 //
+// Keeps the handle's cache map from being torn down until ReadReleaseCacheMap:
+// cleanup waits for every read holding it (CleanupVolume). FALSE means the
+// handle has been cleaned up, or is being, and has no map to use or make.
+//
+static BOOLEAN ReadAcquireCacheMap(PFILE_OBJECT FileObject)
+{
+    return ExAcquireRundownProtection(&C_CAST(PCCB, FileObject->FsContext2)->CacheMapRundown);
+}
+
+static VOID ReadReleaseCacheMap(PFILE_OBJECT FileObject)
+{
+    ExReleaseRundownProtection(&C_CAST(PCCB, FileObject->FsContext2)->CacheMapRundown);
+}
+
+//
 // Tells Cc this handle's read-ahead granule, and returns whether it did. The
 // granule is in the handle's private cache map, which Cc writes without
 // looking for one, and a handle can be cleaned up while a read of it is still
-// finishing. So the map is checked and written under the FCB resource, which
-// cleanup holds to tear it down (CleanupVolume).
+// finishing.
 //
-// Cc holds the resource shared while it reads ahead, so another handle's open
-// or cleanup may be queued for it behind the network. Passing those waiters
-// (ExAcquireSharedStarveExclusive) keeps this from waiting there with them.
-//
-static BOOLEAN ReadSetGranularity(PFCB Fcb, PFILE_OBJECT FileObject, ULONG Granularity)
+static BOOLEAN ReadSetGranularity(PFILE_OBJECT FileObject, ULONG Granularity)
 {
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquireSharedStarveExclusive(Fcb->Header.Resource, TRUE);
+    if (!ReadAcquireCacheMap(FileObject))
+    {
+        return FALSE;
+    }
 
     const BOOLEAN mapped = (NULL != FileObject->PrivateCacheMap);
 
@@ -681,7 +693,7 @@ static BOOLEAN ReadSetGranularity(PFCB Fcb, PFILE_OBJECT FileObject, ULONG Granu
         C_CAST(PCCB, FileObject->FsContext2)->ReadAheadGranularity = Granularity;
     }
 
-    ExReleaseResourceLite(Fcb->Header.Resource);
+    ReadReleaseCacheMap(FileObject);
 
     return mapped;
 }
@@ -851,7 +863,7 @@ static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
         ? ((current > PAGE_SIZE) ? (current / 2) : PAGE_SIZE)
         : ((current < ceiling) ? (current * 2) : ceiling);
 
-    if (next == current || !ReadSetGranularity(Fcb, FileObject, next))
+    if (next == current || !ReadSetGranularity(FileObject, next))
     {
         return;
     }
@@ -1658,6 +1670,94 @@ static NTSTATUS ReadCachedAsync(PIRP Irp, PFCB Fcb, PFILE_OBJECT FileObject, PLA
 }
 
 //
+// Reads through the handle's cache map, made on its first read. The caller
+// keeps the map from being torn down (ReadAcquireCacheMap).
+//
+static NTSTATUS ReadCached(PIRP Irp, PIO_STACK_LOCATION IrpSp, PFCB Fcb)
+{
+    LARGE_INTEGER startingByte = IrpSp->Parameters.Read.ByteOffset;
+
+    if (!IrpSp->FileObject->PrivateCacheMap)
+    {
+        BLORGFS_PRINT("Initialize cache mapping.\n");
+
+        CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &Fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, Fcb);
+
+        if (0 != global.ReadAheadGranularity && ReadSetGranularity(IrpSp->FileObject, global.ReadAheadGranularity))
+        {
+            Fcb->ReadAheadFetchedBytes = 0;
+            Fcb->ReadAheadConsumedBytes = 0;
+        }
+    }
+
+    ULONG realLength = 0;
+    NTSTATUS trimStatus = ReadTrimToFileSize(Fcb->Header.FileSize, startingByte, IrpSp->Parameters.Read.Length, Irp, &realLength);
+
+    if (!NT_SUCCESS(trimStatus))
+    {
+        return trimStatus;
+    }
+
+    BLORGFS_PRINT("Cached read.\n");
+
+    if (!FlagOn(IrpSp->MinorFunction, IRP_MN_MDL))
+    {
+        const ULONG_PTR context = C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]);
+        const BOOLEAN mayWait = BooleanFlagOn(context, IRP_CONTEXT_FLAG_WAIT) && !BooleanFlagOn(context, IRP_CONTEXT_FLAG_IN_FSP);
+        PVOID systemBuffer = (!Irp->MdlAddress) ? Irp->UserBuffer : MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+
+        if (!systemBuffer)
+        {
+           return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        __try
+        {
+            if (!CcCopyReadEx(IrpSp->FileObject,
+                &startingByte,
+                realLength,
+                mayWait,
+                systemBuffer,
+                &Irp->IoStatus,
+                Irp->Tail.Overlay.Thread))
+            {
+                return ReadCachedAsync(Irp, Fcb, IrpSp->FileObject, &startingByte, realLength);
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
+            return GetExceptionCode();
+        }
+    }
+    else
+    {
+        BLORGFS_PRINT("MDL read.\n");
+
+        __try
+        {
+            CcMdlRead(IrpSp->FileObject,
+                &startingByte,
+                realLength,
+                &Irp->MdlAddress,
+                &Irp->IoStatus);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
+            return GetExceptionCode();
+        }
+    }
+
+    const NTSTATUS result = Irp->IoStatus.Status;
+    NT_ASSERT(NT_SUCCESS(result));
+
+    ReadCachedSucceeded(Irp, Fcb, realLength);
+
+    return result;
+}
+
+//
 // Volume IRP_MJ_READ handler: validates the node/request, then dispatches to
 // either the non-cached path (paging reads served inline by a direct async
 // HTTP fetch) or the cached path
@@ -1711,6 +1811,13 @@ static NTSTATUS ReadCachedAsync(PIRP Irp, PFCB Fcb, PFILE_OBJECT FileObject, PLA
 // network round trip. An MDL read is the exception: CcMdlRead has no form that
 // does not wait, so it waits wherever it runs, and one an oplock break parked
 // runs on a system worker.
+//
+// A cached read uses the handle's cache map, and an overlapped handle can be
+// closed on another thread meanwhile, so the close waits for the read to let
+// go of the map (ReadAcquireCacheMap). It waits only for reads of that handle,
+// and not for the network: one Cc finishes later, or fetched as an uncached
+// one is, has let go by then. A read an oplock break lets go after the handle
+// was cleaned up is refused, as nothing would tear down a map made for it.
 //
 // Paging reads advance this reader's stream tracker and then go straight
 // to a direct fetch. Lookahead is Cc's alone: it reads ahead of the
@@ -1966,81 +2073,21 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         return ReadUncached(Irp, fcb, &version, realLength, speculative);
     }
 
-    if (!IrpSp->FileObject->PrivateCacheMap)
+    //
+    // A pended read may be finished, and its IRP freed, before ReadCached
+    // returns. The file object outlasts the release: closing the handle, which
+    // holds a reference, waits for it.
+    //
+    PFILE_OBJECT fileObject = IrpSp->FileObject;
+
+    if (!ReadAcquireCacheMap(fileObject))
     {
-        BLORGFS_PRINT("Initialize cache mapping.\n");
-
-        CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, fcb);
-
-        if (0 != global.ReadAheadGranularity && ReadSetGranularity(fcb, IrpSp->FileObject, global.ReadAheadGranularity))
-        {
-            fcb->ReadAheadFetchedBytes = 0;
-            fcb->ReadAheadConsumedBytes = 0;
-        }
+        return STATUS_FILE_CLOSED;
     }
 
-    NTSTATUS trimStatus = ReadTrimToFileSize(fcb->Header.FileSize, startingByte, bytesLength, Irp, &realLength);
+    result = ReadCached(Irp, IrpSp, fcb);
 
-    if (!NT_SUCCESS(trimStatus))
-    {
-        return trimStatus;
-    }
-
-    BLORGFS_PRINT("Cached read.\n");
-
-    if (!FlagOn(IrpSp->MinorFunction, IRP_MN_MDL))
-    {
-        const ULONG_PTR context = C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]);
-        const BOOLEAN mayWait = BooleanFlagOn(context, IRP_CONTEXT_FLAG_WAIT) && !BooleanFlagOn(context, IRP_CONTEXT_FLAG_IN_FSP);
-        PVOID systemBuffer = (!Irp->MdlAddress) ? Irp->UserBuffer : MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
-
-        if (!systemBuffer)
-        {
-           return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        __try
-        {
-            if (!CcCopyReadEx(IrpSp->FileObject,
-                &startingByte,
-                realLength,
-                mayWait,
-                systemBuffer,
-                &Irp->IoStatus,
-                Irp->Tail.Overlay.Thread))
-            {
-                return ReadCachedAsync(Irp, fcb, IrpSp->FileObject, &startingByte, realLength);
-            }
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
-            return GetExceptionCode();
-        }
-    }
-    else
-    {
-        BLORGFS_PRINT("MDL read.\n");
-
-        __try
-        {
-            CcMdlRead(IrpSp->FileObject,
-                &startingByte,
-                realLength,
-                &Irp->MdlAddress,
-                &Irp->IoStatus);
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
-            return GetExceptionCode();
-        }
-    }
-
-    result = Irp->IoStatus.Status;
-    NT_ASSERT(NT_SUCCESS(result));
-
-    ReadCachedSucceeded(Irp, fcb, realLength);
+    ReadReleaseCacheMap(fileObject);
 
     return result;
 }

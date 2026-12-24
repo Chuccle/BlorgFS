@@ -21,9 +21,11 @@
 // shared-oplock grants already consult FileLock, so a dead handle's
 // locks must not outlive it once IRP_MJ_LOCK_CONTROL lands.
 //
-// The handle's cache map is torn down under the resource too, as fastfat
-// does: a read of the handle can still be finishing, and may be about to
-// change the map's read-ahead granule (ReadSetGranularity, Read.c).
+// The handle's cache map goes only once no read is using it, and none can
+// start to (ReadAcquireCacheMap, Read.c). That is waited for before the
+// resource is taken, so only this close waits, and not other handles' opens
+// and closes of the file. The map is torn down under the resource, which is
+// what fast I/O holds while it uses one.
 //
 static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
 {
@@ -39,6 +41,11 @@ static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT
         case BLORGFS_DCB_SIGNATURE:
         case BLORGFS_ROOT_DCB_SIGNATURE:
         {
+            if (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node))
+            {
+                ExWaitForRundownProtectionRelease(&C_CAST(PCCB, fileObject->FsContext2)->CacheMapRundown);
+            }
+
             ExAcquireResourceExclusiveLite(node->Header.Resource, TRUE);
             IoRemoveShareAccess(fileObject, &node->ShareAccess);
 
