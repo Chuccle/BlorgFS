@@ -74,11 +74,13 @@ function Get-VcVars {
 
 #
 # One entry per proof. Bound is deliberately explicit and visible in the
-# output: a reader should never have to guess what "SUCCESS" covered.
+# output: a reader should never have to guess what "SUCCESS" covered. Source
+# is the driver file proved, whose harness is its name with Harness after it.
 #
 $proofs = @(
     @{
         Name     = 'TlsDerReadTlv'
+        Source   = 'Tls'
         Function = 'TlsDerReadTlvHarness'
         Unwind   = 12
         Covers   = 'DER tag/length reads over every input up to an 8-byte buffer'
@@ -86,6 +88,7 @@ $proofs = @(
     }
     @{
         Name     = 'TlsExtractSpki'
+        Source   = 'Tls'
         Function = 'TlsExtractSpkiHarness'
         Unwind   = 12
         Covers   = 'the public key span of every certificate up to 40 bytes'
@@ -93,12 +96,35 @@ $proofs = @(
     }
     @{
         Name     = 'TlsCertificateVerify'
+        Source   = 'Tls'
         Function = 'TlsCertificateVerifyHarness'
         Unwind   = 12
         Covers   = 'the signature of every CertificateVerify message up to 80 bytes'
         Break    = 'rLen > 32 || sLen > 32', 'sLen > 32'
     }
+    @{
+        Name     = 'TlsNextRecord'
+        Source   = 'TlsRecord'
+        Function = 'TlsNextRecordHarness'
+        Unwind   = 2
+        Covers   = 'the next record of every accumulator, whatever bytes are in it'
+        Break    = 'payloadLength > TLS_RECORD_CIPHERTEXT_MAX', 'FALSE'
+    }
+    @{
+        Name     = 'TlsReceive'
+        Source   = 'TlsRecord'
+        Function = 'TlsReceiveHarness'
+        Unwind   = 2
+        Covers   = 'the receive behind every partial record an accumulator can be left with'
+        Break    = '(BlorgTlsRecvCapacity - Socket->TlsRecvLength) < TLS_RECORD_MAX_BYTES', 'FALSE'
+    }
 )
+
+#
+# Tls.c compiles without Driver.h; the rest need the sandbox's kernel.
+#
+$sandbox = @('-DBLORGFS_SANDBOX_BUILD', '-DBLORGFS_KERNEL_BUILD', '-I', (Join-Path $repoRoot 'tests\sandbox'))
+$defines = @{ Tls = @(); TlsRecord = $sandbox }
 
 $cbmc = Get-Cbmc
 $vcvars = Get-VcVars
@@ -124,12 +150,12 @@ New-Item -ItemType Directory -Force $brokenDir | Out-Null
 function Invoke-Harness {
     param($Proof, [string[]]$Extra = @())
 
-    & $runner @Extra (Join-Path $repoRoot 'tests\sandbox\verification\TlsDerHarness.c') `
+    & $runner @Extra (Join-Path $repoRoot "tests\sandbox\verification\$($Proof.Source)Harness.c") `
         '--function' $Proof.Function `
         '--bounds-check' '--pointer-check' '--pointer-overflow-check' `
         '--drop-unused-functions' `
         '--unwind' $Proof.Unwind '--unwinding-assertions' `
-        '-I' $sourceDir '-I' $repoRoot
+        '-I' $sourceDir '-I' $repoRoot @($defines[$Proof.Source])
 }
 
 #
@@ -155,15 +181,16 @@ function Test-Proof {
         return
     }
 
-    $source = Get-Content -Raw -Encoding utf8 (Join-Path $sourceDir 'Tls.c')
+    $file = "$($Proof.Source).c"
+    $source = Get-Content -Raw -Encoding utf8 (Join-Path $sourceDir $file)
     $find, $replace = $Proof.Break
 
     if (($source.Length - $source.Replace($find, '').Length) -ne $find.Length) {
-        "the check it removes is not in Tls.c exactly once: $find"
+        "the check it removes is not in $file exactly once: $find"
         return
     }
 
-    Set-Content -Encoding utf8 (Join-Path $brokenDir 'Tls.c') $source.Replace($find, $replace)
+    Set-Content -Encoding utf8 (Join-Path $brokenDir $file) $source.Replace($find, $replace)
 
     if (-not (Invoke-Harness $Proof '-I', $brokenDir | Where-Object { $_ -match 'VERIFICATION FAILED' })) {
         "still not refuted with this check removed: $find"
