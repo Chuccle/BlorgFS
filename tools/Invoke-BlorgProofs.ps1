@@ -14,10 +14,10 @@
     needed more iterations than the bound allows the run FAILS rather than
     silently proving a truncated program.
 
-    Each proof must be falsifiable to be worth anything. The negative control
-    for TlsDerReadTlv: delete `C_CAST(ULONG, End - p) < lenBytes` from its
-    length-byte check in Tls.c and re-run -- "cursor never moves past the end"
-    must go to FAILURE. Restore it afterwards and confirm SUCCESS returns.
+    A proof that cannot fail is worth nothing, so each harness runs three
+    times: on the real source, which must verify; with a probe in every
+    branch that asserts, each of which must be reached; and against a copy
+    of the source with one check removed (Break below), which must fail.
 
 .PARAMETER Harness
     Run only the harness whose name matches. Default: all of them.
@@ -74,17 +74,124 @@ function Get-VcVars {
 
 #
 # One entry per proof. Bound is deliberately explicit and visible in the
-# output: a reader should never have to guess what "SUCCESS" covered.
+# output: a reader should never have to guess what "SUCCESS" covered. Source
+# is the driver file proved, whose harness is its name with Harness after it.
 #
 $proofs = @(
     @{
         Name     = 'TlsDerReadTlv'
-        Source   = 'tests\sandbox\verification\TlsDerHarness.c'
+        Source   = 'Tls'
         Function = 'TlsDerReadTlvHarness'
         Unwind   = 12
         Covers   = 'DER tag/length reads over every input up to an 8-byte buffer'
+        Break    = 'C_CAST(ULONG, End - p) < lenBytes)', 'FALSE)'
+    }
+    @{
+        Name     = 'TlsExtractSpki'
+        Source   = 'Tls'
+        Function = 'TlsExtractSpkiHarness'
+        Unwind   = 12
+        Covers   = 'the public key span of every certificate up to 40 bytes'
+        Break    = 'C_CAST(ULONG, End - p) < len)', 'FALSE)'
+    }
+    @{
+        Name     = 'TlsCertificateVerify'
+        Source   = 'Tls'
+        Function = 'TlsCertificateVerifyHarness'
+        Unwind   = 12
+        Covers   = 'the signature of every CertificateVerify message up to 80 bytes'
+        Break    = 'rLen > 32 || sLen > 32', 'sLen > 32'
+    }
+    @{
+        Name     = 'TlsNextRecord'
+        Source   = 'TlsRecord'
+        Function = 'TlsNextRecordHarness'
+        Unwind   = 2
+        Covers   = 'the next record of every accumulator, whatever bytes are in it'
+        Break    = 'payloadLength > TLS_RECORD_CIPHERTEXT_MAX', 'FALSE'
+    }
+    @{
+        Name     = 'TlsReceive'
+        Source   = 'TlsRecord'
+        Function = 'TlsReceiveHarness'
+        Unwind   = 2
+        Covers   = 'the receive behind every partial record an accumulator can be left with'
+        Break    = '(BlorgTlsRecvCapacity - Socket->TlsRecvLength) < TLS_RECORD_MAX_BYTES', 'FALSE'
+    }
+    @{
+        Name     = 'TlsHandshakeRecord'
+        Source   = 'TlsHandshake'
+        Function = 'TlsHandshakeRecordHarness'
+        Unwind   = 6
+        Covers   = 'any record in any state of the handshake'
+        Break    = '!Ctx->SawCertVerify || TLS_HASH_LEN != msgBodyLen', 'TLS_HASH_LEN != msgBodyLen'
+    }
+    @{
+        Name     = 'TlsHandshakeReceive'
+        Source   = 'TlsHandshake'
+        Function = 'TlsHandshakeReceiveHarness'
+        Unwind   = 3
+        Covers   = 'what every receive of the handshake leads to'
+        Break    = 'NT_SUCCESS(Status) && 0 == BytesTransferred', 'FALSE'
+    }
+    @{
+        Name     = 'RegistryConfig'
+        Source   = 'Registry'
+        Function = 'RegistryConfigHarness'
+        Unwind   = 36
+        Covers   = 'every answer the registry can give, strings up to 14 characters'
+        Break    = 'info->DataLength > BufferSize ||', ''
+    }
+    @{
+        Name     = 'DirCtrlEnumerate'
+        Source   = 'DirCtrl'
+        Function = 'DirCtrlEnumerateHarness'
+        Unwind   = 6
+        Covers   = 'any four entries, names of any length, into a buffer of any length'
+        Break    = 'RtlZeroMemory(Entry, EntryBytes);', 'RtlZeroMemory(Entry, NameOffset + Name->Length);'
+    }
+    @{
+        Name     = 'FileInfoQuery'
+        Source   = 'FileInfo'
+        Function = 'FileInfoQueryHarness'
+        Unwind   = 3
+        Covers   = 'every class, into a buffer of any length'
+        Break    = 'RtlZeroMemory(reply, minimum);', ''
+    }
+    @{
+        Name     = 'VolumeInfoQuery'
+        Source   = 'VolumeInfo'
+        Function = 'VolumeInfoQueryHarness'
+        Unwind   = 3
+        Covers   = 'every class, into a buffer of any length'
+        Break    = 'RtlZeroMemory(reply, minimum);', ''
+    }
+    @{
+        Name     = 'StatisticsReset'
+        Source   = 'Statistics'
+        Function = 'StatisticsResetHarness'
+        Unwind   = 600
+        Covers   = 'any counters on two processors, any fetches in flight'
+        Break    = 'BLORGFS_STAT_ADD(FetchesIssued, BlorgReadFetchesInFlight());', ''
+    }
+    @{
+        Name     = 'StatisticsOutlier'
+        Source   = 'Statistics'
+        Function = 'StatisticsOutlierHarness'
+        Unwind   = 17
+        Covers   = 'any number of fetches, queries and resets sharing the outlier records'
+        Break    = 'const ULONG64 seen = StatisticsSlow.Seen;', 'KeReleaseSpinLock(&StatisticsSlow.Lock, oldIrql); const ULONG64 seen = StatisticsSlow.Seen;'
     }
 )
+
+#
+# Tls.c compiles without Driver.h; the rest need the sandbox's kernel.
+#
+$sandbox = @('-DBLORGFS_SANDBOX_BUILD', '-DBLORGFS_KERNEL_BUILD', '-I', (Join-Path $repoRoot 'tests\sandbox'))
+$defines = @{
+    Tls = @(); TlsRecord = $sandbox; TlsHandshake = $sandbox; Registry = $sandbox; DirCtrl = $sandbox
+    FileInfo = $sandbox; VolumeInfo = $sandbox; Statistics = $sandbox
+}
 
 $cbmc = Get-Cbmc
 $vcvars = Get-VcVars
@@ -96,6 +203,67 @@ call "$vcvars" >nul 2>&1
 "$cbmc" %*
 "@ | Set-Content -Encoding ascii $runner
 
+$sourceDir = Join-Path $repoRoot 'src'
+$brokenDir = Join-Path $env:TEMP 'blorgfs-cbmc-broken'
+New-Item -ItemType Directory -Force $brokenDir | Out-Null
+
+#
+# CBMC's report on one harness, Extra first so that an include path in it is
+# searched before the driver's. No 2>&1 here: in Windows PowerShell 5.1
+# redirecting a native executable's stderr wraps every line in an
+# ErrorRecord and trips $ErrorActionPreference='Stop' even when CBMC exits
+# 0. CBMC writes its verdict to stdout, which is all this needs.
+#
+function Invoke-Harness {
+    param($Proof, [string[]]$Extra = @())
+
+    & $runner @Extra (Join-Path $repoRoot "tests\sandbox\verification\$($Proof.Source)Harness.c") `
+        '--function' $Proof.Function `
+        '--bounds-check' '--pointer-check' '--pointer-overflow-check' `
+        '--object-bits' '10' '--drop-unused-functions' `
+        '--unwind' $Proof.Unwind '--unwinding-assertions' `
+        '-I' $sourceDir '-I' $repoRoot @($defines[$Proof.Source])
+}
+
+#
+# What is wrong with one proof, or nothing if it holds.
+#
+function Test-Proof {
+    param($Proof)
+
+    $output = Invoke-Harness $Proof
+
+    if (-not ($output -match 'VERIFICATION SUCCESSFUL')) {
+        'not verified'
+        $output | Where-Object { $_ -cmatch 'FAILURE|ERROR|error' } | Select-Object -First 10
+        return
+    }
+
+    $probes = @(Invoke-Harness $Proof '-DBLORGFS_PROOF_REACHABILITY_PROBE' | Where-Object { $_ -match 'reached: ' })
+    $missed = @($probes | Where-Object { $_ -notmatch 'FAILURE' })
+
+    if (($probes.Count -eq 0) -or ($missed.Count -ne 0)) {
+        'vacuous: a branch it asserts in is never reached'
+        $missed
+        return
+    }
+
+    $file = "$($Proof.Source).c"
+    $source = Get-Content -Raw -Encoding utf8 (Join-Path $sourceDir $file)
+    $find, $replace = $Proof.Break
+
+    if (($source.Length - $source.Replace($find, '').Length) -ne $find.Length) {
+        "the check it removes is not in $file exactly once: $find"
+        return
+    }
+
+    Set-Content -Encoding utf8 (Join-Path $brokenDir $file) $source.Replace($find, $replace)
+
+    if (-not (Invoke-Harness $Proof '-I', $brokenDir | Where-Object { $_ -match 'VERIFICATION FAILED' })) {
+        "still not refuted with this check removed: $find"
+    }
+}
+
 Write-Host "==> CBMC proofs ($([IO.Path]::GetFileName($cbmc)))" -ForegroundColor Cyan
 
 $failed = 0
@@ -105,55 +273,19 @@ foreach ($proof in $proofs) {
     if ($Harness -and $proof.Name -notlike "*$Harness*") { continue }
 
     $ran++
+    $problem = @(Test-Proof $proof)
 
-    $args = @(
-        (Join-Path $repoRoot $proof.Source),
-        '--function', $proof.Function,
-        '--bounds-check',
-        '--pointer-check',
-        '--drop-unused-functions',
-        '--unwind', $proof.Unwind,
-        '--unwinding-assertions',
-        '-I', $repoRoot
-    )
-
-    #
-    # No 2>&1 here: in Windows PowerShell 5.1 redirecting a native
-    # executable's stderr wraps every line in an ErrorRecord and trips
-    # $ErrorActionPreference='Stop' even when CBMC exits 0. CBMC writes its
-    # verdict to stdout, which is all this needs.
-    #
-    $output = & $runner @args
-    $verified = ($output -match 'VERIFICATION SUCCESSFUL')
-
-    #
-    # Second pass: the same harness with an assert(0) compiled in. It MUST
-    # fail. If it passes, the harness body is unreachable and the first
-    # pass proved properties of code that never runs -- which is not a
-    # weaker result, it is a meaningless one. A loop truncated by too small
-    # an -unwind does exactly this and reports VERIFICATION SUCCESSFUL
-    # while checking nothing.
-    #
-    $probeArgs = $args + @('-DBLORGFS_PROOF_REACHABILITY_PROBE')
-    $probeOutput = & $runner @probeArgs
-    $reachable = ($probeOutput -match 'VERIFICATION FAILED')
-
-    if ($verified -and -not $reachable) {
-        $failed++
-        Write-Host ("  VACUOUS   {0}  --  harness body is unreachable; the proof checked nothing" -f $proof.Name) -ForegroundColor Red
-        continue
-    }
-
-    if ($verified) {
+    if ($problem.Count -eq 0) {
         Write-Host ("  PROVED    {0}  --  {1} (unwind {2})" -f $proof.Name, $proof.Covers, $proof.Unwind) -ForegroundColor Green
     }
     else {
         $failed++
         Write-Host ("  FAILED    {0}" -f $proof.Name) -ForegroundColor Red
-        $output | Where-Object { $_ -match 'FAILURE' } | Select-Object -First 10 | ForEach-Object { Write-Host "            $_" }
+        $problem | ForEach-Object { Write-Host "            $_" }
     }
 }
 
+Remove-Item -Recurse $brokenDir -ErrorAction SilentlyContinue
 Remove-Item $runner -ErrorAction SilentlyContinue
 
 if ($ran -eq 0) { throw "No harness matched '$Harness'." }

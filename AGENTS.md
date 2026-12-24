@@ -492,6 +492,32 @@ from a read, for each way a cached read uses one.
 Break the driver on purpose and see the proof fail before trusting it. Look
 for the passed count rather than the exit code: under wine a crash exits 0.
 
+### CBMC proofs
+
+`tools\Invoke-BlorgProofs.ps1` proves, over every input up to each harness's
+size:
+
+- `Tls.c`: the certificate parsing.
+- `TlsRecord.c`: whatever a server sends, a record taken lies inside what was
+  received and the next receive has room for the rest of a partial one.
+- `TlsHandshake.c`: no record writes past the flight or the transcript, nothing
+  is sent before the server has proved it holds the pinned key, and a handshake
+  ends once. The cryptography is a stand-in.
+- `Registry.c`: no registry reads or writes out of bounds or leaves a setting at
+  a value the driver does not accept.
+- `DirCtrl.c`, `FileInfo.c`, `VolumeInfo.c`: a reply ends inside the caller's
+  buffer and holds no byte the driver did not write.
+- `Statistics.c`: a reset leaves nothing of the last window but the fetches in
+  flight. However many threads share the outlier records, a query returns the
+  newest ones, whole and in order.
+
+Harnesses record a large copy instead of making it, because CBMC runs out of
+memory on one, and define every function they reach, because CBMC 6 fails a
+call without a body. It gives a wide string literal no size. Each proof runs
+three times: on the source, which must verify; with a probe in every branch
+that asserts, each of which must be reached; and with one check removed, which
+must fail.
+
 ### Load buffering
 
 Weak memory (`KmSchedSetWeakMemory`) never returns a write not yet made,
