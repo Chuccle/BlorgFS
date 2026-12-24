@@ -33,6 +33,7 @@
 
 #define READ_FAIR_BUDGET (PAGE_SIZE * 512)
 
+#define READ_FAIR_FETCHES 16
 #define READ_FAIR_MAX_FETCHES 32
 
 #define SUBTREE_ENTRIES 2048u
@@ -96,17 +97,11 @@ VOID BlorgCountCreate(NTSTATUS Status);
 _Dispatch_type_(IRP_MJ_CLOSE)                    DRIVER_DISPATCH BlorgClose;
 _Dispatch_type_(IRP_MJ_READ)                     DRIVER_DISPATCH BlorgRead;
 
-BOOLEAN BlorgFastIoRead(
-    PFILE_OBJECT FileObject,
-    PLARGE_INTEGER FileOffset,
-    ULONG Length,
-    BOOLEAN Wait,
-    ULONG LockKey,
-    PVOID Buffer,
-    PIO_STATUS_BLOCK IoStatus,
-    PDEVICE_OBJECT DeviceObject);
+FAST_IO_READ BlorgFastIoRead;
 
 VOID BlorgReadInit(VOID);
+
+VOID BlorgReadCloseCacheMap(PFILE_OBJECT FileObject);
 
 ULONG BlorgReadFetchesInFlight(VOID);
 
@@ -155,6 +150,8 @@ extern struct GLOBAL
     ULONG ReadAheadMaxGranularity;
 
     ULONG ReadFairBudget;
+
+    ULONG ReadFairFetches;
 
     PSECURITY_DESCRIPTOR FileSecurityDescriptor;
 

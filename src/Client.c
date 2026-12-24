@@ -15,7 +15,6 @@
 
 #define HTTP_TAG 'PTTH'
 #define HTTP_REQUEST_TAG 'qHPB'
-#define HTTP_URL_TAG 'uHPB'
 
 #define HTTP_MAX_HEADERS 64
 #define HTTP_INITIAL_RECV_CAPACITY (PAGE_SIZE * 4)
@@ -142,9 +141,6 @@ typedef struct _HTTP_CONTEXT
     PCHAR RequestBuffer;
 
     PCHAR TlsSendRecord;
-    PCHAR TlsSendPlaintext;
-    ULONG TlsSendRecordCapacity;
-    ULONG TlsSendPlaintextCapacity;
 
     PCHAR Buffer;
 
@@ -159,25 +155,10 @@ typedef struct _HTTP_CONTEXT
 
     union
     {
-        struct
-        {
-            PBLORG_DIRINFO_COMPLETION Routine;
-        } DirInfo;
-
-        struct
-        {
-            PBLORG_FILEINFO_COMPLETION Routine;
-        } FileInfo;
-
-        struct
-        {
-            PBLORG_FILEREAD_COMPLETION Routine;
-        } FileRead;
-
-        struct
-        {
-            PBLORG_CHANGES_COMPLETION Routine;
-        } Changes;
+        PBLORG_DIRINFO_COMPLETION DirInfo;
+        PBLORG_FILEINFO_COMPLETION FileInfo;
+        PBLORG_FILEREAD_COMPLETION FileRead;
+        PBLORG_CHANGES_COMPLETION Changes;
     } Completion;
 
     PVOID CallerContext;
@@ -489,89 +470,26 @@ static BOOLEAN HttpIsCharacterSafeForUrl(UCHAR C)
     return FALSE;
 }
 
-static NTSTATUS HttpUrlEncodePathToAnsi(const UNICODE_STRING* InputString, SIZE_T Reserve, PANSI_STRING OutputString)
+// In place is safe if Utf8 starts at least 2 * Length past Cursor.
+static PCHAR HttpEncodePath(PCHAR Cursor, const CHAR* Utf8, ULONG Length)
 {
-    UTF8_STRING utf8String;
-
-    NTSTATUS status = RtlUnicodeStringToUTF8String(&utf8String, InputString, TRUE);
-    if (!NT_SUCCESS(status))
+    for (ULONG i = 0; i < Length; i++)
     {
-        return status;
-    }
-
-    PUCHAR utf8Buffer = C_CAST(PUCHAR, utf8String.Buffer);
-    ULONG utf8Length = utf8String.Length;
-    SIZE_T encodedLength = 0;
-
-    for (ULONG i = 0; i < utf8Length; i++)
-    {
-        UCHAR c = utf8Buffer[i];
-        encodedLength += HttpIsCharacterSafeForUrl(c) ? 1 : 3;
-    }
-
-    if (Reserve > MAXUSHORT || encodedLength + Reserve + 1 > MAXUSHORT)
-    {
-        RtlFreeUTF8String(&utf8String);
-        return STATUS_NAME_TOO_LONG;
-    }
-
-    OutputString->Buffer = C_CAST(PCHAR, ExAllocatePoolUninitialized(
-        NonPagedPoolNx,
-        encodedLength + Reserve + 1,
-        HTTP_URL_TAG
-    ));
-
-    if (NULL == OutputString->Buffer)
-    {
-        RtlFreeUTF8String(&utf8String);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    OutputString->MaximumLength = C_CAST(USHORT, encodedLength + Reserve + 1);
-
-    ULONG j = 0;
-    status = STATUS_SUCCESS;
-
-    for (ULONG i = 0; i < utf8Length; i++)
-    {
-        UCHAR c = utf8Buffer[i];
+        const UCHAR c = C_CAST(UCHAR, Utf8[i]);
 
         if (HttpIsCharacterSafeForUrl(c))
         {
-            if (j + 1 > C_CAST(ULONG, encodedLength))
-            {
-                status = STATUS_BUFFER_OVERFLOW;
-                break;
-            }
-
-            OutputString->Buffer[j++] = C_CAST(CHAR, c);
+            *Cursor++ = C_CAST(CHAR, c);
         }
         else
         {
-            if (j + 3 > C_CAST(ULONG, encodedLength))
-            {
-                status = STATUS_BUFFER_OVERFLOW;
-                break;
-            }
-
-            OutputString->Buffer[j++] = '%';
-            OutputString->Buffer[j++] = C_CAST(CHAR, HEX_TO_CHAR((c >> 4) & 0xF));
-            OutputString->Buffer[j++] = C_CAST(CHAR, HEX_TO_CHAR(c & 0xF));
+            *Cursor++ = '%';
+            *Cursor++ = C_CAST(CHAR, HEX_TO_CHAR((c >> 4) & 0xF));
+            *Cursor++ = C_CAST(CHAR, HEX_TO_CHAR(c & 0xF));
         }
     }
 
-    OutputString->Buffer[j] = '\0';
-    OutputString->Length = C_CAST(USHORT, j);
-
-    RtlFreeUTF8String(&utf8String);
-
-    if (!NT_SUCCESS(status))
-    {
-        ExFreePool(OutputString->Buffer);
-        OutputString->Buffer = NULL;
-    }
-
-    return status;
+    return Cursor;
 }
 
 static NTSTATUS HttpDecodeName(flatbuffers_string_t Utf8, PWCH* Cursor, PWCH* Name, PSIZE_T NameLength)
@@ -990,11 +908,6 @@ static VOID HttpFreeContext(HTTP_CONTEXT* Ctx)
         ExFreePool(Ctx->TlsSendRecord);
     }
 
-    if (Ctx->TlsSendPlaintext)
-    {
-        ExFreePool(Ctx->TlsSendPlaintext);
-    }
-
     ExFreePool(Ctx);
 
     HttpReleaseActive();
@@ -1030,46 +943,17 @@ static NTSTATUS HttpGrowBufferIfNeeded(HTTP_CONTEXT* Ctx, SIZE_T RequiredCapacit
 
 static NTSTATUS HttpEncryptRequestRecord(HTTP_CONTEXT* Ctx, PCHAR* SendBufferOut, ULONG* SendLengthOut)
 {
-    ULONG innerLen = Ctx->RequestLength + 1;
-    ULONG recordLen = innerLen + TLS_TAG_LEN;
+    const ULONG innerLen = Ctx->RequestLength + 1;
+    const ULONG recordLen = innerLen + TLS_TAG_LEN;
 
-    if (innerLen > TLS_RECORD_CIPHERTEXT_MAX - TLS_TAG_LEN)
+    if (recordLen > TLS_RECORD_CIPHERTEXT_MAX)
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (Ctx->TlsSendPlaintextCapacity < innerLen)
+    if (!Ctx->TlsSendRecord)
     {
-        if (Ctx->TlsSendPlaintext)
-        {
-            ExFreePool(Ctx->TlsSendPlaintext);
-        }
-
-        Ctx->TlsSendPlaintext = ExAllocatePoolZero(NonPagedPoolNx, innerLen, HTTP_TAG);
-        Ctx->TlsSendPlaintextCapacity = Ctx->TlsSendPlaintext ? innerLen : 0;
-
-        if (!Ctx->TlsSendPlaintext)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    ULONG recordAllocSize = 5 + recordLen;
-
-    if (recordAllocSize < 5)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (Ctx->TlsSendRecordCapacity < recordAllocSize)
-    {
-        if (Ctx->TlsSendRecord)
-        {
-            ExFreePool(Ctx->TlsSendRecord);
-        }
-
-        Ctx->TlsSendRecord = ExAllocatePoolZero(NonPagedPoolNx, recordAllocSize, HTTP_TAG);
-        Ctx->TlsSendRecordCapacity = Ctx->TlsSendRecord ? recordAllocSize : 0;
+        Ctx->TlsSendRecord = ExAllocatePoolUninitialized(NonPagedPoolNx, TLS_RECORD_HEADER_LEN + recordLen, HTTP_TAG);
 
         if (!Ctx->TlsSendRecord)
         {
@@ -1077,20 +961,18 @@ static NTSTATUS HttpEncryptRequestRecord(HTTP_CONTEXT* Ctx, PCHAR* SendBufferOut
         }
     }
 
-    RtlCopyMemory(Ctx->TlsSendPlaintext, Ctx->RequestBuffer, Ctx->RequestLength);
-    Ctx->TlsSendPlaintext[Ctx->RequestLength] = 0x17;
+    Ctx->RequestBuffer[Ctx->RequestLength] = TLS_CONTENT_APPLICATION_DATA;
 
-    Ctx->TlsSendRecord[0] = 0x17;
-    Ctx->TlsSendRecord[1] = 0x03;
-    Ctx->TlsSendRecord[2] = 0x03;
-    Ctx->TlsSendRecord[3] = C_CAST(UCHAR, recordLen >> 8);
-    Ctx->TlsSendRecord[4] = C_CAST(UCHAR, recordLen & 0xFF);
+    PUCHAR record = C_CAST(PUCHAR, Ctx->TlsSendRecord);
+    PUCHAR ciphertext = record + TLS_RECORD_HEADER_LEN;
+
+    BlorgTlsPutRecordHeader(record, TLS_CONTENT_APPLICATION_DATA, recordLen);
 
     NTSTATUS status = BlorgTlsAeadEncryptKeyed(
         Ctx->Socket->Tls.WriteKeyHandle, Ctx->Socket->Tls.WriteIv, Ctx->Socket->Tls.WriteSeq,
-        C_CAST(PUCHAR, Ctx->TlsSendRecord), 5,
-        C_CAST(PUCHAR, Ctx->TlsSendPlaintext), innerLen,
-        C_CAST(PUCHAR, Ctx->TlsSendRecord) + 5, C_CAST(PUCHAR, Ctx->TlsSendRecord) + 5 + innerLen);
+        record, TLS_RECORD_HEADER_LEN,
+        C_CAST(PUCHAR, Ctx->RequestBuffer), innerLen,
+        ciphertext, ciphertext + innerLen);
 
     if (!NT_SUCCESS(status))
     {
@@ -1100,7 +982,7 @@ static NTSTATUS HttpEncryptRequestRecord(HTTP_CONTEXT* Ctx, PCHAR* SendBufferOut
     Ctx->Socket->Tls.WriteSeq++;
 
     *SendBufferOut = Ctx->TlsSendRecord;
-    *SendLengthOut = 5 + recordLen;
+    *SendLengthOut = TLS_RECORD_HEADER_LEN + recordLen;
     return STATUS_SUCCESS;
 }
 
@@ -1942,8 +1824,7 @@ static VOID HttpDispatchInline(HTTP_CONTEXT* Ctx)
 
         if (NT_SUCCESS(result))
         {
-            Ctx->Completion.DirInfo.Routine(STATUS_SUCCESS, dirInfo, Ctx->CallerContext);
-            Ctx->Completion.DirInfo.Routine = NULL;
+            Ctx->Completion.DirInfo(STATUS_SUCCESS, dirInfo, Ctx->CallerContext);
         }
 
         break;
@@ -1956,8 +1837,7 @@ static VOID HttpDispatchInline(HTTP_CONTEXT* Ctx)
 
         if (NT_SUCCESS(result))
         {
-            Ctx->Completion.FileInfo.Routine(STATUS_SUCCESS, &dirEntInfo, Ctx->CallerContext);
-            Ctx->Completion.FileInfo.Routine = NULL;
+            Ctx->Completion.FileInfo(STATUS_SUCCESS, &dirEntInfo, Ctx->CallerContext);
         }
 
         break;
@@ -1975,8 +1855,7 @@ static VOID HttpDispatchInline(HTTP_CONTEXT* Ctx)
             .HasVersion = Ctx->HasVersion
         };
 
-        Ctx->Completion.FileRead.Routine(STATUS_SUCCESS, &fileBuffer, Ctx->CallerContext);
-        Ctx->Completion.FileRead.Routine = NULL;
+        Ctx->Completion.FileRead(STATUS_SUCCESS, &fileBuffer, Ctx->CallerContext);
 
         break;
     }
@@ -1988,8 +1867,7 @@ static VOID HttpDispatchInline(HTTP_CONTEXT* Ctx)
 
         if (NT_SUCCESS(result))
         {
-            Ctx->Completion.Changes.Routine(STATUS_SUCCESS, batch, Ctx->CallerContext);
-            Ctx->Completion.Changes.Routine = NULL;
+            Ctx->Completion.Changes(STATUS_SUCCESS, batch, Ctx->CallerContext);
         }
 
         break;
@@ -2191,38 +2069,22 @@ static VOID HttpComplete(HTTP_CONTEXT* Ctx, NTSTATUS Status)
         {
             case HttpOpDirInfo:
             {
-                if (Ctx->Completion.DirInfo.Routine)
-                {
-                    Ctx->Completion.DirInfo.Routine(Status, NULL, Ctx->CallerContext);
-                }
-
+                Ctx->Completion.DirInfo(Status, NULL, Ctx->CallerContext);
                 break;
             }
             case HttpOpFileInfo:
             {
-                if (Ctx->Completion.FileInfo.Routine)
-                {
-                    Ctx->Completion.FileInfo.Routine(Status, NULL, Ctx->CallerContext);
-                }
-
+                Ctx->Completion.FileInfo(Status, NULL, Ctx->CallerContext);
                 break;
             }
             case HttpOpFileRead:
             {
-                if (Ctx->Completion.FileRead.Routine)
-                {
-                    Ctx->Completion.FileRead.Routine(Status, NULL, Ctx->CallerContext);
-                }
-
+                Ctx->Completion.FileRead(Status, NULL, Ctx->CallerContext);
                 break;
             }
             case HttpOpChanges:
             {
-                if (Ctx->Completion.Changes.Routine)
-                {
-                    Ctx->Completion.Changes.Routine(Status, NULL, Ctx->CallerContext);
-                }
-
+                Ctx->Completion.Changes(Status, NULL, Ctx->CallerContext);
                 break;
             }
         }
@@ -2235,129 +2097,6 @@ static VOID HttpComplete(HTTP_CONTEXT* Ctx, NTSTATUS Status)
     }
 
     HttpFreeContext(Ctx);
-}
-
-#define HTTP_BUILD_REQUEST_FORMAT_STRING_MAX_BYTES 256
-
-static NTSTATUS HttpBuildRequest(
-    const ANSI_STRING* Target,
-    const char* FormatString,
-    SIZE_T ExtraDigitsBudget,
-    SIZE_T StartOffset,
-    SIZE_T EndOffsetInclusive,
-    BOOLEAN IsRangedRequest,
-    HTTP_CONTEXT* Ctx
-)
-{
-    size_t remoteHostLength;
-    NTSTATUS result = RtlStringCbLengthA(global.RemoteHostAnsi, BLORGFS_REMOTE_HOST_ANSI_MAX_BYTES, &remoteHostLength);
-
-    if (!NT_SUCCESS(result))
-    {
-        return result;
-    }
-
-    size_t formatStringLength;
-    result = RtlStringCbLengthA(FormatString, HTTP_BUILD_REQUEST_FORMAT_STRING_MAX_BYTES, &formatStringLength);
-
-    if (!NT_SUCCESS(result))
-    {
-        return result;
-    }
-
-    ULONG sendBufferSize = C_CAST(ULONG, formatStringLength) + 1 + Target->Length + C_CAST(ULONG, ExtraDigitsBudget) + C_CAST(ULONG, remoteHostLength);
-
-    Ctx->RequestBuffer = ExAllocatePoolZero(NonPagedPoolNx, sendBufferSize, HTTP_REQUEST_TAG);
-
-    if (!Ctx->RequestBuffer)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    if (IsRangedRequest)
-    {
-        result = RtlStringCbPrintfA(Ctx->RequestBuffer, sendBufferSize, FormatString, Target->Buffer, global.RemoteHostAnsi, StartOffset, EndOffsetInclusive);
-    }
-    else
-    {
-        result = RtlStringCbPrintfA(Ctx->RequestBuffer, sendBufferSize, FormatString, Target->Buffer, global.RemoteHostAnsi);
-    }
-
-    size_t requestLength = 0;
-
-    if (NT_SUCCESS(result))
-    {
-        result = RtlStringCbLengthA(Ctx->RequestBuffer, sendBufferSize, &requestLength);
-    }
-
-    if (!NT_SUCCESS(result))
-    {
-        ExFreePool(Ctx->RequestBuffer);
-        Ctx->RequestBuffer = NULL;
-        return result;
-    }
-
-    Ctx->RequestLength = C_CAST(ULONG, requestLength);
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS HttpBuildPathRequest(
-    const UNICODE_STRING* Path,
-    const char* FormatString,
-    SIZE_T ExtraDigitsBudget,
-    SIZE_T StartOffset,
-    SIZE_T EndOffsetInclusive,
-    BOOLEAN IsRangedRequest,
-    HTTP_CONTEXT* Ctx
-)
-{
-    ANSI_STRING encoded;
-    NTSTATUS result = HttpUrlEncodePathToAnsi(Path, 0, &encoded);
-
-    if (!NT_SUCCESS(result))
-    {
-        return result;
-    }
-
-    result = HttpBuildRequest(&encoded, FormatString, ExtraDigitsBudget, StartOffset, EndOffsetInclusive, IsRangedRequest, Ctx);
-
-    ExFreePool(encoded.Buffer);
-
-    return result;
-}
-
-#define HTTP_SUBTREE_QUERY_SUFFIX_BYTES 24
-
-static NTSTATUS HttpBuildSubtreeRequest(const UNICODE_STRING* Path, ULONG Entries, const char* FormatString, HTTP_CONTEXT* Ctx)
-{
-    ANSI_STRING encoded;
-    NTSTATUS result = HttpUrlEncodePathToAnsi(Path, HTTP_SUBTREE_QUERY_SUFFIX_BYTES, &encoded);
-
-    if (!NT_SUCCESS(result))
-    {
-        return result;
-    }
-
-    const size_t suffixRoom = C_CAST(size_t, encoded.MaximumLength) - encoded.Length;
-    size_t suffixLength = 0;
-
-    result = RtlStringCbPrintfA(encoded.Buffer + encoded.Length, suffixRoom, "&subtree=%lu", Entries);
-
-    if (NT_SUCCESS(result))
-    {
-        result = RtlStringCbLengthA(encoded.Buffer + encoded.Length, suffixRoom, &suffixLength);
-    }
-
-    if (NT_SUCCESS(result))
-    {
-        encoded.Length += C_CAST(USHORT, suffixLength);
-        result = HttpBuildRequest(&encoded, FormatString, 0, 0, 0, FALSE, Ctx);
-    }
-
-    ExFreePool(encoded.Buffer);
-
-    return result;
 }
 
 static HTTP_CONTEXT* HttpAllocateContext(HTTP_OPERATION Operation, int ExpectedStatusCode, SIZE_T InitialCapacity)
@@ -2408,6 +2147,102 @@ static HTTP_CONTEXT* HttpAllocateContext(HTTP_OPERATION Operation, int ExpectedS
     return ctx;
 }
 
+#define HTTP_REQUEST_FIXED_BYTES 256
+
+#define HTTP_MAX_ENCODED_PATH_BYTES (MAXUSHORT - 1)
+
+#define HTTP_REQUEST_PART_BYTES 64
+
+static NTSTATUS HttpBuildRequest(
+    const char* Endpoint,
+    const UNICODE_STRING* Path,
+    const char* Query,
+    const char* Trailer,
+    PCHAR* Request,
+    PULONG RequestLength
+)
+{
+    ULONG utf8Length = 0;
+    NTSTATUS result = Path ? RtlUnicodeToUTF8N(NULL, 0, &utf8Length, Path->Buffer, Path->Length) : STATUS_SUCCESS;
+
+    if (!NT_SUCCESS(result))
+    {
+        return result;
+    }
+
+    const SIZE_T capacity = HTTP_REQUEST_FIXED_BYTES + BLORGFS_REMOTE_HOST_ANSI_MAX_BYTES + (C_CAST(SIZE_T, utf8Length) * 3);
+
+    PCHAR buffer = ExAllocatePoolUninitialized(NonPagedPoolNx, capacity, HTTP_REQUEST_TAG);
+
+    if (!buffer)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    PCHAR cursor;
+    result = RtlStringCbPrintfExA(buffer, capacity, &cursor, NULL, 0, "GET /%hs", Endpoint);
+
+    if (NT_SUCCESS(result) && Path)
+    {
+        PCHAR utf8 = buffer + capacity - utf8Length;
+        result = RtlUnicodeToUTF8N(utf8, utf8Length, &utf8Length, Path->Buffer, Path->Length);
+
+        if (NT_SUCCESS(result))
+        {
+            PCHAR encoded = cursor;
+            cursor = HttpEncodePath(encoded, utf8, utf8Length);
+
+            if (cursor - encoded > HTTP_MAX_ENCODED_PATH_BYTES)
+            {
+                result = STATUS_NAME_TOO_LONG;
+            }
+        }
+    }
+
+    if (NT_SUCCESS(result))
+    {
+        result = RtlStringCbPrintfExA(
+            cursor,
+            capacity - C_CAST(SIZE_T, cursor - buffer),
+            &cursor,
+            NULL,
+            0,
+            "%hs HTTP/1.1\r\n"
+            "Host: %hs\r\n"
+            "Connection: keep-alive\r\n"
+            "%hs",
+            Query,
+            global.RemoteHostAnsi,
+            Trailer);
+    }
+
+    if (!NT_SUCCESS(result))
+    {
+        ExFreePool(buffer);
+        return result;
+    }
+
+    *Request = buffer;
+    *RequestLength = C_CAST(ULONG, cursor - buffer);
+
+    return STATUS_SUCCESS;
+}
+
+// A success default would leave a file read's Buffer to a caller that never got
+// it.
+static NTSTATUS HttpIssueRequest(HTTP_CONTEXT* Ctx, NTSTATUS Built)
+{
+    if (!NT_SUCCESS(Built))
+    {
+        Ctx->FinalStatus = Built;
+        HttpFreeContext(Ctx);
+        return Built;
+    }
+
+    HttpKick(Ctx);
+    return STATUS_PENDING;
+}
+
 NTSTATUS BlorgHttpGetDirectoryInfo(
     const UNICODE_STRING* Path,
     ULONG SubtreeEntries,
@@ -2427,32 +2262,21 @@ NTSTATUS BlorgHttpGetDirectoryInfo(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ctx->Completion.DirInfo.Routine = CompletionRoutine;
+    ctx->Completion.DirInfo = CompletionRoutine;
     ctx->CallerContext = CallerContext;
     ctx->SubtreeEntries = SubtreeEntries;
 
     BLORGFS_STAT_INC(DirInfoRequests);
     BLORGFS_STAT_INC(MetaDataDiskReads);
 
-    static const char requestFormat[] =
-        "GET /get_dir_info?path=%hs HTTP/1.1\r\n"
-        "Host: %hs\r\n"
-        "Connection: keep-alive\r\n"
-        "\r\n";
+    CHAR query[HTTP_REQUEST_PART_BYTES] = "";
 
-    NTSTATUS result = (0 == SubtreeEntries) ?
-        HttpBuildPathRequest(Path, requestFormat, 0, 0, 0, FALSE, ctx) :
-        HttpBuildSubtreeRequest(Path, SubtreeEntries, requestFormat, ctx);
-
-    if (!NT_SUCCESS(result))
+    if (0 != SubtreeEntries)
     {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
+        C_CAST(VOID, RtlStringCbPrintfA(query, sizeof(query), "&subtree=%lu", SubtreeEntries));
     }
 
-    HttpKick(ctx);
-    return STATUS_PENDING;
+    return HttpIssueRequest(ctx, HttpBuildRequest("get_dir_info?path=", Path, query, "\r\n", &ctx->RequestBuffer, &ctx->RequestLength));
 }
 
 NTSTATUS BlorgHttpGetFileInformation(
@@ -2473,32 +2297,14 @@ NTSTATUS BlorgHttpGetFileInformation(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ctx->Completion.FileInfo.Routine = CompletionRoutine;
+    ctx->Completion.FileInfo = CompletionRoutine;
     ctx->CallerContext = CallerContext;
 
     BLORGFS_STAT_INC(FileInfoRequests);
     BLORGFS_STAT_INC(MetaDataDiskReads);
 
-    static const char requestFormat[] =
-        "GET /get_dir_entry_info?path=%hs HTTP/1.1\r\n"
-        "Host: %hs\r\n"
-        "Connection: keep-alive\r\n"
-        "\r\n";
-
-    NTSTATUS result = HttpBuildPathRequest(Path, requestFormat, 0, 0, 0, FALSE, ctx);
-
-    if (!NT_SUCCESS(result))
-    {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
-    }
-
-    HttpKick(ctx);
-    return STATUS_PENDING;
+    return HttpIssueRequest(ctx, HttpBuildRequest("get_dir_entry_info?path=", Path, "", "\r\n", &ctx->RequestBuffer, &ctx->RequestLength));
 }
-
-#define HTTP_CHANGES_QUERY_MAX_BYTES 64
 
 NTSTATUS BlorgHttpGetChanges(
     ULONG64 Epoch,
@@ -2519,51 +2325,49 @@ NTSTATUS BlorgHttpGetChanges(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ctx->Completion.Changes.Routine = CompletionRoutine;
+    ctx->Completion.Changes = CompletionRoutine;
     ctx->CallerContext = CallerContext;
 
-    CHAR queryBuffer[HTTP_CHANGES_QUERY_MAX_BYTES];
-    size_t queryLength = 0;
-    NTSTATUS result = RtlStringCbPrintfA(queryBuffer, sizeof(queryBuffer), "epoch=%I64u&since=%I64u", Epoch, Since);
+    CHAR query[HTTP_REQUEST_PART_BYTES];
+    C_CAST(VOID, RtlStringCbPrintfA(query, sizeof(query), "epoch=%I64u&since=%I64u", Epoch, Since));
 
-    if (NT_SUCCESS(result))
+    return HttpIssueRequest(ctx, HttpBuildRequest("get_changes?", NULL, query, "\r\n", &ctx->RequestBuffer, &ctx->RequestLength));
+}
+
+NTSTATUS BlorgHttpBuildFileRequest(const UNICODE_STRING* Path, PCHAR* FileRequest)
+{
+    if (!Path || 0 == Path->Length || !Path->Buffer)
     {
-        result = RtlStringCbLengthA(queryBuffer, sizeof(queryBuffer), &queryLength);
+        return STATUS_INVALID_PARAMETER;
     }
 
-    if (!NT_SUCCESS(result))
+    ULONG length;
+
+    return HttpBuildRequest("get_file?path=", Path, "", "Range: bytes=", FileRequest, &length);
+}
+
+// The formatting routines are PASSIVE_LEVEL only.
+static PCHAR HttpWriteDecimal(PCHAR Cursor, ULONG64 Value)
+{
+    CHAR digits[20];
+    ULONG count = 0;
+
+    do
     {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
+        digits[count++] = C_CAST(CHAR, '0' + (Value % 10));
+        Value /= 10;
+    } while (0 != Value);
+
+    while (0 != count)
+    {
+        *Cursor++ = digits[--count];
     }
 
-    ANSI_STRING query;
-    query.Buffer = queryBuffer;
-    query.Length = C_CAST(USHORT, queryLength);
-    query.MaximumLength = C_CAST(USHORT, sizeof(queryBuffer));
-
-    static const char requestFormat[] =
-        "GET /get_changes?%hs HTTP/1.1\r\n"
-        "Host: %hs\r\n"
-        "Connection: keep-alive\r\n"
-        "\r\n";
-
-    result = HttpBuildRequest(&query, requestFormat, 0, 0, 0, FALSE, ctx);
-
-    if (!NT_SUCCESS(result))
-    {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
-    }
-
-    HttpKick(ctx);
-    return STATUS_PENDING;
+    return Cursor;
 }
 
 static NTSTATUS HttpGetFileCommon(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PMDL TargetMdl,
@@ -2571,7 +2375,7 @@ static NTSTATUS HttpGetFileCommon(
     PVOID CallerContext
 )
 {
-    if (!Path || 0 == Path->Length || !Path->Buffer || !CompletionRoutine || 0 == Length)
+    if (!FileRequest || !CompletionRoutine || 0 == Length)
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2598,52 +2402,43 @@ static NTSTATUS HttpGetFileCommon(
     }
 
     ctx->TargetMdl = TargetMdl;
-    ctx->Completion.FileRead.Routine = CompletionRoutine;
+    ctx->Completion.FileRead = CompletionRoutine;
     ctx->CallerContext = CallerContext;
     ctx->ExpectedContentLength = Length;
 
-    static const char requestFormat[] =
-        "GET /get_file?path=%hs HTTP/1.1\r\n"
-        "Host: %hs\r\n"
-        "Connection: keep-alive\r\n"
-        "Range: bytes=%zu-%zu\r\n"
-        "\r\n";
+    const SIZE_T sharedLength = strlen(FileRequest);
 
-    const SIZE_T ULLONG_MAX_DIGITS = 20;
+    ctx->RequestBuffer = ExAllocatePoolUninitialized(NonPagedPoolNx, sharedLength + HTTP_REQUEST_PART_BYTES, HTTP_REQUEST_TAG);
 
-    NTSTATUS result = HttpBuildPathRequest(
-        Path,
-        requestFormat,
-        ULLONG_MAX_DIGITS * 2,
-        StartOffset,
-        endOffsetExclusive - 1,
-        TRUE,
-        ctx);
-
-    if (!NT_SUCCESS(result))
+    if (!ctx->RequestBuffer)
     {
-        ctx->FinalStatus = result;
-        HttpFreeContext(ctx);
-        return result;
+        return HttpIssueRequest(ctx, STATUS_INSUFFICIENT_RESOURCES);
     }
 
-    HttpKick(ctx);
-    return STATUS_PENDING;
+    RtlCopyMemory(ctx->RequestBuffer, FileRequest, sharedLength);
+
+    PCHAR cursor = HttpWriteDecimal(ctx->RequestBuffer + sharedLength, StartOffset);
+    *cursor++ = '-';
+    cursor = HttpWriteDecimal(cursor, endOffsetExclusive - 1);
+    RtlCopyMemory(cursor, "\r\n\r\n", 4);
+    ctx->RequestLength = C_CAST(ULONG, cursor + 4 - ctx->RequestBuffer);
+
+    return HttpIssueRequest(ctx, STATUS_SUCCESS);
 }
 
 NTSTATUS BlorgHttpGetFile(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PBLORG_FILEREAD_COMPLETION CompletionRoutine,
     PVOID CallerContext
 )
 {
-    return HttpGetFileCommon(Path, StartOffset, Length, NULL, CompletionRoutine, CallerContext);
+    return HttpGetFileCommon(FileRequest, StartOffset, Length, NULL, CompletionRoutine, CallerContext);
 }
 
 NTSTATUS BlorgHttpGetFileMdl(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PMDL TargetMdl,
@@ -2656,7 +2451,7 @@ NTSTATUS BlorgHttpGetFileMdl(
         return STATUS_INVALID_PARAMETER;
     }
 
-    return HttpGetFileCommon(Path, StartOffset, Length, TargetMdl, CompletionRoutine, CallerContext);
+    return HttpGetFileCommon(FileRequest, StartOffset, Length, TargetMdl, CompletionRoutine, CallerContext);
 }
 
 VOID BlorgFreeHttpFile(PFILE_BUFFER FileBuffer)

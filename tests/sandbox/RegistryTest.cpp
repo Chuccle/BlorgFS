@@ -25,6 +25,7 @@ protected:
         global.ReadAheadGranularity = READ_AHEAD_GRANULARITY;
         global.ReadAheadMaxGranularity = READ_AHEAD_MAX_GRANULARITY;
         global.ReadFairBudget = READ_FAIR_BUDGET;
+        global.ReadFairFetches = READ_FAIR_FETCHES;
         global.ReadAheadAdapt = TRUE;
         global.ChangeFeed = TRUE;
         global.ReadAheadSlackGrowth = TRUE;
@@ -47,6 +48,7 @@ protected:
 
     void Dword(PCWSTR Name, ULONG Value, ULONG Length = sizeof(ULONG))
     {
+        RegistryModelReset();
         RegistryModelValue(Name, REG_DWORD, &Value, Length);
         Read();
     }
@@ -112,6 +114,21 @@ TEST_F(RegistryTest, GranularitiesRejectKilobyteWrapAndNonPowersOfTwo)
     EXPECT_EQ(PAGE_SIZE, global.ReadAheadGranularity);
     Dword(L"ReadFairBudgetKb", 0x400000u);
     EXPECT_EQ(READ_FAIR_BUDGET, global.ReadFairBudget);
+}
+
+TEST_F(RegistryTest, TheFetchLimitTakesOnlyWhatTheLinkIsAllowed)
+{
+    for (ULONG outside : { 0ul, READ_FAIR_MAX_FETCHES + 1ul })
+    {
+        Dword(L"ReadFairFetches", outside);
+        EXPECT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), global.ReadFairFetches) << outside;
+    }
+
+    for (ULONG inside : { 1ul, C_CAST(ULONG, READ_FAIR_MAX_FETCHES) })
+    {
+        Dword(L"ReadFairFetches", inside);
+        EXPECT_EQ(inside, global.ReadFairFetches);
+    }
 }
 
 TEST_F(RegistryTest, CountedStringsAcceptAnOptionalTerminator)

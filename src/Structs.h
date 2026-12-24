@@ -250,7 +250,12 @@ typedef struct _NON_PAGED_NODE
     ULONG   ReadFetchesInFlight;
     UCHAR   Reserved[4];
 
+    LIST_ENTRY ReadWaiting;
+    LIST_ENTRY ReadWaitingLink;
+
     ULONG64 DiskCacheFile[2];
+
+    PCHAR FileRequest;
 } NON_PAGED_NODE, * PNON_PAGED_NODE;
 
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, SectionObjectPointers, HdrFastMutex);
@@ -259,8 +264,11 @@ CHECK_PADDING_BETWEEN(NON_PAGED_NODE, HdrResource, HdrPagingIoResource);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, HdrPagingIoResource, ReadFinishTag);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFinishTag, ReadFetchesInFlight);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFetchesInFlight, Reserved);
-CHECK_PADDING_BETWEEN(NON_PAGED_NODE, Reserved, DiskCacheFile);
-CHECK_PADDING_END(NON_PAGED_NODE, DiskCacheFile);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, Reserved, ReadWaiting);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadWaiting, ReadWaitingLink);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadWaitingLink, DiskCacheFile);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheFile, FileRequest);
+CHECK_PADDING_END(NON_PAGED_NODE, FileRequest);
 
 typedef struct _COMMON_CONTEXT
 {
@@ -417,6 +425,10 @@ typedef struct _CCB
     ULONG ReadAheadGranularity;
 
     LONG ReadAheadAgreement;
+
+    EX_PUSH_LOCK CacheMapLock;
+    ULONG CacheMapUses;
+    ULONG CleanedUp;
 } CCB, * PCCB;
 
 #define CCB_FLAG_MATCH_ALL 0x0001
@@ -428,7 +440,10 @@ CHECK_PADDING_BETWEEN(CCB, CurrentIndex, SearchPattern);
 CHECK_PADDING_BETWEEN(CCB, SearchPattern, Entries);
 CHECK_PADDING_BETWEEN(CCB, Entries, ReadAheadGranularity);
 CHECK_PADDING_BETWEEN(CCB, ReadAheadGranularity, ReadAheadAgreement);
-CHECK_PADDING_END(CCB, ReadAheadAgreement);
+CHECK_PADDING_BETWEEN(CCB, ReadAheadAgreement, CacheMapLock);
+CHECK_PADDING_BETWEEN(CCB, CacheMapLock, CacheMapUses);
+CHECK_PADDING_BETWEEN(CCB, CacheMapUses, CleanedUp);
+CHECK_PADDING_END(CCB, CleanedUp);
 
 typedef PFCB PVCB;
 
