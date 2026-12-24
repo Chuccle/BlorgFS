@@ -63,6 +63,32 @@ extern "C" {
 #endif
 
 //
+// Big-endian integers, as every TLS length and code point is on the wire.
+//
+inline USHORT BlorgTlsGetUint16(const UCHAR* Buffer)
+{
+    return C_CAST(USHORT, (Buffer[0] << 8) | Buffer[1]);
+}
+
+inline ULONG BlorgTlsGetUint24(const UCHAR* Buffer)
+{
+    return (C_CAST(ULONG, Buffer[0]) << 16) | (C_CAST(ULONG, Buffer[1]) << 8) | Buffer[2];
+}
+
+inline VOID BlorgTlsPutUint16(UCHAR* Buffer, USHORT Value)
+{
+    Buffer[0] = C_CAST(UCHAR, Value >> 8);
+    Buffer[1] = C_CAST(UCHAR, Value & 0xFF);
+}
+
+inline VOID BlorgTlsPutUint24(UCHAR* Buffer, ULONG Value)
+{
+    Buffer[0] = C_CAST(UCHAR, (Value >> 16) & 0xFF);
+    Buffer[1] = C_CAST(UCHAR, (Value >> 8) & 0xFF);
+    Buffer[2] = C_CAST(UCHAR, Value & 0xFF);
+}
+
+//
 // Plain SHA-256 (unkeyed) -- used for the transcript hash and for the
 // "empty hash" input to the two "derived" key-schedule steps.
 //
@@ -89,24 +115,12 @@ NTSTATUS BlorgTlsHkdfExtract(
     UCHAR Out[TLS_HASH_LEN]);
 
 //
-// RFC 5869 HKDF-Expand: OKM = T(1) | T(2) | ... truncated to OutLen, where
-// T(0) = empty and T(n) = HMAC-Hash(PRK, T(n-1) | info | n). Every TLS 1.3
-// key-schedule use requests <= TLS_HASH_LEN bytes (secrets are exactly one
-// hash length; key/iv are shorter), so in practice this only ever runs a
-// single iteration -- the loop exists for RFC-correctness, not because
-// multi-block output is exercised anywhere in this driver.
-//
-NTSTATUS BlorgTlsHkdfExpand(
-    const UCHAR* TLS_RESTRICT Prk, ULONG PrkLen,
-    const UCHAR* TLS_RESTRICT Info, ULONG InfoLen,
-    UCHAR* TLS_RESTRICT Out, ULONG OutLen);
-
-//
-// RFC 8446 7.1 HKDF-Expand-Label: builds the HkdfLabel structure
-// (uint16 Length | opaque8 "tls13 "+Label | opaque8 Context) and calls
-// BlorgTlsHkdfExpand with it as Info. Label is a plain C string (e.g. "c hs
-// traffic") -- the "tls13 " prefix is added internally, callers never
-// include it themselves.
+// RFC 8446 7.1 HKDF-Expand-Label: HKDF-Expand (RFC 5869) over an HkdfLabel
+// (uint16 Length | opaque8 "tls13 "+Label | opaque8 Context). Label is a
+// plain C string (e.g. "c hs traffic") -- the "tls13 " prefix is added
+// internally, callers never include it themselves. Every secret, key and iv
+// TLS 1.3 derives is at most one hash long, so Length above TLS_HASH_LEN is
+// refused rather than expanded over several blocks.
 //
 NTSTATUS BlorgTlsHkdfExpandLabel(
     const UCHAR* TLS_RESTRICT Secret, ULONG SecretLen,
@@ -114,6 +128,11 @@ NTSTATUS BlorgTlsHkdfExpandLabel(
     const UCHAR* TLS_RESTRICT Context, ULONG ContextLen,
     ULONG Length,
     UCHAR* TLS_RESTRICT Out);
+
+//
+// RFC 8446 7.3: the AEAD key and static IV of one traffic secret.
+//
+NTSTATUS BlorgTlsDeriveTrafficKey(const UCHAR TrafficSecret[TLS_HASH_LEN], UCHAR KeyOut[TLS_KEY_LEN], UCHAR IvOut[TLS_IV_LEN]);
 
 //
 // AES-128-GCM record encrypt/decrypt. Nonce is the per-record TLS 1.3
@@ -141,24 +160,18 @@ NTSTATUS BlorgTlsAeadDecrypt(
     UCHAR* TLS_RESTRICT PlaintextOut);
 
 //
-// BlorgTlsAeadEncrypt/BlorgTlsAeadDecrypt's per-call
-// BCryptOpenAlgorithmProvider + BCryptGenerateSymmetricKey are
-// PASSIVE_LEVEL-only, which would force a PASSIVE bounce on every
-// record-layer read/write. Instead the AES-GCM provider is opened once, for
-// the driver's lifetime, with BCRYPT_PROV_DISPATCH -- that flag makes
-// subsequent operations on handles derived from it
-// (BCryptGenerateSymmetricKey, BCryptEncrypt, BCryptDecrypt,
-// BCryptDestroyKey) usable at DISPATCH_LEVEL.
-// BlorgTlsGlobalInit/BlorgTlsGlobalCleanup own that handle (called from
-// DriverEntry/BlorgDriverUnload, always PASSIVE); BlorgTlsImportKeyHandle
-// mints a per-connection, DISPATCH-usable BCRYPT_KEY_HANDLE from it once
-// the handshake derives application traffic keys
-// (TlsHandshakeSendClientFinished, already at PASSIVE);
-// BlorgTlsAeadEncryptKeyed/BlorgTlsAeadDecryptKeyed then run per-record
-// crypto against that cached handle with no PASSIVE-only calls. The plain,
-// raw-key-bytes BlorgTlsAeadEncrypt/BlorgTlsAeadDecrypt above remain used
-// by the handshake itself, which runs only a handful of times per
-// connection and is already PASSIVE.
+// Opens and closes the CNG providers everything here runs on: once per
+// driver load (DriverEntry/BlorgDriverUnload), and once by each usermode
+// harness. Nothing else in this file works before the first or after the
+// second. PASSIVE_LEVEL.
+//
+// The AES-GCM provider is opened with BCRYPT_PROV_DISPATCH, which makes
+// operations on a key handle derived from it usable at DISPATCH_LEVEL.
+// BlorgTlsImportKeyHandle mints one per direction once the handshake derives
+// the application traffic keys, and BlorgTlsAeadEncryptKeyed and
+// BlorgTlsAeadDecryptKeyed run each record on it. BlorgTlsAeadEncrypt and
+// BlorgTlsAeadDecrypt above import a key for one record, which suits the
+// handshake's few.
 //
 NTSTATUS BlorgTlsGlobalInit(VOID);
 VOID BlorgTlsGlobalCleanup(VOID);
@@ -223,7 +236,7 @@ NTSTATUS BlorgTlsEcdsaVerify(
     const UCHAR Signature[64]);
 
 //
-// Minimal, fixed-shape DER encode/decode for a P-256 SubjectPublicKeyInfo
+// Minimal, fixed-shape DER decode for a P-256 SubjectPublicKeyInfo
 // (RFC 5480) -- exactly the ASN.1 shape a real X.509 certificate's SPKI
 // has for an ECDSA P-256 key:
 //   SEQUENCE {
@@ -239,7 +252,6 @@ NTSTATUS BlorgTlsEcdsaVerify(
 //
 #define TLS_SPKI_DER_LEN 91
 
-NTSTATUS BlorgTlsEncodeP256SubjectPublicKeyInfo(const UCHAR PublicKey[TLS_ECC_PUBKEY_LEN], UCHAR DerOut[TLS_SPKI_DER_LEN]);
 NTSTATUS BlorgTlsDecodeP256SubjectPublicKeyInfo(const UCHAR* Der, ULONG DerLen, UCHAR PublicKeyOut[TLS_ECC_PUBKEY_LEN]);
 
 //
@@ -399,6 +411,35 @@ typedef struct _TLS_CONNECTION_STATE
 // receive scratch buffer (Client.c) for the largest legal record.
 //
 #define TLS_RECORD_CIPHERTEXT_MAX (16384 + 1 + TLS_TAG_LEN)
+
+// content type | legacy_record_version | uint16 length
+#define TLS_RECORD_HEADER_LEN 5
+
+// RFC 8446 5.1 content types, outer and inner.
+#define TLS_CONTENT_CHANGE_CIPHER_SPEC 0x14
+#define TLS_CONTENT_ALERT              0x15
+#define TLS_CONTENT_HANDSHAKE          0x16
+#define TLS_CONTENT_APPLICATION_DATA   0x17
+
+// RFC 8446 4 handshake message types.
+#define TLS_MESSAGE_CLIENT_HELLO         0x01
+#define TLS_MESSAGE_SERVER_HELLO         0x02
+#define TLS_MESSAGE_ENCRYPTED_EXTENSIONS 0x08
+#define TLS_MESSAGE_CERTIFICATE          0x0B
+#define TLS_MESSAGE_CERTIFICATE_VERIFY   0x0F
+#define TLS_MESSAGE_FINISHED             0x14
+
+//
+// Writes a record header. The version is TLS 1.2's, as every record of a
+// TLS 1.3 connection carries but the first (RFC 8446 5.1).
+//
+inline VOID BlorgTlsPutRecordHeader(UCHAR Header[TLS_RECORD_HEADER_LEN], UCHAR ContentType, ULONG PayloadLength)
+{
+    Header[0] = ContentType;
+    Header[1] = 0x03;
+    Header[2] = 0x03;
+    BlorgTlsPutUint16(Header + 3, C_CAST(USHORT, PayloadLength));
+}
 
 //
 // Zero-inits and sets State = TlsHandshakeNotStarted. Called once when a

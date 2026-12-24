@@ -93,7 +93,8 @@ static NTSTATUS DevIoCtrlFsdo(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             }
 
             Irp->IoStatus.Information = 0;
-            return BlorgTlsSetPin(C_CAST(const UCHAR*, Irp->AssociatedIrp.SystemBuffer));
+            BlorgTlsSetPin(C_CAST(const UCHAR*, Irp->AssociatedIrp.SystemBuffer));
+            return STATUS_SUCCESS;
         }
 
         case IOCTL_BLORGFS_QUERY_STATISTICS:

@@ -3,6 +3,7 @@
 #else
 #include "Tls.h"
 #endif
+#include <string.h>
 
 //
 // TLS 1.3 crypto primitives and handshake message construction/parsing:
@@ -23,7 +24,10 @@
 // BCRYPT_PROV_DISPATCH (its keys are used from the DISPATCH-level record
 // path); the rest are handshake-only and therefore PASSIVE-only. BCrypt
 // algorithm handles are safe to create hashes and keys from concurrently,
-// which is what makes one shared handle per algorithm correct here.
+// which is what makes one shared handle per algorithm correct here. Every
+// one is NULL until BlorgTlsGlobalInit has run, and a CNG call given NULL
+// fails with STATUS_INVALID_HANDLE, so a load whose init failed fails its
+// handshakes rather than running without keys.
 //
 static BCRYPT_ALG_HANDLE TlsAesGcmProvider = NULL;
 static BCRYPT_ALG_HANDLE TlsSha256Provider = NULL;
@@ -32,78 +36,25 @@ static BCRYPT_ALG_HANDLE TlsEcdhP256Provider = NULL;
 static BCRYPT_ALG_HANDLE TlsEcdsaP256Provider = NULL;
 
 //
-// Yields the shared provider for AlgId when BlorgTlsGlobalInit opened one, in
-// which case *OwnedOut is FALSE and the caller must not close it; falls
-// back to opening a private one the caller does close. The fallback is
-// what keeps the usermode test harnesses working (this file compiles into
-// them unmodified, see Tls.h, and they have no driver load to call
-// BlorgTlsGlobalInit from) -- in the driver the shared handle is always
-// present and nothing is opened per call.
+// Longest label the key schedule expands, without its "tls13 " prefix:
+// "c hs traffic" and its three siblings.
 //
-static NTSTATUS TlsResolveProvider(
-    BCRYPT_ALG_HANDLE Shared,
-    LPCWSTR AlgId,
-    ULONG Flags,
-    BCRYPT_ALG_HANDLE* HandleOut,
-    BOOLEAN* OwnedOut)
-{
-    if (Shared)
-    {
-        *HandleOut = Shared;
-        *OwnedOut = FALSE;
-        return STATUS_SUCCESS;
-    }
+#define TLS_HKDF_LABEL_MAX 12
 
-    *OwnedOut = TRUE;
-    return BCryptOpenAlgorithmProvider(HandleOut, AlgId, NULL, Flags);
-}
+//
+// CNG's P-256 key blob: X and Y big-endian after the header, then the
+// private scalar in a private blob only.
+//
+typedef struct _TLS_ECC_BLOB
+{
+    BCRYPT_ECCKEY_BLOB Header;
+    UCHAR Xy[2 * TLS_ECC_COORD_LEN];
+    UCHAR D[TLS_ECC_COORD_LEN];
+} TLS_ECC_BLOB;
 
 NTSTATUS BlorgTlsSha256(const UCHAR* TLS_RESTRICT Data, ULONG DataLen, UCHAR Out[TLS_HASH_LEN])
 {
-    BCRYPT_ALG_HANDLE algHandle = NULL;
-    BCRYPT_HASH_HANDLE hashHandle = NULL;
-    BOOLEAN ownedProvider = FALSE;
-    NTSTATUS status;
-
-    status = TlsResolveProvider(TlsSha256Provider, BCRYPT_SHA256_ALGORITHM, 0, &algHandle, &ownedProvider);
-
-    if (!NT_SUCCESS(status))
-    {
-        goto cleanup;
-    }
-
-    status = BCryptCreateHash(algHandle, &hashHandle, NULL, 0, NULL, 0, 0);
-
-    if (!NT_SUCCESS(status))
-    {
-        goto cleanup;
-    }
-
-    if (DataLen > 0)
-    {
-        status = BCryptHashData(hashHandle, C_CAST(PUCHAR, Data), DataLen, 0);
-
-        if (!NT_SUCCESS(status))
-        {
-            goto cleanup;
-        }
-    }
-
-    status = BCryptFinishHash(hashHandle, Out, TLS_HASH_LEN, 0);
-
-cleanup:
-
-    if (hashHandle)
-    {
-        BCryptDestroyHash(hashHandle);
-    }
-
-    if (algHandle && ownedProvider)
-    {
-        BCryptCloseAlgorithmProvider(algHandle, 0);
-    }
-
-    return status;
+    return BCryptHash(TlsSha256Provider, NULL, 0, C_CAST(PUCHAR, Data), DataLen, Out, TLS_HASH_LEN);
 }
 
 NTSTATUS BlorgTlsHmacSha256(
@@ -111,54 +62,10 @@ NTSTATUS BlorgTlsHmacSha256(
     const UCHAR* TLS_RESTRICT Data, ULONG DataLen,
     UCHAR Out[TLS_HASH_LEN])
 {
-    BCRYPT_ALG_HANDLE algHandle = NULL;
-    BCRYPT_HASH_HANDLE hashHandle = NULL;
-    BOOLEAN ownedProvider = FALSE;
-    NTSTATUS status;
-
-    status = TlsResolveProvider(
-        TlsHmacSha256Provider, BCRYPT_SHA256_ALGORITHM, BCRYPT_ALG_HANDLE_HMAC_FLAG, &algHandle, &ownedProvider);
-
-    if (!NT_SUCCESS(status))
-    {
-        goto cleanup;
-    }
-
-    status = BCryptCreateHash(algHandle, &hashHandle, NULL, 0, C_CAST(PUCHAR, Key), KeyLen, 0);
-
-    if (!NT_SUCCESS(status))
-    {
-        goto cleanup;
-    }
-
-    if (DataLen > 0)
-    {
-        status = BCryptHashData(hashHandle, C_CAST(PUCHAR, Data), DataLen, 0);
-
-        if (!NT_SUCCESS(status))
-        {
-            goto cleanup;
-        }
-    }
-
-    status = BCryptFinishHash(hashHandle, Out, TLS_HASH_LEN, 0);
-
-cleanup:
-
-    if (hashHandle)
-    {
-        BCryptDestroyHash(hashHandle);
-    }
-
-    if (algHandle && ownedProvider)
-    {
-        BCryptCloseAlgorithmProvider(algHandle, 0);
-    }
-
-    return status;
+    return BCryptHash(
+        TlsHmacSha256Provider, C_CAST(PUCHAR, Key), KeyLen, C_CAST(PUCHAR, Data), DataLen, Out, TLS_HASH_LEN);
 }
 
-// RFC 5869 extract: PRK = HMAC-Hash(salt, IKM), with salt as the HMAC key.
 NTSTATUS BlorgTlsHkdfExtract(
     const UCHAR* TLS_RESTRICT Salt, ULONG SaltLen,
     const UCHAR* TLS_RESTRICT Ikm, ULONG IkmLen,
@@ -168,68 +75,9 @@ NTSTATUS BlorgTlsHkdfExtract(
 }
 
 //
-// RFC 5869 expand. scratch holds the previous T (<= TLS_HASH_LEN) + info +
-// a 1-byte counter; 256 bytes is generous headroom for every TLS 1.3 info
-// blob BlorgTlsHkdfExpandLabel builds, not a tight fit.
-//
-NTSTATUS BlorgTlsHkdfExpand(
-    const UCHAR* TLS_RESTRICT Prk, ULONG PrkLen,
-    const UCHAR* TLS_RESTRICT Info, ULONG InfoLen,
-    UCHAR* TLS_RESTRICT Out, ULONG OutLen)
-{
-    UCHAR t[TLS_HASH_LEN];
-    ULONG tLen = 0;
-    ULONG generated = 0;
-    UCHAR counter = 1;
-    NTSTATUS status;
-    UCHAR scratch[256];
-
-    if (InfoLen + TLS_HASH_LEN + 1 > sizeof(scratch))
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    while (generated < OutLen)
-    {
-        ULONG scratchLen = 0;
-        ULONG copyLen;
-
-        if (tLen > 0)
-        {
-            RtlCopyMemory(scratch, t, tLen);
-            scratchLen = tLen;
-        }
-
-        RtlCopyMemory(scratch + scratchLen, Info, InfoLen);
-        scratchLen += InfoLen;
-
-        scratch[scratchLen] = counter;
-        scratchLen += 1;
-
-        status = BlorgTlsHmacSha256(Prk, PrkLen, scratch, scratchLen, t);
-
-        if (!NT_SUCCESS(status))
-        {
-            return status;
-        }
-
-        tLen = TLS_HASH_LEN;
-
-        copyLen = (OutLen - generated < TLS_HASH_LEN) ? (OutLen - generated) : TLS_HASH_LEN;
-        RtlCopyMemory(Out + generated, t, copyLen);
-        generated += copyLen;
-
-        counter++;
-    }
-
-    return STATUS_SUCCESS;
-}
-
-//
-// Builds HkdfLabel = uint16(Length) || opaque8("tls13 " + Label) ||
-// opaque8(Context) and expands it. Label length is counted manually
-// rather than via strlen, keeping this file free of any dependency on
-// which CRT string routines a given build (kernel vs usermode) links.
+// The HkdfLabel is a 2-byte length, the prefixed label and the context,
+// each of those two behind a 1-byte length. The counter HKDF-Expand appends
+// is always 1, because no output here is longer than one hash.
 //
 NTSTATUS BlorgTlsHkdfExpandLabel(
     const UCHAR* TLS_RESTRICT Secret, ULONG SecretLen,
@@ -238,46 +86,58 @@ NTSTATUS BlorgTlsHkdfExpandLabel(
     ULONG Length,
     UCHAR* TLS_RESTRICT Out)
 {
-    UCHAR info[2 + 1 + 6 + 255 + 1 + 255];
-    ULONG infoLen = 0;
-    ULONG labelLen = 0;
-    ULONG fullLabelLen;
+    static const char prefix[] = "tls13 ";
+    const ULONG prefixLen = sizeof(prefix) - 1;
+    const ULONG labelLen = C_CAST(ULONG, strlen(Label));
 
-    while (Label[labelLen] != '\0')
-    {
-        labelLen++;
-    }
-
-    fullLabelLen = 6 + labelLen;
-
-    if (fullLabelLen > 255 || ContextLen > 255)
+    if (Length > TLS_HASH_LEN || labelLen > TLS_HKDF_LABEL_MAX || ContextLen > TLS_HASH_LEN)
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    info[0] = C_CAST(UCHAR, Length >> 8);
-    info[1] = C_CAST(UCHAR, Length & 0xFF);
-    infoLen = 2;
+    UCHAR info[2 + 1 + sizeof(prefix) - 1 + TLS_HKDF_LABEL_MAX + 1 + TLS_HASH_LEN + 1];
+    ULONG infoLen = 0;
 
-    info[infoLen] = C_CAST(UCHAR, fullLabelLen);
-    infoLen += 1;
+    BlorgTlsPutUint16(info, C_CAST(USHORT, Length));
+    infoLen += 2;
 
-    RtlCopyMemory(info + infoLen, "tls13 ", 6);
-    infoLen += 6;
-
+    info[infoLen++] = C_CAST(UCHAR, prefixLen + labelLen);
+    RtlCopyMemory(info + infoLen, prefix, prefixLen);
+    infoLen += prefixLen;
     RtlCopyMemory(info + infoLen, Label, labelLen);
     infoLen += labelLen;
 
-    info[infoLen] = C_CAST(UCHAR, ContextLen);
-    infoLen += 1;
+    info[infoLen++] = C_CAST(UCHAR, ContextLen);
 
-    if (ContextLen > 0)
+    if (ContextLen)
     {
         RtlCopyMemory(info + infoLen, Context, ContextLen);
         infoLen += ContextLen;
     }
 
-    return BlorgTlsHkdfExpand(Secret, SecretLen, info, infoLen, Out, Length);
+    info[infoLen++] = 1;
+
+    UCHAR block[TLS_HASH_LEN];
+    NTSTATUS status = BlorgTlsHmacSha256(Secret, SecretLen, info, infoLen, block);
+
+    if (NT_SUCCESS(status))
+    {
+        RtlCopyMemory(Out, block, Length);
+    }
+
+    return status;
+}
+
+NTSTATUS BlorgTlsDeriveTrafficKey(const UCHAR TrafficSecret[TLS_HASH_LEN], UCHAR KeyOut[TLS_KEY_LEN], UCHAR IvOut[TLS_IV_LEN])
+{
+    NTSTATUS status = BlorgTlsHkdfExpandLabel(TrafficSecret, TLS_HASH_LEN, "key", NULL, 0, TLS_KEY_LEN, KeyOut);
+
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    return BlorgTlsHkdfExpandLabel(TrafficSecret, TLS_HASH_LEN, "iv", NULL, 0, TLS_IV_LEN, IvOut);
 }
 
 //
@@ -298,69 +158,44 @@ static VOID TlsBuildNonce(const UCHAR StaticIv[TLS_IV_LEN], ULONGLONG SeqNum, UC
     }
 }
 
+//
+// The GCM parameters of one record. Nonce receives the record's nonce and
+// must outlive AuthInfo, which points at it.
+//
+static VOID TlsBuildAuthInfo(
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO* AuthInfo, UCHAR Nonce[TLS_IV_LEN],
+    const UCHAR StaticIv[TLS_IV_LEN], ULONGLONG SeqNum,
+    const UCHAR* Aad, ULONG AadLen, const UCHAR Tag[TLS_TAG_LEN])
+{
+    TlsBuildNonce(StaticIv, SeqNum, Nonce);
+
+    BCRYPT_INIT_AUTH_MODE_INFO(*AuthInfo);
+    AuthInfo->pbNonce = Nonce;
+    AuthInfo->cbNonce = TLS_IV_LEN;
+    AuthInfo->pbAuthData = C_CAST(PUCHAR, Aad);
+    AuthInfo->cbAuthData = AadLen;
+    AuthInfo->pbTag = C_CAST(PUCHAR, Tag);
+    AuthInfo->cbTag = TLS_TAG_LEN;
+}
+
 NTSTATUS BlorgTlsAeadEncrypt(
     const UCHAR Key[TLS_KEY_LEN], const UCHAR StaticIv[TLS_IV_LEN], ULONGLONG SeqNum,
     const UCHAR* TLS_RESTRICT Aad, ULONG AadLen,
     const UCHAR* TLS_RESTRICT Plaintext, ULONG PlaintextLen,
     UCHAR* TLS_RESTRICT CiphertextOut, UCHAR TagOut[TLS_TAG_LEN])
 {
-    BCRYPT_ALG_HANDLE algHandle = NULL;
     BCRYPT_KEY_HANDLE keyHandle = NULL;
-    BOOLEAN ownedProvider = FALSE;
-    NTSTATUS status;
-    UCHAR nonce[TLS_IV_LEN];
-    ULONG resultLen = 0;
-    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
-
-    TlsBuildNonce(StaticIv, SeqNum, nonce);
-
-    status = TlsResolveProvider(TlsAesGcmProvider, BCRYPT_AES_ALGORITHM, 0, &algHandle, &ownedProvider);
+    NTSTATUS status = BlorgTlsImportKeyHandle(Key, &keyHandle);
 
     if (!NT_SUCCESS(status))
     {
-        goto cleanup;
+        return status;
     }
 
-    if (ownedProvider)
-    {
-        status = BCryptSetProperty(algHandle, BCRYPT_CHAINING_MODE,
-            C_CAST(PUCHAR, BCRYPT_CHAIN_MODE_GCM), sizeof(BCRYPT_CHAIN_MODE_GCM), 0);
+    status = BlorgTlsAeadEncryptKeyed(
+        keyHandle, StaticIv, SeqNum, Aad, AadLen, Plaintext, PlaintextLen, CiphertextOut, TagOut);
 
-        if (!NT_SUCCESS(status))
-        {
-            goto cleanup;
-        }
-    }
-
-    status = BCryptGenerateSymmetricKey(algHandle, &keyHandle, NULL, 0, C_CAST(PUCHAR, Key), TLS_KEY_LEN, 0);
-
-    if (!NT_SUCCESS(status))
-    {
-        goto cleanup;
-    }
-
-    BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
-    authInfo.pbNonce = nonce;
-    authInfo.cbNonce = TLS_IV_LEN;
-    authInfo.pbAuthData = C_CAST(PUCHAR, Aad);
-    authInfo.cbAuthData = AadLen;
-    authInfo.pbTag = TagOut;
-    authInfo.cbTag = TLS_TAG_LEN;
-
-    status = BCryptEncrypt(keyHandle, C_CAST(PUCHAR, Plaintext), PlaintextLen, &authInfo,
-        NULL, 0, CiphertextOut, PlaintextLen, &resultLen, 0);
-
-cleanup:
-
-    if (keyHandle)
-    {
-        BCryptDestroyKey(keyHandle);
-    }
-
-    if (algHandle && ownedProvider)
-    {
-        BCryptCloseAlgorithmProvider(algHandle, 0);
-    }
+    BCryptDestroyKey(keyHandle);
 
     return status;
 }
@@ -371,63 +206,18 @@ NTSTATUS BlorgTlsAeadDecrypt(
     const UCHAR* TLS_RESTRICT Ciphertext, ULONG CiphertextLen, const UCHAR Tag[TLS_TAG_LEN],
     UCHAR* TLS_RESTRICT PlaintextOut)
 {
-    BCRYPT_ALG_HANDLE algHandle = NULL;
     BCRYPT_KEY_HANDLE keyHandle = NULL;
-    BOOLEAN ownedProvider = FALSE;
-    NTSTATUS status;
-    UCHAR nonce[TLS_IV_LEN];
-    ULONG resultLen = 0;
-    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
-
-    TlsBuildNonce(StaticIv, SeqNum, nonce);
-
-    status = TlsResolveProvider(TlsAesGcmProvider, BCRYPT_AES_ALGORITHM, 0, &algHandle, &ownedProvider);
+    NTSTATUS status = BlorgTlsImportKeyHandle(Key, &keyHandle);
 
     if (!NT_SUCCESS(status))
     {
-        goto cleanup;
+        return status;
     }
 
-    if (ownedProvider)
-    {
-        status = BCryptSetProperty(algHandle, BCRYPT_CHAINING_MODE,
-            C_CAST(PUCHAR, BCRYPT_CHAIN_MODE_GCM), sizeof(BCRYPT_CHAIN_MODE_GCM), 0);
+    status = BlorgTlsAeadDecryptKeyed(
+        keyHandle, StaticIv, SeqNum, Aad, AadLen, Ciphertext, CiphertextLen, Tag, PlaintextOut);
 
-        if (!NT_SUCCESS(status))
-        {
-            goto cleanup;
-        }
-    }
-
-    status = BCryptGenerateSymmetricKey(algHandle, &keyHandle, NULL, 0, C_CAST(PUCHAR, Key), TLS_KEY_LEN, 0);
-
-    if (!NT_SUCCESS(status))
-    {
-        goto cleanup;
-    }
-
-    BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
-    authInfo.pbNonce = nonce;
-    authInfo.cbNonce = TLS_IV_LEN;
-    authInfo.pbAuthData = C_CAST(PUCHAR, Aad);
-    authInfo.cbAuthData = AadLen;
-    authInfo.pbTag = C_CAST(PUCHAR, Tag);
-    authInfo.cbTag = TLS_TAG_LEN;
-
-    status = BCryptDecrypt(keyHandle, C_CAST(PUCHAR, Ciphertext), CiphertextLen, &authInfo,
-        NULL, 0, PlaintextOut, CiphertextLen, &resultLen, 0);
-
-cleanup:
-
-    if (keyHandle)
-    {
-        BCryptDestroyKey(keyHandle);
-    }
-
-    if (algHandle && ownedProvider)
-    {
-        BCryptCloseAlgorithmProvider(algHandle, 0);
-    }
+    BCryptDestroyKey(keyHandle);
 
     return status;
 }
@@ -436,9 +226,8 @@ cleanup:
 // Opens the process-wide algorithm providers every connection shares (see
 // their declarations at the top of this file). Called once at driver load.
 // All-or-nothing: any failure closes whatever was already opened and
-// returns, leaving every handle NULL, so the TlsResolveProvider fallback
-// keeps the crypto working -- just at the old per-call open cost -- rather
-// than leaving a half-initialized set behind. AES-GCM is the only one that
+// returns, leaving every handle NULL rather than a half-initialized set
+// behind. AES-GCM is the only one that
 // needs BCRYPT_PROV_DISPATCH (Socket.c destroys its keys from the WSK
 // close-completion path) and the only one carrying a chaining mode.
 //
@@ -554,15 +343,7 @@ NTSTATUS BlorgTlsAeadEncryptKeyed(
     ULONG resultLen = 0;
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
 
-    TlsBuildNonce(StaticIv, SeqNum, nonce);
-
-    BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
-    authInfo.pbNonce = nonce;
-    authInfo.cbNonce = TLS_IV_LEN;
-    authInfo.pbAuthData = C_CAST(PUCHAR, Aad);
-    authInfo.cbAuthData = AadLen;
-    authInfo.pbTag = TagOut;
-    authInfo.cbTag = TLS_TAG_LEN;
+    TlsBuildAuthInfo(&authInfo, nonce, StaticIv, SeqNum, Aad, AadLen, TagOut);
 
     return BCryptEncrypt(KeyHandle, C_CAST(PUCHAR, Plaintext), PlaintextLen, &authInfo,
         NULL, 0, CiphertextOut, PlaintextLen, &resultLen, 0);
@@ -578,18 +359,42 @@ NTSTATUS BlorgTlsAeadDecryptKeyed(
     ULONG resultLen = 0;
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
 
-    TlsBuildNonce(StaticIv, SeqNum, nonce);
-
-    BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
-    authInfo.pbNonce = nonce;
-    authInfo.cbNonce = TLS_IV_LEN;
-    authInfo.pbAuthData = C_CAST(PUCHAR, Aad);
-    authInfo.cbAuthData = AadLen;
-    authInfo.pbTag = C_CAST(PUCHAR, Tag);
-    authInfo.cbTag = TLS_TAG_LEN;
+    TlsBuildAuthInfo(&authInfo, nonce, StaticIv, SeqNum, Aad, AadLen, Tag);
 
     return BCryptDecrypt(KeyHandle, C_CAST(PUCHAR, Ciphertext), CiphertextLen, &authInfo,
         NULL, 0, PlaintextOut, CiphertextLen, &resultLen, 0);
+}
+
+//
+// Imports a P-256 key from raw coordinates. PrivateKey is NULL for a public
+// key. A private one needs the public point as well: BCrypt's private-key
+// import has no scalar-only form.
+//
+static NTSTATUS TlsImportEccKey(
+    BCRYPT_ALG_HANDLE Provider, ULONG Magic,
+    const UCHAR PublicKey[TLS_ECC_PUBKEY_LEN], const UCHAR* PrivateKey,
+    BCRYPT_KEY_HANDLE* KeyHandleOut)
+{
+    TLS_ECC_BLOB blob;
+    ULONG blobLen = sizeof(blob) - sizeof(blob.D);
+
+    blob.Header.dwMagic = Magic;
+    blob.Header.cbKey = TLS_ECC_COORD_LEN;
+    RtlCopyMemory(blob.Xy, PublicKey + 1, sizeof(blob.Xy));
+
+    if (PrivateKey)
+    {
+        RtlCopyMemory(blob.D, PrivateKey, sizeof(blob.D));
+        blobLen = sizeof(blob);
+    }
+
+    NTSTATUS status = BCryptImportKeyPair(
+        Provider, NULL, PrivateKey ? BCRYPT_ECCPRIVATE_BLOB : BCRYPT_ECCPUBLIC_BLOB, KeyHandleOut,
+        C_CAST(PUCHAR, &blob), blobLen, 0);
+
+    RtlSecureZeroMemory(&blob, sizeof(blob));
+
+    return status;
 }
 
 //
@@ -598,68 +403,42 @@ NTSTATUS BlorgTlsAeadDecryptKeyed(
 //
 NTSTATUS BlorgTlsEcdhGenerateKeyPair(UCHAR PrivateKeyOut[TLS_ECC_COORD_LEN], UCHAR PublicKeyOut[TLS_ECC_PUBKEY_LEN])
 {
-    BCRYPT_ALG_HANDLE algHandle = NULL;
     BCRYPT_KEY_HANDLE keyHandle = NULL;
-    BOOLEAN ownedProvider = FALSE;
-    NTSTATUS status;
+    TLS_ECC_BLOB blob = { 0 };
     ULONG resultLen;
-    UCHAR blob[sizeof(BCRYPT_ECCKEY_BLOB) + 3 * TLS_ECC_COORD_LEN];
 
-    status = TlsResolveProvider(TlsEcdhP256Provider, BCRYPT_ECDH_P256_ALGORITHM, 0, &algHandle, &ownedProvider);
-
-    if (!NT_SUCCESS(status))
-    {
-        goto cleanup;
-    }
-
-    status = BCryptGenerateKeyPair(algHandle, &keyHandle, TLS_ECC_COORD_LEN * 8, 0);
+    NTSTATUS status = BCryptGenerateKeyPair(TlsEcdhP256Provider, &keyHandle, TLS_ECC_COORD_LEN * 8, 0);
 
     if (!NT_SUCCESS(status))
     {
-        goto cleanup;
+        return status;
     }
 
     status = BCryptFinalizeKeyPair(keyHandle, 0);
 
-    if (!NT_SUCCESS(status))
+    if (NT_SUCCESS(status))
     {
-        goto cleanup;
+        status = BCryptExportKey(keyHandle, NULL, BCRYPT_ECCPRIVATE_BLOB, C_CAST(PUCHAR, &blob), sizeof(blob), &resultLen, 0);
     }
 
-    status = BCryptExportKey(keyHandle, NULL, BCRYPT_ECCPRIVATE_BLOB, blob, sizeof(blob), &resultLen, 0);
-
-    if (!NT_SUCCESS(status))
+    if (NT_SUCCESS(status))
     {
-        goto cleanup;
+        PublicKeyOut[0] = 0x04;
+        RtlCopyMemory(PublicKeyOut + 1, blob.Xy, sizeof(blob.Xy));
+        RtlCopyMemory(PrivateKeyOut, blob.D, sizeof(blob.D));
     }
 
-    PublicKeyOut[0] = 0x04;
-    RtlCopyMemory(PublicKeyOut + 1, blob + sizeof(BCRYPT_ECCKEY_BLOB), TLS_ECC_COORD_LEN);
-    RtlCopyMemory(PublicKeyOut + 1 + TLS_ECC_COORD_LEN, blob + sizeof(BCRYPT_ECCKEY_BLOB) + TLS_ECC_COORD_LEN, TLS_ECC_COORD_LEN);
-    RtlCopyMemory(PrivateKeyOut, blob + sizeof(BCRYPT_ECCKEY_BLOB) + 2 * TLS_ECC_COORD_LEN, TLS_ECC_COORD_LEN);
-
-cleanup:
-
-    if (keyHandle)
-    {
-        BCryptDestroyKey(keyHandle);
-    }
-
-    if (algHandle && ownedProvider)
-    {
-        BCryptCloseAlgorithmProvider(algHandle, 0);
-    }
+    RtlSecureZeroMemory(&blob, sizeof(blob));
+    BCryptDestroyKey(keyHandle);
 
     return status;
 }
 
 //
-// Computes the ECDH P-256 shared secret's X coordinate. The own-key private
-// blob must carry the public point (X, Y) alongside the private scalar (d)
-// because BCrypt's private-key import has no "scalar-only" form. BCrypt
-// returns the X coordinate byte-reversed relative to the big-endian
-// convention used everywhere else in this module and in TLS, so the result
-// is reversed back before returning.
+// Computes the ECDH P-256 shared secret's X coordinate. BCrypt returns it
+// byte-reversed relative to the big-endian convention used everywhere else
+// in this module and in TLS, so the result is reversed back before
+// returning.
 //
 NTSTATUS BlorgTlsEcdhComputeSharedSecret(
     const UCHAR OwnPrivateKey[TLS_ECC_COORD_LEN],
@@ -667,44 +446,21 @@ NTSTATUS BlorgTlsEcdhComputeSharedSecret(
     const UCHAR PeerPublicKey[TLS_ECC_PUBKEY_LEN],
     UCHAR SharedSecretOut[TLS_ECC_COORD_LEN])
 {
-    BCRYPT_ALG_HANDLE algHandle = NULL;
     BCRYPT_KEY_HANDLE ownKeyHandle = NULL;
     BCRYPT_KEY_HANDLE peerKeyHandle = NULL;
     BCRYPT_SECRET_HANDLE secretHandle = NULL;
-    BOOLEAN ownedProvider = FALSE;
-    NTSTATUS status;
     ULONG resultLen;
-    UCHAR ownPrivBlob[sizeof(BCRYPT_ECCKEY_BLOB) + 3 * TLS_ECC_COORD_LEN];
-    BCRYPT_ECCKEY_BLOB* ownHeader = C_CAST(BCRYPT_ECCKEY_BLOB*, ownPrivBlob);
-    UCHAR peerPubBlob[sizeof(BCRYPT_ECCKEY_BLOB) + 2 * TLS_ECC_COORD_LEN];
-    BCRYPT_ECCKEY_BLOB* peerHeader = C_CAST(BCRYPT_ECCKEY_BLOB*, peerPubBlob);
 
-    ownHeader->dwMagic = BCRYPT_ECDH_PRIVATE_P256_MAGIC;
-    ownHeader->cbKey = TLS_ECC_COORD_LEN;
-    RtlCopyMemory(ownPrivBlob + sizeof(BCRYPT_ECCKEY_BLOB), OwnPublicKey + 1, TLS_ECC_COORD_LEN);
-    RtlCopyMemory(ownPrivBlob + sizeof(BCRYPT_ECCKEY_BLOB) + TLS_ECC_COORD_LEN, OwnPublicKey + 1 + TLS_ECC_COORD_LEN, TLS_ECC_COORD_LEN);
-    RtlCopyMemory(ownPrivBlob + sizeof(BCRYPT_ECCKEY_BLOB) + 2 * TLS_ECC_COORD_LEN, OwnPrivateKey, TLS_ECC_COORD_LEN);
-
-    peerHeader->dwMagic = BCRYPT_ECDH_PUBLIC_P256_MAGIC;
-    peerHeader->cbKey = TLS_ECC_COORD_LEN;
-    RtlCopyMemory(peerPubBlob + sizeof(BCRYPT_ECCKEY_BLOB), PeerPublicKey + 1, TLS_ECC_COORD_LEN);
-    RtlCopyMemory(peerPubBlob + sizeof(BCRYPT_ECCKEY_BLOB) + TLS_ECC_COORD_LEN, PeerPublicKey + 1 + TLS_ECC_COORD_LEN, TLS_ECC_COORD_LEN);
-
-    status = TlsResolveProvider(TlsEcdhP256Provider, BCRYPT_ECDH_P256_ALGORITHM, 0, &algHandle, &ownedProvider);
+    NTSTATUS status = TlsImportEccKey(
+        TlsEcdhP256Provider, BCRYPT_ECDH_PRIVATE_P256_MAGIC, OwnPublicKey, OwnPrivateKey, &ownKeyHandle);
 
     if (!NT_SUCCESS(status))
     {
         goto cleanup;
     }
 
-    status = BCryptImportKeyPair(algHandle, NULL, BCRYPT_ECCPRIVATE_BLOB, &ownKeyHandle, ownPrivBlob, sizeof(ownPrivBlob), 0);
-
-    if (!NT_SUCCESS(status))
-    {
-        goto cleanup;
-    }
-
-    status = BCryptImportKeyPair(algHandle, NULL, BCRYPT_ECCPUBLIC_BLOB, &peerKeyHandle, peerPubBlob, sizeof(peerPubBlob), 0);
+    status = TlsImportEccKey(
+        TlsEcdhP256Provider, BCRYPT_ECDH_PUBLIC_P256_MAGIC, PeerPublicKey, NULL, &peerKeyHandle);
 
     if (!NT_SUCCESS(status))
     {
@@ -725,15 +481,11 @@ NTSTATUS BlorgTlsEcdhComputeSharedSecret(
         goto cleanup;
     }
 
+    for (ULONG i = 0; i < TLS_ECC_COORD_LEN / 2; i++)
     {
-        ULONG i;
-
-        for (i = 0; i < TLS_ECC_COORD_LEN / 2; i++)
-        {
-            UCHAR tmp = SharedSecretOut[i];
-            SharedSecretOut[i] = SharedSecretOut[TLS_ECC_COORD_LEN - 1 - i];
-            SharedSecretOut[TLS_ECC_COORD_LEN - 1 - i] = tmp;
-        }
+        UCHAR low = SharedSecretOut[i];
+        SharedSecretOut[i] = SharedSecretOut[TLS_ECC_COORD_LEN - 1 - i];
+        SharedSecretOut[TLS_ECC_COORD_LEN - 1 - i] = low;
     }
 
 cleanup:
@@ -753,11 +505,6 @@ cleanup:
         BCryptDestroyKey(ownKeyHandle);
     }
 
-    if (algHandle && ownedProvider)
-    {
-        BCryptCloseAlgorithmProvider(algHandle, 0);
-    }
-
     return status;
 }
 
@@ -766,72 +513,19 @@ NTSTATUS BlorgTlsEcdsaVerify(
     const UCHAR* Hash, ULONG HashLen,
     const UCHAR Signature[64])
 {
-    BCRYPT_ALG_HANDLE algHandle = NULL;
     BCRYPT_KEY_HANDLE keyHandle = NULL;
-    BOOLEAN ownedProvider = FALSE;
-    NTSTATUS status;
-    UCHAR pubBlob[sizeof(BCRYPT_ECCKEY_BLOB) + 2 * TLS_ECC_COORD_LEN];
-    BCRYPT_ECCKEY_BLOB* header = C_CAST(BCRYPT_ECCKEY_BLOB*, pubBlob);
-
-    header->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
-    header->cbKey = TLS_ECC_COORD_LEN;
-    RtlCopyMemory(pubBlob + sizeof(BCRYPT_ECCKEY_BLOB), PublicKey + 1, TLS_ECC_COORD_LEN);
-    RtlCopyMemory(pubBlob + sizeof(BCRYPT_ECCKEY_BLOB) + TLS_ECC_COORD_LEN, PublicKey + 1 + TLS_ECC_COORD_LEN, TLS_ECC_COORD_LEN);
-
-    status = TlsResolveProvider(TlsEcdsaP256Provider, BCRYPT_ECDSA_P256_ALGORITHM, 0, &algHandle, &ownedProvider);
+    NTSTATUS status = TlsImportEccKey(TlsEcdsaP256Provider, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, PublicKey, NULL, &keyHandle);
 
     if (!NT_SUCCESS(status))
     {
-        goto cleanup;
-    }
-
-    status = BCryptImportKeyPair(algHandle, NULL, BCRYPT_ECCPUBLIC_BLOB, &keyHandle, pubBlob, sizeof(pubBlob), 0);
-
-    if (!NT_SUCCESS(status))
-    {
-        goto cleanup;
+        return status;
     }
 
     status = BCryptVerifySignature(keyHandle, NULL, C_CAST(PUCHAR, Hash), HashLen, C_CAST(PUCHAR, Signature), 64, 0);
 
-cleanup:
-
-    if (keyHandle)
-    {
-        BCryptDestroyKey(keyHandle);
-    }
-
-    if (algHandle && ownedProvider)
-    {
-        BCryptCloseAlgorithmProvider(algHandle, 0);
-    }
+    BCryptDestroyKey(keyHandle);
 
     return status;
-}
-
-//
-// Fills in the fixed RFC 5480 SubjectPublicKeyInfo template for id-ecPublicKey
-// + prime256v1 (SEQUENCE(89) { SEQUENCE(19) { OID id-ecPublicKey(9), OID
-// prime256v1(10) }, BIT STRING(66) { 0 unused bits, 0x04||X||Y(65) } }) with
-// the given uncompressed public point. Every field has a fixed, known length
-// -- no ASN.1 variable-length integers appear anywhere in a P-256 SPKI, so
-// this is a template fill-in, not a general encoder.
-//
-NTSTATUS BlorgTlsEncodeP256SubjectPublicKeyInfo(const UCHAR PublicKey[TLS_ECC_PUBKEY_LEN], UCHAR DerOut[TLS_SPKI_DER_LEN])
-{
-    static const UCHAR header[] =
-    {
-        0x30, 0x59,
-        0x30, 0x13,
-        0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
-        0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07,
-        0x03, 0x42, 0x00
-    };
-
-    RtlCopyMemory(DerOut, header, sizeof(header));
-    RtlCopyMemory(DerOut + sizeof(header), PublicKey, TLS_ECC_PUBKEY_LEN);
-
-    return STATUS_SUCCESS;
 }
 
 //
@@ -888,30 +582,6 @@ NTSTATUS BlorgTlsDecodeP256SubjectPublicKeyInfo(const UCHAR* Der, ULONG DerLen, 
 #define TLS_SIGALG_ECDSA_SECP256R1_SHA256    0x0403
 #define TLS_VERSION_1_3                     0x0304
 
-// Writes Value as big-endian (network order), matching TLS wire format.
-static VOID TlsPutUint16(UCHAR* Buffer, USHORT Value)
-{
-    Buffer[0] = C_CAST(UCHAR, Value >> 8);
-    Buffer[1] = C_CAST(UCHAR, Value & 0xFF);
-}
-
-// Reads a big-endian (network order) 16-bit value, matching TLS wire format.
-static USHORT TlsGetUint16(const UCHAR* Buffer)
-{
-    return C_CAST(USHORT, (C_CAST(USHORT, Buffer[0]) << 8) | Buffer[1]);
-}
-
-//
-// Writes the low 24 bits of Value as big-endian, matching the 3-byte length
-// fields used throughout TLS handshake message framing.
-//
-static VOID TlsPutUint24(UCHAR* Buffer, ULONG Value)
-{
-    Buffer[0] = C_CAST(UCHAR, (Value >> 16) & 0xFF);
-    Buffer[1] = C_CAST(UCHAR, (Value >> 8) & 0xFF);
-    Buffer[2] = C_CAST(UCHAR, Value & 0xFF);
-}
-
 //
 // Builds a ClientHello with a single cipher suite (AES-128-GCM-SHA256),
 // group (secp256r1), and signature algorithm (ecdsa_secp256r1_sha256), plus
@@ -938,7 +608,7 @@ NTSTATUS BlorgTlsBuildClientHello(
         return STATUS_INVALID_PARAMETER;
     }
 
-    Buffer[offset++] = 0x01;
+    Buffer[offset++] = TLS_MESSAGE_CLIENT_HELLO;
     lengthFieldOffset = offset;
     offset += 3;
     bodyStart = offset;
@@ -956,8 +626,8 @@ NTSTATUS BlorgTlsBuildClientHello(
 
     Buffer[offset++] = 0x00;
 
-    TlsPutUint16(Buffer + offset, 2); offset += 2;
-    TlsPutUint16(Buffer + offset, TLS_CIPHER_SUITE_AES_128_GCM_SHA256); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, 2); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, TLS_CIPHER_SUITE_AES_128_GCM_SHA256); offset += 2;
 
     Buffer[offset++] = 0x01;
     Buffer[offset++] = 0x00;
@@ -975,11 +645,11 @@ NTSTATUS BlorgTlsBuildClientHello(
             return STATUS_INVALID_PARAMETER;
         }
 
-        TlsPutUint16(Buffer + offset, TLS_EXT_SERVER_NAME); offset += 2;
-        TlsPutUint16(Buffer + offset, C_CAST(USHORT, extContentLen)); offset += 2;
-        TlsPutUint16(Buffer + offset, C_CAST(USHORT, 1 + 2 + ServerNameLen)); offset += 2;
+        BlorgTlsPutUint16(Buffer + offset, TLS_EXT_SERVER_NAME); offset += 2;
+        BlorgTlsPutUint16(Buffer + offset, C_CAST(USHORT, extContentLen)); offset += 2;
+        BlorgTlsPutUint16(Buffer + offset, C_CAST(USHORT, 1 + 2 + ServerNameLen)); offset += 2;
         Buffer[offset++] = 0x00;
-        TlsPutUint16(Buffer + offset, C_CAST(USHORT, ServerNameLen)); offset += 2;
+        BlorgTlsPutUint16(Buffer + offset, C_CAST(USHORT, ServerNameLen)); offset += 2;
         RtlCopyMemory(Buffer + offset, ServerName, ServerNameLen);
         offset += ServerNameLen;
     }
@@ -989,10 +659,10 @@ NTSTATUS BlorgTlsBuildClientHello(
         return STATUS_INVALID_PARAMETER;
     }
 
-    TlsPutUint16(Buffer + offset, TLS_EXT_SUPPORTED_GROUPS); offset += 2;
-    TlsPutUint16(Buffer + offset, 4); offset += 2;
-    TlsPutUint16(Buffer + offset, 2); offset += 2;
-    TlsPutUint16(Buffer + offset, TLS_GROUP_SECP256R1); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, TLS_EXT_SUPPORTED_GROUPS); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, 4); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, 2); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, TLS_GROUP_SECP256R1); offset += 2;
 
     {
         ULONG listContentLen = 2 + 2 + TLS_ECC_PUBKEY_LEN;
@@ -1003,11 +673,11 @@ NTSTATUS BlorgTlsBuildClientHello(
             return STATUS_INVALID_PARAMETER;
         }
 
-        TlsPutUint16(Buffer + offset, TLS_EXT_KEY_SHARE); offset += 2;
-        TlsPutUint16(Buffer + offset, C_CAST(USHORT, extContentLen)); offset += 2;
-        TlsPutUint16(Buffer + offset, C_CAST(USHORT, listContentLen)); offset += 2;
-        TlsPutUint16(Buffer + offset, TLS_GROUP_SECP256R1); offset += 2;
-        TlsPutUint16(Buffer + offset, C_CAST(USHORT, TLS_ECC_PUBKEY_LEN)); offset += 2;
+        BlorgTlsPutUint16(Buffer + offset, TLS_EXT_KEY_SHARE); offset += 2;
+        BlorgTlsPutUint16(Buffer + offset, C_CAST(USHORT, extContentLen)); offset += 2;
+        BlorgTlsPutUint16(Buffer + offset, C_CAST(USHORT, listContentLen)); offset += 2;
+        BlorgTlsPutUint16(Buffer + offset, TLS_GROUP_SECP256R1); offset += 2;
+        BlorgTlsPutUint16(Buffer + offset, C_CAST(USHORT, TLS_ECC_PUBKEY_LEN)); offset += 2;
         RtlCopyMemory(Buffer + offset, ClientPublicKey, TLS_ECC_PUBKEY_LEN);
         offset += TLS_ECC_PUBKEY_LEN;
     }
@@ -1017,18 +687,18 @@ NTSTATUS BlorgTlsBuildClientHello(
         return STATUS_INVALID_PARAMETER;
     }
 
-    TlsPutUint16(Buffer + offset, TLS_EXT_SUPPORTED_VERSIONS); offset += 2;
-    TlsPutUint16(Buffer + offset, 3); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, TLS_EXT_SUPPORTED_VERSIONS); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, 3); offset += 2;
     Buffer[offset++] = 2;
-    TlsPutUint16(Buffer + offset, TLS_VERSION_1_3); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, TLS_VERSION_1_3); offset += 2;
 
-    TlsPutUint16(Buffer + offset, TLS_EXT_SIGNATURE_ALGORITHMS); offset += 2;
-    TlsPutUint16(Buffer + offset, 4); offset += 2;
-    TlsPutUint16(Buffer + offset, 2); offset += 2;
-    TlsPutUint16(Buffer + offset, TLS_SIGALG_ECDSA_SECP256R1_SHA256); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, TLS_EXT_SIGNATURE_ALGORITHMS); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, 4); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, 2); offset += 2;
+    BlorgTlsPutUint16(Buffer + offset, TLS_SIGALG_ECDSA_SECP256R1_SHA256); offset += 2;
 
-    TlsPutUint16(Buffer + extensionsLenOffset, C_CAST(USHORT, offset - extensionsStart));
-    TlsPutUint24(Buffer + lengthFieldOffset, offset - bodyStart);
+    BlorgTlsPutUint16(Buffer + extensionsLenOffset, C_CAST(USHORT, offset - extensionsStart));
+    BlorgTlsPutUint24(Buffer + lengthFieldOffset, offset - bodyStart);
 
     *MessageLenOut = offset;
     return STATUS_SUCCESS;
@@ -1081,7 +751,7 @@ NTSTATUS BlorgTlsParseServerHello(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (TLS_CIPHER_SUITE_AES_128_GCM_SHA256 != TlsGetUint16(Message + offset))
+    if (TLS_CIPHER_SUITE_AES_128_GCM_SHA256 != BlorgTlsGetUint16(Message + offset))
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1094,7 +764,7 @@ NTSTATUS BlorgTlsParseServerHello(
         return STATUS_INVALID_PARAMETER;
     }
 
-    extensionsLen = TlsGetUint16(Message + offset);
+    extensionsLen = BlorgTlsGetUint16(Message + offset);
     offset += 2;
 
     if (offset + extensionsLen > MessageLen)
@@ -1106,8 +776,8 @@ NTSTATUS BlorgTlsParseServerHello(
 
     while (offset + 4 <= extEnd)
     {
-        USHORT extType = TlsGetUint16(Message + offset);
-        USHORT extLen = TlsGetUint16(Message + offset + 2);
+        USHORT extType = BlorgTlsGetUint16(Message + offset);
+        USHORT extLen = BlorgTlsGetUint16(Message + offset + 2);
         offset += 4;
 
         if (offset + extLen > extEnd)
@@ -1117,7 +787,7 @@ NTSTATUS BlorgTlsParseServerHello(
 
         if (TLS_EXT_SUPPORTED_VERSIONS == extType)
         {
-            if (2 != extLen || TLS_VERSION_1_3 != TlsGetUint16(Message + offset))
+            if (2 != extLen || TLS_VERSION_1_3 != BlorgTlsGetUint16(Message + offset))
             {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -1127,8 +797,8 @@ NTSTATUS BlorgTlsParseServerHello(
         else if (TLS_EXT_KEY_SHARE == extType)
         {
             if (2 + 2 + TLS_ECC_PUBKEY_LEN != extLen ||
-                TLS_GROUP_SECP256R1 != TlsGetUint16(Message + offset) ||
-                TLS_ECC_PUBKEY_LEN != TlsGetUint16(Message + offset + 2))
+                TLS_GROUP_SECP256R1 != BlorgTlsGetUint16(Message + offset) ||
+                TLS_ECC_PUBKEY_LEN != BlorgTlsGetUint16(Message + offset + 2))
             {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -1181,7 +851,7 @@ NTSTATUS BlorgTlsParseCertificateMessage(
         return STATUS_INVALID_PARAMETER;
     }
 
-    certListLen = (C_CAST(ULONG, Message[offset]) << 16) | (C_CAST(ULONG, Message[offset + 1]) << 8) | Message[offset + 2];
+    certListLen = BlorgTlsGetUint24(Message + offset);
     offset += 3;
 
     if (certListLen < 3 || offset + certListLen > MessageLen)
@@ -1189,7 +859,7 @@ NTSTATUS BlorgTlsParseCertificateMessage(
         return STATUS_INVALID_PARAMETER;
     }
 
-    certDataLen = (C_CAST(ULONG, Message[offset]) << 16) | (C_CAST(ULONG, Message[offset + 1]) << 8) | Message[offset + 2];
+    certDataLen = BlorgTlsGetUint24(Message + offset);
     offset += 3;
 
     if (offset + certDataLen > MessageLen)
@@ -1266,60 +936,19 @@ static BOOLEAN TlsDerReadTlv(const UCHAR** Data, const UCHAR* End, UCHAR Expecte
 }
 
 //
-// Same header parsing as TlsDerReadTlv, but the tag isn't checked (the
-// caller doesn't care what field this is, only how many bytes to skip
-// past it) and *Data lands after the value rather than at its start.
+// Skips the element at *Data whole, whatever its tag.
 //
 static BOOLEAN TlsDerSkipTlv(const UCHAR** Data, const UCHAR* End)
 {
-    const UCHAR* p = *Data;
-    ULONG len;
+    ULONG valueLen;
 
-    if (p >= End)
+    if (*Data >= End || !TlsDerReadTlv(Data, End, **Data, &valueLen))
     {
         return FALSE;
     }
 
-    p++;
+    *Data += valueLen;
 
-    if (p >= End)
-    {
-        return FALSE;
-    }
-
-    if (0 == (*p & 0x80))
-    {
-        len = *p;
-        p++;
-    }
-    else
-    {
-        ULONG lenBytes = *p & 0x7F;
-        ULONG i;
-
-        p++;
-
-        if (0 == lenBytes || lenBytes > 2 || C_CAST(ULONG, End - p) < lenBytes)
-        {
-            return FALSE;
-        }
-
-        len = 0;
-
-        for (i = 0; i < lenBytes; i++)
-        {
-            len = (len << 8) | p[i];
-        }
-
-        p += lenBytes;
-    }
-
-    if (C_CAST(ULONG, End - p) < len)
-    {
-        return FALSE;
-    }
-
-    *Data = p + len;
     return TRUE;
 }
 
@@ -1408,12 +1037,12 @@ NTSTATUS BlorgTlsParseCertificateVerifyMessage(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (TLS_SIGALG_ECDSA_SECP256R1_SHA256 != TlsGetUint16(Message))
+    if (TLS_SIGALG_ECDSA_SECP256R1_SHA256 != BlorgTlsGetUint16(Message))
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    sigLen = TlsGetUint16(Message + 2);
+    sigLen = BlorgTlsGetUint16(Message + 2);
 
     if (4 + sigLen != MessageLen)
     {

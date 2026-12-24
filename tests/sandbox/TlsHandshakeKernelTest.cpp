@@ -43,6 +43,8 @@ extern "C" {
 #include "..\..\src\TlsHandshake.h"
 }
 
+#include "../P256Spki.h"
+
 namespace
 {
 
@@ -228,7 +230,7 @@ struct FakeTlsServer
         ServerLongTermPublic[0] = 0x04;
         memcpy(ServerLongTermPublic + 1, pubBlob + sizeof(BCRYPT_ECCKEY_BLOB), 2 * TLS_ECC_COORD_LEN);
 
-        if (!NT_SUCCESS(BlorgTlsEncodeP256SubjectPublicKeyInfo(ServerLongTermPublic, Spki))) return false;
+        EncodeP256Spki(ServerLongTermPublic, Spki);
 
         LeafCertDerLen = BuildFakeLeafCertificate(Spki, LeafCertDer);
         return LeafCertDerLen > 0;
