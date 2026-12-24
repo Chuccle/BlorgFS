@@ -59,6 +59,7 @@ typedef enum _SHIM_CC_ASYNC
 //
 VOID ShimForceNextOplockCheck(NTSTATUS Status);
 VOID ShimForceNextOplockRequestExclusive(VOID);
+VOID ShimRefuseNextOplockRequest(VOID);
 VOID ShimForceNextCcCopyReadMiss(VOID);
 VOID ShimForceNextCcAsyncCopyRead(SHIM_CC_ASYNC How, NTSTATUS Status);
 VOID ShimSetNextCcCopyReadInformation(ULONG Information);

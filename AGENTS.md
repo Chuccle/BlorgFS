@@ -299,7 +299,21 @@ correct drift when you find it.
   it was marked for failed to start. Returning the failure as well makes the
   I/O manager finish the request twice. Dispatch routines complete through
   `BlorgCompleteDispatched`, which returns the right one; the failure is in
-  `Irp->IoStatus`.
+  `Irp->IoStatus`. Everything else completes through `BlorgCompleteRequest`,
+  the only caller of `IoCompleteRequest`. A package that takes the IRP over,
+  as `FsRtlOplockFsctrl` does, has its own status returned: `FsCtrlUser` once
+  said `STATUS_PENDING` for every oplock request, so a refused one, already
+  completed, left its caller waiting for good.
+- **IRP rules are checked, not only stated.** A sandbox test sends a request
+  through `ShimCallDriver`, never by calling the dispatch routine. It and
+  `IoCompleteRequest` in `NtShim.c` report an IRP marked but not answered
+  `STATUS_PENDING` or the reverse, one returned uncompleted or with another
+  status, one completed twice, late without the mark, with `STATUS_PENDING`,
+  with a lock held or with more bytes than its buffer holds, one used after
+  completion, and a completion routine that lets go of an IRP the driver
+  allocated. `IrpContract` in `DispatchTest.cpp` breaks each on purpose. In
+  the driver, `NT_ASSERT` covers what one routine can see, and Driver
+  Verifier the rest in the guest.
 - **State a calling contract as an assert, not only in the comment.** Where a
   function needs an IRQL, a lock its caller holds or APCs disabled, assert it
   on entry (`NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql())`,

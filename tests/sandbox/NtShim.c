@@ -814,9 +814,75 @@ VOID IoSetCompletionRoutine(PIRP Irp, PIO_COMPLETION_ROUTINE Routine, PVOID Cont
     Irp->CompletionContext = Context;
 }
 
+//
+// The request this thread's dispatch routine was handed and has not yet
+// returned from.
+//
+#define DISPATCHING_SLOT 1
+
+//
+// How much of its buffer a request lets the driver answer with, or MAXULONG
+// for one whose Information is not a count of bytes returned.
+//
+static ULONG ReplyRoom(const IO_STACK_LOCATION* IrpSp)
+{
+    switch (IrpSp->MajorFunction)
+    {
+        case IRP_MJ_READ:                     return IrpSp->Parameters.Read.Length;
+        case IRP_MJ_QUERY_INFORMATION:        return IrpSp->Parameters.QueryFile.Length;
+        case IRP_MJ_QUERY_VOLUME_INFORMATION: return IrpSp->Parameters.QueryVolume.Length;
+        case IRP_MJ_DIRECTORY_CONTROL:        return IrpSp->Parameters.QueryDirectory.Length;
+        case IRP_MJ_DEVICE_CONTROL:           return IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
+        case IRP_MJ_FILE_SYSTEM_CONTROL:      return IrpSp->Parameters.FileSystemControl.OutputBufferLength;
+        default:                              return MAXULONG;
+    }
+}
+
+//
+// What the I/O manager relies on when a driver gives a request back. One
+// that outlives its dispatch routine must have been marked pending. No
+// status may say it is still in progress. The bytes it claims are copied to
+// the caller unless the status is an error, so more than the buffer holds
+// would hand over pool past its end. No lock may be held, since a filter
+// above runs its own code here, and may send another request.
+//
+static void RequireCompletable(PIRP Irp)
+{
+    if (KmLocksHeld() > 0)
+    {
+        KmReportViolation(KmViolationLockOrder, "IoCompleteRequest with a lock held");
+    }
+
+    if (STATUS_PENDING == Irp->IoStatus.Status)
+    {
+        KmReportViolation(KmViolationLifetime, "IoCompleteRequest with STATUS_PENDING in the IRP");
+    }
+
+    if (!Irp->Dispatched)
+    {
+        return;
+    }
+
+    if (KmGetThreadScratch(DISPATCHING_SLOT) != Irp && !BooleanFlagOn(Irp->StackLocation->Control, SL_PENDING_RETURNED))
+    {
+        KmReportViolation(KmViolationLifetime, "an IRP completed after its dispatch routine without being marked pending");
+    }
+
+    if (!NT_ERROR(Irp->IoStatus.Status) && Irp->IoStatus.Information > ReplyRoom(Irp->StackLocation))
+    {
+        KmReportViolation(KmViolationLifetime, "an IRP completed with more bytes than its buffer holds");
+    }
+}
+
+//
+// Only the IRPs the driver allocates have a completion routine here. It must
+// keep the IRP, which has nowhere further to go, and may have freed it.
+//
 VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
 {
     (void)PriorityBoost;
+
+    KmRequireIrqlAtMost(DISPATCH_LEVEL, "IoCompleteRequest");
 
     Irp->CompletionCount++;
 
@@ -826,13 +892,53 @@ VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
         return;
     }
 
+    RequireCompletable(Irp);
+
     Irp->Completed = TRUE;
     Irp->Outstanding = FALSE;
 
-    if (Irp->CompletionRoutine)
+    if (Irp->CompletionRoutine && STATUS_MORE_PROCESSING_REQUIRED != Irp->CompletionRoutine(NULL, Irp, Irp->CompletionContext))
     {
-        Irp->CompletionRoutine(NULL, Irp, Irp->CompletionContext);
+        KmReportViolation(KmViolationLifetime,
+            "the completion routine of an IRP the driver allocated let the I/O manager complete it");
     }
+}
+
+//
+// STATUS_PENDING and the mark go together: either without the other has the
+// request finished twice or never. Any other status is the one the IRP was
+// completed with, and it was completed.
+//
+// The IRP is the test's own, so it is there to look at however soon another
+// thread completed it.
+//
+NTSTATUS ShimCallDriver(PDRIVER_DISPATCH Dispatch, PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    void* const outer = KmGetThreadScratch(DISPATCHING_SLOT);
+
+    Irp->Dispatched = TRUE;
+    KmSetThreadScratch(DISPATCHING_SLOT, Irp);
+
+    const NTSTATUS status = Dispatch(DeviceObject, Irp);
+
+    KmSetThreadScratch(DISPATCHING_SLOT, outer);
+
+    const BOOLEAN marked = BooleanFlagOn(Irp->StackLocation->Control, SL_PENDING_RETURNED);
+
+    if ((STATUS_PENDING == status) != marked)
+    {
+        KmReportViolation(KmViolationLifetime, marked ?
+            "a dispatch routine marked its IRP pending and returned another status" :
+            "a dispatch routine returned STATUS_PENDING for an IRP it did not mark");
+    }
+
+    if (STATUS_PENDING != status && (!Irp->Completed || status != Irp->IoStatus.Status))
+    {
+        KmReportViolation(KmViolationLifetime,
+            "a dispatch routine returned a status its IRP was not completed with");
+    }
+
+    return status;
 }
 
 //
@@ -859,19 +965,12 @@ BOOLEAN IoCancelIrp(PIRP Irp)
 }
 
 //
-// In the kernel this ORs SL_PENDING_RETURNED into the current stack
-// location. Here it also records the fact on the IRP, so a test can assert that
-// every asynchronously-completed request was marked -- the contract whose
-// violation is invisible until a filter sits above the driver.
+// The mark is in the stack location, which is no longer the driver's once
+// the IRP is completed.
 //
 VOID IoMarkIrpPending(PIRP Irp)
 {
-    Irp->PendingReturned = TRUE;
-
-    if (Irp->StackLocation)
-    {
-        Irp->StackLocation->Control |= SL_PENDING_RETURNED;
-    }
+    IoGetCurrentIrpStackLocation(Irp)->Control |= SL_PENDING_RETURNED;
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -1363,6 +1462,11 @@ NTSTATUS KeExpandKernelStackAndCalloutEx(
 
 PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP Irp)
 {
+    if (Irp->Completed)
+    {
+        KmReportViolation(KmViolationLifetime, "an IRP was used after it was completed");
+    }
+
     return Irp->StackLocation;
 }
 

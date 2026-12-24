@@ -139,7 +139,7 @@ TEST_F(DevIoCtrlTest, StatisticsQueryWithAMatchingRevisionSucceeds)
     request->Version = BLORGFS_STATISTICS_VERSION;
     request->SizeOfStruct = size;
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgDeviceControl(Fsdo, &req->Irp));
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDeviceControl, Fsdo, &req->Irp));
     EXPECT_EQ((ULONG_PTR)size, req->Irp.IoStatus.Information);
 }
 
@@ -153,14 +153,14 @@ TEST_F(DevIoCtrlTest, StatisticsQueryWithAWrongRevisionIsRejected)
     request->Version = BLORGFS_STATISTICS_VERSION + 1;
     request->SizeOfStruct = size;
 
-    EXPECT_EQ(STATUS_REVISION_MISMATCH, BlorgDeviceControl(Fsdo, &req->Irp));
+    EXPECT_EQ(STATUS_REVISION_MISMATCH, ShimCallDriver(BlorgDeviceControl, Fsdo, &req->Irp));
 }
 
 TEST_F(DevIoCtrlTest, StatisticsQueryWithATooSmallOutputBufferIsRejected)
 {
     IoctlRequest* req = PrepareIoctl(Fsdo, IOCTL_BLORGFS_QUERY_STATISTICS, 0, 4);
 
-    EXPECT_EQ(STATUS_BUFFER_TOO_SMALL, BlorgDeviceControl(Fsdo, &req->Irp));
+    EXPECT_EQ(STATUS_BUFFER_TOO_SMALL, ShimCallDriver(BlorgDeviceControl, Fsdo, &req->Irp));
     EXPECT_EQ(0u, req->Irp.IoStatus.Information);
 }
 
@@ -187,7 +187,7 @@ TEST_F(DevIoCtrlTest, StatisticsQueryWithNoInputIsRejectedDeterministically)
     const ULONG size = (ULONG)sizeof(BLORGFS_STATISTICS_RESPONSE);
     IoctlRequest* req = PrepareIoctl(Fsdo, IOCTL_BLORGFS_QUERY_STATISTICS, 0, size);
 
-    NTSTATUS status = BlorgDeviceControl(Fsdo, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgDeviceControl, Fsdo, &req->Irp);
 
     EXPECT_EQ(STATUS_INVALID_PARAMETER, status)
         << "a query with no input buffer must be rejected on the input length, not "
@@ -201,7 +201,7 @@ TEST_F(DevIoCtrlTest, StatisticsQueryWithATruncatedInputIsRejectedDeterministica
     const ULONG size = (ULONG)sizeof(BLORGFS_STATISTICS_RESPONSE);
     IoctlRequest* req = PrepareIoctl(Fsdo, IOCTL_BLORGFS_QUERY_STATISTICS, 4, size);
 
-    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgDeviceControl(Fsdo, &req->Irp))
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgDeviceControl, Fsdo, &req->Irp))
         << "an input too short to contain both gate fields must be rejected the same way";
 }
 
@@ -213,7 +213,7 @@ TEST_F(DevIoCtrlTest, SetTlsPinAcceptsExactlyAHashLengthInput)
 {
     IoctlRequest* req = PrepareIoctl(Fsdo, IOCTL_BLORGFS_SET_TLS_PIN, TLS_HASH_LEN, 0);
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgDeviceControl(Fsdo, &req->Irp));
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDeviceControl, Fsdo, &req->Irp));
 }
 
 TEST_F(DevIoCtrlTest, SetTlsPinRejectsAnyOtherInputLength)
@@ -224,7 +224,7 @@ TEST_F(DevIoCtrlTest, SetTlsPinRejectsAnyOtherInputLength)
     {
         IoctlRequest* req = PrepareIoctl(Fsdo, IOCTL_BLORGFS_SET_TLS_PIN, length, 0);
 
-        EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgDeviceControl(Fsdo, &req->Irp))
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgDeviceControl, Fsdo, &req->Irp))
             << "input length " << length << " must not be accepted as a pin";
     }
 }
@@ -248,7 +248,7 @@ TEST_F(DevIoCtrlTest, MountdevQueryDeviceNameRespectsEveryOutputLength)
     {
         IoctlRequest* req = PrepareIoctl(Ddo, IOCTL_MOUNTDEV_QUERY_DEVICE_NAME, 0, outLength);
 
-        NTSTATUS status = BlorgDeviceControl(Ddo, &req->Irp);
+        NTSTATUS status = ShimCallDriver(BlorgDeviceControl, Ddo, &req->Irp);
 
         if (NT_SUCCESS(status))
         {
@@ -272,7 +272,7 @@ TEST_F(DevIoCtrlTest, MountdevQueryUniqueIdRespectsEveryOutputLength)
     {
         IoctlRequest* req = PrepareIoctl(Ddo, IOCTL_MOUNTDEV_QUERY_UNIQUE_ID, 0, outLength);
 
-        NTSTATUS status = BlorgDeviceControl(Ddo, &req->Irp);
+        NTSTATUS status = ShimCallDriver(BlorgDeviceControl, Ddo, &req->Irp);
 
         if (NT_SUCCESS(status))
         {
@@ -292,7 +292,7 @@ TEST_F(DevIoCtrlTest, MountdevSuggestedLinkNameRespectsEveryOutputLength)
     {
         IoctlRequest* req = PrepareIoctl(Ddo, IOCTL_MOUNTDEV_QUERY_SUGGESTED_LINK_NAME, 0, outLength);
 
-        NTSTATUS status = BlorgDeviceControl(Ddo, &req->Irp);
+        NTSTATUS status = ShimCallDriver(BlorgDeviceControl, Ddo, &req->Irp);
 
         if (NT_SUCCESS(status))
         {
@@ -312,7 +312,7 @@ TEST_F(DevIoCtrlTest, VolumeDiskExtentsRespectsEveryOutputLength)
     {
         IoctlRequest* req = PrepareIoctl(Ddo, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, 0, outLength);
 
-        NTSTATUS status = BlorgDeviceControl(Ddo, &req->Irp);
+        NTSTATUS status = ShimCallDriver(BlorgDeviceControl, Ddo, &req->Irp);
 
         EXPECT_TRUE(NT_SUCCESS(status) ||
                     STATUS_BUFFER_TOO_SMALL == status ||
@@ -325,7 +325,7 @@ TEST_F(DevIoCtrlTest, DiskGeometryIsSelfConsistentWithTheReportedExtent)
 {
     IoctlRequest* geometryReq =
         PrepareIoctl(Ddo, IOCTL_DISK_GET_DRIVE_GEOMETRY, 0, (ULONG)sizeof(DISK_GEOMETRY));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgDeviceControl(Ddo, &geometryReq->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDeviceControl, Ddo, &geometryReq->Irp));
 
     auto* geometry = reinterpret_cast<PDISK_GEOMETRY>(geometryReq->SystemBuffer.data());
     ULONG64 geometrySize =
@@ -336,7 +336,7 @@ TEST_F(DevIoCtrlTest, DiskGeometryIsSelfConsistentWithTheReportedExtent)
 
     IoctlRequest* extentsReq =
         PrepareIoctl(Ddo, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, 0, (ULONG)sizeof(VOLUME_DISK_EXTENTS));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgDeviceControl(Ddo, &extentsReq->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDeviceControl, Ddo, &extentsReq->Irp));
 
     auto* extents = reinterpret_cast<PVOLUME_DISK_EXTENTS>(extentsReq->SystemBuffer.data());
 
@@ -346,7 +346,7 @@ TEST_F(DevIoCtrlTest, DiskGeometryIsSelfConsistentWithTheReportedExtent)
 
     IoctlRequest* numberReq =
         PrepareIoctl(Ddo, IOCTL_STORAGE_GET_DEVICE_NUMBER, 0, (ULONG)sizeof(STORAGE_DEVICE_NUMBER));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgDeviceControl(Ddo, &numberReq->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDeviceControl, Ddo, &numberReq->Irp));
 
     auto* number = reinterpret_cast<PSTORAGE_DEVICE_NUMBER>(numberReq->SystemBuffer.data());
 
@@ -366,7 +366,7 @@ TEST_F(DevIoCtrlTest, VolumeDeviceHasNoIoctlsOfItsOwn)
 
     IoctlRequest* req = PrepareIoctl(vdo, IOCTL_DISK_GET_DRIVE_GEOMETRY, 0, (ULONG)sizeof(DISK_GEOMETRY));
 
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgDeviceControl(vdo, &req->Irp));
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgDeviceControl, vdo, &req->Irp));
 
     StructsModelDestroyVolume(vdo);
 }
@@ -396,10 +396,10 @@ TEST_F(DevIoCtrlTest, UnknownIoctlIsRejectedOnBothDevices)
     const ULONG bogus = CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 0xBAD, METHOD_BUFFERED, FILE_ANY_ACCESS);
 
     IoctlRequest* fsdoReq = PrepareIoctl(Fsdo, bogus, 0, 0);
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgDeviceControl(Fsdo, &fsdoReq->Irp));
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgDeviceControl, Fsdo, &fsdoReq->Irp));
 
     IoctlRequest* ddoReq = PrepareIoctl(Ddo, bogus, 0, 0);
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgDeviceControl(Ddo, &ddoReq->Irp));
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgDeviceControl, Ddo, &ddoReq->Irp));
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -470,7 +470,7 @@ TEST_F(ControlDeviceFsctlTest, LegacyOplockRequestOnTheControlDeviceIsRejected)
     ASSERT_EQ(nullptr, req->FileObject.FsContext)
         << "this test is only meaningful against a handle with no node behind it";
 
-    NTSTATUS status = BlorgFileSystemControl(Fsdo, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgFileSystemControl, Fsdo, &req->Irp);
 
     EXPECT_FALSE(NT_SUCCESS(status))
         << "an oplock FSCTL on a nodeless handle must be refused, not acted on";
@@ -491,7 +491,7 @@ TEST_F(ControlDeviceFsctlTest, UnifiedOplockRequestOnTheControlDeviceIsRejected)
     input->StructureLength = sizeof(REQUEST_OPLOCK_INPUT_BUFFER);
     input->Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
 
-    NTSTATUS status = BlorgFileSystemControl(Fsdo, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgFileSystemControl, Fsdo, &req->Irp);
 
     EXPECT_FALSE(NT_SUCCESS(status));
     EXPECT_EQ(1u, req->Irp.CompletionCount);
@@ -514,7 +514,7 @@ TEST_F(ControlDeviceFsctlTest, StatisticsFsctlStillReachesItsHandlerOnTheControl
 {
     FsctlRequest* req = PrepareControlDeviceFsctl(FSCTL_FILESYSTEM_GET_STATISTICS, 0, 4096);
 
-    NTSTATUS status = BlorgFileSystemControl(Fsdo, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgFileSystemControl, Fsdo, &req->Irp);
 
     EXPECT_NE(STATUS_INVALID_DEVICE_REQUEST, status)
         << "a volume-wide query needs no node and must not be refused for lacking one";
@@ -585,7 +585,7 @@ TEST_F(ForeignMountTest, MountOfADeviceWithNoExtensionIsDeclined)
 
     MountRequest* req = PrepareMount(&foreign);
 
-    EXPECT_EQ(STATUS_UNRECOGNIZED_VOLUME, BlorgFileSystemControl(Fsdo, &req->Irp))
+    EXPECT_EQ(STATUS_UNRECOGNIZED_VOLUME, ShimCallDriver(BlorgFileSystemControl, Fsdo, &req->Irp))
         << "a volume this driver does not own must be declined without reading its extension";
 }
 
@@ -608,7 +608,7 @@ TEST_F(ForeignMountTest, MountOfADeviceCarryingAnExtensionIsStillDeclined)
 
     MountRequest* req = PrepareMount(&foreign);
 
-    EXPECT_EQ(STATUS_UNRECOGNIZED_VOLUME, BlorgFileSystemControl(Fsdo, &req->Irp))
+    EXPECT_EQ(STATUS_UNRECOGNIZED_VOLUME, ShimCallDriver(BlorgFileSystemControl, Fsdo, &req->Irp))
         << "a device this driver never created must not claim the volume, whatever its extension holds";
 }
 

@@ -14,9 +14,7 @@ NTSTATUS BlorgQueryEa(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         STATUS_NO_EAS_ON_FILE :
         STATUS_INVALID_DEVICE_REQUEST;
 
-    Irp->IoStatus.Status = result;
     Irp->IoStatus.Information = 0;
 
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }

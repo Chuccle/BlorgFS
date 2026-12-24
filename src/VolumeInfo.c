@@ -179,8 +179,5 @@ NTSTATUS BlorgQueryVolumeInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         result = VolumeInfoQuery(Irp, IoGetCurrentIrpStackLocation(Irp));
     }
 
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }

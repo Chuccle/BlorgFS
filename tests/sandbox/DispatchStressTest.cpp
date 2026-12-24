@@ -104,7 +104,7 @@ DWORD WINAPI StressOpenCloseThread(LPVOID Param)
         StressOpener opener;
         PrepareStressOpener(&opener, state);
 
-        BlorgCreate(state->Volume, &opener.CreateIrp);
+        ShimCallDriver(BlorgCreate, state->Volume, &opener.CreateIrp);
 
         if (NT_SUCCESS(opener.CreateIrp.IoStatus.Status))
         {
@@ -116,8 +116,8 @@ DWORD WINAPI StressOpenCloseThread(LPVOID Param)
             //
             SwitchToThread();
 
-            BlorgCleanup(state->Volume, &opener.CleanupIrp);
-            BlorgClose(state->Volume, &opener.CloseIrp);
+            ShimCallDriver(BlorgCleanup, state->Volume, &opener.CleanupIrp);
+            ShimCallDriver(BlorgClose, state->Volume, &opener.CloseIrp);
         }
     }
 

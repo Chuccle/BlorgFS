@@ -53,6 +53,7 @@ VOID BlorgFspDispatch(PIRP Irp)
     BLORGFS_PRINT("BlorgFspDispatch: Irp = %p\n", Irp);
 
     NT_ASSERT(KeAreApcsDisabled());
+    NT_ASSERT(BlorgIsIrpMarkedPending(Irp));
 
     BlorgSetIrpContextFlag(Irp, IRP_CONTEXT_FLAG_WAIT | IRP_CONTEXT_FLAG_IN_FSP);
 

@@ -35,8 +35,8 @@ typedef struct _KM_THREAD_STATE
 
     //
     // Generic per-modelled-thread slots for shim state that NT keeps
-    // per thread (the top-level IRP). Follows whatever identity scheme
-    // is active -- see KmThreadState.
+    // per thread (the top-level IRP, and the one being dispatched).
+    // Follows whatever identity scheme is active -- see KmThreadState.
     //
     void* Scratch[2];
 

@@ -72,6 +72,7 @@ TEST_F(FspTest, APassLeavesTheThreadsTopLevelIrpAsItFoundIt)
     IRP outer = {};
     IoSetTopLevelIrp(&outer);
 
+    IoMarkIrpPending(&Irp);
     FsRtlEnterFileSystem();
     BlorgFspDispatch(&Irp);
     FsRtlExitFileSystem();
@@ -91,6 +92,7 @@ TEST_F(FspTest, APassWithKernelApcsEnabledIsReported)
 {
     PrepareIrp(IRP_MJ_READ);
 
+    IoMarkIrpPending(&Irp);
     const KM_APC_STATE outer = ShimEnterBareThread();
     KmExpectViolation(KmViolationLifetime);
 

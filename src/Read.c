@@ -1254,6 +1254,8 @@ static NTSTATUS ReadIssueFetch(PIRP Irp, ULONG Length)
     PCSTR fileRequest = ReadFairNode(Irp)->FileRequest;
     const LONGLONG startingByte = IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.ByteOffset.QuadPart;
 
+    NT_ASSERT(BlorgIsIrpMarkedPending(Irp));
+
     Irp->Tail.Overlay.DriverContext[2] =
         C_CAST(PVOID, C_CAST(ULONG_PTR, BlorgStatisticsNow()));
 
@@ -2079,7 +2081,7 @@ NTSTATUS BlorgRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         case BlorgDeviceFileSystem:
         default:
         {
-            BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+            result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             break;
         }
     }

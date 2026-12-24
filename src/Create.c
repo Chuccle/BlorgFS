@@ -910,14 +910,13 @@ NTSTATUS BlorgCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         case BlorgDeviceDisk:
         case BlorgDeviceFileSystem:
         {
-            result = STATUS_SUCCESS;
             Irp->IoStatus.Information = FILE_OPENED;
-            BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+            result = BlorgCompleteDispatched(Irp, STATUS_SUCCESS, IO_DISK_INCREMENT);
             break;
         }
         default:
         {
-            BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+            result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             break;
         }
     }

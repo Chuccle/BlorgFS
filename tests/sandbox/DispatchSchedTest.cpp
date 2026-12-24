@@ -39,7 +39,6 @@ extern "C" {
 #include "..\..\src\Driver.h"
 #include "Scheduler.h"
 
-NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 }
 
 #include "ListingBuilder.h"
@@ -140,7 +139,7 @@ void OpenerThreadA(void* Parameter)
 {
     DispatchProof* proof = (DispatchProof*)Parameter;
 
-    BlorgCreate(proof->Volume, &proof->OpenerA.CreateIrp);
+    ShimCallDriver(BlorgCreate, proof->Volume, &proof->OpenerA.CreateIrp);
 
     InterlockedIncrement(&proof->OpenerA.Ran);
 }
@@ -149,7 +148,7 @@ void OpenerThreadB(void* Parameter)
 {
     DispatchProof* proof = (DispatchProof*)Parameter;
 
-    BlorgCreate(proof->Volume, &proof->OpenerB.CreateIrp);
+    ShimCallDriver(BlorgCreate, proof->Volume, &proof->OpenerB.CreateIrp);
 
     InterlockedIncrement(&proof->OpenerB.Ran);
 }
@@ -253,14 +252,14 @@ void DispatchProofTeardown(void* Parameter)
         //
         if (succeededA)
         {
-            BlorgCleanup(proof->Volume, &proof->OpenerA.CleanupIrp);
-            BlorgClose(proof->Volume, &proof->OpenerA.CloseIrp);
+            ShimCallDriver(BlorgCleanup, proof->Volume, &proof->OpenerA.CleanupIrp);
+            ShimCallDriver(BlorgClose, proof->Volume, &proof->OpenerA.CloseIrp);
         }
 
         if (succeededB)
         {
-            BlorgCleanup(proof->Volume, &proof->OpenerB.CleanupIrp);
-            BlorgClose(proof->Volume, &proof->OpenerB.CloseIrp);
+            ShimCallDriver(BlorgCleanup, proof->Volume, &proof->OpenerB.CleanupIrp);
+            ShimCallDriver(BlorgClose, proof->Volume, &proof->OpenerB.CloseIrp);
         }
 
         ShimDrainWorkItems();
@@ -398,22 +397,21 @@ void PrepareQuery(QueryState* query, DirCtrlProof* proof, UCHAR slFlags)
     query->Irp.StackLocation = &query->Stack;
     query->Irp.UserBuffer = query->Buffer;
     query->Irp.RequestorMode = KernelMode;
-    query->Irp.Tail.Overlay.DriverContext[0] =
-        (PVOID)(ULONG_PTR)IRP_CONTEXT_FLAG_WAIT;
+    query->Irp.Flags = IRP_SYNCHRONOUS_API;
 }
 
 void FirstQueryThread(void* Parameter)
 {
     DirCtrlProof* proof = (DirCtrlProof*)Parameter;
 
-    proof->First.Status = BlorgVolumeDirectoryControl(&proof->First.Irp, &proof->First.Stack);
+    proof->First.Status = ShimCallDriver(BlorgDirectoryControl, proof->Volume, &proof->First.Irp);
 }
 
 void RestartScanThread(void* Parameter)
 {
     DirCtrlProof* proof = (DirCtrlProof*)Parameter;
 
-    proof->Restart.Status = BlorgVolumeDirectoryControl(&proof->Restart.Irp, &proof->Restart.Stack);
+    proof->Restart.Status = ShimCallDriver(BlorgDirectoryControl, proof->Volume, &proof->Restart.Irp);
 }
 
 void DirCtrlProofSetup(void* Parameter)

@@ -105,8 +105,5 @@ NTSTATUS BlorgCleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
     FsRtlExitFileSystem();
 
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }
