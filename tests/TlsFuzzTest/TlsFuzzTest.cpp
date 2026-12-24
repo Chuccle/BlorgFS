@@ -2,9 +2,8 @@
 // functions that process bytes a malicious/compromised server controls,
 // so this is the actual attack surface, not the AEAD/HKDF math (which
 // only ever sees data this driver already trusts or has derived itself).
-// Seeds are real bytes captured from a live handshake (TlsHandshakeTest's
-// DumpSeed calls), mutated here rather than starting from synthetic
-// buffers -- a mutated-valid seed explores nearby malformed variants far
+// Seeds are real bytes captured from a live openssl handshake (FuzzSeeds\),
+// mutated here rather than starting from synthetic buffers -- a mutated-valid seed explores nearby malformed variants far
 // faster than a fuzzer stumbling onto validity from scratch.
 //
 // Built with /fsanitize=address (see TlsFuzzTest.vcxproj) specifically so

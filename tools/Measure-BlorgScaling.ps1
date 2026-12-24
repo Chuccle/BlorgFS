@@ -22,7 +22,7 @@
 
 .PARAMETER StreamCounts
     Concurrency levels to sweep. Default 1,2,4,8,12 -- spanning below, at, and
-    above the default ring budget, which is where the interesting behaviour is.
+    above the fetch limit, which is where the interesting behaviour is.
 
 .PARAMETER Seconds
     Duration of each run. Short runs are dominated by pipeline spin-up.
@@ -98,11 +98,9 @@ function Invoke-GuestPowerShell([string]$Command) {
 # A guest reboot, not a service restart, and not just a counter reset.
 #
 # PerfHarness resets the statistics at the start of every workload, but the
-# chunk pool and the rings still attached to cached FCBs are live driver state
-# that a statistics reset does not touch -- so without a real reset each run
-# inherits the previous run's warmed pool and its still-open files, and every
-# number after the first measures that inheritance rather than the
-# configuration under test.
+# Windows cache, the path and listing caches and the connection pool are live
+# state that a statistics reset does not touch -- so without a real reset
+# every number after the first measures what the previous run left behind.
 #
 # `sc stop` cannot provide that reset: it wedges in STOP_PENDING because
 # nothing dismounts a self-mounted volume, and the service then cannot be
@@ -111,7 +109,7 @@ function Invoke-GuestPowerShell([string]$Command) {
 # silently measured a wedged driver would be worse than a slow one.
 #
 function Reset-Driver {
-    Invoke-GuestPowerShell 'shutdown /r /t 0'
+    Invoke-GuestPowerShell 'shutdown /r /t 5'
 
     Start-Sleep -Seconds 20
 
