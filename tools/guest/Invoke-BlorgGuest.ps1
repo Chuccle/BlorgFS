@@ -49,6 +49,21 @@
 
         Exit codes: 0 ready now; 3010 ready after a reboot; 1 failed.
 
+    -Step Quiet
+        Stops what would run beside a benchmark, then waits for the guest to
+        be idle. For measurements only: a correctness run wants a guest like
+        the ones people have.
+
+          - Defender's real-time scanning and scheduled scans, which open and
+            read every file a benchmark opens.
+          - Search indexing, SysMain, telemetry, and automatic maintenance
+            with the scheduled tasks it runs.
+          - Refuses while Driver Verifier is on: it skews every timing.
+
+        Settings persist across a reboot, the waiting does not, so run it
+        after each one. Exit code 1 if a setting did not take or the guest
+        never went idle.
+
     -Step Test
         The runtime test run: real driver, real server, real kernel. Runs inside
         the guest and leaves a machine-readable verdict.
@@ -137,7 +152,7 @@
     Windows PowerShell 5.1: no PowerShell 7 syntax.
 
 .PARAMETER Step
-    Image, Prepare, Test or Diagnostics.
+    Image, Prepare, Quiet, Test or Diagnostics.
 
 .PARAMETER ConfigDrive
     Image: the config ISO's drive, e.g. "E:". Holds this script, the
@@ -184,7 +199,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('Image', 'Prepare', 'Test', 'Diagnostics')][string]$Step,
+    [Parameter(Mandatory = $true)][ValidateSet('Image', 'Prepare', 'Quiet', 'Test', 'Diagnostics')][string]$Step,
     [string]$ConfigDrive,
     [string]$BundleDir = 'C:\blorgfs-ci\bundle',
     [string]$ResultsDir = 'C:\blorgfs-ci\results',
@@ -415,6 +430,64 @@ function Invoke-PrepareStep {
         exit 3010
     }
     Write-Host 'Guest ready.'
+    exit 0
+}
+
+function Invoke-QuietStep {
+    $ErrorActionPreference = 'Stop'
+    $bad = @()
+
+    if ((verifier /querysettings | Out-String) -match '(?im)^\s*BlorgFS\.sys\s*$') {
+        Write-Host 'Driver Verifier is on for BlorgFS.sys: -Step Prepare -NoVerifier first' -ForegroundColor Red
+        exit 1
+    }
+
+    if (Get-Command Set-MpPreference -ErrorAction SilentlyContinue) {
+        Set-MpPreference -DisableRealtimeMonitoring $true -ScanScheduleDay Never -DisableCatchupQuickScan $true -DisableCatchupFullScan $true -ErrorAction SilentlyContinue
+    }
+
+    foreach ($name in 'WSearch', 'SysMain', 'DiagTrack') {
+        $service = Get-Service $name -ErrorAction SilentlyContinue
+        if (-not $service) { continue }
+        Set-Service $name -StartupType Disabled
+        Stop-Service $name -Force -ErrorAction SilentlyContinue
+        if ((Get-Service $name).Status -ne 'Stopped') { $bad += "$name is still running" }
+    }
+
+    Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance' MaintenanceDisabled 1 -Type DWord
+    foreach ($path in '\Microsoft\Windows\Defrag\', '\Microsoft\Windows\Servicing\', '\Microsoft\Windows\Windows Defender\',
+                      '\Microsoft\Windows\.NET Framework\', '\Microsoft\Windows\Customer Experience Improvement Program\',
+                      '\Microsoft\Windows\Application Experience\') {
+        Get-ScheduledTask -TaskPath $path -ErrorAction SilentlyContinue | ForEach-Object {
+            Stop-ScheduledTask -InputObject $_ -ErrorAction SilentlyContinue
+            Disable-ScheduledTask -InputObject $_ -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+
+    # A performance counter, not Win32_Processor: a WMI query a second is
+    # itself over 5% of a two-processor guest.
+    $idle = New-Object System.Diagnostics.PerformanceCounter 'Processor', '% Idle Time', '_Total'
+    $null = $idle.NextValue()
+    $quiet = 0
+    for ($i = 0; $i -lt 180 -and $quiet -lt 5; $i++) {
+        Start-Sleep 1
+        if ($idle.NextValue() -gt 95) { $quiet++ } else { $quiet = 0 }
+    }
+    if ($quiet -lt 5) {
+        $busy = (Get-Process | Sort-Object CPU -Descending | Select-Object -First 3 -ExpandProperty Name) -join ', '
+        $bad += "not idle after $i s (most CPU so far: $busy)"
+    }
+
+    # Asked after the wait: Defender takes a while to act on the setting, and
+    # tamper protection makes it a silent no-op.
+    if ((Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) -and
+        (Get-MpComputerStatus -ErrorAction SilentlyContinue).RealTimeProtectionEnabled) { $bad += 'Defender real-time scanning is still on' }
+
+    if ($bad) {
+        $bad | ForEach-Object { Write-Host "NOT QUIET: $_" -ForegroundColor Red }
+        exit 1
+    }
+    Write-Host "Quiet: idle after $i s."
     exit 0
 }
 
@@ -1740,6 +1813,7 @@ function Invoke-DiagnosticsStep {
 switch ($Step) {
     'Image'       { if (-not $ConfigDrive) { throw '-Step Image needs -ConfigDrive' }; Invoke-ImageStep }
     'Prepare'     { Invoke-PrepareStep }
+    'Quiet'       { Invoke-QuietStep }
     'Test'        { Invoke-TestStep }
     'Diagnostics' { Invoke-DiagnosticsStep }
 }
