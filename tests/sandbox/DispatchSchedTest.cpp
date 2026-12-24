@@ -440,6 +440,198 @@ TEST_F(DispatchSchedTest, AnOpenParkedByAnOplockIsFinishedOnceHoweverSoonTheHold
 }
 
 //
+// An oplock request against another open of the same file. The oplock package
+// has the request from the moment the driver hands it over: a refusal
+// finishes it before the call returns, and a grant may be broken, which
+// finishes it too, just as soon. Either way it is finished once and by the
+// package, the caller is told what became of it (ShimCallDriver checks the
+// status against the request), and the driver does not touch it again, which
+// the model reports.
+//
+struct OplockRequestProof
+{
+    DispatchProof Dispatch;
+    IO_STACK_LOCATION Stack;
+    IRP Request;
+    bool Refuse;
+    volatile long Returned;
+
+    long Unfinished;
+    long BrokenFirst;
+    long AloneCounted;
+    long BothCounted;
+};
+
+void OplockRequestThread(void* Parameter)
+{
+    OplockRequestProof* proof = (OplockRequestProof*)Parameter;
+
+    ShimForceNextOplockRequestExclusive();
+    ShimCallDriver(BlorgFileSystemControl, proof->Dispatch.Volume, &proof->Request);
+
+    proof->AloneCounted += (1 == ShimLastOplockOpenCount());
+    proof->BothCounted += (2 == ShimLastOplockOpenCount());
+
+    InterlockedIncrement(&proof->Returned);
+}
+
+int OplockGranted(void* Parameter)
+{
+    (void)Parameter;
+
+    return ShimOplockGranted();
+}
+
+void OplockBreakerThread(void* Parameter)
+{
+    OplockRequestProof* proof = (OplockRequestProof*)Parameter;
+
+    KmSchedWaitUntilClaim(OplockGranted, nullptr, NothingToClaim, nullptr, "an oplock to be granted");
+
+    ShimBreakGrantedOplock();
+
+    KmSchedNoteFootprint((const void*)&proof->Returned, sizeof(proof->Returned), 0);
+    proof->BrokenFirst += (0 == proof->Returned);
+}
+
+void OplockRequestSetup(void* Parameter)
+{
+    OplockRequestProof* proof = (OplockRequestProof*)Parameter;
+
+    DispatchBuild(&proof->Dispatch);
+    ShimCallDriver(BlorgCreate, proof->Dispatch.Volume, &proof->Dispatch.OpenerA.CreateIrp);
+
+    memset(&proof->Stack, 0, sizeof(proof->Stack));
+    memset(&proof->Request, 0, sizeof(proof->Request));
+    proof->Returned = 0;
+
+    proof->Stack.MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
+    proof->Stack.MinorFunction = IRP_MN_USER_FS_REQUEST;
+    proof->Stack.DeviceObject = proof->Dispatch.Volume;
+    proof->Stack.FileObject = &proof->Dispatch.OpenerA.FileObject;
+    proof->Stack.Parameters.FileSystemControl.FsControlCode = FSCTL_REQUEST_BATCH_OPLOCK;
+    proof->Request.StackLocation = &proof->Stack;
+
+    if (proof->Refuse)
+    {
+        ShimRefuseNextOplockRequest();
+    }
+    else
+    {
+        KmSchedSpawn(OplockBreakerThread, proof);
+    }
+
+    KmSchedSpawn(OplockRequestThread, proof);
+    KmSchedSpawn(OpenerThreadB, &proof->Dispatch);
+}
+
+void OplockRequestTeardown(void* Parameter)
+{
+    OplockRequestProof* proof = (OplockRequestProof*)Parameter;
+    const NTSTATUS expected = proof->Refuse ? STATUS_OPLOCK_NOT_GRANTED : STATUS_SUCCESS;
+
+    proof->Unfinished += (1 != proof->Request.CompletionCount || expected != proof->Request.IoStatus.Status);
+
+    DispatchProofTeardown(&proof->Dispatch);
+}
+
+void ProveOplockRequest(OplockRequestProof* proof)
+{
+    ASSERT_NO_FATAL_FAILURE(Prove(OplockRequestSetup, OplockRequestTeardown, proof));
+
+    EXPECT_EQ(0, proof->Unfinished) << "an oplock request was lost, or finished twice or with another answer";
+    EXPECT_EQ(0, proof->Dispatch.Violations) << "the node's counts disagree with the opens that succeeded";
+    EXPECT_GT(proof->AloneCounted, 0) << "no schedule asked before the other open";
+    EXPECT_GT(proof->BothCounted, 0) << "no schedule asked after it";
+}
+
+TEST_F(DispatchSchedTest, ARefusedOplockRequestIsFinishedOnceAndSaysSo)
+{
+    static OplockRequestProof proof;
+
+    proof = {};
+    proof.Refuse = true;
+
+    ProveOplockRequest(&proof);
+}
+
+TEST_F(DispatchSchedTest, AGrantedOplockRequestIsFinishedOnceHoweverSoonItIsBroken)
+{
+    static OplockRequestProof proof;
+
+    proof = {};
+
+    ProveOplockRequest(&proof);
+    EXPECT_GT(proof.BrokenFirst, 0) << "no schedule broke the oplock before the request returned";
+}
+
+//
+// Two opens that will not wait for an oplock break, one of which is told that
+// one is under way. That status is a success, so whichever gets it must have
+// been opened, and counted, like the other: the teardown checks both against
+// the node's counts and closes them.
+//
+struct UnwaitingOpenProof
+{
+    DispatchProof Dispatch;
+
+    long Unopened;
+    long ToldA;
+    long ToldB;
+};
+
+void UnwaitingOpenSetup(void* Parameter)
+{
+    UnwaitingOpenProof* proof = (UnwaitingOpenProof*)Parameter;
+
+    DispatchBuild(&proof->Dispatch);
+
+    proof->Dispatch.OpenerA.CreateStack.Parameters.Create.Options |= FILE_COMPLETE_IF_OPLOCKED;
+    proof->Dispatch.OpenerB.CreateStack.Parameters.Create.Options |= FILE_COMPLETE_IF_OPLOCKED;
+
+    ShimForceNextOplockCheck(STATUS_OPLOCK_BREAK_IN_PROGRESS);
+
+    KmSchedSpawn(OpenerThreadA, &proof->Dispatch);
+    KmSchedSpawn(OpenerThreadB, &proof->Dispatch);
+}
+
+void UnwaitingOpenTeardown(void* Parameter)
+{
+    UnwaitingOpenProof* proof = (UnwaitingOpenProof*)Parameter;
+    const OpenerState* openers[] = { &proof->Dispatch.OpenerA, &proof->Dispatch.OpenerB };
+    long told[] = { 0, 0 };
+
+    for (int i = 0; i < 2; ++i)
+    {
+        const NTSTATUS status = openers[i]->CreateIrp.IoStatus.Status;
+
+        told[i] = (STATUS_OPLOCK_BREAK_IN_PROGRESS == status);
+        proof->Unopened += (!Opened(openers[i]) || proof->Dispatch.Node != openers[i]->FileObject.FsContext ||
+            nullptr == openers[i]->FileObject.FsContext2);
+    }
+
+    proof->Unopened += (1 != told[0] + told[1]);
+    proof->ToldA += told[0];
+    proof->ToldB += told[1];
+
+    DispatchProofTeardown(&proof->Dispatch);
+}
+
+TEST_F(DispatchSchedTest, AnOpenThatWillNotWaitForABreakIsOpenedWhateverRunsBesideIt)
+{
+    static UnwaitingOpenProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(UnwaitingOpenSetup, UnwaitingOpenTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Unopened) << "an open reported success with no file behind it";
+    EXPECT_EQ(0, proof.Dispatch.Violations) << "the node's counts disagree with the opens that succeeded";
+    EXPECT_GT(proof.ToldA, 0) << "the first open was never the one told of the break";
+    EXPECT_GT(proof.ToldB, 0) << "nor was the second";
+}
+
+//
 // Two queries on one directory handle: a first query, and a restart scan
 // issued before the first one has set the handle's pattern. The restart
 // sees no pattern, so it takes the resource exclusive as an initial query
