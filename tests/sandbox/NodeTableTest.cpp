@@ -239,6 +239,35 @@ TEST_F(NodeTableTest, ReferencedNodeIsNotReaped)
     ShimDrainWorkItems();
 }
 
+TEST_F(NodeTableTest, AnIdleDirectoryWithAChildIsNotReaped)
+{
+    PCOMMON_CONTEXT directory = MakePublishedNode(L"\\a", TRUE);
+    ASSERT_NE(nullptr, directory);
+
+    PCOMMON_CONTEXT child = MakePublishedNode(L"\\a\\b.txt");
+    ASSERT_NE(nullptr, child);
+    ASSERT_EQ(directory, (PCOMMON_CONTEXT)child->ParentDcb);
+
+    BlorgNodeTablePublish(child);
+
+    UNICODE_STRING name = Path(L"\\a");
+
+    ASSERT_EQ(directory, BlorgNodeTableLookup(&name));
+    BlorgNodeDereference(directory);
+    ShimDrainWorkItems();
+
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
+    ASSERT_EQ(directory, found) << "a directory with an open file beneath it was reaped";
+
+    BlorgNodeDereference(found);
+    ShimDrainWorkItems();
+
+    BlorgNodeDereference(child);
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
+}
+
 TEST_F(NodeTableTest, RepeatedOpensBeforeTheReapDoNotDoubleQueue)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
