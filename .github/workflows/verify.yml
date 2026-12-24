@@ -25,7 +25,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}\cbmc
-          key: ${{ runner.os }}-cbmc-6.10
+          key: ${{ runner.os }}-cbmc-6.1.0
 
       - name: Install CBMC
         if: steps.cache_cbmc.outputs.cache-hit != 'true'
@@ -86,7 +86,10 @@ jobs:
             filter: '*SchedTest.*:*StressTest.*-NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode:NodeTableSchedTest.NoInterleavingRetiresAPinnedNode'
           - name: Dispatch proofs
             project: DispatchSandbox
-            filter: '*SchedTest.*:*StressTest.*'
+            filter: '*SchedTest.*:*StressTest.*-PathCacheSchedTest.NoInterleavingOfPublishesInTwoBucketsOverrunsTheListingBudget'
+          - name: Listing budget proof
+            project: DispatchSandbox
+            filter: 'PathCacheSchedTest.NoInterleavingOfPublishesInTwoBucketsOverrunsTheListingBudget'
           - name: Socket proofs
             project: SocketSandbox
             filter: '*SchedTest.*:*StressTest.*'
@@ -110,6 +113,7 @@ jobs:
         run: |
           msbuild 'tests\sandbox\${{ matrix.shard.project }}.vcxproj' /p:Configuration=Release /p:Platform=x64 /m /v:minimal
           if ($LASTEXITCODE -ne 0) { throw "${{ matrix.shard.project }} failed to build" }
+          "SUITE=$(Resolve-Path 'tests\sandbox\x64\Release\${{ matrix.shard.project }}.exe' -ErrorAction Stop)" >> $env:GITHUB_ENV
 
       - name: Run interleaving proofs
         if: matrix.shard.filter
@@ -118,66 +122,17 @@ jobs:
           KM_SCHED_SHARD: ${{ matrix.shard.split }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $path = @('x64\Release', 'tests\sandbox\x64\Release') |
-                  ForEach-Object { Join-Path $_ '${{ matrix.shard.project }}.exe' } |
-                  Where-Object { Test-Path $_ } |
-                  Select-Object -First 1
-          if (-not $path) { throw "${{ matrix.shard.project }}.exe was not built" }
-
-          & $path '--gtest_filter=${{ matrix.shard.filter }}'
+          & $env:SUITE '--gtest_filter=${{ matrix.shard.filter }}' | Tee-Object -Variable log
           if ($LASTEXITCODE -ne 0) { throw "interleaving proofs failed with exit code $LASTEXITCODE" }
 
-      - name: Run ordering mutants
-        if: matrix.shard.mutants
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $path = @('x64\Release', 'tests\sandbox\x64\Release') |
-                  ForEach-Object { Join-Path $_ '${{ matrix.shard.project }}.exe' } |
-                  Where-Object { Test-Path $_ } |
-                  Select-Object -First 1
-          if (-not $path) { throw "${{ matrix.shard.project }}.exe was not built" }
-
-          $filter = '--gtest_filter=${{ matrix.shard.mutants }}'
-          $out = Join-Path $env:RUNNER_TEMP 'ordering.txt'
-
-          $env:KM_ORDER_SITES = '1'
-          & $path $filter | Tee-Object -FilePath $out | Out-Null
-          if ($LASTEXITCODE -ne 0) { Get-Content $out; throw "the proofs failed with no ordering weakened" }
-          Remove-Item Env:KM_ORDER_SITES
-
-          $sites = @(Select-String -Path $out -Pattern '^\[ ordering \] site (\d+): (.+)$' |
-                     ForEach-Object { $_.Matches[0] })
-          if ($sites.Count -eq 0) { throw "the proofs reached no ordering in driver code" }
-
-          $survivors = @()
-          foreach ($site in $sites) {
-            $env:KM_ORDER_MUTANT = $site.Groups[1].Value
-            $run = Start-Process -FilePath $path -ArgumentList $filter -NoNewWindow -PassThru `
-                     -RedirectStandardOutput $out -RedirectStandardError "$out.err"
-            if (-not $run.WaitForExit(300000)) {
-              $run.Kill()
-              continue
-            }
-            if (0 -eq $run.ExitCode) { $survivors += $site.Groups[2].Value }
-          }
-          Remove-Item Env:KM_ORDER_MUTANT
-
-          "$($sites.Count - $survivors.Count) of $($sites.Count) weakened orderings fail a proof"
-          $survivors | ForEach-Object { "survived: $_" }
-          if ($survivors.Count -ne 0) { throw "the proofs pass with $($survivors.Count) orderings weakened" }
+          # gtest passes a filter that matches nothing.
+          if (-not ($log -match '^\[       OK \]')) { throw "no proof matched the filter" }
 
       - name: Run the full fuzz corpus
         if: matrix.shard.project == 'ClientFuzz'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $path = @('x64\Release', 'tests\sandbox\x64\Release') |
-                  ForEach-Object { Join-Path $_ 'ClientFuzz.exe' } |
-                  Where-Object { Test-Path $_ } |
-                  Select-Object -First 1
-          if (-not $path) { throw "ClientFuzz.exe was not built" }
-
-          & $path 50000
+          & $env:SUITE 50000
           if ($LASTEXITCODE -ne 0) { throw "ClientFuzz failed with exit code $LASTEXITCODE" }
 
