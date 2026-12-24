@@ -3,7 +3,8 @@
 // listing caches, and what it reports to directory-change notification.
 // BlorgChangeFeedReceive is driven directly with hand-built batches, and
 // BlorgChangeFeedPoll, the feed thread's loop body, against a scripted
-// server; the sandbox's PsCreateSystemThread runs nothing. What a batch
+// server; outside an exploration the sandbox's PsCreateSystemThread runs
+// nothing, and TeardownSchedTest.cpp runs the thread itself. What a batch
 // looks like on the wire is ClientTest.cpp's concern.
 //
 // These live beside PathCacheTest.cpp, in the binary whose global test

@@ -433,6 +433,38 @@ The sandbox projects put their own directory on the include path so
 `src/Driver.h` can pull in `SandboxPrelude.h` without the driver naming a
 test directory.
 
+### Interleaving proofs
+
+A proof explores one switch point per lock operation unless
+`KmSchedSetAtomicYields` makes one of every interlocked and unlocked access
+too. A new proof should set it, with weak memory and the reduction, as
+`ExploreAtomic` in `PathCacheSchedTest.cpp` does. At lock granularity a
+value read just before a lock is taken and one read just after it are the
+same step, so a ticket checked outside the bucket lock passed every path
+cache proof.
+
+A plain field makes no switch point, so a lock that is missing altogether
+is not seen as an interleaving. Register the access (`KmSchedNoteAccess`)
+and turn race detection on.
+
+Event waits and the driver's own thread are part of an exploration
+(`KeWaitForSingleObject` in `NtShim.c`, `PsCreateSystemThread` in
+`DispatchModel.c`). A wait with a timeout polls, so a body must end any loop
+of them. `TeardownSchedTest.cpp` proves with them that the HTTP drain, the
+change feed's stop and the disk cache's cleanup leave nothing running, and
+that a pinned cache slot is not reused.
+
+Break the driver on purpose and see the proof fail before trusting it. Look
+for the passed count rather than the exit code: under wine a crash exits 0.
+
+### CBMC proofs
+
+`tools\Invoke-BlorgProofs.ps1` proves the certificate parsing in `Tls.c`
+over every input up to each harness's size. Each proof runs three times: on
+the source, which must verify; with a probe in every branch that asserts,
+each of which must be reached; and with one bounds check removed, which must
+fail.
+
 ### Load buffering
 
 Weak memory (`KmSchedSetWeakMemory`) never returns a write not yet made,

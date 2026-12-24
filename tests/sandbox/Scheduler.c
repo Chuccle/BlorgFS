@@ -123,7 +123,7 @@ static int Current = -1;
 static int Active = 0;
 
 //
-// Read by AtomicYield at every interlocked scheduling point; written by
+// Read by KmSchedAtomicYield at every interlocked scheduling point; written by
 // KmSchedSetAtomicYields from whatever configures the exploration. All
 // access goes through KmAtomicGet/KmAtomicExchange. In practice writer
 // and readers share the exploring thread and program order would
@@ -170,6 +170,7 @@ static int BlockedCount = 0;
 // (KmSchedSetRaceDetection) so existing proofs pay nothing for it.
 //
 #define KM_RACE_SLOTS 512
+#define KM_LOCK_SLOTS 2048
 
 typedef struct _KM_RACE_ENTRY
 {
@@ -187,7 +188,7 @@ typedef struct _KM_LOCK_CLOCK
 } KM_LOCK_CLOCK;
 
 static KM_RACE_ENTRY RaceTable[KM_RACE_SLOTS];
-static KM_LOCK_CLOCK LockClocks[KM_RACE_SLOTS];
+static KM_LOCK_CLOCK LockClocks[KM_LOCK_SLOTS];
 static unsigned long Vc[KM_SCHED_MAX_THREADS + 1][KM_SCHED_MAX_THREADS + 1];
 static int RaceDetection = 0;
 static int WeakMemory = 0;
@@ -232,6 +233,8 @@ static KM_RACE_ENTRY* RaceFind(const void* Address)
         }
     }
 
+    KmReportViolation(KmViolationLifetime, "race detection ran out of slots");
+
     return NULL;
 }
 
@@ -239,11 +242,11 @@ static KM_LOCK_CLOCK* LockClockFind(const void* Address)
 {
     const unsigned int hash =
         ((unsigned int)(UINT_PTR)Address >> 4) * 2654435761u;
-    const int start = (int)(hash % KM_RACE_SLOTS);
+    const int start = (int)(hash % KM_LOCK_SLOTS);
 
-    for (int i = 0; i < KM_RACE_SLOTS; ++i)
+    for (int i = 0; i < KM_LOCK_SLOTS; ++i)
     {
-        KM_LOCK_CLOCK* entry = &LockClocks[(start + i) % KM_RACE_SLOTS];
+        KM_LOCK_CLOCK* entry = &LockClocks[(start + i) % KM_LOCK_SLOTS];
 
         if (entry->Address == Address)
         {
@@ -256,6 +259,8 @@ static KM_LOCK_CLOCK* LockClockFind(const void* Address)
             return entry;
         }
     }
+
+    KmReportViolation(KmViolationLifetime, "race detection ran out of slots");
 
     return NULL;
 }
@@ -1521,12 +1526,19 @@ static void EnsureFibers(void)
 // Re-testing here rather than on release is what keeps lock handoff out
 // of the lock implementations.
 //
+// What a predicate reads here belongs to no step. The thread whose step is
+// ending did not read it, and the waiter reads it again in its own step once
+// it is resumed.
+//
 static void RefreshRunnable(void)
 {
     if (0 == BlockedCount)
     {
         return;
     }
+
+    const int stepping = Current;
+    Current = -1;
 
     for (int i = 0; i < ThreadCount; ++i)
     {
@@ -1539,6 +1551,8 @@ static void RefreshRunnable(void)
             BlockedCount--;
         }
     }
+
+    Current = stepping;
 }
 
 //
@@ -2474,7 +2488,7 @@ void KmSchedSetAtomicYields(int Enabled)
     KmAtomicExchange(&AtomicYields, Enabled);
 }
 
-static void AtomicYield(void)
+void KmSchedAtomicYield(void)
 {
     if (0 != KmAtomicGet(&AtomicYields))
     {
@@ -2484,7 +2498,7 @@ static void AtomicYield(void)
 
 long KmSchedInterlockedIncrement(long volatile* Target, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2497,7 +2511,7 @@ long KmSchedInterlockedIncrement(long volatile* Target, int Order)
 
 long KmSchedInterlockedDecrement(long volatile* Target, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2510,7 +2524,7 @@ long KmSchedInterlockedDecrement(long volatile* Target, int Order)
 
 long KmSchedInterlockedExchange(long volatile* Target, long Value, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2523,7 +2537,7 @@ long KmSchedInterlockedExchange(long volatile* Target, long Value, int Order)
 
 long KmSchedInterlockedCompareExchange(long volatile* Target, long Exchange, long Comparand, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2536,7 +2550,7 @@ long KmSchedInterlockedCompareExchange(long volatile* Target, long Exchange, lon
 
 __int64 KmSchedInterlockedIncrement64(__int64 volatile* Target, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2549,7 +2563,7 @@ __int64 KmSchedInterlockedIncrement64(__int64 volatile* Target, int Order)
 
 __int64 KmSchedInterlockedDecrement64(__int64 volatile* Target, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2562,7 +2576,7 @@ __int64 KmSchedInterlockedDecrement64(__int64 volatile* Target, int Order)
 
 long KmSchedInterlockedOr(long volatile* Target, long Value, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2575,7 +2589,7 @@ long KmSchedInterlockedOr(long volatile* Target, long Value, int Order)
 
 __int64 KmSchedInterlockedAdd64(__int64 volatile* Target, __int64 Value, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2588,7 +2602,7 @@ __int64 KmSchedInterlockedAdd64(__int64 volatile* Target, __int64 Value, int Ord
 
 __int64 KmSchedInterlockedExchangeAdd64(__int64 volatile* Target, __int64 Value, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2601,7 +2615,7 @@ __int64 KmSchedInterlockedExchangeAdd64(__int64 volatile* Target, __int64 Value,
 
 void* KmSchedInterlockedCompareExchangePointer(void* volatile* Target, void* Exchange, void* Comparand, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2614,7 +2628,7 @@ void* KmSchedInterlockedCompareExchangePointer(void* volatile* Target, void* Exc
 
 long KmSchedReadLong(long volatile* Source, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Source, sizeof(*Source), 0);
 
     int slot = 0;
@@ -2625,7 +2639,7 @@ long KmSchedReadLong(long volatile* Source, int Order)
 
 __int64 KmSchedReadLong64(__int64 volatile* Source, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Source, sizeof(*Source), 0);
 
     int slot = 0;
@@ -2636,7 +2650,7 @@ __int64 KmSchedReadLong64(__int64 volatile* Source, int Order)
 
 void* KmSchedReadPointer(void* volatile* Source, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Source, sizeof(*Source), 0);
 
     int slot = 0;
@@ -2647,7 +2661,7 @@ void* KmSchedReadPointer(void* volatile* Source, int Order)
 
 void KmSchedWriteLong(long volatile* Target, long Value, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2662,7 +2676,7 @@ void KmSchedWriteLong(long volatile* Target, long Value, int Order)
 
 void KmSchedWriteLong64(__int64 volatile* Target, __int64 Value, int Order)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
     int slot = 0;
@@ -2692,7 +2706,7 @@ long KmSchedIndependentRelaxedLoadStore(long volatile* Source, long volatile* Ta
         return 0;
     }
 
-    AtomicYield();
+    KmSchedAtomicYield();
     KmSchedNoteFootprint((const void*)Source, sizeof(*Source), 0);
     KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
 
@@ -2713,7 +2727,7 @@ long KmSchedIndependentRelaxedLoadStore(long volatile* Source, long volatile* Ta
 //
 void KmSchedMemoryBarrier(void)
 {
-    AtomicYield();
+    KmSchedAtomicYield();
 
     if (WeakMemory && Current >= 0)
     {

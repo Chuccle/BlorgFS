@@ -42,6 +42,7 @@ struct WatchdogProof
 
     volatile long Completions;
     volatile long Issued;
+    long WrongCompletions;
 
     volatile long TimerFired;
     volatile long DeferredReleased;
@@ -172,6 +173,11 @@ void WatchdogTeardown(void* Parameter)
     //
     WskModelPumpCancellations();
 
+    if (1 != proof->Completions)
+    {
+        proof->WrongCompletions++;
+    }
+
     if (proof->Socket)
     {
         BlorgCloseWskSocketAsync(proof->Socket);
@@ -199,11 +205,10 @@ protected:
 
 //
 // Every interleaving of the expiring watchdog and the landing completion.
-// The properties are per-schedule and enforced inside the run rather than
-// after it: exactly one completion reaches the caller, and the context is
-// freed exactly once -- the latter by ASan and the model's object
-// accounting, which fail the run at the moment of the second free rather
-// than reporting a count at the end.
+// In each, exactly one completion must reach the caller (counted by the
+// teardown) and the context must be freed exactly once, by whichever side
+// is last to use it. ASan and the model's object accounting fail the run at
+// a second free, a use after the free, or a leak.
 //
 TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
 {
@@ -237,6 +242,9 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
     EXPECT_LT(result.Schedules, 20000)
         << "hit the schedule cap -- sampled, not exhausted";
 
+    EXPECT_EQ(0, proof.WrongCompletions)
+        << "a schedule gave the caller no completion, or more than one";
+
     //
     // Coverage. If the receive never went pending, or one of the two racing
     // sides never ran, the schedules were trivial and prove nothing.
@@ -245,8 +253,8 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
     EXPECT_GT(proof.TimerFired, 0) << "the watchdog never expired";
     EXPECT_GT(proof.DeferredReleased, 0) << "the completion never landed";
 
-    printf("[  sched   ] %d interleavings, max depth %d, %ld completions delivered\n",
-        result.Schedules, result.MaxDepth, proof.Completions);
+    printf("[  sched   ] %d interleavings, max depth %d\n",
+        result.Schedules, result.MaxDepth);
 }
 
 } // namespace

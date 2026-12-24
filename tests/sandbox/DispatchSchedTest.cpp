@@ -17,7 +17,8 @@
 //   recursive acquisition -- each already a fatal model violation, so a
 //   run that hits one aborts rather than reporting a count),
 // - leaves ShareAccess.OpenCount or the FCB's RefCount inconsistent with
-//   the number of opens that actually reported success.
+//   the number of opens that actually reported success,
+// - lets two openers touch the share access with nothing ordering them.
 //
 // CreateOpenNode and CreateApplyShareAccess are `static` in
 // Create.c, so they are not reachable from a different translation unit --
@@ -25,46 +26,11 @@
 // alternative would be re-declaring driver internals as external, testing
 // a copy of the contract rather than the contract.
 //
-// BLIND SPOT, FOUND BY MUTATION, NOT CLOSED. Deleting
-// ExAcquireResourceExclusiveLite(Fcb->Header.Resource, TRUE) /
-// ExReleaseResourceLite from CreateOpenNode -- removing the lock
-// entirely, the exact class of bug "concurrent dispatch synchronisation"
-// names -- does NOT fail this test. It runs FEWER schedules (252 vs the
-// real code's 3432) and passes clean.
-//
-// The reason is structural, not a bug in this test to fix: this scheduler
-// only creates a scheduling point at a lock acquire/release or an
-// interlocked op. CreateApplyShareAccess's actual field mutations
-// (ShareAccess->OpenCount++ and friends) are PLAIN increments, not
-// Interlocked ones -- they were never scheduling points even with the lock
-// present; the lock's acquire/release were the only scheduling points in
-// this whole function. Delete the lock and the entire open sequence
-// becomes one uninterrupted block per thread, so two threads either run it
-// fully serialized or not at all as far as this scheduler can arrange --
-// it cannot preempt mid-instruction the way real hardware can, because it
-// only preempts where the code itself calls out a synchronization
-// primitive. A missing lock removes the only hook the scheduler had.
-//
-// ASan does not help either: nothing here is out-of-bounds, freed, or
-// double-freed -- the corruption this mutant causes is a lost update on
-// live, valid memory, which is a data-race class ASan does not detect.
-// And there is no TSan on Windows to fall back to (verified earlier this
-// project). So this specific bug class -- a lock removed entirely, as
-// opposed to a lock present but raced around it -- currently has NO
-// exhaustive or sanitizer-backed detector in this toolchain. A real-thread
-// stress version could catch it on some run, given enough iterations and
-// luck, the same way the ORIGINAL vacuous node-table stress test could
-// have caught its bug on a lucky run and did not. That is not a
-// substitute for what this file's name promises.
-//
-// What this test DOES prove, honestly: no interleaving of the real
-// BlorgCreate/BlorgCleanup/BlorgClose -- AS WRITTEN, with the
-// synchronization primitives the driver actually calls -- corrupts
-// Header.Resource (double release, wrong-owner release, recursive
-// acquisition) or leaves the counters inconsistent GIVEN those primitives
-// are present and are the only things guarding the mutation. It is a real
-// result. It is not the stronger claim "no synchronization bug can exist
-// here", and the mutant above is the proof that the two are different.
+// The last is what notices the resource not being taken at all. The share
+// counts are plain fields, so without the lock an open is one step to the
+// scheduler, the two openers run one after the other, and every count ends
+// right. The model's share access routines register each access instead,
+// and race detection reports two that no lock orders.
 //
 
 #include <gtest/gtest.h>
@@ -346,8 +312,14 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
 
     proof = {};
 
+    KmSchedSetRaceDetection(1);
+
     KM_SCHED_RESULT result =
         KmExploreInterleavings(DispatchProofSetup, DispatchProofTeardown, &proof, 20000);
+
+    KmSchedSetRaceDetection(0);
+
+    EXPECT_EQ(0, KmSchedRaceCount()) << "two openers' share access updates were not ordered";
 
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving left ShareAccess/RefCount inconsistent with "

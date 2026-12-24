@@ -132,6 +132,29 @@ void PathCacheProofTeardown(void* Parameter)
     BlorgPathCacheCleanup();
 }
 
+//
+// Explores with every interlocked and unlocked access a scheduling point as
+// well as every lock, relaxed reads free to return what a weakly ordered
+// processor would, and the reduction, which keeps that exhaustive in
+// reach. At lock granularity a value read just before a lock is taken and
+// one read just after it are the same step, so a ticket checked outside the
+// bucket lock passed every proof here.
+//
+KM_SCHED_RESULT ExploreAtomic(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
+{
+    KmSchedSetAtomicYields(1);
+    KmSchedSetWeakMemory(1);
+    KmSchedSetReduction(1);
+
+    KM_SCHED_RESULT result = KmExploreInterleavings(Setup, Teardown, Context, 100000);
+
+    KmSchedSetReduction(0);
+    KmSchedSetWeakMemory(0);
+    KmSchedSetAtomicYields(0);
+
+    return result;
+}
+
 class PathCacheSchedTest : public ::testing::Test
 {
 protected:
@@ -154,7 +177,7 @@ TEST_F(PathCacheSchedTest, NoInterleavingOfCrossShardOpsCorruptsState)
     proof = {};
 
     KM_SCHED_RESULT result =
-        KmExploreInterleavings(PathCacheProofSetup, PathCacheProofTeardown, &proof, 100000);
+        ExploreAtomic(PathCacheProofSetup, PathCacheProofTeardown, &proof);
 
     //
     // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
@@ -204,6 +227,8 @@ struct TicketProof
     PDIRECTORY_INFO Listing;
     PATH_CACHE_TICKET Ticket;
 
+    BOOLEAN WholeDirectory;
+
     volatile long ReaderRan;
     volatile long InvalidateRan;
     long Violations;
@@ -225,7 +250,14 @@ void TicketInvalidateThread(void* Parameter)
 {
     TicketProof* proof = (TicketProof*)Parameter;
 
-    BlorgPathCacheInvalidate(&proof->Child);
+    if (proof->WholeDirectory)
+    {
+        BlorgPathCacheInvalidatePrefix(&proof->Dir);
+    }
+    else
+    {
+        BlorgPathCacheInvalidate(&proof->Child);
+    }
 
     InterlockedIncrement(&proof->InvalidateRan);
 }
@@ -281,18 +313,19 @@ void TicketProofTeardown(void* Parameter)
     BlorgPathCacheCleanup();
 }
 
-TEST_F(PathCacheSchedTest, NoInterleavingKeepsAResultReadBeforeAnInvalidation)
+static void ExpectNoOvertakenResultKept(BOOLEAN WholeDirectory)
 {
     static TicketProof proof;
 
     proof = {};
+    proof.WholeDirectory = WholeDirectory;
 
     KM_SCHED_RESULT result =
-        KmExploreInterleavings(TicketProofSetup, TicketProofTeardown, &proof, 20000);
+        ExploreAtomic(TicketProofSetup, TicketProofTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ(0, result.Truncated);
-    EXPECT_LT(result.Schedules, 20000) << "hit the schedule cap -- sampled, not exhausted";
+    EXPECT_LT(result.Schedules, 100000) << "hit the schedule cap -- sampled, not exhausted";
 
     EXPECT_EQ(0, proof.Violations)
         << "a result read before an invalidation was still cached after it";
@@ -300,6 +333,20 @@ TEST_F(PathCacheSchedTest, NoInterleavingKeepsAResultReadBeforeAnInvalidation)
     EXPECT_GT(proof.InvalidateRan, 0);
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
+}
+
+TEST_F(PathCacheSchedTest, NoInterleavingKeepsAResultReadBeforeAnInvalidation)
+{
+    ExpectNoOvertakenResultKept(FALSE);
+}
+
+//
+// A created or removed path invalidates everything beneath it through its
+// own sweep, which owes the same order: the sequence first, then the sweep.
+//
+TEST_F(PathCacheSchedTest, NoInterleavingKeepsAResultReadBeforeAPrefixInvalidation)
+{
+    ExpectNoOvertakenResultKept(TRUE);
 }
 
 //
@@ -405,11 +452,11 @@ TEST_F(PathCacheSchedTest, NoInterleavingCachesAChildFromAListingAnInvalidationO
     proof = {};
 
     KM_SCHED_RESULT result =
-        KmExploreInterleavings(ListingProvenanceSetup, ListingProvenanceTeardown, &proof, 20000);
+        ExploreAtomic(ListingProvenanceSetup, ListingProvenanceTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ(0, result.Truncated);
-    EXPECT_LT(result.Schedules, 20000) << "hit the schedule cap -- sampled, not exhausted";
+    EXPECT_LT(result.Schedules, 100000) << "hit the schedule cap -- sampled, not exhausted";
 
     EXPECT_EQ(0, proof.Violations)
         << "a child read from a listing that predates an invalidation was cached after it";
@@ -499,11 +546,11 @@ TEST_F(PathCacheSchedTest, ConcurrentStaleLookupsOweExactlyOneRefresh)
     proof = {};
 
     KM_SCHED_RESULT result =
-        KmExploreInterleavings(RefreshClaimSetup, RefreshClaimTeardown, &proof, 20000);
+        ExploreAtomic(RefreshClaimSetup, RefreshClaimTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ(0, result.Truncated);
-    EXPECT_LT(result.Schedules, 20000) << "hit the schedule cap -- sampled, not exhausted";
+    EXPECT_LT(result.Schedules, 100000) << "hit the schedule cap -- sampled, not exhausted";
 
     EXPECT_EQ(0, proof.Violations) << "a stale listing's refresh was owed zero or two times";
     EXPECT_GT(proof.LookupsRan, 0);
@@ -602,11 +649,11 @@ TEST_F(PathCacheSchedTest, NoInterleavingStampsAnFcbCurrentWithWhatAnInvalidatio
     proof = {};
 
     KM_SCHED_RESULT result =
-        KmExploreInterleavings(StampSetup, StampTeardown, &proof, 20000);
+        ExploreAtomic(StampSetup, StampTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ(0, result.Truncated);
-    EXPECT_LT(result.Schedules, 20000) << "hit the schedule cap -- sampled, not exhausted";
+    EXPECT_LT(result.Schedules, 100000) << "hit the schedule cap -- sampled, not exhausted";
 
     EXPECT_EQ(0, proof.Violations)
         << "a stamp from an entry the invalidation had not yet swept was current after it";
@@ -623,9 +670,7 @@ TEST_F(PathCacheSchedTest, NoInterleavingStampsAnFcbCurrentWithWhatAnInvalidatio
 // fits the budget alone and the two together do not, so whatever the
 // order, at most one may be kept. Testing the counter and then adding to
 // it kept both whenever both tested before either added, which only
-// interleaving the interlocked operations themselves reaches; hence atomic
-// yields, and the reduction, since a publish that finds the budget full
-// first sweeps all 256 listing buckets.
+// interleaving the interlocked operations themselves reaches.
 //
 struct ListingBudgetProof
 {
@@ -708,14 +753,8 @@ TEST_F(PathCacheSchedTest, NoInterleavingOfPublishesInTwoBucketsOverrunsTheListi
     proof.Second.Length = (USHORT)(wcslen(proof.SecondBuffer) * sizeof(wchar_t));
     proof.Second.MaximumLength = proof.Second.Length;
 
-    KmSchedSetAtomicYields(1);
-    KmSchedSetReduction(1);
-
     KM_SCHED_RESULT result =
-        KmExploreInterleavings(ListingBudgetSetup, ListingBudgetTeardown, &proof, 100000);
-
-    KmSchedSetReduction(0);
-    KmSchedSetAtomicYields(0);
+        ExploreAtomic(ListingBudgetSetup, ListingBudgetTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ(0, result.Truncated);

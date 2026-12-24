@@ -203,6 +203,16 @@ VOID SandboxSocketsReset(VOID)
     }
 }
 
+//
+// This file's queues, pool and peers are plain memory every modelled thread
+// shares. Each entry point says it touches them, so the explorer's
+// reduction does not take two of its steps for independent ones.
+//
+static VOID NoteSocketModelStep(VOID)
+{
+    KmSchedNoteFootprint(&DeferredHead, sizeof(DeferredHead), 1);
+}
+
 static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NTSTATUS Status, SIZE_T Bytes)
 {
     SANDBOX_DEFERRED* node = (SANDBOX_DEFERRED*)calloc(1, sizeof(SANDBOX_DEFERRED));
@@ -232,8 +242,11 @@ static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NT
 //
 VOID SandboxDrainAcquires(VOID)
 {
+    NoteSocketModelStep();
+
     while (AcquireDeferredHead)
     {
+        NoteSocketModelStep();
         SANDBOX_ACQUIRE_DEFERRED* node = AcquireDeferredHead;
         AcquireDeferredHead = node->Next;
 
@@ -252,6 +265,7 @@ VOID SandboxDrainAcquires(VOID)
 VOID SandboxCompleteOne(VOID)
 {
     SandboxDrainAcquires();
+    NoteSocketModelStep();
 
     if (!DeferredHead)
     {
@@ -277,12 +291,19 @@ VOID SandboxCompleteOne(VOID)
     free(node);
 }
 
+BOOLEAN SandboxCompletionsPending(VOID)
+{
+    NoteSocketModelStep();
+
+    return AcquireDeferredHead || DeferredHead;
+}
+
 VOID SandboxDrainCompletions(VOID)
 {
     do
     {
         SandboxCompleteOne();
-    } while (AcquireDeferredHead || DeferredHead);
+    } while (SandboxCompletionsPending());
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -292,6 +313,8 @@ VOID SandboxDrainCompletions(VOID)
 NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
 {
     (void)Flags;
+
+    NoteSocketModelStep();
 
     SANDBOX_PEER* peer = SocketState(Socket)->Peer;
 
@@ -421,6 +444,8 @@ static NTSTATUS SandboxReceiveCommon(
 {
     SIZE_T bytes = 0;
     BOOLEAN completeInline = TRUE;
+
+    NoteSocketModelStep();
 
     NTSTATUS status = SandboxConsume(
         SocketState(Socket)->Peer,
@@ -578,6 +603,8 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
 {
     (void)RemoteAddress;
 
+    NoteSocketModelStep();
+
     if (AcquireFailuresPending > 0)
     {
         AcquireFailuresPending--;
@@ -619,6 +646,7 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
         return STATUS_INVALID_PARAMETER;
     }
 
+    NoteSocketModelStep();
     SocketsPooled++;
 
     if (PooledSocket)
@@ -639,6 +667,8 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
     {
         return STATUS_INVALID_PARAMETER;
     }
+
+    NoteSocketModelStep();
 
     if (SocketState(Socket)->Closed)
     {
@@ -780,15 +810,8 @@ void BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
 
 VOID SandboxInitialize(VOID)
 {
-    static BOOLEAN clientInitialised;
-
     ShimReset();
-
-    if (!clientInitialised)
-    {
-        BlorgInitialiseHttpClient();
-        clientInitialised = TRUE;
-    }
+    BlorgInitialiseHttpClient();
 
     SandboxInitializeAddress();
 
