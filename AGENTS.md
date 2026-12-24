@@ -453,8 +453,8 @@ test directory.
 
 A proof explores one switch point per lock operation unless
 `KmSchedSetAtomicYields` makes one of every interlocked and unlocked access
-too. A new proof should set it, with weak memory and the reduction, as
-`ExploreAtomic` in `PathCacheSchedTest.cpp` does. At lock granularity a
+too. A new proof should go through `Prove` in `SchedProof.h`, which sets it
+with weak memory, the reduction and race detection. At lock granularity a
 value read just before a lock is taken and one read just after it are the
 same step, so a ticket checked outside the bucket lock passed every path
 cache proof.
@@ -466,9 +466,15 @@ and turn race detection on.
 Event waits and the driver's own thread are part of an exploration
 (`KeWaitForSingleObject` in `NtShim.c`, `PsCreateSystemThread` in
 `DispatchModel.c`). A wait with a timeout polls, so a body must end any loop
-of them. `TeardownSchedTest.cpp` proves with them that the HTTP drain, the
-change feed's stop and the disk cache's cleanup leave nothing running, and
-that a pinned cache slot is not reused.
+of them. A loop around `KeDelayExecutionThread` needs no end: the thread goes
+again once another has changed something it looked at, and one that nothing
+left can satisfy is a violation. `TeardownSchedTest.cpp` proves with them that
+the HTTP drain, the change feed's stop and the disk cache's cleanup leave
+nothing running, and that a pinned cache slot is not reused;
+`SocketSchedTest.cpp` that unload waits for the socket pre-warm.
+`PendedSchedTest.cpp` and `DispatchSchedTest.cpp` prove the requests that wait
+elsewhere: reads held for another file's fetches, reads the cache manager
+refuses, and reads and opens an oplock break parks are each finished once.
 
 Break the driver on purpose and see the proof fail before trusting it. Look
 for the passed count rather than the exit code: under wine a crash exits 0.
@@ -476,7 +482,9 @@ for the passed count rather than the exit code: under wine a crash exits 0.
 ### CBMC proofs
 
 `tools\Invoke-BlorgProofs.ps1` proves the certificate parsing in `Tls.c`
-over every input up to each harness's size. Each proof runs three times: on
+over every input up to each harness's size, and in `TlsRecord.c` that
+whatever a server sends, a record taken lies inside what was received and
+the next receive has room for the rest of a partial one. Each proof runs three times: on
 the source, which must verify; with a probe in every branch that asserts,
 each of which must be reached; and with one bounds check removed, which must
 fail.
@@ -686,7 +694,10 @@ non-ASCII names; deep and empty directories) is served and reachable from
 the guest; `Install-BlorgFS.ps1` installs and `B:` mounts; the volume names
 its file system, says it is read-only and answers a statistics query
 (`volume`); the tree on `B:` matches the corpus path for path and size for
-size; 32 overlapped `FileStream`s read a file nothing has cached yet
+size; opens and reads wait for the holder of a batch oplock and finish when
+it answers (`oplocks`); a file's reads finish ahead of another's backlog
+(`turns`, plaintext pass only: the TLS one would find them in the disk
+cache); 32 overlapped `FileStream`s read a file nothing has cached yet
 (`overlapped`);
 `Test-BlorgCorrectness.ps1` passes; server errors reach a program as the
 Win32 error it expects (a missing file is `FileNotFound`, a missing

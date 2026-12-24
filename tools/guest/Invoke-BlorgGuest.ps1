@@ -89,6 +89,11 @@
                        it; B: mounts
           service      BlorgFS is RUNNING
           listing      the tree on B: matches the corpus: every path, every size
+          oplocks      opens and reads against a held batch oplock: one that
+                       will not wait is opened at once, the rest finish once
+                       the holder answers, and a refused oplock is answered
+          turns        plaintext pass only, while nothing has cached the file:
+                       a file's reads finish ahead of the backlog of another
           correctness  tools\Test-BlorgCorrectness.ps1 (size, hash, range,
                        reread, tail) against the same server
           errors       what the server answers reaches a program as the
@@ -748,6 +753,285 @@ public static class BlorgVolume {
             if ($bad) { $bad | Add-Content $log; $bad | Select-Object -First 20 | Write-Host; return "$($bad.Count) listing mismatches (first: $($bad[0]))" }
             $true
         } | Out-Null
+
+        # What a program sees of the driver's oplocks. The holder answers a
+        # break only when told to, so a request that has to wait for one can
+        # be seen to, and then has to finish.
+        Invoke-Step 'oplocks' -NeedsMount {
+            param($log)
+            if (-not ('BlorgOplocks' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class BlorgOplocks {
+    [StructLayout(LayoutKind.Sequential)]
+    struct UnicodeString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ObjectAttributes {
+        public int Length; public IntPtr RootDirectory; public IntPtr ObjectName;
+        public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoStatusBlock { public IntPtr Status; public IntPtr Information; }
+
+    [DllImport("ntdll.dll")]
+    static extern uint NtCreateFile(out IntPtr file, uint access, ref ObjectAttributes attributes, out IoStatusBlock io, IntPtr allocation,
+        uint fileAttributes, uint share, uint disposition, uint options, IntPtr ea, uint eaLength);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(IntPtr file, IntPtr buffer, uint length, IntPtr read, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(IntPtr file, uint code, IntPtr input, uint inputLength, IntPtr output, uint outputLength, IntPtr returned, IntPtr overlapped);
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    const uint RequestBatchOplock = 0x90008;
+    const uint AcknowledgeToNone = 0x90050;
+    const uint StatusOplockBreakInProgress = 0x108;
+    const uint StatusOplockNotGranted = 0xC00000E2;
+    const int ErrorIoPending = 997;
+    const int ErrorOplockNotGranted = 300;
+    const int Held = 500;
+    const int Limit = 30000;
+
+    // A request's memory stays allocated for good if it never finishes.
+    class Request {
+        public readonly ManualResetEvent Done = new ManualResetEvent(false);
+        public readonly IntPtr Overlapped = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeOverlapped)));
+        public bool Pending;
+        public int Error;
+
+        public Request() {
+            var request = new NativeOverlapped { EventHandle = Done.SafeWaitHandle.DangerousGetHandle() };
+            Marshal.StructureToPtr(request, Overlapped, false);
+        }
+
+        public Request Issued(bool finished) {
+            Error = finished ? 0 : Marshal.GetLastWin32Error();
+            Pending = Error == ErrorIoPending;
+            return this;
+        }
+
+        NativeOverlapped Result { get { return (NativeOverlapped)Marshal.PtrToStructure(Overlapped, typeof(NativeOverlapped)); } }
+        public uint Status { get { return (uint)Result.InternalLow.ToInt64(); } }
+        public long Bytes { get { return Result.InternalHigh.ToInt64(); } }
+    }
+
+    static Request Control(IntPtr file, uint code) {
+        var request = new Request();
+        return request.Issued(DeviceIoControl(file, code, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, request.Overlapped));
+    }
+
+    static IntPtr Open(string path) {
+        IntPtr file = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+        if (file == new IntPtr(-1)) { throw new Win32Exception(); }
+        return file;
+    }
+
+    static uint OpenWithoutWaiting(string path, out IntPtr file) {
+        string name = "\\??\\" + path;
+        IntPtr text = Marshal.StringToHGlobalUni(name);
+        IntPtr unicode = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+        Marshal.StructureToPtr(new UnicodeString { Length = (ushort)(name.Length * 2), MaximumLength = (ushort)(name.Length * 2), Buffer = text }, unicode, false);
+        var attributes = new ObjectAttributes { Length = Marshal.SizeOf(typeof(ObjectAttributes)), ObjectName = unicode, Attributes = 0x40 };
+        IoStatusBlock io;
+        // FILE_NON_DIRECTORY_FILE | FILE_COMPLETE_IF_OPLOCKED
+        uint status = NtCreateFile(out file, 0x80100080, ref attributes, out io, IntPtr.Zero, 0, 7, 1, 0x140, IntPtr.Zero, 0);
+        Marshal.FreeHGlobal(unicode);
+        Marshal.FreeHGlobal(text);
+        return status;
+    }
+
+    static void Must(bool held, string what) {
+        if (!held) { throw new InvalidOperationException(what); }
+    }
+
+    static Request Hold(IntPtr file) {
+        var oplock = Control(file, RequestBatchOplock);
+        Must(oplock.Pending, "the only handle on a file was refused a batch oplock: error " + oplock.Error);
+        return oplock;
+    }
+
+    public static void Run(string path, byte[] want) {
+        IntPtr holder = Open(path);
+        var oplock = Hold(holder);
+
+        IntPtr second;
+        uint status = OpenWithoutWaiting(path, out second);
+        Must(status == StatusOplockBreakInProgress, "an open that will not wait finished with status 0x" + status.ToString("X8"));
+        Must(oplock.Done.WaitOne(Limit), "the holder was not told of the break");
+
+        IntPtr buffer = Marshal.AllocHGlobal(want.Length);
+        var read = new Request();
+        read.Issued(ReadFile(second, buffer, (uint)want.Length, IntPtr.Zero, read.Overlapped));
+        Must(read.Pending && !read.Done.WaitOne(Held), "a read did not wait for the holder");
+        Control(holder, AcknowledgeToNone);
+        Must(read.Done.WaitOne(Limit), "a read the holder had answered never finished");
+        Must(read.Status == 0 && read.Bytes == want.Length, "that read finished with status 0x" + read.Status.ToString("X8"));
+        var got = new byte[want.Length];
+        Marshal.Copy(buffer, got, 0, got.Length);
+        Marshal.FreeHGlobal(buffer);
+        for (int i = 0; i < got.Length; i++) { Must(got[i] == want[i], "that read has a wrong byte at " + i); }
+
+        var refused = Control(holder, RequestBatchOplock);
+        if (refused.Pending) {
+            Must(refused.Done.WaitOne(Limit), "a batch oplock was granted, or left pending, with two handles open");
+            Must(refused.Status == StatusOplockNotGranted, "a batch oplock was refused with status 0x" + refused.Status.ToString("X8"));
+        } else {
+            Must(refused.Error == ErrorOplockNotGranted, "a batch oplock was refused with error " + refused.Error);
+        }
+        CloseHandle(second);
+
+        oplock = Hold(holder);
+        IntPtr third = IntPtr.Zero;
+        Exception failure = null;
+        var opener = new Thread(() => { try { third = Open(path); } catch (Exception e) { failure = e; } });
+        opener.IsBackground = true;
+        opener.Start();
+        Must(oplock.Done.WaitOne(Limit), "the holder was not told of the second break");
+        Must(!opener.Join(Held), "an open did not wait for the holder");
+        Control(holder, AcknowledgeToNone);
+        Must(opener.Join(Limit), "an open the holder had answered never finished");
+        if (failure != null) { throw failure; }
+        CloseHandle(third);
+        CloseHandle(holder);
+    }
+}
+'@
+            }
+
+            $req = [System.Net.HttpWebRequest]::Create("$backendUrl/get_file?path=/boundaries/size-000065537.bin")
+            $req.Timeout = 60000
+            $resp = $req.GetResponse()
+            try {
+                $ms = New-Object System.IO.MemoryStream
+                $resp.GetResponseStream().CopyTo($ms)
+                $want = $ms.ToArray()
+            } finally { $resp.Close() }
+
+            [BlorgOplocks]::Run("${Drive}:\boundaries\size-000065537.bin", $want)
+            'opens and a read waited for the holder and finished; a second batch oplock was refused' | Write-StepLog -Log $log
+            $true
+        } | Out-Null
+
+        # One file asks for far more at once than the driver fetches, and then
+        # another asks for a little (ReadFair in Read.c). The little must not
+        # wait for the backlog. Uncached reads, each of a range nothing has
+        # read, so that every one is a fetch; the TLS pass would find them in
+        # the disk cache.
+        if (-not $TlsPort) {
+            Invoke-Step 'turns' -NeedsMount {
+                param($log)
+                if (-not ('BlorgTurns' -as [type])) {
+                    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class BlorgTurns {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(IntPtr file, IntPtr buffer, uint length, IntPtr read, IntPtr overlapped);
+
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint type, uint protect);
+
+    const int Block = 256 * 1024;
+    const int ErrorIoPending = 997;
+    const long StatusPending = 0x103;
+    static readonly int Size = Marshal.SizeOf(typeof(NativeOverlapped));
+
+    // Reads of consecutive blocks, all issued at once into one buffer, whose
+    // contents nothing looks at. Its memory outlives the reads.
+    class Batch {
+        readonly IntPtr requests;
+        readonly int count;
+
+        public Batch(IntPtr file, int first, int count) {
+            this.count = count;
+            requests = Marshal.AllocHGlobal(count * Size);
+            IntPtr buffer = VirtualAlloc(IntPtr.Zero, new UIntPtr(Block), 0x3000, 0x04);
+            for (int i = 0; i < count; i++) {
+                var request = new NativeOverlapped { OffsetLow = (first + i) * Block };
+                Marshal.StructureToPtr(request, requests + i * Size, false);
+                if (!ReadFile(file, buffer, Block, IntPtr.Zero, requests + i * Size) && Marshal.GetLastWin32Error() != ErrorIoPending) {
+                    throw new Win32Exception();
+                }
+            }
+        }
+
+        public int Outstanding() {
+            int outstanding = 0;
+            for (int i = 0; i < count; i++) {
+                long status = Marshal.ReadIntPtr(requests, i * Size).ToInt64();
+                Thread.MemoryBarrier();
+                if (status == StatusPending) { outstanding++; continue; }
+                long bytes = Marshal.ReadIntPtr(requests, i * Size + IntPtr.Size).ToInt64();
+                if (status != 0 || bytes != Block) { throw new IOException("a read finished with status 0x" + status.ToString("X") + " and " + bytes + " bytes"); }
+            }
+            return outstanding;
+        }
+
+        public void Wait() {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (Outstanding() != 0) {
+                if (clock.ElapsedMilliseconds > 120000) { throw new TimeoutException(Outstanding() + " reads never finished"); }
+                Thread.Sleep(0);
+            }
+        }
+    }
+
+    static IntPtr Open(string path) {
+        // FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING
+        IntPtr file = CreateFileW(path, 0x80000000, 1, IntPtr.Zero, 3, 0x60000000, IntPtr.Zero);
+        if (file == new IntPtr(-1)) { throw new Win32Exception(); }
+        return file;
+    }
+
+    // How much of the backlog was left when the other file's reads were
+    // issued, and when they had finished.
+    public static int[] Run(string backlog, int blocks, string beside) {
+        IntPtr first = Open(backlog), second = Open(beside);
+        var many = new Batch(first, 0, blocks);
+        int before = many.Outstanding();
+        new Batch(second, 0, 2).Wait();
+        int after = many.Outstanding();
+        many.Wait();
+        CloseHandle(first);
+        CloseHandle(second);
+        return new[] { before, after };
+    }
+}
+'@
+                }
+
+                # The driver fetches at most 32 at once, so a backlog that is
+                # down to that has been sent in full.
+                $left = [BlorgTurns]::Run("${Drive}:\large\backlog.bin", 512, "${Drive}:\large\beside.bin")
+                "another file's two reads were issued with $($left[0]) of 512 reads outstanding and finished with $($left[1])" | Write-StepLog -Log $log
+                if ($left[0] -lt 128) { return "only $($left[0]) reads were outstanding, too few to wait behind" }
+                if ($left[1] -le 32) { return "the reads waited for the other file's backlog, of which $($left[1]) were left" }
+                $true
+            } | Out-Null
+        }
 
         # Buffered reads issued many at a time from handles opened for
         # overlapped I/O, against a file nothing has cached: the cache
