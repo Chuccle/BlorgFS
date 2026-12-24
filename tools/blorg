@@ -1634,6 +1634,11 @@ def main():
               MIB - 1, MIB + 1, 2 * MIB - 1, 2 * MIB + 1, 2 * MIB + 4097, 8 * MIB + 3):
         add(f"boundaries/size-{s:09d}.bin", s)
     add("large/past-hash-limit.bin", 40 * MIB + 5)
+    add("large/overlapped.bin", 8 * MIB + 3)
+    add("large/backlog.bin", 128 * MIB)
+    add("large/beside.bin", MIB)
+    add("large/closing.bin", 32 * MIB)
+    add("large/transmit.bin", 32 * MIB)
     for i in range(300):
         add(f"many/entry-{i:04d}.dat", (i * 37) % 3000 + 1)
     for name in ("with spaces.bin",
