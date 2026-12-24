@@ -119,6 +119,8 @@ VOID BlorgChangeFeedReceive(NTSTATUS Status, _In_opt_ PCHANGE_BATCH Batch)
         return;
     }
 
+    FsRtlEnterFileSystem();
+
     if (Batch->Reset || Batch->Epoch != ChangeFeed.Epoch)
     {
         BLORGFS_STAT_INC(ChangeFeedResets);
@@ -128,6 +130,8 @@ VOID BlorgChangeFeedReceive(NTSTATUS Status, _In_opt_ PCHANGE_BATCH Batch)
     {
         ChangeFeedApply(Batch);
     }
+
+    FsRtlExitFileSystem();
 
     ChangeFeed.Epoch = Batch->Epoch;
     ChangeFeed.Since = Batch->Generation;

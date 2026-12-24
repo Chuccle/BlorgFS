@@ -2,8 +2,6 @@
 
 static ULONG NodeTableBucketIndexFor(const UNICODE_STRING* Path);
 
-static VOID NodeDeferReapIfIdleLocked(PCOMMON_CONTEXT Node);
-
 static VOID NodeChildUnlink(PCOMMON_CONTEXT Node);
 
 VOID BlorgInitializeNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject)
@@ -241,6 +239,9 @@ VOID BlorgFreeFileContext(PVOID Context, const DEVICE_OBJECT* VolumeDeviceObject
     }
 }
 
+// A reference is taken under the bucket lock; a node is retired under the VCB
+// exclusive and that lock with none held.
+
 #define NODE_TABLE_BUCKET_BITS 8u
 #define NODE_TABLE_BUCKETS     (1u << NODE_TABLE_BUCKET_BITS)
 
@@ -256,6 +257,7 @@ C_ASSERT(sizeof(EX_PUSH_LOCK) != sizeof(PVOID) ||
 
 typedef struct _NODE_REAP_STATE
 {
+    // Not a spin lock: the list links are in paged nodes.
     EX_PUSH_LOCK      Lock;
     SINGLE_LIST_ENTRY List;
     PIO_WORKITEM      WorkItem;
@@ -294,6 +296,7 @@ static ULONG NodeTableBucketIndexFor(const UNICODE_STRING* Path)
 // item first.
 static VOID NodeReapKick(VOID)
 {
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
 
     if (NodeReap.Queued)
@@ -302,7 +305,7 @@ static VOID NodeReapKick(VOID)
         return;
     }
 
-    if (ReadNoFence(&NodeReap.ShuttingDown))
+    if (NodeReap.ShuttingDown)
     {
         ExReleasePushLockExclusive(&NodeReap.Lock);
         return;
@@ -315,13 +318,9 @@ static VOID NodeReapKick(VOID)
     IoQueueWorkItem(NodeReap.WorkItem, NodeReapWorker, DelayedWorkQueue, NULL);
 }
 
-VOID BlorgNodeDeferReap(PCOMMON_CONTEXT Node)
+static VOID NodeDeferReap(PCOMMON_CONTEXT Node)
 {
-    if (InterlockedCompareExchangeNoFence(&Node->OnReapList, TRUE, FALSE))
-    {
-        return;
-    }
-
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
     PushEntryList(&NodeReap.List, &Node->ReapLink);
     ExReleasePushLockExclusive(&NodeReap.Lock);
@@ -329,34 +328,15 @@ VOID BlorgNodeDeferReap(PCOMMON_CONTEXT Node)
     NodeReapKick();
 }
 
-VOID BlorgNodeDeferReapIfIdle(PCOMMON_CONTEXT Node)
-{
-    NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
-
-    ExAcquirePushLockShared(&bucket->Lock);
-    NodeDeferReapIfIdleLocked(Node);
-    ExReleasePushLockShared(&bucket->Lock);
-}
-
-static VOID NodeDeferReapIfIdleLocked(PCOMMON_CONTEXT Node)
-{
-    if (0 == ReadNoFence64(&Node->RefCount) && 0 == ReadNoFence(&Node->PinCount))
-    {
-        BlorgNodeDeferReap(Node);
-    }
-}
-
 static BOOLEAN NodeTableTryRetire(PCOMMON_CONTEXT Node)
 {
     NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
     BOOLEAN retired = FALSE;
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
-    if (0 == ReadNoFence64(&Node->RefCount) &&
-        0 == ReadNoFence(&Node->PinCount) &&
-        !InterlockedCompareExchangeNoFence(&Node->OnReapList, TRUE, FALSE))
+    if (0 == Node->RefCount && !Node->OnReapList)
     {
         if (Node->TableLink.Flink)
         {
@@ -368,7 +348,6 @@ static BOOLEAN NodeTableTryRetire(PCOMMON_CONTEXT Node)
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     return retired;
 }
@@ -376,7 +355,10 @@ static BOOLEAN NodeTableTryRetire(PCOMMON_CONTEXT Node)
 VOID BlorgNodeTablePublish(PCOMMON_CONTEXT Node)
 {
     NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
+
+    Node->RefCount++;
 
     if (NULL == Node->TableLink.Flink)
     {
@@ -386,13 +368,13 @@ VOID BlorgNodeTablePublish(PCOMMON_CONTEXT Node)
     ExReleasePushLockExclusive(&bucket->Lock);
 }
 
-PCOMMON_CONTEXT BlorgNodeTableLookupPin(const UNICODE_STRING* Path)
+PCOMMON_CONTEXT BlorgNodeTableLookup(const UNICODE_STRING* Path)
 {
     NODE_TABLE_BUCKET* bucket = &NodeTable[NodeTableBucketIndexFor(Path)];
     PCOMMON_CONTEXT found = NULL;
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&bucket->Lock);
+    NT_ASSERT(KeAreApcsDisabled());
+    ExAcquirePushLockExclusive(&bucket->Lock);
 
     for (PLIST_ENTRY entry = bucket->List.Flink; entry != &bucket->List; entry = entry->Flink)
     {
@@ -401,42 +383,39 @@ PCOMMON_CONTEXT BlorgNodeTableLookupPin(const UNICODE_STRING* Path)
         if (node->FullPath.Length == Path->Length &&
             RtlEqualUnicodeString(&node->FullPath, Path, TRUE))
         {
-            InterlockedIncrementNoFence(&node->PinCount);
+            node->RefCount++;
             found = node;
             break;
         }
     }
 
-    ExReleasePushLockShared(&bucket->Lock);
-    KeLeaveCriticalRegion();
+    ExReleasePushLockExclusive(&bucket->Lock);
 
     return found;
-}
-
-VOID BlorgNodeUnpin(PCOMMON_CONTEXT Node)
-{
-    NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
-
-    KeEnterCriticalRegion();
-    ExAcquirePushLockShared(&bucket->Lock);
-
-    InterlockedDecrement(&Node->PinCount);
-    NodeDeferReapIfIdleLocked(Node);
-
-    ExReleasePushLockShared(&bucket->Lock);
-    KeLeaveCriticalRegion();
 }
 
 VOID BlorgNodeDereference(PCOMMON_CONTEXT Node)
 {
     NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
 
-    ExAcquirePushLockShared(&bucket->Lock);
+    NT_ASSERT(KeAreApcsDisabled());
+    ExAcquirePushLockExclusive(&bucket->Lock);
 
-    InterlockedDecrement64(&Node->RefCount);
-    NodeDeferReapIfIdleLocked(Node);
+    Node->RefCount--;
 
-    ExReleasePushLockShared(&bucket->Lock);
+    const BOOLEAN idle = (0 == Node->RefCount && !Node->OnReapList);
+
+    if (idle)
+    {
+        Node->OnReapList = TRUE;
+    }
+
+    ExReleasePushLockExclusive(&bucket->Lock);
+
+    if (idle)
+    {
+        NodeDeferReap(Node);
+    }
 }
 
 NTSTATUS BlorgNodeTableInit(PDEVICE_OBJECT VolumeDeviceObject)
@@ -463,21 +442,20 @@ VOID BlorgNodeTableTeardown(VOID)
         return;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&NodeReap.Lock);
-    NodeReap.ShuttingDown = TRUE;
-    ExReleasePushLockExclusive(&NodeReap.Lock);
-    KeLeaveCriticalRegion();
-
     LARGE_INTEGER interval = { .QuadPart = -10LL * 10 * 1000 };
 
-    while (ReadNoFence(&NodeReap.Queued))
+    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
+    ExAcquirePushLockExclusive(&NodeReap.Lock);
+    NodeReap.ShuttingDown = TRUE;
+
+    while (NodeReap.Queued)
     {
+        ExReleasePushLockExclusive(&NodeReap.Lock);
         KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        ExAcquirePushLockExclusive(&NodeReap.Lock);
     }
 
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&NodeReap.Lock);
     PSINGLE_LIST_ENTRY entry = NodeReap.List.Next;
     NodeReap.List.Next = NULL;
     ExReleasePushLockExclusive(&NodeReap.Lock);
@@ -487,7 +465,7 @@ VOID BlorgNodeTableTeardown(VOID)
     {
         PCOMMON_CONTEXT node = CONTAINING_RECORD(entry, COMMON_CONTEXT, ReapLink);
         entry = entry->Next;
-        InterlockedExchangeNoFence(&node->OnReapList, FALSE);
+        node->OnReapList = FALSE;
     }
 
     if (NodeReap.WorkItem)
@@ -504,6 +482,8 @@ VOID BlorgNodeTableTeardown(VOID)
 
 VOID BlorgReapEmptyAncestorDcbs(PDCB Dcb, const DEVICE_OBJECT* VolumeDeviceObject)
 {
+    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb->Header.Resource));
+
     while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(Dcb)) &&
            IsListEmpty(&Dcb->ChildrenList) &&
            NodeTableTryRetire(C_CAST(PCOMMON_CONTEXT, Dcb)))
@@ -522,16 +502,15 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 
     PVCB vcb = BlorgGetVolumeDeviceExtension(DeviceObject)->Vcb;
 
-    KeEnterCriticalRegion();
+    FsRtlEnterFileSystem();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
     PSINGLE_LIST_ENTRY entry = NodeReap.List.Next;
     NodeReap.List.Next = NULL;
     ExReleasePushLockExclusive(&NodeReap.Lock);
-    KeLeaveCriticalRegion();
 
     if (entry)
     {
-        FsRtlEnterFileSystem();
         ExAcquireResourceExclusiveLite(vcb->Header.Resource, TRUE);
 
         while (entry)
@@ -542,10 +521,10 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
             NODE_TABLE_BUCKET* bucket = &NodeTable[node->TableBucketIndex];
             BOOLEAN freeNode = FALSE;
 
+            NT_ASSERT(KeAreApcsDisabled());
             ExAcquirePushLockExclusive(&bucket->Lock);
 
-            if ((0 == ReadNoFence64(&node->RefCount)) &&
-                (0 == ReadNoFence(&node->PinCount)) &&
+            if ((0 == node->RefCount) &&
                 ((BLORGFS_DCB_SIGNATURE != GET_NODE_TYPE(node)) ||
                  IsListEmpty(&C_CAST(PDCB, node)->ChildrenList)))
             {
@@ -559,7 +538,7 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
             }
             else
             {
-                InterlockedExchangeNoFence(&node->OnReapList, FALSE);
+                node->OnReapList = FALSE;
             }
 
             ExReleasePushLockExclusive(&bucket->Lock);
@@ -575,10 +554,9 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
         }
 
         ExReleaseResourceLite(vcb->Header.Resource);
-        FsRtlExitFileSystem();
     }
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
     NodeReap.Queued = FALSE;
     BOOLEAN pending = (NULL != NodeReap.List.Next);
@@ -589,7 +567,7 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
         NodeReapKick();
     }
 
-    KeLeaveCriticalRegion();
+    FsRtlExitFileSystem();
 }
 
 _Success_(return)
