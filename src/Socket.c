@@ -1,6 +1,7 @@
 ﻿#include "Driver.h"
 #include "Socket.h"
 #include "TlsHandshake.h"
+#include "TlsRecord.h"
 
 #define SOCKET_TAG 'kSPB'
 
@@ -18,139 +19,62 @@ static SOCKET_POOL_STATE SocketPool;
 
 // At least the peak number of concurrent requests, or the surplus reconnects
 // for ever.
-static ULONG SocketMaxPoolSize = 64;
+#define SOCKET_MAX_POOL_SIZE 64
 
-#define SOCKET_TLS_RECV_RECORDS_LARGE  16
-#define SOCKET_TLS_RECV_RECORDS_MEDIUM 8
-#define SOCKET_TLS_RECV_RECORDS_SMALL  4
+typedef struct _KSOCKET_CONTEXT
+{
+    PIRP Irp;
+    KEVENT CompletionEvent;
+} KSOCKET_CONTEXT, * PKSOCKET_CONTEXT;
 
-#define SOCKET_TLS_RECORD_MAX_BYTES (5 + TLS_RECORD_CIPHERTEXT_MAX)
+// If the timer expired, the DPC and the completion routine each use this once;
+// the second frees it.
+typedef struct _KSOCKET_ASYNC_CONTEXT
+{
+    PIRP Irp;
 
-ULONG BlorgSocketTlsRecvCapacity = SOCKET_TLS_RECV_RECORDS_LARGE * SOCKET_TLS_RECORD_MAX_BYTES;
+    PMDL Mdl;
+
+    PKSOCKET NewSocket;
+
+    union
+    {
+        PKSOCKET_COMPLETION_ROUTINE Transfer;
+        PKSOCKET_ACQUIRE_COMPLETION_ROUTINE Acquire;
+    } Completion;
+
+    PVOID CompletionContext;
+
+    KTIMER Timer;
+    KDPC Dpc;
+    BOOLEAN OneDone;
+} KSOCKET_ASYNC_CONTEXT, * PKSOCKET_ASYNC_CONTEXT;
 
 static NPAGED_LOOKASIDE_LIST SocketAsyncContextLookaside;
 
 static IO_COMPLETION_ROUTINE SocketContextCompletionRoutine;
 static IO_COMPLETION_ROUTINE SocketAsyncCompletionRoutine;
+static IO_COMPLETION_ROUTINE SocketConnectAsyncCompletionRoutine;
+static IO_COMPLETION_ROUTINE SocketCloseAsyncCompletionRoutine;
 static KDEFERRED_ROUTINE SocketAsyncTimeoutDpc;
 static IO_WORKITEM_ROUTINE SocketPrewarmStepWorker;
 static IO_WORKITEM_ROUTINE SocketPrewarmHandshakeWorker;
 
 static LONG SocketPrewarmRemaining;
 static LONG SocketPrewarmInFlight;
-static LONG SocketPrewarmShuttingDown;
+static BOOLEAN SocketPrewarmShuttingDown;
+static BOOLEAN SocketPrewarmPumpRunning;
 
 static PIO_WORKITEM SocketPrewarmWorkItem;
 
-static BOOLEAN SocketPrewarmPumpRunning;
-static BOOLEAN SocketPrewarmPumpPending;
-
-static NTSTATUS SocketCloseWskSocket(PKSOCKET Socket);
-
-NTSTATUS BlorgEnsureTlsRecvBuffer(PKSOCKET Socket)
-{
-    if (Socket->TlsRecvMdl)
-    {
-        return STATUS_SUCCESS;
-    }
-
-    if (!Socket->TlsRecvBuffer)
-    {
-        Socket->TlsRecvBuffer = ExAllocatePoolUninitialized(NonPagedPoolNx, BlorgSocketTlsRecvCapacity, SOCKET_TAG);
-
-        if (!Socket->TlsRecvBuffer)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    if (!Socket->TlsPlaintextScratch)
-    {
-        Socket->TlsPlaintextScratch = ExAllocatePoolUninitialized(NonPagedPoolNx, TLS_RECORD_CIPHERTEXT_MAX, SOCKET_TAG);
-
-        if (!Socket->TlsPlaintextScratch)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    Socket->TlsRecvMdl = IoAllocateMdl(Socket->TlsRecvBuffer, BlorgSocketTlsRecvCapacity, FALSE, FALSE, NULL);
-
-    if (!Socket->TlsRecvMdl)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    MmBuildMdlForNonPagedPool(Socket->TlsRecvMdl);
-
-    return STATUS_SUCCESS;
-}
+static VOID SocketCloseWskSocket(PKSOCKET Socket);
 
 static VOID SocketFreeKSocket(PKSOCKET Socket)
 {
     BlorgTlsDestroyConnectionState(&Socket->Tls);
-
-    if (Socket->TlsRecvMdl)
-    {
-        IoFreeMdl(Socket->TlsRecvMdl);
-    }
-
-    if (Socket->TlsRecvBuffer)
-    {
-        ExFreePool(Socket->TlsRecvBuffer);
-    }
-
-    if (Socket->TlsPlaintextScratch)
-    {
-        ExFreePool(Socket->TlsPlaintextScratch);
-    }
+    BlorgTlsFreeRecvBuffer(Socket);
 
     ExFreePool(Socket);
-}
-
-#define SOCKET_CONNECT_TIMEOUT_MS  4000
-#define SOCKET_SEND_TIMEOUT_MS     15000
-#define SOCKET_RECEIVE_TIMEOUT_MS  30000
-
-static VOID SocketArmTimeout(
-    PSOCKET_OP_TIMEOUT Timeout,
-    PIRP Irp,
-    PKDEFERRED_ROUTINE DpcRoutine,
-    PVOID DpcContext,
-    ULONG TimeoutMs
-)
-{
-    Timeout->Irp = Irp;
-    Timeout->RefCount = 2;
-    Timeout->TimedOut = 0;
-
-    KeInitializeTimer(&Timeout->Timer);
-    KeInitializeDpc(&Timeout->Dpc, DpcRoutine, DpcContext);
-
-    LARGE_INTEGER dueTime;
-    dueTime.QuadPart = -C_CAST(LONGLONG, TimeoutMs) * 10 * 1000;
-
-    KeSetTimer(&Timeout->Timer, dueTime, &Timeout->Dpc);
-}
-
-static NTSTATUS SocketDisarmTimeout(PSOCKET_OP_TIMEOUT Timeout, NTSTATUS Status)
-{
-    if (KeCancelTimer(&Timeout->Timer))
-    {
-        InterlockedDecrement(&Timeout->RefCount);
-    }
-
-    if (ReadNoFence(&Timeout->TimedOut) && (STATUS_CANCELLED == Status))
-    {
-        return STATUS_IO_TIMEOUT;
-    }
-
-    return Status;
-}
-
-static BOOLEAN SocketReleaseTimeoutRef(PSOCKET_OP_TIMEOUT Timeout)
-{
-    return 0 == InterlockedDecrement(&Timeout->RefCount);
 }
 
 static const WSK_CLIENT_DISPATCH WskAppDispatch =
@@ -222,10 +146,7 @@ static VOID SocketWaitForContextCompletion(PKSOCKET_CONTEXT SocketContext, PNTST
     }
 }
 
-static PKSOCKET_ASYNC_CONTEXT SocketAllocateAsyncContext(
-    PKSOCKET_COMPLETION_ROUTINE CompletionRoutine,
-    PVOID CompletionContext
-)
+static PKSOCKET_ASYNC_CONTEXT SocketAllocateAsyncContext(PIO_COMPLETION_ROUTINE IrpCompletion, PVOID CompletionContext)
 {
     PKSOCKET_ASYNC_CONTEXT asyncContext = ExAllocateFromNPagedLookasideList(&SocketAsyncContextLookaside);
 
@@ -242,20 +163,61 @@ static PKSOCKET_ASYNC_CONTEXT SocketAllocateAsyncContext(
         return NULL;
     }
 
-    asyncContext->CompletionRoutine = CompletionRoutine;
-    asyncContext->CompletionContext = CompletionContext;
     asyncContext->Mdl = NULL;
+    asyncContext->NewSocket = NULL;
+    asyncContext->CompletionContext = CompletionContext;
+    asyncContext->OneDone = FALSE;
 
-    IoSetCompletionRoutine(
-        asyncContext->Irp,
-        &SocketAsyncCompletionRoutine,
-        asyncContext,
-        TRUE,
-        TRUE,
-        TRUE
-    );
+    KeInitializeTimer(&asyncContext->Timer);
+    KeInitializeDpc(&asyncContext->Dpc, SocketAsyncTimeoutDpc, asyncContext);
+
+    IoSetCompletionRoutine(asyncContext->Irp, IrpCompletion, asyncContext, TRUE, TRUE, TRUE);
 
     return asyncContext;
+}
+
+static VOID SocketFreeAsyncContext(PKSOCKET_ASYNC_CONTEXT AsyncContext)
+{
+    IoFreeIrp(AsyncContext->Irp);
+    ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, AsyncContext);
+}
+
+static VOID SocketReleaseExpiredContext(PKSOCKET_ASYNC_CONTEXT AsyncContext)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
+
+    const BOOLEAN last = AsyncContext->OneDone;
+    AsyncContext->OneDone = TRUE;
+
+    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+
+    if (last)
+    {
+        SocketFreeAsyncContext(AsyncContext);
+    }
+}
+
+// Armed before the operation is issued, so its completion cannot miss it.
+static VOID SocketArmTimeout(PKSOCKET_ASYNC_CONTEXT AsyncContext, ULONG TimeoutMs)
+{
+    LARGE_INTEGER dueTime;
+    dueTime.QuadPart = -C_CAST(LONGLONG, TimeoutMs) * 10 * 1000;
+
+    KeSetTimer(&AsyncContext->Timer, dueTime, &AsyncContext->Dpc);
+}
+
+static NTSTATUS SocketEndAsyncContext(PKSOCKET_ASYNC_CONTEXT AsyncContext, NTSTATUS Status)
+{
+    if (KeCancelTimer(&AsyncContext->Timer))
+    {
+        SocketFreeAsyncContext(AsyncContext);
+        return Status;
+    }
+
+    SocketReleaseExpiredContext(AsyncContext);
+
+    return (STATUS_CANCELLED == Status) ? STATUS_IO_TIMEOUT : Status;
 }
 
 static VOID SocketAsyncTimeoutDpc(PKDPC Dpc, PVOID Context, PVOID SystemArgument1, PVOID SystemArgument2)
@@ -266,54 +228,32 @@ static VOID SocketAsyncTimeoutDpc(PKDPC Dpc, PVOID Context, PVOID SystemArgument
 
     PKSOCKET_ASYNC_CONTEXT asyncContext = Context;
 
-    if (!asyncContext)
-    {
-        return;
-    }
-
     BLORGFS_STAT_INC(SocketTimeouts);
 
-    InterlockedExchange(&asyncContext->Timeout.TimedOut, 1);
-    IoCancelIrp(asyncContext->Timeout.Irp);
+    IoCancelIrp(asyncContext->Irp);
 
-    if (SocketReleaseTimeoutRef(&asyncContext->Timeout))
-    {
-        IoFreeIrp(asyncContext->Irp);
-        ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, asyncContext);
-    }
+    SocketReleaseExpiredContext(asyncContext);
 }
 
+// The callback comes last: it can end the last request teardown waits for.
 static NTSTATUS SocketAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
 
     PKSOCKET_ASYNC_CONTEXT asyncContext = Context;
-
-    if (!asyncContext)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    NTSTATUS status = SocketDisarmTimeout(&asyncContext->Timeout, Irp->IoStatus.Status);
-    ULONG_PTR bytesTransferred = Irp->IoStatus.Information;
+    ULONG_PTR information = Irp->IoStatus.Information;
+    PKSOCKET_COMPLETION_ROUTINE completionRoutine = asyncContext->Completion.Transfer;
+    PVOID completionContext = asyncContext->CompletionContext;
 
     if (asyncContext->Mdl)
     {
         MmUnlockPages(asyncContext->Mdl);
         IoFreeMdl(asyncContext->Mdl);
-        asyncContext->Mdl = NULL;
     }
 
-    if (asyncContext->CompletionRoutine)
-    {
-        asyncContext->CompletionRoutine(status, bytesTransferred, asyncContext->CompletionContext);
-    }
+    const NTSTATUS status = SocketEndAsyncContext(asyncContext, Irp->IoStatus.Status);
 
-    if (SocketReleaseTimeoutRef(&asyncContext->Timeout))
-    {
-        IoFreeIrp(asyncContext->Irp);
-        ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, asyncContext);
-    }
+    completionRoutine(status, information, completionContext);
 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -342,6 +282,7 @@ NTSTATUS BlorgInitialiseWskClient(VOID)
         BLORGFS_PRINT("WSK Provider Capture Failed: 0x%X\n", result);
         return result;
     }
+
     KeInitializeSpinLock(&SocketPool.Lock);
     InitializeListHead(&SocketPool.List);
     SocketPool.Count = 0;
@@ -350,73 +291,20 @@ NTSTATUS BlorgInitialiseWskClient(VOID)
 
     SocketPrewarmRemaining = 0;
     SocketPrewarmInFlight = 0;
-    SocketPrewarmShuttingDown = 0;
-    SocketPrewarmWorkItem = NULL;
+    SocketPrewarmShuttingDown = FALSE;
     SocketPrewarmPumpRunning = FALSE;
-    SocketPrewarmPumpPending = FALSE;
+    SocketPrewarmWorkItem = NULL;
 
-    ULONG tlsRecvRecords;
-
-    switch (MmQuerySystemSize())
-    {
-        case MmSmallSystem:
-        {
-            tlsRecvRecords = SOCKET_TLS_RECV_RECORDS_SMALL;
-            break;
-        }
-        case MmMediumSystem:
-        {
-            tlsRecvRecords = SOCKET_TLS_RECV_RECORDS_MEDIUM;
-            break;
-        }
-        default:
-        {
-            tlsRecvRecords = SOCKET_TLS_RECV_RECORDS_LARGE;
-            break;
-        }
-    }
-
-    BlorgSocketTlsRecvCapacity = tlsRecvRecords * SOCKET_TLS_RECORD_MAX_BYTES;
+    BlorgInitialiseTlsRecord();
 
     return STATUS_SUCCESS;
 }
 
 VOID BlorgCleanupWskClient(VOID)
 {
-    BlorgCleanupWskSocketPool();
-    WskReleaseProviderNPI(&SocketWskRegistration);
-    WskDeregister(&SocketWskRegistration);
-    ExDeleteNPagedLookasideList(&SocketAsyncContextLookaside);
-}
-
-VOID BlorgDrainWskSocketPrewarm(VOID)
-{
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-    SocketPrewarmShuttingDown = TRUE;
-    SocketPrewarmRemaining = 0;
-    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-
-    LARGE_INTEGER prewarmInterval = { .QuadPart = -10LL * 10 * 1000 };
-
-    while (ReadNoFence(&SocketPrewarmInFlight))
-    {
-        KeDelayExecutionThread(KernelMode, FALSE, &prewarmInterval);
-    }
-
-    if (SocketPrewarmWorkItem)
-    {
-        IoFreeWorkItem(SocketPrewarmWorkItem);
-        SocketPrewarmWorkItem = NULL;
-    }
-}
-
-VOID BlorgCleanupWskSocketPool(VOID)
-{
-    KIRQL oldIrql;
-
     BlorgDrainWskSocketPrewarm();
+
+    KIRQL oldIrql;
 
     KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
 
@@ -426,13 +314,43 @@ VOID BlorgCleanupWskSocketPool(VOID)
         SocketPool.Count--;
         KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-        PKSOCKET socket = CONTAINING_RECORD(listEntry, KSOCKET, PoolEntry);
-        SocketCloseWskSocket(socket);
+        SocketCloseWskSocket(CONTAINING_RECORD(listEntry, KSOCKET, PoolEntry));
 
         KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
     }
 
     KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+
+    WskReleaseProviderNPI(&SocketWskRegistration);
+    WskDeregister(&SocketWskRegistration);
+    ExDeleteNPagedLookasideList(&SocketAsyncContextLookaside);
+}
+
+// Before the pool is drained: a step in flight may still put a socket in it.
+VOID BlorgDrainWskSocketPrewarm(VOID)
+{
+    LARGE_INTEGER interval = { .QuadPart = -10LL * 10 * 1000 };
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
+
+    SocketPrewarmShuttingDown = TRUE;
+    SocketPrewarmRemaining = 0;
+
+    while (0 != SocketPrewarmInFlight || SocketPrewarmPumpRunning)
+    {
+        KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
+    }
+
+    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+
+    if (SocketPrewarmWorkItem)
+    {
+        IoFreeWorkItem(SocketPrewarmWorkItem);
+        SocketPrewarmWorkItem = NULL;
+    }
 }
 
 NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
@@ -475,60 +393,32 @@ VOID BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
     );
 }
 
-static NTSTATUS SocketCloseWskSocket(PKSOCKET Socket)
+static VOID SocketCloseWskSocket(PKSOCKET Socket)
 {
     KSOCKET_CONTEXT socketContext;
 
-    NTSTATUS result = SocketInitializeContext(&socketContext);
-
-    if (!NT_SUCCESS(result))
+    if (NT_SUCCESS(SocketInitializeContext(&socketContext)))
     {
-        SocketFreeKSocket(Socket);
-        return result;
+        NTSTATUS result = Socket->WskDispatch->WskCloseSocket(Socket->WskSocket, socketContext.Irp);
+
+        SocketWaitForContextCompletion(&socketContext, &result);
+        SocketFreeContext(&socketContext);
     }
 
-    result = Socket->WskConnectionDispatch->WskCloseSocket(
-        Socket->WskSocket,
-        socketContext.Irp
-    );
-
-    SocketWaitForContextCompletion(&socketContext, &result);
-
-    SocketFreeContext(&socketContext);
-
     SocketFreeKSocket(Socket);
-
-    return result;
 }
-
-typedef struct _KSOCKET_CLOSE_ASYNC_CONTEXT
-{
-    PIRP Irp;
-    PKSOCKET Socket;
-} KSOCKET_CLOSE_ASYNC_CONTEXT, * PKSOCKET_CLOSE_ASYNC_CONTEXT;
-
-static IO_COMPLETION_ROUTINE SocketCloseAsyncCompletionRoutine;
 
 static NTSTATUS SocketCloseAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
-    UNREFERENCED_PARAMETER(Irp);
 
-    PKSOCKET_CLOSE_ASYNC_CONTEXT closeCtx = Context;
-
-    if (!closeCtx)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    IoFreeIrp(closeCtx->Irp);
-
-    SocketFreeKSocket(closeCtx->Socket);
-    ExFreePool(closeCtx);
+    IoFreeIrp(Irp);
+    SocketFreeKSocket(C_CAST(PKSOCKET, Context));
 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
+// Leaked if there is no IRP: waiting would be fatal at DISPATCH_LEVEL.
 NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
 {
     if (!Socket)
@@ -536,42 +426,23 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
         return STATUS_INVALID_PARAMETER;
     }
 
-    PKSOCKET_CLOSE_ASYNC_CONTEXT closeCtx = ExAllocatePoolZero(
-        NonPagedPoolNx,
-        sizeof(KSOCKET_CLOSE_ASYNC_CONTEXT),
-        SOCKET_TAG
-    );
+    PIRP irp = IoAllocateIrp(1, FALSE);
 
-    if (!closeCtx)
+    if (!irp)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    closeCtx->Irp = IoAllocateIrp(1, FALSE);
+    IoSetCompletionRoutine(irp, &SocketCloseAsyncCompletionRoutine, Socket, TRUE, TRUE, TRUE);
 
-    if (!closeCtx->Irp)
-    {
-        ExFreePool(closeCtx);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    closeCtx->Socket = Socket;
-
-    IoSetCompletionRoutine(
-        closeCtx->Irp,
-        &SocketCloseAsyncCompletionRoutine,
-        closeCtx,
-        TRUE,
-        TRUE,
-        TRUE
-    );
-
-    Socket->WskConnectionDispatch->WskCloseSocket(
-        Socket->WskSocket,
-        closeCtx->Irp
-    );
+    Socket->WskDispatch->WskCloseSocket(Socket->WskSocket, irp);
 
     return STATUS_PENDING;
+}
+
+static SIZE_T SocketAddressLength(const SOCKADDR* Address)
+{
+    return (AF_INET6 == Address->sa_family) ? sizeof(SOCKADDR_IN6) : sizeof(SOCKADDR_IN);
 }
 
 static BOOLEAN SocketAddressEqual(const SOCKADDR* restrict A, const SOCKADDR* restrict B)
@@ -600,46 +471,20 @@ static BOOLEAN SocketAddressEqual(const SOCKADDR* restrict A, const SOCKADDR* re
     return FALSE;
 }
 
-static VOID SocketPrewarmPump(VOID);
+// One at a time: a burst of connects drops SYNs.
+static VOID SocketPrewarmPump(LONG StepsFinished);
 
 static SOCKADDR_STORAGE SocketPrewarmAddress;
-
-ULONG BlorgPrewarmRemainingForDiagnostics(VOID)
-{
-    return C_CAST(ULONG, ReadNoFence(&SocketPrewarmRemaining));
-}
-
-static VOID SocketPrewarmStepAccount(VOID)
-{
-    KIRQL oldIrql;
-    BOOLEAN chain = FALSE;
-
-    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-
-    --SocketPrewarmInFlight;
-
-    if (!SocketPrewarmShuttingDown && 0 < SocketPrewarmRemaining)
-    {
-        SocketPrewarmRemaining--;
-        chain = (0 < SocketPrewarmRemaining);
-    }
-
-    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-
-    if (chain)
-    {
-        SocketPrewarmPump();
-    }
-}
 
 static VOID SocketPrewarmStepWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
     UNREFERENCED_PARAMETER(Context);
 
-    SocketPrewarmStepAccount();
+    SocketPrewarmPump(1);
 }
 
+// WskSocketConnect reaches pageable code.
 static VOID SocketPrewarmStepFinish(VOID)
 {
     if (PASSIVE_LEVEL < KeGetCurrentIrql())
@@ -648,7 +493,7 @@ static VOID SocketPrewarmStepFinish(VOID)
         return;
     }
 
-    SocketPrewarmStepAccount();
+    SocketPrewarmPump(1);
 }
 
 static VOID SocketPrewarmHandshakeComplete(NTSTATUS Status, PVOID CallerContext)
@@ -674,6 +519,8 @@ static VOID SocketPrewarmHandshakeWorker(PDEVICE_OBJECT DeviceObject, PVOID Cont
     BlorgTlsStartHandshakeAsync(C_CAST(PKSOCKET, Context), SocketPrewarmHandshakeComplete, Context);
 }
 
+// Handshaken before pooling: the server drops a silent client. The socket is
+// pooled before the step is counted finished.
 static VOID SocketPrewarmStepComplete(NTSTATUS Status, PKSOCKET Socket, BOOLEAN Reused, PVOID CompletionContext)
 {
     UNREFERENCED_PARAMETER(Reused);
@@ -699,91 +546,54 @@ static VOID SocketPrewarmStepComplete(NTSTATUS Status, PKSOCKET Socket, BOOLEAN 
     SocketPrewarmStepFinish();
 }
 
-static VOID SocketPrewarmPump(VOID)
+static VOID SocketPrewarmPump(LONG StepsFinished)
 {
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-    SocketPrewarmPumpPending = TRUE;
-    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-    for (;;)
+    SocketPrewarmInFlight -= StepsFinished;
+
+    if (!SocketPrewarmShuttingDown)
     {
-        BOOLEAN run = FALSE;
+        SocketPrewarmRemaining -= StepsFinished;
+    }
 
-        KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
+    if (SocketPrewarmPumpRunning)
+    {
+        KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+        return;
+    }
 
-        if (!SocketPrewarmPumpRunning)
-        {
-            SocketPrewarmPumpRunning = TRUE;
-            run = TRUE;
-        }
+    SocketPrewarmPumpRunning = TRUE;
+
+    while (0 < SocketPrewarmRemaining && 0 == SocketPrewarmInFlight)
+    {
+        ++SocketPrewarmInFlight;
 
         KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-        if (!run)
-        {
-            return;
-        }
-
-        for (;;)
-        {
-            BOOLEAN more = FALSE;
-
-            KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-            more = SocketPrewarmPumpPending;
-            SocketPrewarmPumpPending = FALSE;
-            KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-
-            if (!more)
-            {
-                break;
-            }
-
-            KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-
-            BOOLEAN latched = C_CAST(BOOLEAN, SocketPrewarmShuttingDown);
-
-            if (!latched)
-            {
-                ++SocketPrewarmInFlight;
-            }
-
-            KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-
-            if (latched)
-            {
-                break;
-            }
-
-            NTSTATUS status = BlorgAcquireReusableWskSocketAsync(
-                C_CAST(const SOCKADDR*, &SocketPrewarmAddress),
-                TRUE,
-                SocketPrewarmStepComplete,
-                NULL);
-
-            if (STATUS_PENDING != status)
-            {
-                KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-                --SocketPrewarmInFlight;
-                SocketPrewarmRemaining = 0;
-                KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-                break;
-            }
-        }
+        NTSTATUS status = BlorgAcquireReusableWskSocketAsync(
+            C_CAST(const SOCKADDR*, &SocketPrewarmAddress),
+            TRUE,
+            SocketPrewarmStepComplete,
+            NULL);
 
         KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-        SocketPrewarmPumpRunning = FALSE;
-        BOOLEAN pending = SocketPrewarmPumpPending;
-        KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-        if (!pending)
+        if (STATUS_PENDING != status)
         {
-            return;
+            --SocketPrewarmInFlight;
+            SocketPrewarmRemaining = 0;
         }
     }
+
+    SocketPrewarmPumpRunning = FALSE;
+
+    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 }
 
+// Only the family's size is readable, and it is paged: copied before the lock.
 VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
 {
     if (!RemoteAddress || 0 == Count)
@@ -791,9 +601,7 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
         return;
     }
 
-    ULONG addressLength = (AF_INET6 == RemoteAddress->sa_family)
-        ? C_CAST(ULONG, sizeof(SOCKADDR_IN6))
-        : C_CAST(ULONG, sizeof(SOCKADDR_IN));
+    const SIZE_T addressLength = SocketAddressLength(RemoteAddress);
 
     SOCKADDR_STORAGE address;
     RtlCopyMemory(&address, RemoteAddress, addressLength);
@@ -826,7 +634,7 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
 
     KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-    SocketPrewarmPump();
+    SocketPrewarmPump(0);
 }
 
 NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
@@ -839,7 +647,7 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
     KIRQL oldIrql;
     KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
 
-    if (SocketPool.Count >= SocketMaxPoolSize)
+    if (SocketPool.Count >= SOCKET_MAX_POOL_SIZE)
     {
         KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
         BLORGFS_STAT_INC(ConnectionsClosedPoolFull);
@@ -855,14 +663,79 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS SocketIssueTransfer(PKSOCKET Socket, PKSOCKET_ASYNC_CONTEXT AsyncContext, PWSK_BUF Buffer, ULONG Flags, BOOLEAN Send)
+{
+    if (Send)
+    {
+        SocketArmTimeout(AsyncContext, SOCKET_SEND_TIMEOUT_MS);
+        Socket->WskDispatch->WskSend(Socket->WskSocket, Buffer, Flags, AsyncContext->Irp);
+    }
+    else
+    {
+        SocketArmTimeout(AsyncContext, SOCKET_RECEIVE_TIMEOUT_MS);
+        Socket->WskDispatch->WskReceive(Socket->WskSocket, Buffer, Flags, AsyncContext->Irp);
+    }
+
+    return STATUS_PENDING;
+}
+
+// Only STATUS_PENDING means CompletionRoutine will run.
+static NTSTATUS SocketTransferBuffer(
+    PKSOCKET Socket,
+    PVOID Buffer,
+    ULONG Length,
+    ULONG Flags,
+    BOOLEAN Send,
+    PKSOCKET_COMPLETION_ROUTINE CompletionRoutine,
+    PVOID CompletionContext
+)
+{
+    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(SocketAsyncCompletionRoutine, CompletionContext);
+
+    if (!asyncContext)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    asyncContext->Completion.Transfer = CompletionRoutine;
+    asyncContext->Mdl = IoAllocateMdl(Buffer, Length, FALSE, FALSE, NULL);
+
+    if (!asyncContext->Mdl)
+    {
+        SocketFreeAsyncContext(asyncContext);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    __try
+    {
+        MmProbeAndLockPages(asyncContext->Mdl, KernelMode, Send ? IoReadAccess : IoWriteAccess);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        NTSTATUS exceptionCode = GetExceptionCode();
+        IoFreeMdl(asyncContext->Mdl);
+        SocketFreeAsyncContext(asyncContext);
+        return exceptionCode;
+    }
+
+    WSK_BUF wskBuffer =
+    {
+        .Offset = 0,
+        .Length = Length,
+        .Mdl = asyncContext->Mdl
+    };
+
+    return SocketIssueTransfer(Socket, asyncContext, &wskBuffer, Flags, Send);
+}
+
 NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
 {
-    return BlorgSendRecvWskAsync(Socket, C_CAST(PVOID, Buffer), Length, Flags, TRUE, CompletionRoutine, CompletionContext);
+    return SocketTransferBuffer(Socket, C_CAST(PVOID, Buffer), Length, Flags, TRUE, CompletionRoutine, CompletionContext);
 }
 
 NTSTATUS BlorgReceiveWskAsync(PKSOCKET Socket, PVOID Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
 {
-    return BlorgSendRecvWskAsync(Socket, Buffer, Length, Flags, FALSE, CompletionRoutine, CompletionContext);
+    return SocketTransferBuffer(Socket, Buffer, Length, Flags, FALSE, CompletionRoutine, CompletionContext);
 }
 
 NTSTATUS BlorgReceiveWskAsyncMdl(
@@ -875,12 +748,14 @@ NTSTATUS BlorgReceiveWskAsyncMdl(
     PVOID CompletionContext
 )
 {
-    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(CompletionRoutine, CompletionContext);
+    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(SocketAsyncCompletionRoutine, CompletionContext);
 
     if (!asyncContext)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+
+    asyncContext->Completion.Transfer = CompletionRoutine;
 
     WSK_BUF wskBuffer =
     {
@@ -889,175 +764,35 @@ NTSTATUS BlorgReceiveWskAsyncMdl(
         .Mdl = Mdl
     };
 
-    SocketArmTimeout(
-        &asyncContext->Timeout,
-        asyncContext->Irp,
-        SocketAsyncTimeoutDpc,
-        asyncContext,
-        SOCKET_RECEIVE_TIMEOUT_MS);
-
-    Socket->WskConnectionDispatch->WskReceive(
-        Socket->WskSocket,
-        &wskBuffer,
-        Flags,
-        asyncContext->Irp
-    );
-
-    return STATUS_PENDING;
-}
-
-NTSTATUS BlorgSendRecvWskAsync(
-    PKSOCKET Socket,
-    PVOID Buffer,
-    ULONG Length,
-    ULONG Flags,
-    BOOLEAN Send,
-    PKSOCKET_COMPLETION_ROUTINE CompletionRoutine,
-    PVOID CompletionContext
-)
-{
-    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(CompletionRoutine, CompletionContext);
-
-    if (!asyncContext)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    asyncContext->Mdl = IoAllocateMdl(Buffer, Length, FALSE, FALSE, NULL);
-
-    if (!asyncContext->Mdl)
-    {
-        IoFreeIrp(asyncContext->Irp);
-        ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, asyncContext);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    __try
-    {
-        MmProbeAndLockPages(asyncContext->Mdl, KernelMode, Send ? IoReadAccess : IoWriteAccess);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        NTSTATUS exceptionCode = GetExceptionCode();
-        IoFreeMdl(asyncContext->Mdl);
-        IoFreeIrp(asyncContext->Irp);
-        ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, asyncContext);
-        return exceptionCode;
-    }
-
-    WSK_BUF wskBuffer =
-    {
-        .Offset = 0,
-        .Length = Length,
-        .Mdl = asyncContext->Mdl
-    };
-
-    SocketArmTimeout(
-        &asyncContext->Timeout,
-        asyncContext->Irp,
-        SocketAsyncTimeoutDpc,
-        asyncContext,
-        Send ? SOCKET_SEND_TIMEOUT_MS : SOCKET_RECEIVE_TIMEOUT_MS);
-
-    if (Send)
-    {
-        Socket->WskConnectionDispatch->WskSend(
-            Socket->WskSocket,
-            &wskBuffer,
-            Flags,
-            asyncContext->Irp
-        );
-    }
-    else
-    {
-        Socket->WskConnectionDispatch->WskReceive(
-            Socket->WskSocket,
-            &wskBuffer,
-            Flags,
-            asyncContext->Irp
-        );
-    }
-
-    return STATUS_PENDING;
-}
-
-typedef struct _KSOCKET_CONNECT_ASYNC_CONTEXT
-{
-    PIRP Irp;
-    PKSOCKET NewSocket;
-    SOCKADDR_STORAGE RemoteAddress;
-    PKSOCKET_ACQUIRE_COMPLETION_ROUTINE CompletionRoutine;
-    PVOID CompletionContext;
-    SOCKET_OP_TIMEOUT Timeout;
-} KSOCKET_CONNECT_ASYNC_CONTEXT, * PKSOCKET_CONNECT_ASYNC_CONTEXT;
-
-static IO_COMPLETION_ROUTINE SocketConnectAsyncCompletionRoutine;
-static KDEFERRED_ROUTINE SocketConnectTimeoutDpc;
-
-static VOID SocketConnectTimeoutDpc(PKDPC Dpc, PVOID Context, PVOID SystemArgument1, PVOID SystemArgument2)
-{
-    UNREFERENCED_PARAMETER(Dpc);
-    UNREFERENCED_PARAMETER(SystemArgument1);
-    UNREFERENCED_PARAMETER(SystemArgument2);
-
-    PKSOCKET_CONNECT_ASYNC_CONTEXT connectCtx = Context;
-
-    if (!connectCtx)
-    {
-        return;
-    }
-
-    BLORGFS_STAT_INC(SocketTimeouts);
-
-    InterlockedExchange(&connectCtx->Timeout.TimedOut, 1);
-    IoCancelIrp(connectCtx->Timeout.Irp);
-
-    if (SocketReleaseTimeoutRef(&connectCtx->Timeout))
-    {
-        IoFreeIrp(connectCtx->Irp);
-        ExFreePool(connectCtx);
-    }
+    return SocketIssueTransfer(Socket, asyncContext, &wskBuffer, Flags, FALSE);
 }
 
 static NTSTATUS SocketConnectAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
 
-    PKSOCKET_CONNECT_ASYNC_CONTEXT connectCtx = Context;
-
-    if (!connectCtx)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    NTSTATUS status = SocketDisarmTimeout(&connectCtx->Timeout, Irp->IoStatus.Status);
+    PKSOCKET_ASYNC_CONTEXT asyncContext = Context;
+    PKSOCKET newSocket = asyncContext->NewSocket;
+    PKSOCKET_ACQUIRE_COMPLETION_ROUTINE completionRoutine = asyncContext->Completion.Acquire;
+    PVOID completionContext = asyncContext->CompletionContext;
+    const ULONG_PTR information = Irp->IoStatus.Information;
+    const NTSTATUS status = SocketEndAsyncContext(asyncContext, Irp->IoStatus.Status);
 
     if (NT_SUCCESS(status))
     {
-        connectCtx->NewSocket->WskSocket = C_CAST(PWSK_SOCKET, Irp->IoStatus.Information);
-        connectCtx->NewSocket->WskDispatch = C_CAST(PVOID, connectCtx->NewSocket->WskSocket->Dispatch);
-
-        RtlCopyMemory(
-            &connectCtx->NewSocket->RemoteAddress,
-            &connectCtx->RemoteAddress,
-            (connectCtx->RemoteAddress.ss_family == AF_INET6) ? sizeof(SOCKADDR_IN6) : sizeof(SOCKADDR_IN)
-        );
+        newSocket->WskSocket = C_CAST(PWSK_SOCKET, information);
+        newSocket->WskDispatch = newSocket->WskSocket->Dispatch;
 
         BLORGFS_STAT_INC(ConnectionsFresh);
-        connectCtx->CompletionRoutine(STATUS_SUCCESS, connectCtx->NewSocket, FALSE, connectCtx->CompletionContext);
     }
     else
     {
         BLORGFS_STAT_INC(ConnectionsFailed);
-        ExFreePool(connectCtx->NewSocket);
-        connectCtx->CompletionRoutine(status, NULL, FALSE, connectCtx->CompletionContext);
+        SocketFreeKSocket(newSocket);
+        newSocket = NULL;
     }
 
-    if (SocketReleaseTimeoutRef(&connectCtx->Timeout))
-    {
-        IoFreeIrp(connectCtx->Irp);
-        ExFreePool(connectCtx);
-    }
+    completionRoutine(status, newSocket, FALSE, completionContext);
 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -1086,7 +821,6 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
             KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
             PKSOCKET pooledSocket = CONTAINING_RECORD(listEntry, KSOCKET, PoolEntry);
-            RtlZeroMemory(&pooledSocket->PoolEntry, sizeof(pooledSocket->PoolEntry));
 
             if (SocketAddressEqual(C_CAST(const SOCKADDR*, &pooledSocket->RemoteAddress), RemoteAddress))
             {
@@ -1103,6 +837,11 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
         }
     }
 
+    if (DISPATCH_LEVEL <= KeGetCurrentIrql())
+    {
+        return STATUS_RETRY;
+    }
+
     PKSOCKET newSocket = ExAllocatePoolZero(NonPagedPoolNx, sizeof(KSOCKET), SOCKET_TAG);
 
     if (!newSocket)
@@ -1112,56 +851,24 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
 
     BlorgTlsInitializeConnectionState(&newSocket->Tls);
 
-    PKSOCKET_CONNECT_ASYNC_CONTEXT connectCtx = ExAllocatePoolZero(
-        NonPagedPoolNx,
-        sizeof(KSOCKET_CONNECT_ASYNC_CONTEXT),
-        SOCKET_TAG
-    );
+    RtlCopyMemory(&newSocket->RemoteAddress, RemoteAddress, SocketAddressLength(RemoteAddress));
 
-    if (!connectCtx)
+    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(SocketConnectAsyncCompletionRoutine, CompletionContext);
+
+    if (!asyncContext)
     {
-        ExFreePool(newSocket);
+        SocketFreeKSocket(newSocket);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    connectCtx->Irp = IoAllocateIrp(1, FALSE);
-
-    if (!connectCtx->Irp)
-    {
-        ExFreePool(connectCtx);
-        ExFreePool(newSocket);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    connectCtx->NewSocket = newSocket;
-    connectCtx->CompletionRoutine = CompletionRoutine;
-    connectCtx->CompletionContext = CompletionContext;
-
-    RtlCopyMemory(
-        &connectCtx->RemoteAddress,
-        RemoteAddress,
-        (RemoteAddress->sa_family == AF_INET6) ? sizeof(SOCKADDR_IN6) : sizeof(SOCKADDR_IN)
-    );
-
-    IoSetCompletionRoutine(
-        connectCtx->Irp,
-        &SocketConnectAsyncCompletionRoutine,
-        connectCtx,
-        TRUE,
-        TRUE,
-        TRUE
-    );
+    asyncContext->NewSocket = newSocket;
+    asyncContext->Completion.Acquire = CompletionRoutine;
 
     SOCKADDR_STORAGE localAddress = { 0 };
 
     localAddress.ss_family = RemoteAddress->sa_family;
 
-    SocketArmTimeout(
-        &connectCtx->Timeout,
-        connectCtx->Irp,
-        SocketConnectTimeoutDpc,
-        connectCtx,
-        SOCKET_CONNECT_TIMEOUT_MS);
+    SocketArmTimeout(asyncContext, SOCKET_CONNECT_TIMEOUT_MS);
 
     SocketWskProviderNpi.Dispatch->WskSocketConnect(
         SocketWskProviderNpi.Client,
@@ -1175,7 +882,7 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
         NULL,
         NULL,
         NULL,
-        connectCtx->Irp
+        asyncContext->Irp
     );
 
     return STATUS_PENDING;

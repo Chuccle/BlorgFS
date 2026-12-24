@@ -1,16 +1,13 @@
 ﻿#define BLORGFS_SHIM_INTERNAL
 
 #include "SandboxSocket.h"
-
-ULONG BlorgSocketTlsRecvCapacity = 16 * (5 + TLS_RECORD_CIPHERTEXT_MAX);
+#include "TlsRecord.h"
 
 static const SANDBOX_STEP* ScriptSteps = NULL;
 static SIZE_T ScriptStepCount = 0;
 
 static ULONG SocketsCreated = 0;
-static ULONG SocketsClosed = 0;
 static ULONG SocketsPooled = 0;
-static ULONG SocketsLive = 0;
 static ULONG AcquireFailuresPending = 0;
 static NTSTATUS AcquireFailureStatus = STATUS_CONNECTION_DISCONNECTED;
 
@@ -112,11 +109,6 @@ VOID SandboxSetPeerScript(const SANDBOX_STEP* Steps, SIZE_T StepCount)
     ScriptStepCount = StepCount;
 }
 
-VOID SandboxFailNextAcquires(ULONG Count)
-{
-    SandboxFailNextAcquiresWith(Count, STATUS_CONNECTION_DISCONNECTED);
-}
-
 VOID SandboxFailNextAcquiresWith(ULONG Count, NTSTATUS Status)
 {
     AcquireFailuresPending = Count;
@@ -124,9 +116,7 @@ VOID SandboxFailNextAcquiresWith(ULONG Count, NTSTATUS Status)
 }
 
 ULONG SandboxSocketsCreated(VOID) { return SocketsCreated; }
-ULONG SandboxSocketsClosed(VOID) { return SocketsClosed; }
 ULONG SandboxSocketsPooled(VOID) { return SocketsPooled; }
-ULONG SandboxSocketsLive(VOID) { return SocketsLive; }
 
 const unsigned char* SandboxLastRequest(SIZE_T* Length)
 {
@@ -141,9 +131,7 @@ const unsigned char* SandboxLastRequest(SIZE_T* Length)
 VOID SandboxSocketsReset(VOID)
 {
     SocketsCreated = 0;
-    SocketsClosed = 0;
     SocketsPooled = 0;
-    SocketsLive = 0;
     AcquireFailuresPending = 0;
     AcquireFailureStatus = STATUS_CONNECTION_DISCONNECTED;
 
@@ -181,6 +169,11 @@ VOID SandboxSocketsReset(VOID)
     }
 }
 
+static VOID NoteSocketModelStep(VOID)
+{
+    KmSchedNoteFootprint(&DeferredHead, sizeof(DeferredHead), 1);
+}
+
 static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NTSTATUS Status, SIZE_T Bytes)
 {
     SANDBOX_DEFERRED* node = (SANDBOX_DEFERRED*)calloc(1, sizeof(SANDBOX_DEFERRED));
@@ -202,87 +195,77 @@ static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NT
     DeferredTail = node;
 }
 
-VOID SandboxDrainCompletions(VOID)
+VOID SandboxDrainAcquires(VOID)
 {
-    for (;;)
+    NoteSocketModelStep();
+
+    while (AcquireDeferredHead)
     {
-        while (AcquireDeferredHead)
-        {
-            SANDBOX_ACQUIRE_DEFERRED* node = AcquireDeferredHead;
-            AcquireDeferredHead = node->Next;
-
-            KIRQL saved = KmGetIrql();
-            KmSetIrql(DISPATCH_LEVEL);
-
-            node->Routine(node->Status, node->Socket, node->Reused, node->Context);
-
-            KmSetIrql(saved);
-            free(node);
-        }
-
-        if (!DeferredHead)
-        {
-            return;
-        }
-
-        SANDBOX_DEFERRED* node = DeferredHead;
-        DeferredHead = node->Next;
-
-        if (!DeferredHead)
-        {
-            DeferredTail = NULL;
-        }
+        NoteSocketModelStep();
+        SANDBOX_ACQUIRE_DEFERRED* node = AcquireDeferredHead;
+        AcquireDeferredHead = node->Next;
 
         KIRQL saved = KmGetIrql();
         KmSetIrql(DISPATCH_LEVEL);
 
-        node->Routine(node->Status, (ULONG_PTR)node->Bytes, node->Context);
+        const KM_APC_STATE outer = ShimEnterBareThread();
+        node->Routine(node->Status, node->Socket, node->Reused, node->Context);
+        ShimLeaveBareThread(outer);
 
         KmSetIrql(saved);
         free(node);
     }
 }
 
-NTSTATUS BlorgEnsureTlsRecvBuffer(PKSOCKET Socket)
+VOID SandboxCompleteOne(VOID)
 {
-    if (Socket->TlsRecvMdl)
+    SandboxDrainAcquires();
+    NoteSocketModelStep();
+
+    if (!DeferredHead)
     {
-        return STATUS_SUCCESS;
+        return;
     }
 
-    if (!Socket->TlsRecvBuffer)
-    {
-        Socket->TlsRecvBuffer = (PUCHAR)ExAllocatePoolUninitialized(NonPagedPoolNx, BlorgSocketTlsRecvCapacity, 'TSKS');
+    SANDBOX_DEFERRED* node = DeferredHead;
+    DeferredHead = node->Next;
 
-        if (!Socket->TlsRecvBuffer)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    if (!DeferredHead)
+    {
+        DeferredTail = NULL;
     }
 
-    if (!Socket->TlsPlaintextScratch)
+    KIRQL saved = KmGetIrql();
+    KmSetIrql(DISPATCH_LEVEL);
+
+    const KM_APC_STATE outer = ShimEnterBareThread();
+    node->Routine(node->Status, (ULONG_PTR)node->Bytes, node->Context);
+    ShimLeaveBareThread(outer);
+
+    KmSetIrql(saved);
+    free(node);
+}
+
+BOOLEAN SandboxCompletionsPending(VOID)
+{
+    NoteSocketModelStep();
+
+    return AcquireDeferredHead || DeferredHead;
+}
+
+VOID SandboxDrainCompletions(VOID)
+{
+    do
     {
-        Socket->TlsPlaintextScratch = (PUCHAR)ExAllocatePoolUninitialized(NonPagedPoolNx, TLS_RECORD_CIPHERTEXT_MAX, 'TSKS');
-
-        if (!Socket->TlsPlaintextScratch)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    Socket->TlsRecvMdl = ShimCreateMdl(Socket->TlsRecvBuffer, BlorgSocketTlsRecvCapacity);
-
-    if (!Socket->TlsRecvMdl)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    return STATUS_SUCCESS;
+        SandboxCompleteOne();
+    } while (SandboxCompletionsPending());
 }
 
 NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
 {
     (void)Flags;
+
+    NoteSocketModelStep();
 
     SANDBOX_PEER* peer = SocketState(Socket)->Peer;
 
@@ -385,6 +368,8 @@ static NTSTATUS SandboxReceiveCommon(
 {
     SIZE_T bytes = 0;
     BOOLEAN completeInline = TRUE;
+
+    NoteSocketModelStep();
 
     NTSTATUS status = SandboxConsume(
         SocketState(Socket)->Peer,
@@ -509,35 +494,19 @@ static PKSOCKET SandboxCreateSocket(void)
     BlorgTlsInitializeConnectionState(&socket->Tls);
 
     SocketsCreated++;
-    SocketsLive++;
 
     return socket;
 }
 
 static VOID SandboxDestroySocket(PKSOCKET Socket)
 {
-    if (Socket->TlsRecvMdl)
-    {
-        ShimFreeMdl(Socket->TlsRecvMdl);
-    }
-
-    if (Socket->TlsRecvBuffer)
-    {
-        ExFreePool(Socket->TlsRecvBuffer);
-    }
-
-    if (Socket->TlsPlaintextScratch)
-    {
-        ExFreePool(Socket->TlsPlaintextScratch);
-    }
-
+    BlorgTlsFreeRecvBuffer(Socket);
     BlorgTlsDestroyConnectionState(&Socket->Tls);
 
     free(SocketState(Socket)->Peer);
     SocketStateForget(Socket);
     free(Socket);
 
-    SocketsLive--;
 }
 
 NTSTATUS BlorgAcquireReusableWskSocketAsync(
@@ -547,6 +516,8 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
     PVOID CompletionContext)
 {
     (void)RemoteAddress;
+
+    NoteSocketModelStep();
 
     if (AcquireFailuresPending > 0)
     {
@@ -565,7 +536,10 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
         return STATUS_PENDING;
     }
 
-    KmRequireIrqlAtMost(APC_LEVEL, "WskSocketConnect");
+    if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
+    {
+        return STATUS_RETRY;
+    }
 
     PKSOCKET fresh = SandboxCreateSocket();
 
@@ -586,12 +560,12 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
         return STATUS_INVALID_PARAMETER;
     }
 
+    NoteSocketModelStep();
     SocketsPooled++;
 
     if (PooledSocket)
     {
         SandboxDestroySocket(Socket);
-        SocketsClosed++;
         return STATUS_SUCCESS;
     }
 
@@ -608,6 +582,8 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
         return STATUS_INVALID_PARAMETER;
     }
 
+    NoteSocketModelStep();
+
     if (SocketState(Socket)->Closed)
     {
         fprintf(stderr, "[sandbox] socket closed twice\n");
@@ -615,17 +591,41 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
     }
 
     SocketState(Socket)->Closed = TRUE;
-    SocketsClosed++;
 
     SandboxDestroySocket(Socket);
 
     return STATUS_PENDING;
 }
 
+static NTSTATUS ClientInitStatus = STATUS_SUCCESS;
+
+VOID SandboxFailNextClientInitWith(NTSTATUS Status)
+{
+    ClientInitStatus = Status;
+}
+
 NTSTATUS BlorgInitialiseWskClient(void)
 {
-    return STATUS_SUCCESS;
+    const NTSTATUS status = ClientInitStatus;
+
+    ClientInitStatus = STATUS_SUCCESS;
+    return status;
 }
+
+static ULONG PrewarmRequested;
+
+ULONG SandboxPrewarmRequested(VOID)
+{
+    return PrewarmRequested;
+}
+
+VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
+{
+    (void)RemoteAddress;
+    PrewarmRequested = Count;
+}
+
+VOID BlorgDrainWskSocketPrewarm(VOID) {}
 
 void BlorgCleanupWskClient(void)
 {
@@ -636,29 +636,37 @@ void BlorgCleanupWskClient(void)
     }
 }
 
-NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
-{
-    (void)NodeName;
-    (void)ServiceName;
-    (void)Hints;
-
-    *RemoteAddrInfo = global.RemoteAddressInfo;
-    return STATUS_SUCCESS;
-}
-
-void BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
-{
-    (void)AddrInfo;
-}
-
 static SOCKADDR_IN SandboxRemoteAddress;
 static ADDRINFOEXW SandboxAddrInfo;
 static char SandboxHostAnsi[] = "sandbox.blorg.lan";
 
-VOID SandboxInitialize(VOID)
-{
-    ShimReset();
+static WCHAR ResolvedHost[260];
+static WCHAR ResolvedPort[16];
+static NTSTATUS ResolveStatus = STATUS_SUCCESS;
 
+VOID SandboxFailNextResolveWith(NTSTATUS Status)
+{
+    ResolveStatus = Status;
+}
+
+PCWSTR SandboxResolvedHost(VOID)
+{
+    return ResolvedHost;
+}
+
+PCWSTR SandboxResolvedPort(VOID)
+{
+    return ResolvedPort;
+}
+
+static VOID SandboxKeepName(PWCH Buffer, SIZE_T Bytes, const UNICODE_STRING* Name)
+{
+    memset(Buffer, 0, Bytes);
+    memcpy(Buffer, Name->Buffer, min(Name->Length, Bytes - sizeof(WCHAR)));
+}
+
+static VOID SandboxInitializeAddress(VOID)
+{
     memset(&SandboxRemoteAddress, 0, sizeof(SandboxRemoteAddress));
     SandboxRemoteAddress.sin_family = AF_INET;
     SandboxRemoteAddress.sin_port = htons(80);
@@ -668,6 +676,38 @@ VOID SandboxInitialize(VOID)
     SandboxAddrInfo.ai_family = AF_INET;
     SandboxAddrInfo.ai_addrlen = sizeof(SOCKADDR_IN);
     SandboxAddrInfo.ai_addr = (struct sockaddr*)&SandboxRemoteAddress;
+}
+
+NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
+{
+    (void)Hints;
+
+    const NTSTATUS status = ResolveStatus;
+
+    ResolveStatus = STATUS_SUCCESS;
+    SandboxKeepName(ResolvedHost, sizeof(ResolvedHost), NodeName);
+    SandboxKeepName(ResolvedPort, sizeof(ResolvedPort), ServiceName);
+
+    if (NT_SUCCESS(status))
+    {
+        SandboxInitializeAddress();
+        *RemoteAddrInfo = &SandboxAddrInfo;
+    }
+
+    return status;
+}
+
+void BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
+{
+    (void)AddrInfo;
+}
+
+VOID SandboxInitialize(VOID)
+{
+    ShimReset();
+    BlorgInitialiseHttpClient();
+
+    SandboxInitializeAddress();
 
     global.RemoteHostAnsi = SandboxHostAnsi;
     global.RemoteHostSniAnsi = SandboxHostAnsi;

@@ -114,6 +114,7 @@ typedef struct _WSK_MODEL_BEHAVIOUR
 VOID WskModelSetSendBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour);
 VOID WskModelSetReceiveBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour);
 VOID WskModelSetConnectBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour);
+VOID WskModelSetCompletionIrql(KIRQL Irql);
 
 const unsigned char* WskModelLastSendBytes(SIZE_T* LengthOut);
 
@@ -125,7 +126,6 @@ ULONG WskModelConnects(VOID);
 
 USHORT WskModelLastLocalFamily(VOID);
 USHORT WskModelLastRemoteFamily(VOID);
-ULONG WskModelSends(VOID);
 ULONG WskModelReceives(VOID);
 ULONG WskModelCloses(VOID);
 

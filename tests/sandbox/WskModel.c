@@ -36,7 +36,6 @@ static volatile LONG Connects = 0;
 // WSK takes the socket's family from the local address, not the remote.
 static USHORT LastLocalFamily = 0;
 static USHORT LastRemoteFamily = 0;
-static volatile LONG Sends = 0;
 static volatile LONG Receives = 0;
 static volatile LONG Closes = 0;
 static volatile LONG Cancelled = 0;
@@ -93,10 +92,12 @@ static void WskModelComplete(WSK_MODEL_PENDING* Pending, NTSTATUS Status, SIZE_T
     IoCompleteRequest(Pending->Irp, IO_NO_INCREMENT);
 }
 
-static void WskModelCompleteAtDispatch(WSK_MODEL_PENDING* Pending, NTSTATUS Status, SIZE_T Bytes)
+static KIRQL CompletionIrql = DISPATCH_LEVEL;
+
+static void WskModelCompletePending(WSK_MODEL_PENDING* Pending, NTSTATUS Status, SIZE_T Bytes)
 {
     unsigned char saved = KmGetIrql();
-    KmSetIrql(DISPATCH_LEVEL);
+    KmSetIrql(CompletionIrql);
 
     WskModelComplete(Pending, Status, Bytes);
 
@@ -105,6 +106,7 @@ static void WskModelCompleteAtDispatch(WSK_MODEL_PENDING* Pending, NTSTATUS Stat
 
 static void WskModelQueuePending(WSK_MODEL_PENDING* Pending)
 {
+    KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
@@ -112,10 +114,13 @@ static void WskModelQueuePending(WSK_MODEL_PENDING* Pending)
     PendingHead = Pending;
 
     LeaveCriticalSection(&PendingCs);
+
+    KmSchedYield();
 }
 
 static WSK_MODEL_PENDING* WskModelTakePending(void)
 {
+    KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
@@ -150,7 +155,7 @@ int WskModelReleaseDeferred(VOID)
             return released;
         }
 
-        WskModelCompleteAtDispatch(pending, pending->Behaviour.Status, pending->Behaviour.Bytes);
+        WskModelCompletePending(pending, pending->Behaviour.Status, pending->Behaviour.Bytes);
 
         free(pending);
         released++;
@@ -161,6 +166,7 @@ int WskModelDeferredCount(VOID)
 {
     int count = 0;
 
+    KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 0);
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
@@ -180,6 +186,7 @@ int WskModelPumpCancellations(VOID)
 
     for (;;)
     {
+        KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
         EnsurePendingCs();
         EnterCriticalSection(&PendingCs);
 
@@ -207,7 +214,7 @@ int WskModelPumpCancellations(VOID)
 
         InterlockedIncrement(&Cancelled);
 
-        WskModelCompleteAtDispatch(found, STATUS_CANCELLED, 0);
+        WskModelCompletePending(found, STATUS_CANCELLED, 0);
 
         free(found);
         completed++;
@@ -235,7 +242,7 @@ static NTSTATUS WskModelIssue(
 
     if (WskModelInline == Behaviour->Completion)
     {
-        WskModelCompleteAtDispatch(pending, Behaviour->Status, Behaviour->Bytes);
+        WskModelCompletePending(pending, Behaviour->Status, Behaviour->Bytes);
         free(pending);
         return STATUS_SUCCESS;
     }
@@ -249,8 +256,6 @@ static NTSTATUS WskModelSend(PWSK_SOCKET Socket, PWSK_BUF Buffer, ULONG Flags, P
 {
     (void)Socket;
     (void)Flags;
-
-    InterlockedIncrement(&Sends);
 
     LastSendLength = Buffer->Length;
     if (LastSendLength > WSK_MODEL_LAST_SEND_CAPACITY)
@@ -442,6 +447,7 @@ VOID WskDeregister(PWSK_REGISTRATION Registration) { (void)Registration; }
 VOID WskModelSetSendBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour) { SendBehaviour = *Behaviour; }
 VOID WskModelSetReceiveBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour) { ReceiveBehaviour = *Behaviour; }
 VOID WskModelSetConnectBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour) { ConnectBehaviour = *Behaviour; }
+VOID WskModelSetCompletionIrql(KIRQL Irql) { CompletionIrql = Irql; }
 
 const unsigned char* WskModelLastSendBytes(SIZE_T* LengthOut)
 {
@@ -452,7 +458,6 @@ const unsigned char* WskModelLastSendBytes(SIZE_T* LengthOut)
 ULONG WskModelConnects(VOID) { return (ULONG)Connects; }
 USHORT WskModelLastLocalFamily(VOID) { return LastLocalFamily; }
 USHORT WskModelLastRemoteFamily(VOID) { return LastRemoteFamily; }
-ULONG WskModelSends(VOID) { return (ULONG)Sends; }
 ULONG WskModelReceives(VOID) { return (ULONG)Receives; }
 ULONG WskModelCloses(VOID) { return (ULONG)Closes; }
 ULONG WskModelCancelled(VOID) { return (ULONG)Cancelled; }
@@ -474,11 +479,11 @@ VOID WskModelReset(VOID)
     Connects = 0;
     LastLocalFamily = 0;
     LastRemoteFamily = 0;
-    Sends = 0;
     Receives = 0;
     Closes = 0;
     Cancelled = 0;
     LastSendLength = 0;
+    CompletionIrql = DISPATCH_LEVEL;
 
     memset(&SendBehaviour, 0, sizeof(SendBehaviour));
     SendBehaviour.Completion = WskModelInline;

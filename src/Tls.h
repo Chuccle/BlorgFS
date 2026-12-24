@@ -170,12 +170,10 @@ typedef struct _TLS_CONNECTION_STATE
 {
     TLS_HANDSHAKE_STATE State;
 
-    UCHAR WriteKey[TLS_KEY_LEN];
     UCHAR WriteIv[TLS_IV_LEN];
-    ULONGLONG WriteSeq;
-
-    UCHAR ReadKey[TLS_KEY_LEN];
     UCHAR ReadIv[TLS_IV_LEN];
+    ULONG Reserved;
+    ULONGLONG WriteSeq;
     ULONGLONG ReadSeq;
 
     BCRYPT_KEY_HANDLE WriteKeyHandle;
