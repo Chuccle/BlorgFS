@@ -224,10 +224,7 @@ NTSTATUS BlorgQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         result = FileInfoQuery(Irp, IoGetCurrentIrpStackLocation(Irp));
     }
 
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }
 
 //
@@ -274,9 +271,7 @@ NTSTATUS BlorgSetInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         result = FileInfoSetPosition(Irp, irpSp);
     }
 
-    Irp->IoStatus.Status = result;
     Irp->IoStatus.Information = 0;
 
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }

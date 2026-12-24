@@ -804,13 +804,10 @@ struct _IRP
     BOOLEAN Freed;
 
     //
-    // Set by IoMarkIrpPending. A dispatch routine that returns
-    // STATUS_PENDING must have marked the IRP first, or pending status
-    // never propagates to a filter layered above and its completion
-    // routine mishandles the request. Modelling the flag lets a test
-    // assert the contract instead of trusting it.
+    // The I/O manager's, handed to a dispatch routine by ShimCallDriver, so
+    // the rules for completing such a request apply (IoCompleteRequest).
     //
-    BOOLEAN PendingReturned;
+    BOOLEAN Dispatched;
 
     //
     // Set while the owning transport still holds the IRP. IoCancelIrp on
@@ -882,6 +879,12 @@ VOID IoSetCompletionRoutine(PIRP Irp, PIO_COMPLETION_ROUTINE Routine, PVOID Cont
 VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost);
 BOOLEAN IoCancelIrp(PIRP Irp);
 VOID IoMarkIrpPending(PIRP Irp);
+
+//
+// Sends Irp to a dispatch routine as the I/O manager does, and reports any
+// answer it could not act on. A test sends every request through here.
+//
+NTSTATUS ShimCallDriver(PDRIVER_DISPATCH Dispatch, PDEVICE_OBJECT DeviceObject, PIRP Irp);
 
 //
 // Unlocks and frees whatever MDL is attached to the IRP, the way

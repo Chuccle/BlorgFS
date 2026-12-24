@@ -74,7 +74,7 @@ void IssueReadAhead(FairProof* proof, FairRead* read)
     read->Irp.MdlAddress = IoAllocateMdl(read->Buffer, kLength, FALSE, FALSE, nullptr);
 
     IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
-    BlorgRead(proof->Volume, &read->Irp);
+    ShimCallDriver(BlorgRead, proof->Volume, &read->Irp);
     IoSetTopLevelIrp(nullptr);
 }
 

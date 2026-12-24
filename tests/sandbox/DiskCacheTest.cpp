@@ -239,7 +239,7 @@ protected:
             IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
         }
 
-        EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+        EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &req->Irp));
         IoSetTopLevelIrp(nullptr);
 
         *Buffer = buffer;

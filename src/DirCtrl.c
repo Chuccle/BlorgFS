@@ -795,7 +795,7 @@ NTSTATUS BlorgDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         case BlorgDeviceFileSystem:
         default:
         {
-            BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+            result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             break;
         }
     }

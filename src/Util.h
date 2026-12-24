@@ -96,28 +96,39 @@ inline NTSTATUS BlorgAppendReplyName(PVOID Reply, ULONG ReplyBytes, ULONG NameOf
 }
 
 //
-// Completes Irp with Status, if there is one. On an error status for an
+// Completes Irp with Status, the only way this driver completes a request
+// it was sent. The IRP is gone on return. On an error status for an
 // input operation Information is zeroed first, since IopCompleteRequest
 // would otherwise copy that many bytes to the caller's buffer.
 //
 inline VOID BlorgCompleteRequest(
-    _In_opt_ PIRP Irp,
+    PIRP Irp,
     NTSTATUS Status,
     CCHAR PriorityBoost
 )
 {
-    if (Irp)
+    NT_ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+    NT_ASSERT(STATUS_PENDING != Status);
+
+    if (NT_ERROR(Status) &&
+        FlagOn(Irp->Flags, IRP_INPUT_OPERATION))
     {
-        if (NT_ERROR(Status) &&
-            FlagOn(Irp->Flags, IRP_INPUT_OPERATION))
-        {
-            Irp->IoStatus.Information = 0;
-        }
-
-        Irp->IoStatus.Status = Status;
-
-        IoCompleteRequest(Irp, PriorityBoost);
+        Irp->IoStatus.Information = 0;
     }
+
+    Irp->IoStatus.Status = Status;
+
+    IoCompleteRequest(Irp, PriorityBoost);
+}
+
+//
+// Whether Irp has been marked pending. It must be before anything that may
+// complete it from another thread is started, and it is no longer this
+// thread's to look at once that has been.
+//
+inline BOOLEAN BlorgIsIrpMarkedPending(PIRP Irp)
+{
+    return BooleanFlagOn(IoGetCurrentIrpStackLocation(Irp)->Control, SL_PENDING_RETURNED);
 }
 
 //
@@ -129,7 +140,7 @@ inline VOID BlorgCompleteRequest(
 //
 inline NTSTATUS BlorgCompleteDispatched(PIRP Irp, NTSTATUS Status, CCHAR PriorityBoost)
 {
-    const BOOLEAN pended = BooleanFlagOn(IoGetCurrentIrpStackLocation(Irp)->Control, SL_PENDING_RETURNED);
+    const BOOLEAN pended = BlorgIsIrpMarkedPending(Irp);
 
     BlorgCompleteRequest(Irp, Status, PriorityBoost);
 

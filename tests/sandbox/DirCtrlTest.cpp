@@ -29,7 +29,6 @@ extern "C" {
 
 // Not declared in any header -- DirCtrl.c's only other caller is
 // BlorgDirectoryControl itself.
-NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 }
 
 #include "ListingBuilder.h"
@@ -135,9 +134,7 @@ protected:
     };
 
     //
-    // IRP_CONTEXT_FLAG_WAIT is what BlorgDirectoryControl sets for a
-    // synchronous query, set here because these tests call
-    // BlorgVolumeDirectoryControl; it makes the resource acquisitions wait.
+    // A synchronous query, so that the resource acquisitions wait.
     //
     QueryRequest* PrepareQuery(PVOID fsContext, PVOID ccb, PUNICODE_STRING fileName,
         FILE_INFORMATION_CLASS infoClass, PVOID buffer, ULONG length, ULONG slFlags = 0)
@@ -162,8 +159,7 @@ protected:
         req->Irp.StackLocation = &req->Stack;
         req->Irp.UserBuffer = buffer;
         req->Irp.RequestorMode = KernelMode;
-        req->Irp.Tail.Overlay.DriverContext[0] =
-            (PVOID)(ULONG_PTR)IRP_CONTEXT_FLAG_WAIT;
+        req->Irp.Flags = IRP_SYNCHRONOUS_API;
 
         return req;
     }
@@ -189,7 +185,7 @@ TEST_F(DirCtrlTest, WildcardPatternMatchesOnlyEntriesSatisfyingIt)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
 
-    NTSTATUS status = BlorgVolumeDirectoryControl(&req->Irp, &req->Stack);
+    NTSTATUS status = ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp);
 
     ASSERT_EQ(STATUS_SUCCESS, status);
     auto* first = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(buffer);
@@ -212,7 +208,7 @@ TEST_F(DirCtrlTest, ExactPatternWithNoWildcardsRequiresAnExactMatch)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
     auto* first = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(buffer);
 
     ASSERT_EQ(sizeof(L"file1.bin") - sizeof(WCHAR), first->FileNameLength);
@@ -237,7 +233,7 @@ TEST_F(DirCtrlTest, AUserModeQueryWritesItsBufferThroughTheUserModeAccessors)
 
     ShimUserAccessFaultAt(-1);
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
     EXPECT_EQ(3, ShimUserAccesses());
 
     auto* first = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(buffer);
@@ -264,7 +260,7 @@ TEST_F(DirCtrlTest, AFaultingUserBufferFailsTheQueryWithoutAdvancingTheHandle)
 
     ShimUserAccessFaultAt(1);
 
-    EXPECT_EQ((NTSTATUS)STATUS_ACCESS_VIOLATION, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ((NTSTATUS)STATUS_ACCESS_VIOLATION, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
     EXPECT_EQ(0u, Ccb->CurrentIndex);
 
     ShimUserAccessFaultAt(-1);
@@ -273,7 +269,7 @@ TEST_F(DirCtrlTest, AFaultingUserBufferFailsTheQueryWithoutAdvancingTheHandle)
     QueryRequest* retry = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         retryBuffer, sizeof(retryBuffer), SL_RETURN_SINGLE_ENTRY);
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&retry->Irp, &retry->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &retry->Irp));
 
     auto* first = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(retryBuffer);
 
@@ -296,7 +292,7 @@ TEST_F(DirCtrlTest, AFaultOnTheFinalNextEntryOffsetFailsTheQuery)
 
     ShimUserAccessFaultAt(1);
 
-    EXPECT_EQ((NTSTATUS)STATUS_ACCESS_VIOLATION, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ((NTSTATUS)STATUS_ACCESS_VIOLATION, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
     EXPECT_EQ(0u, Ccb->CurrentIndex);
 }
 
@@ -318,7 +314,7 @@ TEST_F(DirCtrlTest, AUserModeQueryWithAnMdlWritesTheSystemAddress)
 
     ShimUserAccessFaultAt(0);
 
-    NTSTATUS status = BlorgVolumeDirectoryControl(&req->Irp, &req->Stack);
+    NTSTATUS status = ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp);
 
     ShimFreeMdl(req->Irp.MdlAddress);
     req->Irp.MdlAddress = nullptr;
@@ -346,7 +342,7 @@ TEST_F(DirCtrlTest, ANameLongerThanAListingAdmitsOverflowsRatherThanOverrunning)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileIdBothDirectoryInformation,
         buffer.data(), (ULONG)buffer.size());
 
-    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
 TEST_F(DirCtrlTest, NoFileNameMatchesEveryEntry)
@@ -357,7 +353,7 @@ TEST_F(DirCtrlTest, NoFileNameMatchesEveryEntry)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
 
-    NTSTATUS status = BlorgVolumeDirectoryControl(&req->Irp, &req->Stack);
+    NTSTATUS status = ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp);
 
     ASSERT_EQ(STATUS_SUCCESS, status);
     EXPECT_TRUE(BooleanFlagOn(Ccb->Flags, CCB_FLAG_MATCH_ALL));
@@ -387,7 +383,7 @@ TEST_F(DirCtrlTest, BufferTooSmallForTheFirstEntryOverflows)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
 //
@@ -405,7 +401,7 @@ TEST_F(DirCtrlTest, PartialFillAfterAtLeastOneEntrySucceedsRatherThanOverflowing
     unsigned char probeBuffer[512] = {};
     QueryRequest* probe = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         probeBuffer, sizeof(probeBuffer));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&probe->Irp, &probe->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &probe->Irp));
 
     auto* firstEntry = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(probeBuffer);
     ULONG oneEntrySize = firstEntry->NextEntryOffset;
@@ -417,7 +413,7 @@ TEST_F(DirCtrlTest, PartialFillAfterAtLeastOneEntrySucceedsRatherThanOverflowing
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer.data(), (ULONG)buffer.size());
 
-    NTSTATUS status = BlorgVolumeDirectoryControl(&req->Irp, &req->Stack);
+    NTSTATUS status = ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp);
 
     EXPECT_EQ(STATUS_SUCCESS, status)
         << "a fill failure after at least one entry already fit must not surface as overflow "
@@ -435,7 +431,7 @@ TEST_F(DirCtrlTest, ReturnSingleEntryStopsAfterOneMatchEvenWithRoomForMore)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer), SL_RETURN_SINGLE_ENTRY);
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 
     auto* first = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(buffer);
     EXPECT_EQ(0u, first->NextEntryOffset)
@@ -451,7 +447,7 @@ TEST_F(DirCtrlTest, EmptyListingReturnsNoMoreFiles)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_NO_MORE_FILES, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ(STATUS_NO_MORE_FILES, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
 TEST_F(DirCtrlTest, RestartScanResetsCurrentIndexToZero)
@@ -461,13 +457,13 @@ TEST_F(DirCtrlTest, RestartScanResetsCurrentIndexToZero)
     unsigned char firstBuffer[512] = {};
     QueryRequest* firstReq = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         firstBuffer, sizeof(firstBuffer), SL_RETURN_SINGLE_ENTRY);
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&firstReq->Irp, &firstReq->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &firstReq->Irp));
     ASSERT_EQ(1u, Ccb->CurrentIndex);
 
     unsigned char secondBuffer[512] = {};
     QueryRequest* secondReq = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         secondBuffer, sizeof(secondBuffer), SL_RETURN_SINGLE_ENTRY | SL_RESTART_SCAN);
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&secondReq->Irp, &secondReq->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &secondReq->Irp));
 
     auto* second = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(secondBuffer);
 
@@ -488,7 +484,7 @@ TEST_F(DirCtrlTest, FileIdBothDirectoryInformationFillsAnEntry)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileIdBothDirectoryInformation,
         buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
     auto* entry = reinterpret_cast<PFILE_ID_BOTH_DIR_INFORMATION>(buffer);
 
     ASSERT_EQ(sizeof(L"file0.bin") - sizeof(WCHAR), entry->FileNameLength);
@@ -503,7 +499,7 @@ TEST_F(DirCtrlTest, FileFullDirectoryInformationFillsAnEntry)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileFullDirectoryInformation,
         buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
     auto* entry = reinterpret_cast<PFILE_FULL_DIR_INFORMATION>(buffer);
 
     ASSERT_EQ(sizeof(L"file0.bin") - sizeof(WCHAR), entry->FileNameLength);
@@ -525,7 +521,7 @@ TEST_F(DirCtrlTest, EveryInformationClassFillsItsOwnLayout)
         unsigned char buffer[512];
         memset(buffer, 0xCC, sizeof(buffer));
         QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, cls, buffer, sizeof(buffer), SL_RESTART_SCAN);
-        ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack)) << cls;
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp)) << cls;
 
         const wchar_t* names[] = { L"file0.bin", L"dir0" };
         const ULONG attributes[] = { FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_DIRECTORY };
@@ -580,7 +576,7 @@ TEST_F(DirCtrlTest, UnknownInformationClassReturnsInvalidInfoClass)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, (FILE_INFORMATION_CLASS)999,
         buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_INVALID_INFO_CLASS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ(STATUS_INVALID_INFO_CLASS, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -593,7 +589,7 @@ TEST_F(DirCtrlTest, WrongNodeTypeReturnsInvalidParameter)
     QueryRequest* req = PrepareQuery(WrongTypeNode, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
 TEST_F(DirCtrlTest, MissingCcbReturnsInvalidParameter)
@@ -602,7 +598,7 @@ TEST_F(DirCtrlTest, MissingCcbReturnsInvalidParameter)
     QueryRequest* req = PrepareQuery(Dcb, nullptr, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
 TEST_F(DirCtrlTest, NotifyChangeDirectoryReturnsPending)
@@ -611,7 +607,7 @@ TEST_F(DirCtrlTest, NotifyChangeDirectoryReturnsPending)
     req->Stack.MinorFunction = IRP_MN_NOTIFY_CHANGE_DIRECTORY;
     req->Stack.Parameters.NotifyDirectory.CompletionFilter = FILE_NOTIFY_CHANGE_FILE_NAME;
 
-    EXPECT_EQ(STATUS_PENDING, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
 TEST_F(DirCtrlTest, NotifyChangeDirectoryOnWrongNodeTypeReturnsInvalidParameter)
@@ -619,7 +615,7 @@ TEST_F(DirCtrlTest, NotifyChangeDirectoryOnWrongNodeTypeReturnsInvalidParameter)
     QueryRequest* req = PrepareQuery(WrongTypeNode, Ccb, nullptr, FileBothDirectoryInformation, nullptr, 0);
     req->Stack.MinorFunction = IRP_MN_NOTIFY_CHANGE_DIRECTORY;
 
-    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
 TEST_F(DirCtrlTest, UnhandledMinorFunctionReturnsInvalidDeviceRequest)
@@ -627,7 +623,7 @@ TEST_F(DirCtrlTest, UnhandledMinorFunctionReturnsInvalidDeviceRequest)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation, nullptr, 0);
     req->Stack.MinorFunction = 0x7F;
 
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
 TEST_F(DirCtrlTest, NonVolumeDeviceReturnsInvalidDeviceRequest)
@@ -639,7 +635,7 @@ TEST_F(DirCtrlTest, NonVolumeDeviceReturnsInvalidDeviceRequest)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation, nullptr, 0);
     req->Stack.DeviceObject = diskDevice;
 
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgDirectoryControl(diskDevice, &req->Irp));
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgDirectoryControl, diskDevice, &req->Irp));
 
     StructsModelDestroyVolume(diskDevice);
 }
@@ -685,7 +681,7 @@ TEST_F(DirCtrlTest, SecondQueryWhileFirstFetchIsOutstandingDoesNotReportNoMoreFi
     QueryRequest* firstReq = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
         firstBuffer, sizeof(firstBuffer));
 
-    ASSERT_EQ(STATUS_PENDING, BlorgVolumeDirectoryControl(&firstReq->Irp, &firstReq->Stack));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgDirectoryControl, Volume, &firstReq->Irp));
     Drain();
 
     ASSERT_NE(nullptr, Ccb->SearchPattern.Buffer) << "the first call must have set the pattern";
@@ -698,7 +694,7 @@ TEST_F(DirCtrlTest, SecondQueryWhileFirstFetchIsOutstandingDoesNotReportNoMoreFi
     QueryRequest* secondReq = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         secondBuffer, sizeof(secondBuffer));
 
-    NTSTATUS status = BlorgVolumeDirectoryControl(&secondReq->Irp, &secondReq->Stack);
+    NTSTATUS status = ShimCallDriver(BlorgDirectoryControl, Volume, &secondReq->Irp);
 
     EXPECT_NE(STATUS_NO_MORE_FILES, status)
         << "a second query racing the first query's outstanding cache-miss fetch must not "
@@ -734,7 +730,7 @@ TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
     unsigned char buffer[512] = {};
     QueryRequest* query = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
-    ASSERT_EQ(STATUS_PENDING, BlorgVolumeDirectoryControl(&query->Irp, &query->Stack));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgDirectoryControl, Volume, &query->Irp));
     Drain();
     ASSERT_EQ(1, query->Irp.CompletionCount);
     ASSERT_EQ(STATUS_SUCCESS, query->Irp.IoStatus.Status);
@@ -797,7 +793,7 @@ TEST_F(DirCtrlTest, NewerListingDoesNotMoveAnEnumerationInProgress)
 
     QueryRequest* first = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer), SL_RETURN_SINGLE_ENTRY);
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&first->Irp, &first->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &first->Irp));
     ASSERT_EQ(1u, Ccb->CurrentIndex);
 
     Publish(BuildSyntheticListingNamed(L"other.bin", L"otherdir"));
@@ -805,7 +801,7 @@ TEST_F(DirCtrlTest, NewerListingDoesNotMoveAnEnumerationInProgress)
     memset(buffer, 0, sizeof(buffer));
     QueryRequest* resume = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer), SL_RETURN_SINGLE_ENTRY);
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&resume->Irp, &resume->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &resume->Irp));
 
     ASSERT_EQ(sizeof(L"file1.bin") - sizeof(WCHAR), entry->FileNameLength);
     EXPECT_EQ(0, memcmp(entry->FileName, L"file1.bin", entry->FileNameLength))
@@ -814,7 +810,7 @@ TEST_F(DirCtrlTest, NewerListingDoesNotMoveAnEnumerationInProgress)
     memset(buffer, 0, sizeof(buffer));
     QueryRequest* restart = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer), SL_RETURN_SINGLE_ENTRY | SL_RESTART_SCAN);
-    ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&restart->Irp, &restart->Stack));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &restart->Irp));
 
     ASSERT_EQ(sizeof(L"other.bin") - sizeof(WCHAR), entry->FileNameLength);
     EXPECT_EQ(0, memcmp(entry->FileName, L"other.bin", entry->FileNameLength))
@@ -846,7 +842,7 @@ TEST_F(DirCtrlTest, StaleListingAnswersAtOnceAndOwesOneBackgroundRefresh)
     unsigned char buffer[512] = {};
     QueryRequest* first = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
-    EXPECT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&first->Irp, &first->Stack))
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &first->Irp))
         << "a stale listing must answer without waiting on the wire";
     EXPECT_EQ(refreshesBefore + 1, stats->ListingRefreshes);
     Drain();
@@ -856,7 +852,7 @@ TEST_F(DirCtrlTest, StaleListingAnswersAtOnceAndOwesOneBackgroundRefresh)
 
     QueryRequest* second = PrepareQuery(Dcb, secondCcb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
-    EXPECT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&second->Irp, &second->Stack));
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &second->Irp));
     EXPECT_EQ(refreshesBefore + 1, stats->ListingRefreshes)
         << "the refresh is owed once per snapshot, not once per query";
     EXPECT_EQ(staleHitsBefore + 2, stats->ListingCacheStaleHits);
@@ -876,7 +872,7 @@ TEST_F(DirCtrlTest, AQueryThatMayNotWaitForAHeldDirectoryIsPosted)
     unsigned char buffer[1024] = {};
     QueryRequest* query = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
-    query->Irp.Tail.Overlay.DriverContext[0] = nullptr;
+    query->Irp.Flags = 0;
 
     HANDLE held = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -898,7 +894,7 @@ TEST_F(DirCtrlTest, AQueryThatMayNotWaitForAHeldDirectoryIsPosted)
     ASSERT_NE((HANDLE)NULL, thread);
     ASSERT_EQ(WAIT_OBJECT_0, WaitForSingleObject(held, 30000));
 
-    EXPECT_EQ(STATUS_PENDING, BlorgVolumeDirectoryControl(&query->Irp, &query->Stack));
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgDirectoryControl, Volume, &query->Irp));
     EXPECT_EQ(0u, query->Irp.CompletionCount);
 
     SetEvent(release);
@@ -930,7 +926,7 @@ TEST_F(DirCtrlTest, AQueryOfACachedListingIsAnsweredWithoutAPost)
         unsigned char buffer[1024] = {};
         QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
             buffer, sizeof(buffer), flags);
-        ASSERT_EQ(STATUS_SUCCESS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack))
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp))
             << "flags " << flags << ": a cached listing was posted rather than answered";
         EXPECT_TRUE(BooleanFlagOn(Ccb->Flags, CCB_FLAG_MATCH_ALL));
         EXPECT_EQ(3u, Ccb->CurrentIndex) << "flags " << flags;

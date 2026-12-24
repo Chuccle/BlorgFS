@@ -442,12 +442,17 @@ BOOLEAN FsRtlCheckLockForReadAccess(PFILE_LOCK L, PIRP I) { (void)L; (void)I; re
 
 VOID FsRtlNotifyCleanup(PNOTIFY_SYNC S, PLIST_ENTRY L, PVOID C) { (void)S; (void)L; (void)C; }
 
+//
+// The package marks the IRP it holds until something changes.
+//
 VOID FsRtlNotifyFullChangeDirectory(
     PNOTIFY_SYNC S, PLIST_ENTRY L, PVOID C, PSTRING F, BOOLEAN W, BOOLEAN I,
     ULONG Filter, PIRP Irp, PVOID Cb, PVOID Sub)
 {
     (void)S; (void)L; (void)C; (void)F; (void)W; (void)I;
-    (void)Filter; (void)Irp; (void)Cb; (void)Sub;
+    (void)Filter; (void)Cb; (void)Sub;
+
+    IoMarkIrpPending(Irp);
 }
 
 //

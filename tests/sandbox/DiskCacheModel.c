@@ -293,11 +293,7 @@ static VOID DiskCacheModelComplete(PIRP Irp)
     KIRQL oldIrql;
     KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
 
-    if (STATUS_MORE_PROCESSING_REQUIRED != Irp->CompletionRoutine(&Model.Device, Irp, Irp->CompletionContext))
-    {
-        KmReportViolation(KmViolationLifetime,
-            "the completion routine of an IRP the driver allocated let the I/O manager complete it");
-    }
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
 
     KeLowerIrql(oldIrql);
 }

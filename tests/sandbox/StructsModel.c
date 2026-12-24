@@ -173,13 +173,32 @@ BOOLEAN FsRtlCheckLockForOplockRequest(PFILE_LOCK FileLock, PLARGE_INTEGER Alloc
 }
 
 static volatile LONG LastOplockOpenCount = 0;
+static volatile LONG OplockRefused = 0;
 
+VOID ShimRefuseNextOplockRequest(VOID)
+{
+    InterlockedExchange(&OplockRefused, 1);
+}
+
+//
+// Grants a request by holding its IRP until a break, and refuses one by
+// completing the IRP there and then, under the lock its caller holds.
+//
 NTSTATUS FsRtlOplockFsctrl(POPLOCK Oplock, PIRP Irp, ULONG OpenCount)
 {
     (void)Oplock;
-    (void)Irp;
     InterlockedExchange(&LastOplockOpenCount, (LONG)OpenCount);
-    return STATUS_SUCCESS;
+
+    if (InterlockedExchange(&OplockRefused, 0))
+    {
+        Irp->IoStatus.Status = STATUS_OPLOCK_NOT_GRANTED;
+        Irp->Completed = TRUE;
+        Irp->CompletionCount++;
+        return STATUS_OPLOCK_NOT_GRANTED;
+    }
+
+    IoMarkIrpPending(Irp);
+    return STATUS_PENDING;
 }
 
 ULONG ShimLastOplockOpenCount(VOID)
