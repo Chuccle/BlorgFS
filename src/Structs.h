@@ -74,11 +74,10 @@ CHECK_PADDING_BETWEEN(PATH_CACHE_TICKET, Sequence, IssueTime);
 CHECK_PADDING_END(PATH_CACHE_TICKET, IssueTime);
 
 //
-//  What a create's network lookup leaves on the IRP for its re-drive
+//  What a create's network lookup hands the create's next pass
 //  (CreateComplete in Create.c): the metadata, and the ticket it was read
-//  under, which stamps an FCB the re-drive inserts or refreshes unless the
-//  server marked the answer no-store. Freed by whichever consumes it, or by
-//  the work queue when the re-drive never runs (FspWorkQueue.c).
+//  under, which stamps an FCB the pass inserts or refreshes unless the
+//  server marked the answer no-store.
 //
 typedef struct _CREATE_NET_RESULT
 {
@@ -134,7 +133,7 @@ CHECK_PADDING_END(DIRECTORY_SUBDIR_METADATA, Name);
 // Header for a variable-length block holding a directory's listing: the
 // file entries, then the subdirectory entries, then the name index, then
 // the names the entries point at, laid out by BlorgAllocateDirectoryInfo
-// (Client.c). The index is IndexMask + 1 chain heads and one link per
+// (DirInfo.c). The index is IndexMask + 1 chain heads and one link per
 // entry, each the position of the next entry in the chain plus one, zero
 // ending it; files come first in those positions, subdirectories after.
 //
@@ -197,6 +196,27 @@ CHECK_PADDING_BETWEEN(DIRECTORY_DESCENDANT, Listing, Parent);
 CHECK_PADDING_BETWEEN(DIRECTORY_DESCENDANT, Parent, SubDir);
 CHECK_PADDING_END(DIRECTORY_DESCENDANT, SubDir);
 
+VOID BlorgReferenceDirectoryInfo(PDIRECTORY_INFO DirInfo);
+VOID BlorgReleaseDirectoryInfo(PDIRECTORY_INFO DirInfo);
+
+//
+// Builds a listing (DIRECTORY_INFO). Allocate sizes one zeroed PagedPool
+// block for FileCount files, SubDirCount subdirectories and NameBytes of
+// names, terminators included, holding one reference, or returns NULL. The
+// caller fills every entry, pointing its Name into the block from
+// NamesOffset on, then Index chains each into the name index, through
+// which Find looks a name up: the first entry, files before
+// subdirectories, whose name equals Name case-insensitively, as *Entry
+// counting files first. GetEntryName gives the name of an entry so counted,
+// aliasing the listing. PASSIVE_LEVEL.
+//
+PDIRECTORY_INFO BlorgAllocateDirectoryInfo(SIZE_T FileCount, SIZE_T SubDirCount, SIZE_T NameBytes);
+VOID BlorgIndexDirectoryInfo(PDIRECTORY_INFO DirInfo);
+VOID BlorgGetDirectoryEntryName(PDIRECTORY_INFO DirInfo, SIZE_T Entry, PUNICODE_STRING Name);
+BOOLEAN BlorgFindDirectoryEntry(PDIRECTORY_INFO DirInfo, const UNICODE_STRING* Name, PSIZE_T Entry);
+PDIRECTORY_DESCENDANT BlorgTakeDescendants(PDIRECTORY_INFO DirInfo, PSIZE_T Count);
+VOID BlorgReleaseDescendants(PDIRECTORY_DESCENDANT Descendants, SIZE_T Count);
+
 //
 // Returns a pointer to the Index'th subdirectory entry packed after this
 // DIRECTORY_INFO, or NULL if Index is out of range.
@@ -238,7 +258,7 @@ inline PDIRECTORY_FILE_METADATA BlorgGetFileEntry(PDIRECTORY_INFO DirInfo, SIZE_
 /////////////////////////////////////////////
 
 //
-// Holds file data read from the backend (or, for zero-copy MDL reads, just
+// Holds file data read from the backend (or, for zero-copy reads, just
 // the transferred byte count with BodyBuffer/BaseAddress left NULL).
 //
 typedef struct _FILE_BUFFER
@@ -371,6 +391,13 @@ typedef struct _NON_PAGED_NODE
     UCHAR   Reserved[4];             // Pad to 8-byte alignment
 
     //
+    // Its demand reads held for the fetch limit, in arrival order, and its
+    // place among the files that have any. Under the same lock.
+    //
+    LIST_ENTRY ReadWaiting;
+    LIST_ENTRY ReadWaitingLink;      // Linked while ReadWaiting is not empty
+
+    //
     // What this file's blocks are stored under in the disk cache
     // (DiskCache.c): two hashes of its path, and the version its FCB last
     // named when a read was issued. Here so a fetch completion at
@@ -381,6 +408,13 @@ typedef struct _NON_PAGED_NODE
     ULONG64 DiskCacheFile[2];
     ULONG64 DiskCacheSize;
     ULONG64 DiskCacheModifiedTime;
+
+    //
+    // What every fetch of this file's data starts its request with
+    // (BlorgHttpBuildFileRequest), built by its first non-cached read and
+    // NULL until then. Here so a fetch can be made at DISPATCH_LEVEL.
+    //
+    PCHAR FileRequest;
 } NON_PAGED_NODE, * PNON_PAGED_NODE;
 
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, SectionObjectPointers, HdrFastMutex);
@@ -389,10 +423,13 @@ CHECK_PADDING_BETWEEN(NON_PAGED_NODE, HdrResource, HdrPagingIoResource);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, HdrPagingIoResource, ReadFinishTag);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFinishTag, ReadFetchesInFlight);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFetchesInFlight, Reserved);
-CHECK_PADDING_BETWEEN(NON_PAGED_NODE, Reserved, DiskCacheFile);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, Reserved, ReadWaiting);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadWaiting, ReadWaitingLink);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadWaitingLink, DiskCacheFile);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheFile, DiskCacheSize);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheSize, DiskCacheModifiedTime);
-CHECK_PADDING_END(NON_PAGED_NODE, DiskCacheModifiedTime);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheModifiedTime, FileRequest);
+CHECK_PADDING_END(NON_PAGED_NODE, FileRequest);
 
 //
 // Fields shared by every file-context node (FCB/DCB); embedded as the first
@@ -482,10 +519,8 @@ CHECK_PADDING_END(COMMON_CONTEXT, TableBucketIndex);
 // each keep their own streak instead of resetting a single shared one --
 // see ReadClaimStream (Read.c) for the claim/replace policy.
 //
-// These outlived the prefetch ring they were built for. They feed the
-// ReadsSequential statistic, which is what established that this driver's
-// paging reads are ~100% sequential, and an on-disk hot cache will want the
-// same signal to decide what to admit (see the design note in README.md).
+// They feed the ReadsSequential statistic, and the run length that decides
+// whether the read-ahead granule may grow (ReadAdaptGranularity).
 //
 typedef struct _READ_STREAM_TRACKER
 {
@@ -731,6 +766,8 @@ typedef struct _CCB
     // changed.
     //
     LONG ReadAheadAgreement;
+
+    EX_RUNDOWN_REF CacheMapRundown; // Held by each use of the handle's cache map, waited for by cleanup (Read.c)
 } CCB, * PCCB;
 
 #define CCB_FLAG_MATCH_ALL 0x0001
@@ -742,9 +779,9 @@ CHECK_PADDING_BETWEEN(CCB, CurrentIndex, SearchPattern);
 CHECK_PADDING_BETWEEN(CCB, SearchPattern, Entries);
 CHECK_PADDING_BETWEEN(CCB, Entries, ReadAheadGranularity);
 CHECK_PADDING_BETWEEN(CCB, ReadAheadGranularity, ReadAheadAgreement);
-CHECK_PADDING_END(CCB, ReadAheadAgreement);
+CHECK_PADDING_BETWEEN(CCB, ReadAheadAgreement, CacheMapRundown);
+CHECK_PADDING_END(CCB, CacheMapRundown);
 
-typedef FCB VCB;
 typedef PFCB PVCB;
 
 //
@@ -785,8 +822,18 @@ inline ULONG BlorgNodeChildBucket(const DCB* Parent, const UNICODE_STRING* Name)
     return ((BlorgHashPath(Name) ^ parent) * 0x9E3779B1u) >> (32u - NODE_CHILD_BUCKET_BITS);
 }
 
+_Success_(return)
+BOOLEAN BlorgSplitPath(const UNICODE_STRING* Path, _Out_opt_ PUNICODE_STRING Parent, _Out_opt_ PUNICODE_STRING Leaf);
+BOOLEAN BlorgAppendPathComponent(PUNICODE_STRING Path, const WCHAR* Name, SIZE_T NameLength);
 PCOMMON_CONTEXT BlorgSearchByPath(const DCB* RootDcb, const UNICODE_STRING* Path);
 NTSTATUS BlorgInsertByPath(PDCB RootDcb, const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* DirEntryInfo, const DEVICE_OBJECT* VolumeDeviceObject, PCOMMON_CONTEXT* Out);
+
+//
+// The volume's lookaside lists every node and CCB is allocated from. Set up
+// before the first node is created and deleted after the last is freed.
+//
+VOID BlorgInitializeNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject);
+VOID BlorgDeleteNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject);
 
 //
 //  Node table (Structs.c): sharded push-locked hash keyed by FullPath,
@@ -831,10 +878,8 @@ VOID BlorgPathCacheInit(VOID);
 VOID BlorgPathCacheCleanup(VOID);
 VOID BlorgPathCacheTakeTicket(PPATH_CACHE_TICKET Ticket);
 BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket);
-PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta);
-PATH_CACHE_RESULT BlorgPathCacheLookupDated(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket);
+PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket);
 VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result);
-PATH_CACHE_RESULT BlorgPathCachePeek(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta);
 VOID BlorgPathCacheInsertExists(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 
@@ -867,7 +912,7 @@ SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_IN
 //  the directory-listing refresh (DirCtrlComplete): it drops the
 //  directory's subtree and re-seeds its children from the listing; it is
 //  not an invalidation and does not advance the sequence. InvalidateAll is
-//  the O(1) wholesale flush for a feed reset or reconnect.
+//  the wholesale flush for a feed reset or reconnect.
 //
 //  FollowFeed tells the cache whether the change feed is live, which is
 //  what decides how long an entry is trusted: the short TTL without it, a

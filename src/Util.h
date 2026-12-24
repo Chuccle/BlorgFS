@@ -1,48 +1,10 @@
 ﻿#pragma once
 
 //
-// Small shared helpers used across dispatch routines: pool
-// realloc-with-copy, IRP user-buffer locking, IRP context flag access,
+// Small shared helpers used across dispatch routines: IRP user-buffer
+// locking, IRP context flag access,
 // request completion, and top-level IRP tracking.
 //
-
-inline
-__drv_allocatesMem(Mem)
-_When_((PoolType& PagedPool) != 0, _IRQL_requires_max_(APC_LEVEL))
-_When_((PoolType& PagedPool) == 0, _IRQL_requires_max_(DISPATCH_LEVEL))
-_When_((PoolType& NonPagedPoolMustSucceed) != 0,
-    __drv_reportError("Must succeed pool allocations are forbidden. "
-        "Allocation failures cause a system crash"))
-    _When_((PoolType& (NonPagedPoolMustSucceed |
-        POOL_RAISE_IF_ALLOCATION_FAILURE)) == 0,
-        _Post_maybenull_ _Must_inspect_result_)
-    _When_((PoolType& (NonPagedPoolMustSucceed |
-        POOL_RAISE_IF_ALLOCATION_FAILURE)) != 0,
-        _Post_notnull_)
-    _Post_writable_byte_size_(NumberOfBytes)
-    PVOID
-    NTAPI
-    BlorgReallocateBufferUninitialized(
-        _In_ PVOID OldBuffer,
-        _In_ SIZE_T OldNumberOfBytes,
-        _In_ __drv_strictTypeMatch(__drv_typeExpr) POOL_TYPE PoolType,
-        _In_ SIZE_T NumberOfBytes,
-        _In_ ULONG Tag
-    )
-{
-    PVOID newBuffer = ExAllocatePoolUninitialized(PoolType, NumberOfBytes, Tag);
-
-    if (!newBuffer)
-    {
-        return OldBuffer;
-    }
-
-    RtlCopyMemory(newBuffer, OldBuffer, OldNumberOfBytes);
-
-    ExFreePool(OldBuffer);
-
-    return newBuffer;
-}
 
 //
 // Builds and probes/locks an MDL for the IRP's user buffer if one isn't
@@ -101,10 +63,10 @@ inline VOID BlorgSetIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
 
 //
 // Counterpart to BlorgSetIrpContextFlag, for flags that must be single-shot
-// across FSP re-drives of the same IRP: a flag whose payload is consumed
+// across passes of the same IRP: a flag whose payload is consumed
 // on one pass (e.g. IRP_CONTEXT_FLAG_NET_DONE and its DriverContext[1]
-// stash, BlorgVolumeCreate) is cleared at consumption so a later re-drive
-// of the IRP -- an oplock break re-queues it through BlorgOplockComplete --
+// answer, BlorgVolumeCreate) is cleared at consumption so a later pass
+// of the IRP -- an oplock break posts it through BlorgOplockComplete --
 // cannot act on the flag with the payload already gone.
 //
 inline VOID BlorgClearIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
@@ -115,28 +77,74 @@ inline VOID BlorgClearIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
 }
 
 //
-// Completes Irp with Status, if there is one. On an error status for an
+// Copies as much of a name as fits to the end of an information reply whose
+// name starts at NameOffset. One that does not fit is truncated and answered
+// with STATUS_BUFFER_OVERFLOW: the I/O manager copies back only BytesWritten
+// bytes on that status, so the caller puts the whole length in the reply's
+// own length field for the requester to size its retry with. The reply holds
+// at least NameOffset bytes.
+//
+inline NTSTATUS BlorgAppendReplyName(PVOID Reply, ULONG ReplyBytes, ULONG NameOffset, const WCHAR* Name, ULONG NameBytes, PULONG_PTR BytesWritten)
+{
+    const ULONG available = ReplyBytes - NameOffset;
+    const ULONG copied = (available < NameBytes) ? available : NameBytes;
+
+    RtlCopyMemory(C_CAST(PUCHAR, Reply) + NameOffset, Name, copied);
+    *BytesWritten = C_CAST(ULONG_PTR, NameOffset) + copied;
+
+    return (copied < NameBytes) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+//
+// Completes Irp with Status, the only way this driver completes a request
+// it was sent. The IRP is gone on return. On an error status for an
 // input operation Information is zeroed first, since IopCompleteRequest
 // would otherwise copy that many bytes to the caller's buffer.
 //
 inline VOID BlorgCompleteRequest(
-    _In_opt_ PIRP Irp,
+    PIRP Irp,
     NTSTATUS Status,
     CCHAR PriorityBoost
 )
 {
-    if (Irp)
+    NT_ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+    NT_ASSERT(STATUS_PENDING != Status);
+
+    if (NT_ERROR(Status) &&
+        FlagOn(Irp->Flags, IRP_INPUT_OPERATION))
     {
-        if (NT_ERROR(Status) &&
-            FlagOn(Irp->Flags, IRP_INPUT_OPERATION))
-        {
-            Irp->IoStatus.Information = 0;
-        }
-
-        Irp->IoStatus.Status = Status;
-
-        IoCompleteRequest(Irp, PriorityBoost);
+        Irp->IoStatus.Information = 0;
     }
+
+    Irp->IoStatus.Status = Status;
+
+    IoCompleteRequest(Irp, PriorityBoost);
+}
+
+//
+// Whether Irp has been marked pending. It must be before anything that may
+// complete it from another thread is started, and it is no longer this
+// thread's to look at once that has been.
+//
+inline BOOLEAN BlorgIsIrpMarkedPending(PIRP Irp)
+{
+    return BooleanFlagOn(IoGetCurrentIrpStackLocation(Irp)->Control, SL_PENDING_RETURNED);
+}
+
+//
+// Completes an IRP a dispatch routine still owns and gives what the routine
+// must return. That is Status, unless the IRP was marked pending on the way
+// to a step that then failed to start: the I/O manager has to be told
+// STATUS_PENDING for every IRP so marked, or it finishes the request a
+// second time.
+//
+inline NTSTATUS BlorgCompleteDispatched(PIRP Irp, NTSTATUS Status, CCHAR PriorityBoost)
+{
+    const BOOLEAN pended = BlorgIsIrpMarkedPending(Irp);
+
+    BlorgCompleteRequest(Irp, Status, PriorityBoost);
+
+    return pended ? STATUS_PENDING : Status;
 }
 
 //

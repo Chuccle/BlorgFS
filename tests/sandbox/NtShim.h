@@ -40,8 +40,6 @@ typedef long NTSTATUS;
 #define NT_SUCCESS(Status) (C_CAST(NTSTATUS, Status) >= 0)
 #define NT_ERROR(Status)   ((C_CAST(ULONG, Status) >> 30) == 3)
 
-#define ARGUMENT_PRESENT(p) ((p) != NULL)
-
 //
 // Builds a UNICODE_STRING over a string literal without a runtime call.
 // The cast is what lets it initialise a const-qualified local, which is
@@ -89,7 +87,7 @@ typedef long NTSTATUS;
 #define STATUS_REVISION_MISMATCH         C_CAST(NTSTATUS, 0xC0000059L)
 #define STATUS_CONNECTION_REFUSED        C_CAST(NTSTATUS, 0xC0000236L)
 #define STATUS_INVALID_NETWORK_RESPONSE  C_CAST(NTSTATUS, 0xC00000C3L)
-#define STATUS_NOT_SUPPORTED             C_CAST(NTSTATUS, 0xC00000BBL)
+#define STATUS_RETRY                     C_CAST(NTSTATUS, 0xC000022DL)
 #define STATUS_TRUST_FAILURE             C_CAST(NTSTATUS, 0xC0000190L)
 
 typedef unsigned char  UCHAR;
@@ -137,13 +135,6 @@ typedef struct _UNICODE_STRING
 typedef const UNICODE_STRING* PCUNICODE_STRING;
 typedef const WCHAR* PCWCH;
 
-typedef struct _UTF8_STRING
-{
-    USHORT Length;
-    USHORT MaximumLength;
-    PCHAR  Buffer;
-} UTF8_STRING, * PUTF8_STRING;
-
 typedef struct _STRING
 {
     USHORT Length;
@@ -165,10 +156,6 @@ typedef PSTRING PANSI_STRING;
 #endif
 #define RtlSecureZeroMemory(d, n) SecureZeroMemory((d), (n))
 
-#define ReadNoFence(p)        (*(volatile LONG*)(p))
-#define ReadNoFence64(p)      (*(volatile LONG64*)(p))
-#define ReadPointerAcquire(p) (*(PVOID volatile*)(p))
-
 ///////////////////////////////////////////////////////////////////////////
 // IRQL, routed through the model so every rule is enforced
 ///////////////////////////////////////////////////////////////////////////
@@ -179,6 +166,15 @@ typedef PSTRING PANSI_STRING;
 
 VOID KeEnterCriticalRegion(VOID);
 VOID KeLeaveCriticalRegion(VOID);
+BOOLEAN KeAreApcsDisabled(VOID);
+
+//
+// The model's side of the rule that a push lock or ERESOURCE is taken with
+// kernel APCs disabled; see NtShim.c for which threads it is checked on.
+//
+VOID ShimRequireApcsDisabled(const char* Api);
+KM_APC_STATE ShimEnterBareThread(VOID);
+VOID ShimLeaveBareThread(KM_APC_STATE Outer);
 
 ///////////////////////////////////////////////////////////////////////////
 // Pool
@@ -196,14 +192,6 @@ typedef enum _POOL_TYPE
 PVOID ExAllocatePoolZero(POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag);
 PVOID ExAllocatePoolUninitialized(POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag);
 VOID  ExFreePool(PVOID P);
-
-//
-// BlorgReallocateBufferUninitialized is a real inline in Util.h and comes
-// from there; the sandbox does not reimplement it. Its exact contract
-// (returns the ORIGINAL pointer on failure, always a different one on
-// success) is what Client.c detects failure by, so a second
-// implementation here would be a place for the two to disagree.
-//
 
 SIZE_T ShimPoolOutstanding(VOID);
 
@@ -319,7 +307,6 @@ static __inline PLIST_ENTRY RemoveHeadList(PLIST_ENTRY Head)
 // needing to know.
 //
 #define KSPIN_LOCK  KM_LOCK
-#define PKSPIN_LOCK KM_LOCK*
 
 #define KeInitializeSpinLock(lock)          KmInitializeLock((lock), #lock)
 #define KeAcquireSpinLock(lock, oldIrql)    (*(oldIrql) = KmAcquireLock(lock))
@@ -395,6 +382,18 @@ NTSTATUS ExDeleteResourceLite(PERESOURCE Resource);
 BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait);
 BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait);
 VOID ExReleaseResourceLite(PERESOURCE Resource);
+BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource);
+
+//
+// Count is as the kernel keeps it: two for each holder, and one once a
+// wait has begun, after which no acquire succeeds.
+//
+typedef struct _EX_RUNDOWN_REF { volatile LONG64 Count; } EX_RUNDOWN_REF, * PEX_RUNDOWN_REF;
+
+VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF RunRef);
+BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF RunRef);
+VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF RunRef);
+VOID ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF RunRef);
 
 typedef struct _FAST_MUTEX { SRWLOCK Lock; } FAST_MUTEX, * PFAST_MUTEX;
 
@@ -424,18 +423,6 @@ static __inline void PushEntryList(PSINGLE_LIST_ENTRY Head, PSINGLE_LIST_ENTRY E
 {
     Entry->Next = Head->Next;
     Head->Next = Entry;
-}
-
-static __inline PSINGLE_LIST_ENTRY PopEntryList(PSINGLE_LIST_ENTRY Head)
-{
-    PSINGLE_LIST_ENTRY first = Head->Next;
-
-    if (first)
-    {
-        Head->Next = first->Next;
-    }
-
-    return first;
 }
 
 static __inline void InsertTailList(PLIST_ENTRY Head, PLIST_ENTRY Entry)
@@ -493,10 +480,6 @@ WCHAR RtlUpcaseUnicodeChar(WCHAR Source);
 BOOLEAN RtlEqualUnicodeString(const UNICODE_STRING* String1, const UNICODE_STRING* String2, BOOLEAN CaseInSensitive);
 VOID RtlFreeUnicodeString(PUNICODE_STRING String);
 
-#define ReadAcquire(p)        (*(volatile LONG*)(p))
-#define WriteRelease(p, v)    (*(volatile LONG*)(p) = (v))
-#define ReadPointerNoFence(p) (*(PVOID volatile*)(p))
-
 ///////////////////////////////////////////////////////////////////////////
 // Timers and DPCs -- the model's, on the virtual clock
 ///////////////////////////////////////////////////////////////////////////
@@ -516,9 +499,14 @@ BOOLEAN KeCancelTimer(PKTIMER Timer);
 // Events
 ///////////////////////////////////////////////////////////////////////////
 
+//
+// A flag rather than a Win32 event, so that a wait can also be a step of an
+// exploration.
+//
 typedef struct _KEVENT
 {
-    HANDLE Handle;
+    volatile LONG Signalled;
+    BOOLEAN AutoReset;
 } KEVENT, * PKEVENT;
 
 typedef enum _EVENT_TYPE { NotificationEvent = 0, SynchronizationEvent = 1 } EVENT_TYPE;
@@ -528,13 +516,17 @@ typedef enum _KPROCESSOR_MODE { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 VOID KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State);
 LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait);
 VOID KeClearEvent(PKEVENT Event);
-NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PVOID Timeout);
+NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
 
 //
 // Declared here rather than with the other Rtl/Ke helpers because it
 // needs KPROCESSOR_MODE, which the events block above defines.
 //
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
+
+// One processor, always the current one.
+ULONG KeGetCurrentProcessorIndex(VOID);
+ULONG KeQueryMaximumProcessorCountEx(USHORT Group);
 
 #define IO_NO_INCREMENT   0
 #define EVENT_INCREMENT   1
@@ -701,6 +693,7 @@ struct _DEVICE_OBJECT
     ULONG Characteristics;       // ditto -- read-only, remote, and so on
     struct _VPB* Vpb;
     CCHAR StackSize;             // stack locations an IRP sent to it needs (DiskCache.c)
+    ULONG AlignmentRequirement;
 };
 
 #define MAXIMUM_VOLUME_LABEL_LENGTH (32 * sizeof(WCHAR))
@@ -737,7 +730,7 @@ typedef struct _IO_STACK_LOCATION IO_STACK_LOCATION, * PIO_STACK_LOCATION;
 
 //
 // Top-level IRP is per-thread state in the kernel, and the recursion
-// guards in Util.h/FspWorkQueue.h depend on that -- a shared global would
+// guards in Util.h/Fsp.h depend on that -- a shared global would
 // make two sandbox threads see each other's re-entrancy.
 //
 PIRP IoGetTopLevelIrp(VOID);
@@ -754,49 +747,6 @@ typedef struct _CACHE_MANAGER_CALLBACKS
     CACHE_RELEASE_ROUTINE* ReleaseFromReadAhead;
 } CACHE_MANAGER_CALLBACKS, * PCACHE_MANAGER_CALLBACKS;
 
-///////////////////////////////////////////////////////////////////////////
-// Cancel-safe queue
-///////////////////////////////////////////////////////////////////////////
-
-//
-// The FSP work queue parks IRPs on an IO_CSQ. The one behaviour that
-// matters to anything testing it is the one that is easy to forget:
-// IoCsqInsertIrp marks the IRP pending itself, so a caller that also
-// calls IoMarkIrpPending is not being careful, it is double-marking. The
-// model therefore does the marking, exactly as the kernel does.
-//
-typedef struct _IO_CSQ IO_CSQ, * PIO_CSQ;
-typedef struct _IO_CSQ_IRP_CONTEXT IO_CSQ_IRP_CONTEXT, * PIO_CSQ_IRP_CONTEXT;
-
-typedef VOID IO_CSQ_INSERT_IRP(PIO_CSQ Csq, PIRP Irp);
-typedef VOID IO_CSQ_REMOVE_IRP(PIO_CSQ Csq, PIRP Irp);
-typedef PIRP IO_CSQ_PEEK_NEXT_IRP(PIO_CSQ Csq, PIRP Irp, PVOID PeekContext);
-typedef VOID IO_CSQ_ACQUIRE_LOCK(PIO_CSQ Csq, PKIRQL Irql);
-typedef VOID IO_CSQ_RELEASE_LOCK(PIO_CSQ Csq, KIRQL Irql);
-typedef VOID IO_CSQ_COMPLETE_CANCELED_IRP(PIO_CSQ Csq, PIRP Irp);
-
-struct _IO_CSQ
-{
-    IO_CSQ_INSERT_IRP* CsqInsertIrp;
-    IO_CSQ_REMOVE_IRP* CsqRemoveIrp;
-    IO_CSQ_PEEK_NEXT_IRP* CsqPeekNextIrp;
-    IO_CSQ_ACQUIRE_LOCK* CsqAcquireLock;
-    IO_CSQ_RELEASE_LOCK* CsqReleaseLock;
-    IO_CSQ_COMPLETE_CANCELED_IRP* CsqCompleteCanceledIrp;
-};
-
-NTSTATUS IoCsqInitialize(
-    PIO_CSQ Csq,
-    IO_CSQ_INSERT_IRP* CsqInsertIrp,
-    IO_CSQ_REMOVE_IRP* CsqRemoveIrp,
-    IO_CSQ_PEEK_NEXT_IRP* CsqPeekNextIrp,
-    IO_CSQ_ACQUIRE_LOCK* CsqAcquireLock,
-    IO_CSQ_RELEASE_LOCK* CsqReleaseLock,
-    IO_CSQ_COMPLETE_CANCELED_IRP* CsqCompleteCanceledIrp);
-
-VOID IoCsqInsertIrp(PIO_CSQ Csq, PIRP Irp, PIO_CSQ_IRP_CONTEXT Context);
-PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext);
-
 //
 // Top-level IRP sentinel values. FSRTL_CACHE_TOP_LEVEL_IRP is what a
 // filesystem sets while it is inside the Cache Manager, so a recursive
@@ -806,29 +756,28 @@ PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext);
 //
 #define FSRTL_FSP_TOP_LEVEL_IRP      C_CAST(PIRP, 0x01)
 #define FSRTL_CACHE_TOP_LEVEL_IRP    C_CAST(PIRP, 0x02)
-#define FSRTL_MOD_WRITE_TOP_LEVEL_IRP C_CAST(PIRP, 0x03)
-#define FSRTL_FAST_IO_TOP_LEVEL_IRP  C_CAST(PIRP, 0x04)
-#define FSRTL_MAX_TOP_LEVEL_IRP_FLAG C_CAST(PIRP, 0x05)
 
 typedef NTSTATUS DRIVER_DISPATCH(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 typedef DRIVER_DISPATCH* PDRIVER_DISPATCH;
 
+struct _DRIVER_OBJECT;
 typedef VOID DRIVER_UNLOAD(struct _DRIVER_OBJECT* DriverObject);
 typedef DRIVER_UNLOAD* PDRIVER_UNLOAD;
+
+typedef NTSTATUS DRIVER_INITIALIZE(struct _DRIVER_OBJECT* DriverObject, PUNICODE_STRING RegistryPath);
 
 #define IRP_MJ_MAXIMUM_FUNCTION 0x1b
 
 typedef struct _DRIVER_OBJECT
 {
     PDRIVER_UNLOAD DriverUnload;
-    PVOID FastIoDispatch;
+    struct _FAST_IO_DISPATCH* FastIoDispatch;
     PDRIVER_DISPATCH MajorFunction[IRP_MJ_MAXIMUM_FUNCTION + 1];
 } DRIVER_OBJECT, * PDRIVER_OBJECT;
 
 #define IRP_NOCACHE          0x00000001
 #define IRP_PAGING_IO        0x00000002
 #define IRP_SYNCHRONOUS_API  0x00000004
-#define IRP_BUFFERED_IO      0x00000010
 #define IRP_INPUT_OPERATION  0x00000040
 #define IRP_WRITE_OPERATION  0x00000400
 #define IRP_READ_OPERATION   0x00000800
@@ -866,13 +815,10 @@ struct _IRP
     BOOLEAN Freed;
 
     //
-    // Set by IoMarkIrpPending. A dispatch routine that returns
-    // STATUS_PENDING must have marked the IRP first, or pending status
-    // never propagates to a filter layered above and its completion
-    // routine mishandles the request. Modelling the flag lets a test
-    // assert the contract instead of trusting it.
+    // The I/O manager's, handed to a dispatch routine by ShimCallDriver, so
+    // the rules for completing such a request apply (IoCompleteRequest).
     //
-    BOOLEAN PendingReturned;
+    BOOLEAN Dispatched;
 
     //
     // Set while the owning transport still holds the IRP. IoCancelIrp on
@@ -920,16 +866,9 @@ struct _IRP
             // Distinct fields, NOT a union -- matching the real IRP, where
             // DriverContext[4] overlays KDEVICE_QUEUE_ENTRY and ListEntry
             // is a separate member further along Tail.Overlay. Modelling
-            // them as a union looks harmless (an IRP is either queued or in
-            // flight) but is wrong for exactly the case BlorgFS depends on:
-            // an IRP re-queued by an async completion is parked on the CSQ
-            // by ListEntry while still carrying IRP_CONTEXT_FLAG_NET_DONE
-            // in DriverContext[0] and that completion's result in
-            // DriverContext[1]. Overlaying them let the CSQ's list pointers
-            // scribble over both, so the flags BlorgFspDispatch read back were
-            // whatever RemoveEntryList had left there, and the NET_DONE
-            // re-drive -- the whole point of the requeue -- could not be
-            // tested at all.
+            // them as a union looks harmless but would let whatever queues
+            // the IRP by ListEntry scribble over the flags and stamps the
+            // driver keeps in DriverContext while it is parked.
             //
             PVOID DriverContext[4];
             LIST_ENTRY ListEntry;
@@ -951,6 +890,12 @@ VOID IoSetCompletionRoutine(PIRP Irp, PIO_COMPLETION_ROUTINE Routine, PVOID Cont
 VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost);
 BOOLEAN IoCancelIrp(PIRP Irp);
 VOID IoMarkIrpPending(PIRP Irp);
+
+//
+// Sends Irp to a dispatch routine as the I/O manager does, and reports any
+// answer it could not act on. A test sends every request through here.
+//
+NTSTATUS ShimCallDriver(PDRIVER_DISPATCH Dispatch, PDEVICE_OBJECT DeviceObject, PIRP Irp);
 
 //
 // Unlocks and frees whatever MDL is attached to the IRP, the way
@@ -999,11 +944,11 @@ ULONG ShimPendingWorkItems(VOID);
 ///////////////////////////////////////////////////////////////////////////
 
 BOOLEAN RtlEqualString(const STRING* String1, const STRING* String2, BOOLEAN CaseInSensitive);
-NTSTATUS RtlUnicodeStringToUTF8String(PUTF8_STRING Destination, const UNICODE_STRING* Source, BOOLEAN AllocateDestination);
-VOID RtlFreeUTF8String(PUTF8_STRING Utf8String);
+NTSTATUS RtlUnicodeToUTF8N(PCHAR Destination, ULONG MaxBytes, PULONG ActualBytes, PCWCH Source, ULONG SourceBytes);
 NTSTATUS RtlUTF8ToUnicodeN(PWSTR Destination, ULONG MaxBytes, PULONG ActualBytes, const CHAR* Source, ULONG SourceBytes);
 NTSTATUS RtlStringCbLengthA(const char* Source, SIZE_T MaxLength, SIZE_T* Length);
 NTSTATUS RtlStringCbPrintfA(char* Destination, SIZE_T DestinationBytes, const char* Format, ...);
+NTSTATUS RtlStringCbPrintfExA(char* Destination, SIZE_T DestinationBytes, char** End, SIZE_T* Remaining, ULONG Flags, const char* Format, ...);
 
 ///////////////////////////////////////////////////////////////////////////
 // Tracing
@@ -1020,7 +965,6 @@ extern BOOLEAN ShimTraceEnabled;
 //
 #define DPFLTR_DEFAULT_ID 0
 #define DPFLTR_INFO_LEVEL 3
-#define DPFLTR_ERROR_LEVEL 0
 
 ULONG DbgPrintEx(ULONG ComponentId, ULONG Level, const char* Format, ...);
 

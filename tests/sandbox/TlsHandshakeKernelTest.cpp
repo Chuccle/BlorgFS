@@ -21,7 +21,7 @@
 // already exposes, builds a throwaway self-signed leaf certificate and
 // signs CertificateVerify with a fresh ECDSA key, and scripts the result
 // back through WskModelSetReceiveBehaviour -- the same receive-callback
-// path TlsHandshakeIssueReceiveRecordHeader drains in the driver.
+// path TlsHandshakeDrainWorker drains in the driver.
 //
 // BlorgTlsCheckPin is the priority: it's the actual security boundary (a
 // MITM'd certificate -- cryptographically valid, just not the pinned one
@@ -42,6 +42,8 @@ extern "C" {
 #include "..\..\src\Socket.h"
 #include "..\..\src\TlsHandshake.h"
 }
+
+#include "../P256Spki.h"
 
 namespace
 {
@@ -228,7 +230,7 @@ struct FakeTlsServer
         ServerLongTermPublic[0] = 0x04;
         memcpy(ServerLongTermPublic + 1, pubBlob + sizeof(BCRYPT_ECCKEY_BLOB), 2 * TLS_ECC_COORD_LEN);
 
-        if (!NT_SUCCESS(BlorgTlsEncodeP256SubjectPublicKeyInfo(ServerLongTermPublic, Spki))) return false;
+        EncodeP256Spki(ServerLongTermPublic, Spki);
 
         LeafCertDerLen = BuildFakeLeafCertificate(Spki, LeafCertDer);
         return LeafCertDerLen > 0;
@@ -624,10 +626,8 @@ protected:
     // Scripts Response as the answer to the next receive, resets the send
     // behaviour to a plain inline success (for the client Finished the
     // driver sends once it accepts the flight), then releases the deferred
-    // ClientHello completion and drains the one PASSIVE bounce every
-    // record-payload completion takes here: this model's completions run
-    // "at DISPATCH_LEVEL", and TlsHandshakeOnReceiveRecordPayload bounces
-    // to a work item unconditionally the first time it sees that.
+    // ClientHello completion and runs the work item every receive's
+    // records are drained from.
     //
     void DeliverServerResponse(const UCHAR* response, ULONG responseLen)
     {
@@ -663,7 +663,7 @@ TEST_F(TlsHandshakeKernelTest, HandshakeSucceedsAndTlsCheckPinAcceptsMatchingCer
 
     UCHAR pin[TLS_HASH_LEN];
     ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSha256(server.Spki, TLS_SPKI_DER_LEN, pin));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSetPin(pin));
+    BlorgTlsSetPin(pin);
 
     PKSOCKET socket = StartAndCaptureClientHello(&server);
 
@@ -707,7 +707,7 @@ TEST_F(TlsHandshakeKernelTest, HandshakeAcceptsAMaximallySizedFlightRecord)
 
     UCHAR pin[TLS_HASH_LEN];
     ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSha256(server.Spki, TLS_SPKI_DER_LEN, pin));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSetPin(pin));
+    BlorgTlsSetPin(pin);
 
     PKSOCKET socket = StartAndCaptureClientHello(&server);
 
@@ -752,7 +752,7 @@ TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnCertificatePinMismatch)
 
     UCHAR wrongPin[TLS_HASH_LEN];
     memset(wrongPin, 0xAA, sizeof(wrongPin));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSetPin(wrongPin));
+    BlorgTlsSetPin(wrongPin);
 
     PKSOCKET socket = StartAndCaptureClientHello(&server);
 
@@ -785,7 +785,7 @@ TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnOutOfOrderCertificateVerify)
 
     UCHAR pin[TLS_HASH_LEN];
     BlorgTlsSha256(server.Spki, TLS_SPKI_DER_LEN, pin);
-    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSetPin(pin));
+    BlorgTlsSetPin(pin);
 
     PKSOCKET socket = StartAndCaptureClientHello(&server);
 
@@ -811,7 +811,7 @@ TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnCorruptFinishedMac)
 
     UCHAR pin[TLS_HASH_LEN];
     BlorgTlsSha256(server.Spki, TLS_SPKI_DER_LEN, pin);
-    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSetPin(pin));
+    BlorgTlsSetPin(pin);
 
     PKSOCKET socket = StartAndCaptureClientHello(&server);
 
@@ -846,6 +846,132 @@ TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnUnsupportedServerHelloCipherSuite
     EXPECT_EQ(1, Result.Calls);
     EXPECT_FALSE(NT_SUCCESS(Result.Status));
     EXPECT_EQ(TlsHandshakeFailed, socket->Tls.State);
+
+    BlorgCloseWskSocketAsync(socket);
+}
+
+//
+// A peer may send its flight in pieces of any size, splitting headers and
+// messages alike. Each arrival is drained from one work item, and none runs
+// inside another, so the kernel stack does not grow with the number of
+// pieces.
+//
+TEST_F(TlsHandshakeKernelTest, AFlightArrivingInPiecesIsDrainedOneWorkItemPerReceive)
+{
+    FakeTlsServer server;
+    ASSERT_TRUE(server.GenerateKeys());
+
+    UCHAR pin[TLS_HASH_LEN];
+    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSha256(server.Spki, TLS_SPKI_DER_LEN, pin));
+    BlorgTlsSetPin(pin);
+
+    PKSOCKET socket = StartAndCaptureClientHello(&server);
+
+    UCHAR response[2048];
+    ULONG responseLen = server.BuildServerHelloRecord(response);
+    ASSERT_TRUE(server.DeriveHandshakeSecrets());
+    responseLen += server.BuildEncryptedFlightRecord(response + responseLen);
+    ASSERT_GT(responseLen, 100u);
+
+    WSK_MODEL_BEHAVIOUR sendOk = {};
+    sendOk.Completion = WskModelInline;
+    sendOk.Status = STATUS_SUCCESS;
+
+    for (ULONG sent = 0; sent < responseLen;)
+    {
+        ASSERT_EQ(0, Result.Calls) << "finished with " << responseLen - sent << " bytes to come";
+
+        const ULONG piece = (responseLen - sent < 7) ? responseLen - sent : 7;
+        WSK_MODEL_BEHAVIOUR recv = {};
+        recv.Completion = WskModelDeferred;
+        recv.Status = STATUS_SUCCESS;
+        recv.Bytes = piece;
+        recv.Payload = response + sent;
+        recv.PayloadLength = piece;
+        WskModelSetReceiveBehaviour(&recv);
+
+        if (0 == sent)
+        {
+            WskModelSetSendBehaviour(&sendOk);
+            WskModelReleaseDeferred();
+        }
+        else
+        {
+            EXPECT_EQ(1u, ShimDrainWorkItems());
+        }
+
+        WskModelReleaseDeferred();
+        EXPECT_EQ(1u, ShimPendingWorkItems());
+        sent += piece;
+    }
+
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1, Result.Calls);
+    EXPECT_EQ(STATUS_SUCCESS, Result.Status);
+    EXPECT_EQ(TlsHandshakeComplete, socket->Tls.State);
+
+    BlorgCloseWskSocketAsync(socket);
+}
+
+//
+// A server sends its NewSessionTicket straight after its Finished, so part
+// of it usually shares the last receive. Those bytes are left for the first
+// request to drain. If they were lost, every later sequence number would be
+// off by one and the first response would fail to decrypt.
+//
+TEST_F(TlsHandshakeKernelTest, BytesBehindTheServersFinishedAreLeftForTheFirstRequest)
+{
+    FakeTlsServer server;
+    ASSERT_TRUE(server.GenerateKeys());
+
+    UCHAR pin[TLS_HASH_LEN];
+    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsSha256(server.Spki, TLS_SPKI_DER_LEN, pin));
+    BlorgTlsSetPin(pin);
+
+    PKSOCKET socket = StartAndCaptureClientHello(&server);
+
+    UCHAR response[2048];
+    ULONG responseLen = server.BuildServerHelloRecord(response);
+    ASSERT_TRUE(server.DeriveHandshakeSecrets());
+    responseLen += server.BuildEncryptedFlightRecord(response + responseLen);
+
+    static const UCHAR ticket[] = { 0x17, 0x03, 0x03, 0x00, 0x20, 0xDE, 0xAD, 0xBE, 0xEF };
+    memcpy(response + responseLen, ticket, sizeof(ticket));
+
+    DeliverServerResponse(response, responseLen + sizeof(ticket));
+
+    ASSERT_EQ(1, Result.Calls);
+    ASSERT_EQ(STATUS_SUCCESS, Result.Status);
+    ASSERT_EQ(sizeof(ticket), socket->TlsRecvLength - socket->TlsRecvOffset);
+    EXPECT_EQ(0, memcmp(ticket, socket->TlsRecvBuffer + socket->TlsRecvOffset, sizeof(ticket)));
+    EXPECT_EQ(0u, socket->Tls.ReadSeq);
+
+    BlorgCloseWskSocketAsync(socket);
+}
+
+//
+// The work item every receive is drained from is allocated before anything
+// is sent, so running out of memory fails the handshake once, here, rather
+// than leaving a completion with nowhere to go.
+//
+TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnceBeforeSendingWithoutAWorkItem)
+{
+    PKSOCKET socket = AcquireSocket();
+    ASSERT_NE(nullptr, socket);
+
+    WSK_MODEL_BEHAVIOUR never = {};
+    never.Completion = WskModelDeferred;
+    never.Status = STATUS_SUCCESS;
+    WskModelSetSendBehaviour(&never);
+
+    ShimFailNextWorkItem();
+    BlorgTlsStartHandshakeAsync(socket, OnHandshakeDone, nullptr);
+
+    EXPECT_EQ(1, Result.Calls);
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, Result.Status);
+    EXPECT_EQ(TlsHandshakeFailed, socket->Tls.State);
+    EXPECT_EQ(0, WskModelDeferredCount()) << "nothing may have been sent";
 
     BlorgCloseWskSocketAsync(socket);
 }

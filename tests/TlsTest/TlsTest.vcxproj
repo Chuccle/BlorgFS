@@ -80,6 +80,7 @@
   <ItemGroup>
     <ClInclude Include="..\..\src\Tls.h" />
     <ClInclude Include="Rfc8448Vectors.h" />
+    <ClInclude Include="..\P256Spki.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

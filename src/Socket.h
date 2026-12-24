@@ -6,13 +6,6 @@
 // remote address, and TLS state.
 //
 
-// Synchronous (event-wait) IRP context for a single WSK call.
-typedef struct _KSOCKET_CONTEXT
-{
-    PIRP Irp;
-    KEVENT CompletionEvent;
-} KSOCKET_CONTEXT, * PKSOCKET_CONTEXT;
-
 //
 // Invoked from SocketAsyncCompletionRoutine once an async send/receive
 // completes. Runs at <= DISPATCH_LEVEL -- must not block, must not touch
@@ -27,43 +20,20 @@ typedef VOID(*PKSOCKET_COMPLETION_ROUTINE)(
     );
 
 //
-// Per-operation watchdog. A WSK send/receive/connect that never completes
-// (dead peer, half-open connection, server that accepts but never answers)
-// would otherwise leave the issuing IRP -- and the user request behind it,
-// up to and including an Explorer thread -- pending forever. The timer
-// fires IoCancelIrp on the operation's IRP; WSK then completes it with
-// STATUS_CANCELLED, which the completion routine reports as
-// STATUS_IO_TIMEOUT.
+// Per-operation timeouts. Generous but bounded -- the point is to fail a
+// stuck request in seconds rather than hang forever, not to police latency.
+// connect/send rarely block on a healthy LAN peer; receive is given more
+// room because the server may legitimately take longer to produce a chunk.
 //
-// RefCount coordinates the race between a real completion and the timeout
-// firing: starts at 2 (completion routine + timeout DPC, each releasing one
-// reference at most once). Whichever side drives it to zero owns the free.
-// RefCount/TimedOut need no volatile qualifier -- all writes go through
-// Interlocked* ops, which are already full memory barriers.
+// Connect is the shortest because a timed-out connect is retried on a new
+// socket (HTTP_CONNECT_ATTEMPTS in Client.c) rather than failing the
+// request. 4 s covers the SYN and its first two retransmissions (sent at
+// 0, 1 and 3 s with Windows' 1 s initial RTO), so a connect that a
+// retransmission would have rescued is not cut short.
 //
-typedef struct _SOCKET_OP_TIMEOUT
-{
-    KTIMER Timer;
-    KDPC Dpc;
-    PIRP Irp;         // IRP cancelled when the timer fires
-    LONG RefCount;    // 2 = completion routine + timeout DPC
-    LONG TimedOut;    // set by the DPC before it cancels the IRP
-} SOCKET_OP_TIMEOUT, * PSOCKET_OP_TIMEOUT;
-
-//
-// One of these is allocated per async send/receive call and freed by
-// SocketAsyncCompletionRoutine (or the timeout DPC -- whichever finishes
-// last) once CompletionRoutine has returned. Never reused across calls --
-// see Socket.c for why.
-//
-typedef struct _KSOCKET_ASYNC_CONTEXT
-{
-    PIRP Irp;
-    PMDL Mdl;
-    PKSOCKET_COMPLETION_ROUTINE CompletionRoutine;
-    PVOID CompletionContext;
-    SOCKET_OP_TIMEOUT Timeout;
-} KSOCKET_ASYNC_CONTEXT, * PKSOCKET_ASYNC_CONTEXT;
+#define SOCKET_CONNECT_TIMEOUT_MS  4000
+#define SOCKET_SEND_TIMEOUT_MS     15000
+#define SOCKET_RECEIVE_TIMEOUT_MS  30000
 
 //
 // A pooled/connected WSK socket plus its dispatch table, remote address,
@@ -73,17 +43,7 @@ typedef struct _KSOCKET
 {
     PWSK_SOCKET	WskSocket;
 
-    union
-    {
-        PVOID WskDispatch;
-
-        PWSK_PROVIDER_CONNECTION_DISPATCH WskConnectionDispatch;
-        PWSK_PROVIDER_LISTEN_DISPATCH WskListenDispatch;
-        PWSK_PROVIDER_DATAGRAM_DISPATCH WskDatagramDispatch;
-#if (NTDDI_VERSION >= NTDDI_WIN10_RS2)
-        PWSK_PROVIDER_STREAM_DISPATCH WskStreamDispatch;
-#endif
-    };
+    const WSK_PROVIDER_CONNECTION_DISPATCH* WskDispatch;
 
     //
     // Address this socket is connected to. Set once at creation time and
@@ -104,25 +64,15 @@ typedef struct _KSOCKET
     TLS_CONNECTION_STATE Tls;
 
     //
-    // TLS record-layer receive accumulator (HttpIssueTlsReceive,
-    // Client.c). Per-connection rather than per-request so kept-alive
-    // reuse pays the ~256 KB allocation once per connection instead of
-    // once per request, and so ciphertext received past one response's
-    // boundary (e.g. a late NewSessionTicket) is preserved for the next
-    // request's drain instead of being discarded with the request
-    // context and desyncing the connection's read sequence. Lazily
-    // allocated by the HTTP client on the first TLS receive
-    // (NonPagedPoolNx -- the drain loop reads it at <= DISPATCH_LEVEL);
-    // freed with the socket (SocketFreeKSocket, Socket.c). Zeroed at socket
-    // creation, so a plain (non-TLS) connection never allocates any of
-    // it. TlsRecvLength counts buffered ciphertext bytes; TlsRecvOffset
-    // is the first unconsumed byte within them.
-    //
-    // TlsRecvMdl describes the whole accumulator and is built exactly
-    // once (MmBuildMdlForNonPagedPool -- no probe/lock, nothing to
-    // unlock at completion) so every bulk ciphertext receive goes
-    // through BlorgReceiveWskAsyncMdl instead of paying a fresh
-    // IoAllocateMdl + MmProbeAndLockPages per receive.
+    // The TLS receive accumulator (TlsRecord.h). Per-connection rather
+    // than per-request so kept-alive reuse pays the ~256 KB allocation
+    // once, and so ciphertext received past one response's boundary (e.g.
+    // a late NewSessionTicket) is there for the next request's drain.
+    // Allocated by the connection's first TLS receive and freed with the
+    // socket (SocketFreeKSocket, Socket.c), so a plaintext connection
+    // never has one. TlsRecvLength counts buffered ciphertext bytes;
+    // TlsRecvOffset is the first unconsumed one. TlsRecvMdl describes the
+    // whole buffer.
     //
     PUCHAR TlsRecvBuffer;
     PUCHAR TlsPlaintextScratch;
@@ -130,26 +80,6 @@ typedef struct _KSOCKET
     ULONG  TlsRecvLength;
     ULONG  TlsRecvOffset;
 } KSOCKET, * PKSOCKET;
-
-//
-// Size of each connection's TLS ciphertext accumulator, chosen once at
-// init from MmQuerySystemSize. Read by both users of the buffer -- the
-// handshake's record drain (TlsHandshake.c) and the HTTP record drain
-// (Client.c) -- so the sizing decision lives here, with the field it
-// sizes, rather than in one of the two consumers.
-//
-extern ULONG BlorgSocketTlsRecvCapacity;
-
-//
-// Lazily allocates a connection's TLS ciphertext accumulator (buffer,
-// plaintext scratch, and the prebuilt MDL every bulk receive posts
-// through) if it does not have one yet. Idempotent, and safe to call
-// again after a partial failure: the guard is the MDL, which is built
-// last, so a run that allocated the buffer but failed on the scratch
-// retries cleanly instead of leaving a half-built accumulator that a
-// later caller would mistake for a complete one.
-//
-NTSTATUS BlorgEnsureTlsRecvBuffer(PKSOCKET Socket);
 
 NTSTATUS BlorgInitialiseWskClient(VOID);
 VOID BlorgCleanupWskClient(VOID);
@@ -196,8 +126,6 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count);
 
 VOID BlorgDrainWskSocketPrewarm(VOID);
 
-VOID BlorgCleanupWskSocketPool(VOID);
-
 //
 // Fire-and-forget socket close. Never waits, so it is callable from the
 // async completion routines (<= DISPATCH_LEVEL). Returns STATUS_PENDING
@@ -218,7 +146,6 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket);
 //
 NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext);
 NTSTATUS BlorgReceiveWskAsync(PKSOCKET Socket, PVOID Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext);
-NTSTATUS BlorgSendRecvWskAsync(PKSOCKET Socket, PVOID Buffer, ULONG Length, ULONG Flags, BOOLEAN Send, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext);
 
 //
 // Receive directly into a caller-supplied MDL whose pages are already
@@ -247,6 +174,10 @@ typedef VOID(*PKSOCKET_ACQUIRE_COMPLETION_ROUTINE)(NTSTATUS Status, PKSOCKET Soc
 // ForceFresh == TRUE bypasses the pool and always connects a new socket.
 // Used by the retry path so a retry cannot land on a second stale pooled
 // connection.
+//
+// A pooled socket is handed over at <= DISPATCH_LEVEL. Connecting needs less:
+// STATUS_RETRY means none was pooled and the caller must ask again below
+// DISPATCH_LEVEL; the completion routine has not run.
 //
 NTSTATUS BlorgAcquireReusableWskSocketAsync(
     const SOCKADDR* RemoteAddress,

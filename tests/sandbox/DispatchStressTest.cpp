@@ -5,7 +5,7 @@
 // The systematic scheduler proves "no interleaving of the synchronization
 // primitives the code actually calls corrupts state" -- and, by mutation,
 // proved it does NOT prove "the code calls the primitives it needs to":
-// deleting Header.Resource's acquire/release from CreateOpenExistingFcb passed
+// deleting Header.Resource's acquire/release from CreateOpenNode passed
 // the scheduler proof at 252 schedules, because a missing lock leaves no
 // scheduling point for the explorer to preempt at.
 //
@@ -26,6 +26,7 @@ extern "C" {
 }
 
 #include "DeviceKindScope.h"
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -103,7 +104,7 @@ DWORD WINAPI StressOpenCloseThread(LPVOID Param)
         StressOpener opener;
         PrepareStressOpener(&opener, state);
 
-        BlorgCreate(state->Volume, &opener.CreateIrp);
+        ShimCallDriver(BlorgCreate, state->Volume, &opener.CreateIrp);
 
         if (NT_SUCCESS(opener.CreateIrp.IoStatus.Status))
         {
@@ -115,8 +116,8 @@ DWORD WINAPI StressOpenCloseThread(LPVOID Param)
             //
             SwitchToThread();
 
-            BlorgCleanup(state->Volume, &opener.CleanupIrp);
-            BlorgClose(state->Volume, &opener.CloseIrp);
+            ShimCallDriver(BlorgCleanup, state->Volume, &opener.CleanupIrp);
+            ShimCallDriver(BlorgClose, state->Volume, &opener.CloseIrp);
         }
     }
 
@@ -177,7 +178,7 @@ TEST_F(DispatchStressTest, ManyThreadsOpenAndCloseWithoutLosingCounts)
     meta.Size = 4096;
 
     PCOMMON_CONTEXT node = nullptr;
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(root, &path, &meta, volume, &node));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(root, &path, &meta, volume, &node));
     BlorgPathCacheTakeTicket(&((PFCB)node)->MetaTicket);
     BlorgNodeTablePublish(node);
 

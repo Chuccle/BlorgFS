@@ -2,8 +2,7 @@
 // BlorgTlsStartHandshakeAsync for targets that do not compile TlsHandshake.c.
 //
 // Client.c calls it from HttpKick, so it must resolve; but a target that
-// links the real TlsHandshake.c must not also link this. Same split as
-// NoClientStub.c and NoStatisticsStub.c.
+// links the real TlsHandshake.c must not also link this.
 //
 
 //
@@ -79,15 +78,13 @@ VOID SandboxSetTrafficKeys(
 //
 static VOID SandboxInstallTrafficKeys(PTLS_CONNECTION_STATE Tls)
 {
-    RtlCopyMemory(Tls->WriteKey, ClientWriteKey, TLS_KEY_LEN);
     RtlCopyMemory(Tls->WriteIv, ClientWriteIv, TLS_IV_LEN);
-    RtlCopyMemory(Tls->ReadKey, ServerWriteKey, TLS_KEY_LEN);
     RtlCopyMemory(Tls->ReadIv, ServerWriteIv, TLS_IV_LEN);
     Tls->WriteSeq = 0;
     Tls->ReadSeq = 0;
 
-    (void)BlorgTlsImportKeyHandle(Tls->WriteKey, &Tls->WriteKeyHandle);
-    (void)BlorgTlsImportKeyHandle(Tls->ReadKey, &Tls->ReadKeyHandle);
+    (void)BlorgTlsImportKeyHandle(ClientWriteKey, &Tls->WriteKeyHandle);
+    (void)BlorgTlsImportKeyHandle(ServerWriteKey, &Tls->ReadKeyHandle);
 }
 
 ULONG SandboxHandshakesStarted(VOID)

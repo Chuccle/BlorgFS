@@ -14,10 +14,7 @@
 VOID BlorgDrainHttpClient(VOID);
 
 NTSTATUS BlorgInitialiseHttpClient(VOID);
-VOID BlorgCleanupHttpClient(VOID);
 
-NTSTATUS BlorgGetHttpAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo);
-VOID BlorgFreeHttpAddrInfo(PADDRINFOEXW AddrInfo);
 
 //
 // Completion callback signatures per operation. Exactly one of these is
@@ -59,33 +56,21 @@ NTSTATUS BlorgHttpGetDirectoryInfo(
     PVOID CallerContext
 );
 
-VOID BlorgReferenceDirectoryInfo(PDIRECTORY_INFO DirInfo);
-VOID BlorgReleaseDirectoryInfo(PDIRECTORY_INFO DirInfo);
-
-//
-// Builds a listing (DIRECTORY_INFO). Allocate sizes one zeroed PagedPool
-// block for FileCount files, SubDirCount subdirectories and NameBytes of
-// names, terminators included, holding one reference, or returns NULL. The
-// caller fills every entry, pointing its Name into the block from
-// NamesOffset on, then Index chains each into the name index, through
-// which Find looks a name up: the first entry, files before
-// subdirectories, whose name equals Name case-insensitively, as *Entry
-// counting files first. PASSIVE_LEVEL.
-//
-PDIRECTORY_INFO BlorgAllocateDirectoryInfo(SIZE_T FileCount, SIZE_T SubDirCount, SIZE_T NameBytes);
-VOID BlorgIndexDirectoryInfo(PDIRECTORY_INFO DirInfo);
-BOOLEAN BlorgFindDirectoryEntry(PDIRECTORY_INFO DirInfo, const UNICODE_STRING* Name, PSIZE_T Entry);
-PDIRECTORY_DESCENDANT BlorgTakeDescendants(PDIRECTORY_INFO DirInfo, PSIZE_T Count);
-VOID BlorgReleaseDescendants(PDIRECTORY_DESCENDANT Descendants, SIZE_T Count);
-
 NTSTATUS BlorgHttpGetFileInformation(
     const UNICODE_STRING* Path,
     PBLORG_FILEINFO_COMPLETION CompletionRoutine,
     PVOID CallerContext
 );
 
+NTSTATUS BlorgHttpBuildFileRequest(const UNICODE_STRING* Path, PCHAR* FileRequest);
+
+//
+// Issues an async GET of Length bytes of a file at StartOffset, at
+// <= DISPATCH_LEVEL. FileRequest is what BlorgHttpBuildFileRequest built for
+// the file, and is not needed once this returns.
+//
 NTSTATUS BlorgHttpGetFile(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PBLORG_FILEREAD_COMPLETION CompletionRoutine,
@@ -102,7 +87,7 @@ NTSTATUS BlorgHttpGetFile(
 // data is already in place.
 //
 NTSTATUS BlorgHttpGetFileMdl(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PMDL TargetMdl,

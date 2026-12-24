@@ -81,7 +81,7 @@ static NTSTATUS RegistryReadValue(
 // Accepts a registry-supplied RemotePort only if it is all digits and
 // parses to 1..65535. Anything else -- empty, non-numeric, too long, out
 // of range -- is rejected so the caller keeps the scheme-default port: a
-// garbage port fed to BlorgGetHttpAddrInfo would otherwise surface only as an
+// garbage port fed to BlorgGetWskAddrInfo would otherwise surface only as an
 // opaque resolve/connect failure at driver load. The 5-character cap is
 // "65535"'s length, which also keeps the accumulator far from overflow.
 //
@@ -154,6 +154,61 @@ static VOID RegistryCopyString(PUNICODE_STRING Output, const WCHAR* Value, USHOR
 }
 
 //
+// Reads a REG_DWORD into Value, which is left alone without one.
+//
+static VOID RegistryReadUlong(HANDLE Key, PCWSTR Name, PULONG Value)
+{
+    ULONG value;
+    ULONG actualSize;
+
+    if (NT_SUCCESS(RegistryReadValue(Key, Name, REG_DWORD, &value, sizeof(value), &actualSize)))
+    {
+        *Value = value;
+    }
+}
+
+//
+// Reads a REG_DWORD switch: zero is off and anything else on. Value is
+// volatile because one of them, global.TlsEnabled, is.
+//
+static VOID RegistryReadSwitch(HANDLE Key, PCWSTR Name, volatile BOOLEAN* Value)
+{
+    ULONG value = *Value;
+
+    RegistryReadUlong(Key, Name, &value);
+    *Value = (0 != value);
+}
+
+//
+// Reads a REG_DWORD of kilobytes into Bytes. TRUE only if there was one and
+// its bytes fit a ULONG.
+//
+static BOOLEAN RegistryReadKilobytes(HANDLE Key, PCWSTR Name, PULONG Bytes)
+{
+    ULONG kilobytes = MAXULONG;
+
+    RegistryReadUlong(Key, Name, &kilobytes);
+
+    if (kilobytes > MAXULONG / 1024)
+    {
+        return FALSE;
+    }
+
+    *Bytes = kilobytes * 1024;
+
+    return TRUE;
+}
+
+//
+// What ntifs.h asks of a read-ahead granularity: a power of two of at least
+// PAGE_SIZE.
+//
+static BOOLEAN RegistryValidGranularity(ULONG Granularity)
+{
+    return Granularity >= PAGE_SIZE && 0 == (Granularity & (Granularity - 1));
+}
+
+//
 // Opens <ServiceRegistryPath>\Parameters and reads every override into the
 // globals, PortOut, HostOut and DiskCachePathOut, at PASSIVE_LEVEL. DriverEntry
 // seeds the defaults first. String values are taken with or without a
@@ -173,9 +228,8 @@ static VOID RegistryCopyString(PUNICODE_STRING Output, const WCHAR* Value, USHOR
 // not an adaptive policy, so zero is the smallest setting rather than the
 // absence of one.
 //
-// Anything else is rejected unless it is a power of two of at least
-// PAGE_SIZE, which is what ntifs.h states the granularity must be, and its
-// bytes fit a ULONG. The value reaches Cc unexamined otherwise, and a
+// Anything else must be a granularity Cc accepts (RegistryValidGranularity).
+// The value reaches Cc unexamined otherwise, and a
 // plausible-looking 100 KB would hand it a number it does not accept; a
 // sweep is exactly where someone types one.
 //
@@ -219,89 +273,44 @@ VOID BlorgReadRegistryConfig(PUNICODE_STRING ServiceRegistryPath, PUNICODE_STRIN
         return;
     }
 
-    ULONG tlsEnabledValue = 0;
-    ULONG actualSize = 0;
+    RegistryReadSwitch(parametersKey, L"TlsEnabled", &global.TlsEnabled);
+    RegistryReadSwitch(parametersKey, L"ChangeFeed", &global.ChangeFeed);
+    RegistryReadSwitch(parametersKey, L"ReadAheadAdapt", &global.ReadAheadAdapt);
+    RegistryReadSwitch(parametersKey, L"ReadAheadSlackGrowth", &global.ReadAheadSlackGrowth);
 
-    if (NT_SUCCESS(RegistryReadValue(parametersKey, L"TlsEnabled", REG_DWORD, &tlsEnabledValue, sizeof(tlsEnabledValue), &actualSize)))
+    RegistryReadUlong(parametersKey, L"SubtreeEntries", &global.SubtreeEntries);
+    RegistryReadUlong(parametersKey, L"DiskCacheMb", &global.DiskCacheMb);
+
+    RegistryReadKilobytes(parametersKey, L"ReadFairBudgetKb", &global.ReadFairBudget);
+
+    ULONG fetches = 0;
+    RegistryReadUlong(parametersKey, L"ReadFairFetches", &fetches);
+
+    if (0 != fetches && READ_FAIR_MAX_FETCHES >= fetches)
     {
-        global.TlsEnabled = (0 != tlsEnabledValue);
+        global.ReadFairFetches = fetches;
     }
 
-    ULONG granularityKb = 0;
+    ULONG granularity;
 
-    if (NT_SUCCESS(RegistryReadValue(parametersKey, L"ReadAheadGranularityKb", REG_DWORD, &granularityKb, sizeof(granularityKb), &actualSize))
-        && granularityKb <= MAXULONG / 1024)
+    if (RegistryReadKilobytes(parametersKey, L"ReadAheadGranularityKb", &granularity) &&
+        (0 == granularity || RegistryValidGranularity(granularity)))
     {
-        const ULONG granularity = granularityKb * 1024;
-
-        if (0 == granularity ||
-            (granularity >= PAGE_SIZE && 0 == (granularity & (granularity - 1))))
-        {
-            global.ReadAheadGranularity = granularity;
-        }
+        global.ReadAheadGranularity = granularity;
     }
 
-    ULONG maxGranularityKb = 0;
-
-    if (NT_SUCCESS(RegistryReadValue(parametersKey, L"ReadAheadMaxGranularityKb", REG_DWORD, &maxGranularityKb, sizeof(maxGranularityKb), &actualSize))
-        && maxGranularityKb <= MAXULONG / 1024)
+    if (RegistryReadKilobytes(parametersKey, L"ReadAheadMaxGranularityKb", &granularity) &&
+        RegistryValidGranularity(granularity))
     {
-        const ULONG maxGranularity = maxGranularityKb * 1024;
-
-        if (maxGranularity >= PAGE_SIZE && 0 == (maxGranularity & (maxGranularity - 1)))
-        {
-            global.ReadAheadMaxGranularity = maxGranularity;
-        }
+        global.ReadAheadMaxGranularity = granularity;
     }
 
-    ULONG fairBudgetKb = 0;
-
-    if (NT_SUCCESS(RegistryReadValue(parametersKey, L"ReadFairBudgetKb", REG_DWORD, &fairBudgetKb, sizeof(fairBudgetKb), &actualSize))
-        && fairBudgetKb <= MAXULONG / 1024)
-    {
-        global.ReadFairBudget = fairBudgetKb * 1024;
-    }
-
-    ULONG adaptValue = 0;
-
-    if (NT_SUCCESS(RegistryReadValue(parametersKey, L"ReadAheadAdapt", REG_DWORD, &adaptValue, sizeof(adaptValue), &actualSize)))
-    {
-        global.ReadAheadAdapt = (0 != adaptValue);
-    }
-
-    ULONG changeFeedValue = 0;
-
-    if (NT_SUCCESS(RegistryReadValue(parametersKey, L"ChangeFeed", REG_DWORD, &changeFeedValue, sizeof(changeFeedValue), &actualSize)))
-    {
-        global.ChangeFeed = (0 != changeFeedValue);
-    }
-
-    ULONG subtreeEntries = 0;
-
-    if (NT_SUCCESS(RegistryReadValue(parametersKey, L"SubtreeEntries", REG_DWORD, &subtreeEntries, sizeof(subtreeEntries), &actualSize)))
-    {
-        global.SubtreeEntries = subtreeEntries;
-    }
-
-    ULONG diskCacheMb = 0;
-
-    if (NT_SUCCESS(RegistryReadValue(parametersKey, L"DiskCacheMb", REG_DWORD, &diskCacheMb, sizeof(diskCacheMb), &actualSize)))
-    {
-        global.DiskCacheMb = diskCacheMb;
-    }
-
+    ULONG actualSize;
     WCHAR diskCachePathValue[BLORGFS_REG_DISK_CACHE_PATH_MAX_CHARS];
 
     if (NT_SUCCESS(RegistryReadValue(parametersKey, L"DiskCachePath", REG_SZ, diskCachePathValue, sizeof(diskCachePathValue), &actualSize)))
     {
         RegistryCopyString(DiskCachePathOut, diskCachePathValue, RegistryStringChars(diskCachePathValue, actualSize));
-    }
-
-    ULONG slackGrowthValue = 0;
-
-    if (NT_SUCCESS(RegistryReadValue(parametersKey, L"ReadAheadSlackGrowth", REG_DWORD, &slackGrowthValue, sizeof(slackGrowthValue), &actualSize)))
-    {
-        global.ReadAheadSlackGrowth = (0 != slackGrowthValue);
     }
 
     UCHAR pinValue[TLS_HASH_LEN];

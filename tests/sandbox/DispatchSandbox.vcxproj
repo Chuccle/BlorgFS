@@ -117,7 +117,7 @@
     <ClCompile Include="FileInfoTest.cpp" />
     <ClCompile Include="DirCtrlTest.cpp" />
     <ClCompile Include="DevIoCtrlTest.cpp" />
-    <ClCompile Include="FspWorkQueueStressTest.cpp" />
+    <ClCompile Include="FspTest.cpp" />
     <ClCompile Include="DispatchSchedTest.cpp" />
     <ClCompile Include="DispatchStressTest.cpp" />
     <ClCompile Include="StatisticsTest.cpp" />
@@ -154,7 +154,7 @@
     <ClCompile Include="..\..\src\PathCache.c" />
     <ClCompile Include="..\..\src\ChangeFeed.c" />
     <ClCompile Include="..\..\src\DiskCacheIndex.c" />
-    <ClCompile Include="..\..\src\FspWorkQueue.c" />
+    <ClCompile Include="..\..\src\Fsp.c" />
     <ClCompile Include="..\..\src\CacheManager.c" />
     <ClCompile Include="..\..\src\Cleanup.c" />
     <ClCompile Include="..\..\src\Close.c" />
@@ -165,16 +165,18 @@
     <ClCompile Include="..\..\src\FileInfo.c" />
     <ClCompile Include="..\..\src\FlushBuffers.c" />
     <ClCompile Include="..\..\src\FsCtrl.c" />
-    <ClCompile Include="..\..\src\LockCtrl.c" />
     <ClCompile Include="..\..\src\Read.c" />
     <ClCompile Include="..\..\src\Security.c" />
-    <ClCompile Include="..\..\src\Shutdown.c" />
     <ClCompile Include="..\..\src\VolumeInfo.c" />
-    <ClCompile Include="..\..\src\Write.c" />
     <ClCompile Include="..\..\src\TlsHandshake.c" />
     <ClCompile Include="..\..\src\Structs.c" />
     <ClCompile Include="..\..\src\Client.c" />
     <ClCompile Include="..\..\src\Tls.c" />
+    <ClCompile Include="..\..\src\TlsRecord.c" />
+    <ClCompile Include="..\..\src\DirInfo.c" />
+    <ClCompile Include="..\..\src\Driver.c" />
+    <ClCompile Include="DriverModel.c" />
+    <ClCompile Include="DriverTest.cpp" />
     <ClCompile Include="..\..\third_party\picohttpparser\picohttpparser.c" />
     <ClCompile Include="..\..\third_party\flatcc\src\runtime\verifier.c" />
     <ClCompile Include="..\..\third_party\googletest\googletest\src\gtest-all.cc" />
@@ -183,6 +185,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="SubtreeResponse.h" />
+    <ClInclude Include="InsertUnderVcb.h" />
     <ClInclude Include="KernelModel.h" />
     <ClInclude Include="NtShim.h" />
     <ClInclude Include="FsRtlShim.h" />

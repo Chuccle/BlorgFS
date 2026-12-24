@@ -29,6 +29,8 @@ extern "C" {
 #include "Scheduler.h"
 }
 
+#include "InsertUnderVcb.h"
+
 namespace
 {
 
@@ -267,7 +269,7 @@ void PinProofSetup(void* Parameter)
 
     PCOMMON_CONTEXT node = nullptr;
 
-    if (!NT_SUCCESS(BlorgInsertByPath(proof->Root, &proof->Path, &meta, proof->Volume, &node)) || !node)
+    if (!NT_SUCCESS(InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node)) || !node)
     {
         return;
     }
@@ -406,7 +408,7 @@ void DirectoryPinProofSetup(void* Parameter)
 
     PCOMMON_CONTEXT node = nullptr;
 
-    if (!NT_SUCCESS(BlorgInsertByPath(proof->Root, &proof->Path, &meta, proof->Volume, &node)) || !node)
+    if (!NT_SUCCESS(InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node)) || !node)
     {
         return;
     }
@@ -772,7 +774,7 @@ void RevivalProofSetup(void* Parameter)
 
     PCOMMON_CONTEXT node = nullptr;
 
-    if (!NT_SUCCESS(BlorgInsertByPath(proof->Root, &proof->Path, &meta, proof->Volume, &node)) || !node)
+    if (!NT_SUCCESS(InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node)) || !node)
     {
         return;
     }
@@ -1113,7 +1115,7 @@ void DropProofSetup(void* Parameter)
     PDCB root = BlorgGetVolumeDeviceExtension(proof->Volume)->RootDcb;
     PCOMMON_CONTEXT node = nullptr;
 
-    if (!NT_SUCCESS(BlorgInsertByPath(root, &proof->Path, &meta, proof->Volume, &node)) || !node)
+    if (!NT_SUCCESS(InsertUnderVcb(root, &proof->Path, &meta, proof->Volume, &node)) || !node)
     {
         return;
     }

@@ -25,11 +25,14 @@
 #include <climits>
 #include <cstdio>
 #include <cwchar>
+#include <string>
 #include <vector>
 
 extern "C" {
 #include "..\..\src\Driver.h"
 }
+
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -124,7 +127,7 @@ protected:
         UNICODE_STRING name = Path(path);
         PCOMMON_CONTEXT node = nullptr;
 
-        EXPECT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &name, &meta, Volume, &node));
+        EXPECT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
 
         if (node)
         {
@@ -153,6 +156,21 @@ protected:
 ///////////////////////////////////////////////////////////////////////////
 
 //
+// The lock BlorgInsertByPath asserts its caller holds, shown to be checked:
+// every other test here inserts through a helper that takes it.
+//
+TEST_F(NodeTableTest, AnInsertWithoutTheVcbResourceIsReported)
+{
+    UNICODE_STRING name = Path(L"\\unlocked.bin");
+    DIRECTORY_ENTRY_METADATA meta = {};
+    PCOMMON_CONTEXT node = nullptr;
+
+    KmExpectViolation(KmViolationLifetime);
+    EXPECT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &name, &meta, Volume, &node));
+    EXPECT_EQ(KmViolationLifetime, KmTakeViolation());
+}
+
+//
 // An unpublished node must not be findable. Publication is what makes a
 // node visible to the lock-free open path, and a node visible before it
 // is fully built is the classic cold-open race.
@@ -165,7 +183,7 @@ TEST_F(NodeTableTest, UnpublishedNodeIsNotFound)
     UNICODE_STRING name = Path(L"\\a\\b.txt");
     PCOMMON_CONTEXT node = nullptr;
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &name, &meta, Volume, &node));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
     ASSERT_NE(nullptr, node);
 
     EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&name))
@@ -620,7 +638,7 @@ static void ShardThread(void* Parameter)
 
         PCOMMON_CONTEXT node = nullptr;
 
-        if (!NT_SUCCESS(BlorgInsertByPath(ShardRoot, &name, &meta, ShardVolume, &node)) || !node)
+        if (!NT_SUCCESS(InsertUnderVcb(ShardRoot, &name, &meta, ShardVolume, &node)) || !node)
         {
             continue;
         }
@@ -717,7 +735,7 @@ TEST_F(NodeTableTest, TeardownCompletedBeforeALateKickRefusesToQueueTheFreedWork
 
     PCOMMON_CONTEXT node = nullptr;
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &name, &meta, Volume, &node));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
     ASSERT_NE(nullptr, node);
 
     BlorgNodeTablePublish(node);
@@ -789,7 +807,7 @@ TEST_F(NodeTableTest, ChildrenSharingAChainAreFoundUnderTheirOwnParent)
         UNICODE_STRING dirPath = Path(dir);
         PCOMMON_CONTEXT parent = nullptr;
 
-        ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &dirPath, &dirMeta, Volume, &parent));
+        ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &dirPath, &dirMeta, Volume, &parent));
         ASSERT_NE(nullptr, parent);
 
         ULONG bucket = BlorgNodeChildBucket(C_CAST(PDCB, parent), &leaf);
@@ -824,8 +842,8 @@ TEST_F(NodeTableTest, ChildrenSharingAChainAreFoundUnderTheirOwnParent)
     PCOMMON_CONTEXT aFile = nullptr;
     PCOMMON_CONTEXT bFile = nullptr;
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &aChildPath, &fileMeta, Volume, &aFile));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &bChildPath, &fileMeta, Volume, &bFile));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &aChildPath, &fileMeta, Volume, &aFile));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &bChildPath, &fileMeta, Volume, &bFile));
     ASSERT_NE(nullptr, aFile);
     ASSERT_NE(nullptr, bFile);
 
@@ -858,7 +876,7 @@ TEST_F(NodeTableTest, AFreedChildLeavesTheChildIndex)
     UNICODE_STRING dirPath = Path(L"\\gone");
     PCOMMON_CONTEXT file = nullptr;
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &filePath, &meta, Volume, &file));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &filePath, &meta, Volume, &file));
     ASSERT_NE(nullptr, file);
 
     PCOMMON_CONTEXT dir = BlorgSearchByPath(Root, &dirPath);
@@ -876,9 +894,66 @@ TEST_F(NodeTableTest, AFreedChildLeavesTheChildIndex)
 
     PCOMMON_CONTEXT again = nullptr;
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &filePath, &meta, Volume, &again));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &filePath, &meta, Volume, &again));
     EXPECT_NE(nullptr, again);
     EXPECT_EQ(again, BlorgSearchByPath(Root, &filePath));
+}
+
+//
+// The two path helpers every other file splits and joins paths through, at
+// their edges: the root, which ends in the separator every other path only
+// contains, and the byte the buffer runs out on.
+//
+TEST_F(NodeTableTest, SplitPathFindsTheParentAndTheLeaf)
+{
+    const struct
+    {
+        const wchar_t* Path;
+        BOOLEAN Splits;
+        const wchar_t* Parent;
+        const wchar_t* Leaf;
+    } cases[] =
+    {
+        { L"\\media\\clip.bin", TRUE, L"\\media", L"clip.bin" },
+        { L"\\media", TRUE, L"\\", L"media" },
+        { L"media", TRUE, L"", L"media" },
+        { L"\\", FALSE, L"", L"" },
+        { L"\\media\\", FALSE, L"", L"" },
+        { L"", FALSE, L"", L"" },
+    };
+
+    for (const auto& c : cases)
+    {
+        UNICODE_STRING path = Path(c.Path);
+        UNICODE_STRING parent = {};
+        UNICODE_STRING leaf = {};
+
+        ASSERT_EQ(c.Splits, BlorgSplitPath(&path, &parent, &leaf)) << c.Path;
+
+        if (c.Splits)
+        {
+            EXPECT_EQ(std::wstring(c.Parent), std::wstring(parent.Buffer, parent.Length / sizeof(WCHAR)));
+            EXPECT_EQ(std::wstring(c.Leaf), std::wstring(leaf.Buffer, leaf.Length / sizeof(WCHAR)));
+        }
+    }
+}
+
+TEST_F(NodeTableTest, AppendComponentAddsOneSeparatorAndStopsAtTheCapacity)
+{
+    WCHAR buffer[7] = L"\\";
+    UNICODE_STRING path = { sizeof(WCHAR), 6 * sizeof(WCHAR), buffer };
+
+    buffer[6] = L'#';
+
+    ASSERT_TRUE(BlorgAppendPathComponent(&path, L"ab", 2));
+    EXPECT_EQ(std::wstring(L"\\ab"), std::wstring(path.Buffer, path.Length / sizeof(WCHAR)));
+
+    EXPECT_FALSE(BlorgAppendPathComponent(&path, L"cde", 3));
+    EXPECT_EQ(3 * sizeof(WCHAR), path.Length) << "a refused append leaves the path alone";
+
+    ASSERT_TRUE(BlorgAppendPathComponent(&path, L"cd", 2));
+    EXPECT_EQ(std::wstring(L"\\ab\\cd"), std::wstring(path.Buffer, path.Length / sizeof(WCHAR)));
+    EXPECT_EQ(L'#', buffer[6]);
 }
 
 } // namespace

@@ -27,12 +27,60 @@
 
 BOOLEAN ShimTraceEnabled = FALSE;
 
+//
+// Kernel APCs are disabled by the driver's own entry points, and a test that
+// calls past them is standing in for one, so a lock taken with APCs enabled
+// is reported only where nothing can have disabled them for the driver: on
+// the thread of a work item or a network completion.
+//
 VOID KeEnterCriticalRegion(VOID)
 {
     KmRequireIrqlAtMost(APC_LEVEL, "KeEnterCriticalRegion");
+    KmApcState()->Disabled++;
 }
 
-VOID KeLeaveCriticalRegion(VOID) {}
+VOID KeLeaveCriticalRegion(VOID)
+{
+    KmApcState()->Disabled--;
+}
+
+BOOLEAN KeAreApcsDisabled(VOID)
+{
+    const KM_APC_STATE* apc = KmApcState();
+
+    return !apc->OnBareThread || apc->Disabled > 0;
+}
+
+VOID ShimRequireApcsDisabled(const char* Api)
+{
+    if (!KeAreApcsDisabled())
+    {
+        KmReportViolation(KmViolationIrql, "%s called with kernel APCs enabled", Api);
+    }
+}
+
+KM_APC_STATE ShimEnterBareThread(VOID)
+{
+    KM_APC_STATE* apc = KmApcState();
+    const KM_APC_STATE outer = *apc;
+
+    apc->Disabled = 0;
+    apc->OnBareThread = TRUE;
+
+    return outer;
+}
+
+VOID ShimLeaveBareThread(KM_APC_STATE Outer)
+{
+    KM_APC_STATE* apc = KmApcState();
+
+    if (0 != apc->Disabled)
+    {
+        KmReportViolation(KmViolationIrql, "a routine returned %ld critical regions off balance", apc->Disabled);
+    }
+
+    *apc = Outer;
+}
 
 ///////////////////////////////////////////////////////////////////////////
 // Pool
@@ -379,11 +427,17 @@ VOID KeInitializeTimer(PKTIMER Timer)
 
 BOOLEAN KeSetTimer(PKTIMER Timer, LARGE_INTEGER DueTime, PKDPC Dpc)
 {
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Timer, sizeof(*Timer), 1);
+
     return KmSetTimer((KM_TIMER*)Timer, DueTime.QuadPart, (KM_DPC*)Dpc);
 }
 
 BOOLEAN KeCancelTimer(PKTIMER Timer)
 {
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Timer, sizeof(*Timer), 1);
+
     return KmCancelTimer((KM_TIMER*)Timer);
 }
 
@@ -391,9 +445,13 @@ BOOLEAN KeCancelTimer(PKTIMER Timer)
 // Events
 ///////////////////////////////////////////////////////////////////////////
 
+static SRWLOCK EventLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE EventSignalled = CONDITION_VARIABLE_INIT;
+
 VOID KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State)
 {
-    Event->Handle = CreateEventW(NULL, (NotificationEvent == Type), State, NULL);
+    Event->AutoReset = (SynchronizationEvent == Type);
+    Event->Signalled = State;
 }
 
 LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
@@ -401,58 +459,119 @@ LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
     (void)Increment;
     (void)Wait;
 
-    KmSchedNoteFootprint(Event, sizeof(*Event), 1);
-    SetEvent(Event->Handle);
-    return 0;
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Event, 1, 1);
+
+    AcquireSRWLockExclusive(&EventLock);
+    const LONG previous = Event->Signalled;
+    Event->Signalled = 1;
+    ReleaseSRWLockExclusive(&EventLock);
+    WakeAllConditionVariable(&EventSignalled);
+
+    KmSchedNoteRelease(Event);
+
+    return previous;
 }
 
 VOID KeClearEvent(PKEVENT Event)
 {
-    KmSchedNoteFootprint(Event, sizeof(*Event), 1);
-    ResetEvent(Event->Handle);
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Event, 1, 1);
+
+    AcquireSRWLockExclusive(&EventLock);
+    Event->Signalled = 0;
+    ReleaseSRWLockExclusive(&EventLock);
+}
+
+static int EventSignalledPredicate(void* Context)
+{
+    return 0 != ((PKEVENT)Context)->Signalled;
+}
+
+static void EventClaim(void* Context)
+{
+    PKEVENT event = (PKEVENT)Context;
+
+    KmSchedNoteAcquire(event);
+
+    if (event->AutoReset)
+    {
+        event->Signalled = 0;
+    }
 }
 
 //
-// A real wait, because the drain paths under test are genuinely
-// cross-thread: the completion that satisfies the wait runs on the
-// transport thread. Waiting for real is what makes a quiescence test
-// mean something.
+// Object is an event, or a system thread, which starts with one
+// (DispatchModel.c).
 //
-NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PVOID Timeout)
+// A wait with a timeout polls: it is answered as things stand when it is
+// reached. Under exploration that loses nothing, since the schedules where
+// the signal comes first are explored too, but a body must not leave a loop
+// of such waits with nothing to end it. A wait without one blocks, as a step
+// of the exploration or for real.
+//
+NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
 {
     (void)Reason;
     (void)Mode;
     (void)Alertable;
-    (void)Timeout;
+
+    PKEVENT event = (PKEVENT)Object;
 
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeWaitForSingleObject");
 
     if (KmSchedActive())
     {
-        //
-        // A real wait would park the host thread with every modelled
-        // fiber on it: nothing could ever signal the event. No explored
-        // body waits today; fail loudly rather than hang if one appears.
-        //
-        KmReportViolation(KmViolationLifetime,
-            "KeWaitForSingleObject under systematic exploration");
+        KmSchedAtomicYield();
+        KmSchedNoteFootprint(event, 1, 1);
+
+        if (Timeout && !event->Signalled)
+        {
+            return STATUS_TIMEOUT;
+        }
+
+        KmSchedWaitUntilClaim(EventSignalledPredicate, event, EventClaim, event, "event");
         return STATUS_SUCCESS;
     }
-
-    PKEVENT event = (PKEVENT)Object;
 
     //
     // Bounded rather than INFINITE: a driver bug that never signals
     // should fail the test with a diagnostic, not hang the suite until
     // someone kills it.
     //
-    if (WAIT_OBJECT_0 != WaitForSingleObject(event->Handle, 30000))
+    const ULONGLONG deadline = GetTickCount64() + 30000;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    AcquireSRWLockExclusive(&EventLock);
+
+    while (!event->Signalled)
+    {
+        const ULONGLONG now = GetTickCount64();
+
+        if (Timeout || now >= deadline)
+        {
+            status = STATUS_TIMEOUT;
+            break;
+        }
+
+        SleepConditionVariableSRW(&EventSignalled, &EventLock, (DWORD)(deadline - now), 0);
+    }
+
+    if (STATUS_SUCCESS == status && event->AutoReset)
+    {
+        event->Signalled = 0;
+    }
+
+    ReleaseSRWLockExclusive(&EventLock);
+
+    if (STATUS_SUCCESS != status && !Timeout)
     {
         KmReportViolation(KmViolationLifetime,
             "KeWaitForSingleObject timed out -- a drain never completed");
+        return STATUS_SUCCESS;
     }
 
-    return STATUS_SUCCESS;
+    return status;
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -594,7 +713,7 @@ VOID IoFreeMdl(PMDL Mdl)
     free(Mdl);
 }
 
-VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE AccessMode, ULONG Operation)
+VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE AccessMode, LOCK_OPERATION Operation)
 {
     (void)AccessMode;
     (void)Operation;
@@ -695,9 +814,79 @@ VOID IoSetCompletionRoutine(PIRP Irp, PIO_COMPLETION_ROUTINE Routine, PVOID Cont
     Irp->CompletionContext = Context;
 }
 
+//
+// The request this thread's dispatch routine was handed and has not yet
+// returned from.
+//
+#define DISPATCHING_SLOT 1
+
+//
+// How much of its buffer a request lets the driver answer with, or MAXULONG
+// for one whose Information is not a count of bytes returned.
+//
+static ULONG ReplyRoom(const IO_STACK_LOCATION* IrpSp)
+{
+    switch (IrpSp->MajorFunction)
+    {
+        case IRP_MJ_READ:                     return IrpSp->Parameters.Read.Length;
+        case IRP_MJ_QUERY_INFORMATION:        return IrpSp->Parameters.QueryFile.Length;
+        case IRP_MJ_QUERY_VOLUME_INFORMATION: return IrpSp->Parameters.QueryVolume.Length;
+        case IRP_MJ_DIRECTORY_CONTROL:        return IrpSp->Parameters.QueryDirectory.Length;
+        case IRP_MJ_DEVICE_CONTROL:           return IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
+        case IRP_MJ_FILE_SYSTEM_CONTROL:      return IrpSp->Parameters.FileSystemControl.OutputBufferLength;
+        default:                              return MAXULONG;
+    }
+}
+
+//
+// What the I/O manager relies on when a driver gives a request back. One
+// that outlives its dispatch routine must have been marked pending. No
+// status may say it is still in progress. The bytes it claims are copied to
+// the caller unless the status is an error, so more than the buffer holds
+// would hand over pool past its end. No lock may be held, since a filter
+// above runs its own code here, and may send another request.
+//
+static void RequireCompletable(PIRP Irp)
+{
+    if (KmLocksHeld() > 0)
+    {
+        KmReportViolation(KmViolationLockOrder, "IoCompleteRequest with a lock held");
+    }
+
+    if (STATUS_PENDING == Irp->IoStatus.Status)
+    {
+        KmReportViolation(KmViolationLifetime, "IoCompleteRequest with STATUS_PENDING in the IRP");
+    }
+
+    if (!Irp->Dispatched)
+    {
+        return;
+    }
+
+    if (KmGetThreadScratch(DISPATCHING_SLOT) != Irp && !BooleanFlagOn(Irp->StackLocation->Control, SL_PENDING_RETURNED))
+    {
+        KmReportViolation(KmViolationLifetime, "an IRP completed after its dispatch routine without being marked pending");
+    }
+
+    if (!NT_ERROR(Irp->IoStatus.Status) && Irp->IoStatus.Information > ReplyRoom(Irp->StackLocation))
+    {
+        KmReportViolation(KmViolationLifetime, "an IRP completed with more bytes than its buffer holds");
+    }
+}
+
+//
+// Only the IRPs the driver allocates have a completion routine here. It must
+// keep the IRP, which has nowhere further to go, and may have freed it.
+//
+// The I/O manager frees any other once it is completed. The test keeps the
+// IRP to look at its result, so what a driver still holding the stack
+// location could follow is poisoned instead.
+//
 VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
 {
     (void)PriorityBoost;
+
+    KmRequireIrqlAtMost(DISPATCH_LEVEL, "IoCompleteRequest");
 
     Irp->CompletionCount++;
 
@@ -707,13 +896,62 @@ VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
         return;
     }
 
+    RequireCompletable(Irp);
+
+    if (Irp->Dispatched)
+    {
+        KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+
+        memset(&Irp->StackLocation->FileObject, 0xDD, sizeof(Irp->StackLocation->FileObject));
+        memset(&Irp->StackLocation->DeviceObject, 0xDD, sizeof(Irp->StackLocation->DeviceObject));
+        memset(&Irp->StackLocation->Parameters, 0xDD, sizeof(Irp->StackLocation->Parameters));
+    }
+
     Irp->Completed = TRUE;
     Irp->Outstanding = FALSE;
 
-    if (Irp->CompletionRoutine)
+    if (Irp->CompletionRoutine && STATUS_MORE_PROCESSING_REQUIRED != Irp->CompletionRoutine(NULL, Irp, Irp->CompletionContext))
     {
-        Irp->CompletionRoutine(NULL, Irp, Irp->CompletionContext);
+        KmReportViolation(KmViolationLifetime,
+            "the completion routine of an IRP the driver allocated let the I/O manager complete it");
     }
+}
+
+//
+// STATUS_PENDING and the mark go together: either without the other has the
+// request finished twice or never. Any other status is the one the IRP was
+// completed with, and it was completed.
+//
+// The IRP is the test's own, so it is there to look at however soon another
+// thread completed it.
+//
+NTSTATUS ShimCallDriver(PDRIVER_DISPATCH Dispatch, PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    void* const outer = KmGetThreadScratch(DISPATCHING_SLOT);
+
+    Irp->Dispatched = TRUE;
+    KmSetThreadScratch(DISPATCHING_SLOT, Irp);
+
+    const NTSTATUS status = Dispatch(DeviceObject, Irp);
+
+    KmSetThreadScratch(DISPATCHING_SLOT, outer);
+
+    const BOOLEAN marked = BooleanFlagOn(Irp->StackLocation->Control, SL_PENDING_RETURNED);
+
+    if ((STATUS_PENDING == status) != marked)
+    {
+        KmReportViolation(KmViolationLifetime, marked ?
+            "a dispatch routine marked its IRP pending and returned another status" :
+            "a dispatch routine returned STATUS_PENDING for an IRP it did not mark");
+    }
+
+    if (STATUS_PENDING != status && (!Irp->Completed || status != Irp->IoStatus.Status))
+    {
+        KmReportViolation(KmViolationLifetime,
+            "a dispatch routine returned a status its IRP was not completed with");
+    }
+
+    return status;
 }
 
 //
@@ -725,6 +963,9 @@ VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
 //
 BOOLEAN IoCancelIrp(PIRP Irp)
 {
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+
     if (Irp->Freed)
     {
         KmReportViolation(KmViolationLifetime, "IoCancelIrp on a freed IRP -- use after free");
@@ -737,14 +978,12 @@ BOOLEAN IoCancelIrp(PIRP Irp)
 }
 
 //
-// In the kernel this ORs SL_PENDING_RETURNED into the current stack
-// location. Here it just records the fact, so a test can assert that
-// every asynchronously-completed request was marked -- the contract whose
-// violation is invisible until a filter sits above the driver.
+// The mark is in the stack location, which is no longer the driver's once
+// the IRP is completed.
 //
 VOID IoMarkIrpPending(PIRP Irp)
 {
-    Irp->PendingReturned = TRUE;
+    IoGetCurrentIrpStackLocation(Irp)->Control |= SL_PENDING_RETURNED;
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -785,50 +1024,24 @@ BOOLEAN RtlEqualString(const STRING* String1, const STRING* String2, BOOLEAN Cas
     return TRUE;
 }
 
-NTSTATUS RtlUnicodeStringToUTF8String(PUTF8_STRING Destination, const UNICODE_STRING* Source, BOOLEAN AllocateDestination)
+//
+// A NULL Destination asks for the size, as the kernel's does.
+//
+NTSTATUS RtlUnicodeToUTF8N(PCHAR Destination, ULONG MaxBytes, PULONG ActualBytes, PCWCH Source, ULONG SourceBytes)
 {
-    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlUnicodeStringToUTF8String");
+    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlUnicodeToUTF8N");
 
-    if (!AllocateDestination)
+    const int chars = (int)(SourceBytes / sizeof(WCHAR));
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, Source, chars, Destination, Destination ? (int)MaxBytes : 0, NULL, NULL);
+
+    if (0 == bytes && chars > 0)
     {
-        return STATUS_INVALID_PARAMETER;
+        return STATUS_BUFFER_TOO_SMALL;
     }
 
-    int chars = (int)(Source->Length / sizeof(WCHAR));
-    int needed = WideCharToMultiByte(CP_UTF8, 0, Source->Buffer, chars, NULL, 0, NULL, NULL);
-
-    if (needed < 0 || needed > 0xFFFF)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    char* buffer = (char*)malloc((size_t)needed + 1);
-
-    if (!buffer)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    if (needed > 0)
-    {
-        WideCharToMultiByte(CP_UTF8, 0, Source->Buffer, chars, buffer, needed, NULL, NULL);
-    }
-
-    buffer[needed] = '\0';
-
-    Destination->Buffer = buffer;
-    Destination->Length = (USHORT)needed;
-    Destination->MaximumLength = (USHORT)(needed + 1);
+    *ActualBytes = (ULONG)bytes;
 
     return STATUS_SUCCESS;
-}
-
-VOID RtlFreeUTF8String(PUTF8_STRING Utf8String)
-{
-    free(Utf8String->Buffer);
-    Utf8String->Buffer = NULL;
-    Utf8String->Length = 0;
-    Utf8String->MaximumLength = 0;
 }
 
 NTSTATUS RtlUTF8ToUnicodeN(PWSTR Destination, ULONG MaxBytes, PULONG ActualBytes, const CHAR* Source, ULONG SourceBytes)
@@ -854,122 +1067,47 @@ NTSTATUS RtlStringCbLengthA(const char* Source, SIZE_T MaxLength, SIZE_T* Length
 }
 
 //
-// %wZ is kernel-only, so the format is rewritten as it is walked: each
-// %wZ consumes a PUNICODE_STRING and expands to its UTF-8 bytes. Client.c
-// builds every request line through this, so a wrong expansion here would
-// invalidate every request-shape assertion in the suite.
+// The kernel's holds to PASSIVE_LEVEL because a %wZ or %S in its format
+// touches paged code.
 //
 NTSTATUS RtlStringCbPrintfA(char* Destination, SIZE_T DestinationBytes, const char* Format, ...)
 {
-    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlStringCbPrintfA(%wZ)");
+    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlStringCbPrintfA");
 
     va_list args;
     va_start(args, Format);
 
-    char* out = Destination;
-    SIZE_T remaining = DestinationBytes;
-    const char* cursor = Format;
+    int written = _vsnprintf_s(Destination, DestinationBytes, _TRUNCATE, Format, args);
 
-    while (*cursor)
-    {
-        if (cursor[0] == '%' && cursor[1] == 'w' && cursor[2] == 'Z')
-        {
-            const UNICODE_STRING* value = va_arg(args, const UNICODE_STRING*);
-            UTF8_STRING utf8;
-
-            if (!NT_SUCCESS(RtlUnicodeStringToUTF8String(&utf8, value, TRUE)))
-            {
-                va_end(args);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            if (utf8.Length + 1u > remaining)
-            {
-                RtlFreeUTF8String(&utf8);
-                va_end(args);
-                return STATUS_BUFFER_OVERFLOW;
-            }
-
-            memcpy(out, utf8.Buffer, utf8.Length);
-            out += utf8.Length;
-            remaining -= utf8.Length;
-
-            RtlFreeUTF8String(&utf8);
-            cursor += 3;
-            continue;
-        }
-
-        if (cursor[0] == '%')
-        {
-            char spec[16] = { 0 };
-            int specLen = 0;
-
-            spec[specLen++] = *cursor++;
-
-            while (*cursor && specLen < 15 && !strchr("diouxXeEfgGaAcspn%", *cursor))
-            {
-                spec[specLen++] = *cursor++;
-            }
-
-            if (*cursor && specLen < 15)
-            {
-                spec[specLen++] = *cursor++;
-            }
-
-            int written = 0;
-
-            if (0 == strcmp(spec, "%%"))
-            {
-                written = _snprintf_s(out, remaining, _TRUNCATE, "%%");
-            }
-            else if (strstr(spec, "s"))
-            {
-                written = _snprintf_s(out, remaining, _TRUNCATE, spec, va_arg(args, const char*));
-            }
-            else if (strstr(spec, "z") || strstr(spec, "I"))
-            {
-                written = _snprintf_s(out, remaining, _TRUNCATE, spec, va_arg(args, size_t));
-            }
-            else
-            {
-                written = _snprintf_s(out, remaining, _TRUNCATE, spec, va_arg(args, int));
-            }
-
-            if (written < 0)
-            {
-                va_end(args);
-                return STATUS_BUFFER_OVERFLOW;
-            }
-
-            out += written;
-            remaining -= (SIZE_T)written;
-            continue;
-        }
-
-        if (remaining <= 1)
-        {
-            va_end(args);
-            return STATUS_BUFFER_OVERFLOW;
-        }
-
-        *out++ = *cursor++;
-        remaining--;
-    }
-
-    if (0 == remaining)
-    {
-        va_end(args);
-        return STATUS_BUFFER_OVERFLOW;
-    }
-
-    *out = '\0';
     va_end(args);
 
-    return STATUS_SUCCESS;
+    return (written < 0) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
 }
+
+NTSTATUS RtlStringCbPrintfExA(char* Destination, SIZE_T DestinationBytes, char** End, SIZE_T* Remaining, ULONG Flags, const char* Format, ...)
+{
+    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlStringCbPrintfExA");
+
+    va_list args;
+    va_start(args, Format);
+
+    const HRESULT result = StringCbVPrintfExA(Destination, DestinationBytes, End, Remaining, Flags, Format, args);
+
+    va_end(args);
+
+    return SUCCEEDED(result) ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
+}
+
+#define SHIM_DEFAULT_REMAINING_STACK (16 * 1024)
+
+static SIZE_T RemainingStack = SHIM_DEFAULT_REMAINING_STACK;
+static BOOLEAN StackExpansionFailPending = FALSE;
 
 VOID ShimReset(VOID)
 {
+    RemainingStack = SHIM_DEFAULT_REMAINING_STACK;
+    StackExpansionFailPending = FALSE;
+
     ShimSuppressCrashDialogs();
 
     KmReset();
@@ -1180,8 +1318,11 @@ ULONG ShimDrainWorkItems(VOID)
         unsigned char saved = KmGetIrql();
         KmSetIrql(PASSIVE_LEVEL);
 
+        const KM_APC_STATE outer = ShimEnterBareThread();
+
         item->Routine(item->DeviceObject, item->Context);
 
+        ShimLeaveBareThread(outer);
         KmSetIrql(saved);
         ran++;
     }
@@ -1285,9 +1426,6 @@ VOID WriteULongToMode(volatile ULONG* Destination, ULONG Value, KPROCESSOR_MODE 
     *Destination = Value;
 }
 
-static SIZE_T RemainingStack = 16 * 1024;
-static BOOLEAN StackExpansionFailPending = FALSE;
-
 SIZE_T IoGetRemainingStackSize(VOID)
 {
     return RemainingStack;
@@ -1335,73 +1473,13 @@ NTSTATUS KeExpandKernelStackAndCalloutEx(
     return STATUS_SUCCESS;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Cancel-safe queue
-///////////////////////////////////////////////////////////////////////////
-
-NTSTATUS IoCsqInitialize(
-    PIO_CSQ Csq,
-    IO_CSQ_INSERT_IRP* CsqInsertIrp,
-    IO_CSQ_REMOVE_IRP* CsqRemoveIrp,
-    IO_CSQ_PEEK_NEXT_IRP* CsqPeekNextIrp,
-    IO_CSQ_ACQUIRE_LOCK* CsqAcquireLock,
-    IO_CSQ_RELEASE_LOCK* CsqReleaseLock,
-    IO_CSQ_COMPLETE_CANCELED_IRP* CsqCompleteCanceledIrp)
-{
-    Csq->CsqInsertIrp = CsqInsertIrp;
-    Csq->CsqRemoveIrp = CsqRemoveIrp;
-    Csq->CsqPeekNextIrp = CsqPeekNextIrp;
-    Csq->CsqAcquireLock = CsqAcquireLock;
-    Csq->CsqReleaseLock = CsqReleaseLock;
-    Csq->CsqCompleteCanceledIrp = CsqCompleteCanceledIrp;
-
-    return STATUS_SUCCESS;
-}
-
-//
-// The kernel marks the IRP pending here, inside the queue lock, before the
-// driver's insert callback runs. A driver that additionally calls
-// IoMarkIrpPending around this is double-marking -- which is why the model
-// does it rather than leaving it to the caller to imitate.
-//
-// DriverContext[3] is the queue's while the IRP is in it, as the kernel's
-// is: it holds the context, or the queue itself, and removal clears it.
-// Anything a driver keeps there is gone by the time a worker dequeues it.
-//
-VOID IoCsqInsertIrp(PIO_CSQ Csq, PIRP Irp, PIO_CSQ_IRP_CONTEXT Context)
-{
-    KIRQL irql = 0;
-
-    Csq->CsqAcquireLock(Csq, &irql);
-
-    IoMarkIrpPending(Irp);
-    Irp->Tail.Overlay.DriverContext[3] = Context ? (PVOID)Context : (PVOID)Csq;
-    Csq->CsqInsertIrp(Csq, Irp);
-
-    Csq->CsqReleaseLock(Csq, irql);
-}
-
-PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext)
-{
-    KIRQL irql = 0;
-
-    Csq->CsqAcquireLock(Csq, &irql);
-
-    PIRP irp = Csq->CsqPeekNextIrp(Csq, NULL, PeekContext);
-
-    if (irp)
-    {
-        Csq->CsqRemoveIrp(Csq, irp);
-        irp->Tail.Overlay.DriverContext[3] = NULL;
-    }
-
-    Csq->CsqReleaseLock(Csq, irql);
-
-    return irp;
-}
-
 PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP Irp)
 {
+    if (Irp->Completed)
+    {
+        KmReportViolation(KmViolationLifetime, "an IRP was used after it was completed");
+    }
+
     return Irp->StackLocation;
 }
 
@@ -1410,6 +1488,9 @@ POBJECT_TYPE* PsThreadType = &PsThreadTypeObject;
 
 static OBJECT_TYPE* IoFileObjectTypeObject = (OBJECT_TYPE*)&IoFileObjectTypeObject;
 POBJECT_TYPE* IoFileObjectType = &IoFileObjectTypeObject;
+
+ULONG KeGetCurrentProcessorIndex(VOID) { return 0; }
+ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return 1; }
 
 //
 // A monotonic counter with a fixed frequency. Statistics.c divides by the
@@ -1450,7 +1531,7 @@ PEPROCESS PsGetCurrentProcess(VOID)
 
 //
 // Top-level IRP is per-thread in the kernel and must be per-thread here:
-// the recursion guards in Util.h and FspWorkQueue.h exist to tell a
+// the recursion guards in Util.h and Fsp.h exist to tell a
 // re-entrant call apart from a fresh request, and a shared global would
 // make two sandbox threads see each other's re-entrancy.
 //
@@ -1489,14 +1570,6 @@ BOOLEAN FsRtlFastCheckLockForRead(
     return TRUE;
 }
 
-BOOLEAN FsRtlFastCheckLockForWrite(
-    PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
-    ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId)
-{
-    (void)FileLock; (void)FileOffset; (void)Length;
-    (void)Key; (void)FileObject; (void)ProcessId;
-    return TRUE;
-}
 
 //
 // The well-known SIDs the driver names, laid out as the kernel's are, so

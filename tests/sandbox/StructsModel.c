@@ -111,14 +111,6 @@ NTSTATUS FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING FirstName, PUNICO
     return STATUS_SUCCESS;
 }
 
-//
-// Driver.h declares the driver-wide global as extern; Driver.c defines it,
-// and Driver.c is not one of the translation units under test. One
-// definition here serves every sandbox target, and it is the driver's own
-// struct rather than a stand-in, so a field added to it appears here too.
-//
-struct GLOBAL global;
-
 ///////////////////////////////////////////////////////////////////////////
 // Volume scaffolding
 ///////////////////////////////////////////////////////////////////////////
@@ -144,22 +136,23 @@ typedef struct _MODEL_DEVICE_OBJECT
 
 static MODEL_DEVICE_OBJECT* ModelDevice = NULL;
 
+//
+// The one oplock request granted on the volume and not yet broken.
+//
+static PIRP OplockGranted = NULL;
+
 PDEVICE_OBJECT StructsModelCreateVolume(VOID)
 {
+    OplockGranted = NULL;
+
     ModelDevice = (MODEL_DEVICE_OBJECT*)calloc(1, sizeof(MODEL_DEVICE_OBJECT));
 
     KmSchedNoteAllocation(ModelDevice, sizeof(MODEL_DEVICE_OBJECT));
 
     ModelDevice->Object.DeviceExtension = &ModelDevice->Extension;
 
-    BLORGFS_VDO_DEVICE_EXTENSION* extension = &ModelDevice->Extension;
-
-    ExInitializeNPagedLookasideList(&extension->NonPagedNodeLookasideList, NULL, NULL, 0, sizeof(NON_PAGED_NODE), 'NPN', 0);
-    ExInitializePagedLookasideList(&extension->FcbLookasideList, NULL, NULL, 0, sizeof(FCB), 'FCB', 0);
-    ExInitializePagedLookasideList(&extension->DcbLookasideList, NULL, NULL, 0, sizeof(DCB), 'DCB', 0);
-    ExInitializePagedLookasideList(&extension->CcbLookasideList, NULL, NULL, 0, sizeof(CCB), 'CCB', 0);
-
-    InitializeListHead(&extension->NotifyList);
+    BlorgInitializeNodeLookasides((PDEVICE_OBJECT)ModelDevice);
+    InitializeListHead(&ModelDevice->Extension.NotifyList);
 
     return (PDEVICE_OBJECT)ModelDevice;
 }
@@ -173,10 +166,7 @@ VOID StructsModelDestroyVolume(PDEVICE_OBJECT VolumeDeviceObject)
         return;
     }
 
-    ExDeleteNPagedLookasideList(&device->Extension.NonPagedNodeLookasideList);
-    ExDeletePagedLookasideList(&device->Extension.FcbLookasideList);
-    ExDeletePagedLookasideList(&device->Extension.DcbLookasideList);
-    ExDeletePagedLookasideList(&device->Extension.CcbLookasideList);
+    BlorgDeleteNodeLookasides(VolumeDeviceObject);
 
     free(device);
     ModelDevice = NULL;
@@ -190,13 +180,62 @@ BOOLEAN FsRtlCheckLockForOplockRequest(PFILE_LOCK FileLock, PLARGE_INTEGER Alloc
 }
 
 static volatile LONG LastOplockOpenCount = 0;
+static volatile LONG OplockRefused = 0;
 
+VOID ShimRefuseNextOplockRequest(VOID)
+{
+    InterlockedExchange(&OplockRefused, 1);
+}
+
+BOOLEAN ShimOplockGranted(VOID)
+{
+    KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 0);
+
+    return NULL != OplockGranted;
+}
+
+//
+// Breaks it, which completes its IRP, as another handle's open would. That
+// can be before FsRtlOplockFsctrl has returned to the driver.
+//
+VOID ShimBreakGrantedOplock(VOID)
+{
+    KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 1);
+
+    PIRP irp = OplockGranted;
+
+    OplockGranted = NULL;
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+}
+
+//
+// Grants a request by holding its IRP until a break, and refuses one by
+// completing the IRP there and then, under the lock its caller holds.
+//
 NTSTATUS FsRtlOplockFsctrl(POPLOCK Oplock, PIRP Irp, ULONG OpenCount)
 {
     (void)Oplock;
-    (void)Irp;
     InterlockedExchange(&LastOplockOpenCount, (LONG)OpenCount);
-    return STATUS_SUCCESS;
+
+    if (InterlockedExchange(&OplockRefused, 0))
+    {
+        KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+        Irp->IoStatus.Status = STATUS_OPLOCK_NOT_GRANTED;
+        Irp->Completed = TRUE;
+        Irp->CompletionCount++;
+        return STATUS_OPLOCK_NOT_GRANTED;
+    }
+
+    IoMarkIrpPending(Irp);
+
+    KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 1);
+    OplockGranted = Irp;
+
+    KmSchedYield();
+
+    return STATUS_PENDING;
 }
 
 ULONG ShimLastOplockOpenCount(VOID)

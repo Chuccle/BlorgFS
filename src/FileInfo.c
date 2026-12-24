@@ -1,16 +1,98 @@
 ﻿#include "Driver.h"
 
 //
-//  IRP_MJ_QUERY_INFORMATION / IRP_MJ_SET_INFORMATION handling. Query side
-//  fills the supported FILE_XXX_INFORMATION classes from the in-memory
-//  FCB/DCB; set side is currently unimplemented for all device types.
+//  IRP_MJ_QUERY_INFORMATION handling: fills the supported
+//  FILE_XXX_INFORMATION classes from the in-memory FCB/DCB. The one thing
+//  that can be set on this read-only volume is a handle's own file position
+//  (IRP_MJ_SET_INFORMATION).
 //
 
 //
-// Handles IRP_MJ_QUERY_INFORMATION for the volume device, filling the
-// supported FILE_XXX_INFORMATION classes from the in-memory FCB/DCB.
-// FilePositionInformation in particular must be implemented -- Windows'
-// GetVolumeInformation crashes without it.
+// The bytes a query for Class needs before its variable part, or zero for a
+// class this volume does not answer. FilePositionInformation in particular
+// must be answered -- Windows' GetVolumeInformation crashes without it.
+//
+static ULONG FileInfoMinimumLength(FILE_INFORMATION_CLASS Class)
+{
+    switch (Class)
+    {
+        case FilePositionInformation:
+        {
+            return sizeof(FILE_POSITION_INFORMATION);
+        }
+        case FileNormalizedNameInformation:
+        case FileNameInformation:
+        {
+            return sizeof(FILE_NAME_INFORMATION);
+        }
+        case FileBasicInformation:
+        {
+            return sizeof(FILE_BASIC_INFORMATION);
+        }
+        case FileStandardInformation:
+        {
+            return sizeof(FILE_STANDARD_INFORMATION);
+        }
+        case FileEaInformation:
+        {
+            return sizeof(FILE_EA_INFORMATION);
+        }
+        case FileAttributeTagInformation:
+        {
+            return sizeof(FILE_ATTRIBUTE_TAG_INFORMATION);
+        }
+        case FileNetworkOpenInformation:
+        {
+            return sizeof(FILE_NETWORK_OPEN_INFORMATION);
+        }
+        case FileAllInformation:
+        {
+            return FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName);
+        }
+        case FileStandardLinkInformation:
+        {
+            return sizeof(FILE_STANDARD_LINK_INFORMATION);
+        }
+        case FileCaseSensitiveInformation:
+        {
+            return sizeof(FILE_CASE_SENSITIVE_INFORMATION);
+        }
+        default:
+        {
+            return 0;
+        }
+    }
+}
+
+static ULONG FileInfoAttributes(const COMMON_CONTEXT* Node)
+{
+    return (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(Node)) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY;
+}
+
+static VOID FileInfoFillBasic(const COMMON_CONTEXT* Node, PFILE_BASIC_INFORMATION Info)
+{
+    Info->CreationTime.QuadPart = Node->CreationTime;
+    Info->LastAccessTime.QuadPart = Node->LastAccessedTime;
+    Info->LastWriteTime.QuadPart = Node->LastModifiedTime;
+    Info->ChangeTime.QuadPart = Node->LastModifiedTime;
+    Info->FileAttributes = FileInfoAttributes(Node);
+}
+
+static VOID FileInfoFillStandard(const COMMON_CONTEXT* Node, PFILE_STANDARD_INFORMATION Info)
+{
+    Info->AllocationSize = Node->Header.AllocationSize;
+    Info->EndOfFile = Node->Header.FileSize;
+    Info->NumberOfLinks = 1;
+    Info->Directory = (BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(Node));
+}
+
+//
+// Handles IRP_MJ_QUERY_INFORMATION for the volume device.
+//
+// The fixed part of the reply is zeroed before it is filled: the I/O manager
+// copies it to the caller out of a pool block it did not clear, padding
+// included, so a field or a pad this left alone would hand over whatever the
+// block held before. A field with nothing to report is left at that zero.
 //
 // Every class that reports an end-of-file reports Header.FileSize, and
 // every class that reports an allocation size reports
@@ -22,322 +104,174 @@
 // FileNetworkOpenInformation, which is the fast path the loader and
 // Explorer take.
 //
-// A name that does not fit is truncated, as FileAllInformation does: the
-// I/O manager copies back only Information bytes on BUFFER_OVERFLOW, so
-// FileNameLength has to carry the full length inside them for a caller
-// to size its retry.
-//
 static NTSTATUS FileInfoQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
-    FILE_INFORMATION_CLASS fileInfoClass = IrpSp->Parameters.QueryFile.FileInformationClass;
-    ULONG inputLength = IrpSp->Parameters.QueryFile.Length;
-    PVOID systemBuffer = Irp->AssociatedIrp.SystemBuffer;
-    PFILE_OBJECT fileObject = IrpSp->FileObject;
+    const FILE_INFORMATION_CLASS infoClass = IrpSp->Parameters.QueryFile.FileInformationClass;
+    const ULONG replyBytes = IrpSp->Parameters.QueryFile.Length;
+    const ULONG minimum = FileInfoMinimumLength(infoClass);
+    const COMMON_CONTEXT* node = IrpSp->FileObject->FsContext;
+    PVOID reply = Irp->AssociatedIrp.SystemBuffer;
 
-    NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
-    ULONG bytesWritten = 0;
+    Irp->IoStatus.Information = 0;
 
-    switch (fileInfoClass)
+    if (0 == minimum)
+    {
+        BLORGFS_PRINT("Unhandled QueryInformation class %d\n", infoClass);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (replyBytes < minimum)
+    {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    RtlZeroMemory(reply, minimum);
+    Irp->IoStatus.Information = minimum;
+
+    switch (infoClass)
     {
         case FilePositionInformation:
         {
-            if (inputLength < sizeof(FILE_POSITION_INFORMATION))
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
-
-            PFILE_POSITION_INFORMATION positionInfo = systemBuffer;
-
-            positionInfo->CurrentByteOffset = fileObject->CurrentByteOffset;
-
-            result = STATUS_SUCCESS;
-            bytesWritten = sizeof(FILE_POSITION_INFORMATION);
+            C_CAST(PFILE_POSITION_INFORMATION, reply)->CurrentByteOffset = IrpSp->FileObject->CurrentByteOffset;
             break;
         }
         case FileNormalizedNameInformation:
         case FileNameInformation:
         {
-            if (inputLength < sizeof(FILE_NAME_INFORMATION))
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
+            C_CAST(PFILE_NAME_INFORMATION, reply)->FileNameLength = node->FullPath.Length;
 
-            PFILE_NAME_INFORMATION nameInfo = systemBuffer;
-
-            PCOMMON_CONTEXT commonContext = fileObject->FsContext;
-
-            ULONG nameAvail = inputLength - UFIELD_OFFSET(FILE_NAME_INFORMATION, FileName);
-            ULONG nameLength = commonContext->FullPath.Length;
-            ULONG nameToCopy = (nameAvail < nameLength) ? nameAvail : nameLength;
-
-            nameInfo->FileNameLength = nameLength;
-            RtlCopyMemory(nameInfo->FileName, commonContext->FullPath.Buffer, nameToCopy);
-
-            bytesWritten = UFIELD_OFFSET(FILE_NAME_INFORMATION, FileName) + nameToCopy;
-            result = (nameToCopy < nameLength) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
-            break;
+            return BlorgAppendReplyName(
+                reply,
+                replyBytes,
+                FIELD_OFFSET(FILE_NAME_INFORMATION, FileName),
+                node->FullPath.Buffer,
+                node->FullPath.Length,
+                &Irp->IoStatus.Information);
         }
         case FileBasicInformation:
         {
-            if (inputLength < sizeof(FILE_BASIC_INFORMATION))
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
-
-            PFILE_BASIC_INFORMATION basicInfo = systemBuffer;
-
-            PCOMMON_CONTEXT commonContext = fileObject->FsContext;
-
-            basicInfo->CreationTime.QuadPart = commonContext->CreationTime;
-            basicInfo->LastAccessTime.QuadPart = commonContext->LastAccessedTime;
-            basicInfo->LastWriteTime.QuadPart = commonContext->LastModifiedTime;
-            basicInfo->ChangeTime.QuadPart = commonContext->LastModifiedTime;
-            basicInfo->FileAttributes = (GET_NODE_TYPE(commonContext) == BLORGFS_FCB_SIGNATURE) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY;
-
-            result = STATUS_SUCCESS;
-            bytesWritten = sizeof(FILE_BASIC_INFORMATION);
+            FileInfoFillBasic(node, reply);
             break;
         }
         case FileStandardInformation:
         {
-            if (inputLength < sizeof(FILE_STANDARD_INFORMATION))
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
-
-            PFILE_STANDARD_INFORMATION standardInfo = systemBuffer;
-
-            PCOMMON_CONTEXT commonContext = fileObject->FsContext;
-
-            standardInfo->AllocationSize = commonContext->Header.AllocationSize;
-            standardInfo->EndOfFile = commonContext->Header.FileSize;
-            standardInfo->NumberOfLinks = 1;
-            standardInfo->DeletePending = FALSE;
-            standardInfo->Directory = (GET_NODE_TYPE(commonContext) != BLORGFS_FCB_SIGNATURE);
-
-            result = STATUS_SUCCESS;
-            bytesWritten = sizeof(FILE_STANDARD_INFORMATION);
-            break;
-        }
-        case FileEaInformation:
-        {
-            if (inputLength < sizeof(FILE_EA_INFORMATION))
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
-
-            C_CAST(PFILE_EA_INFORMATION, systemBuffer)->EaSize = 0;
-
-            result = STATUS_SUCCESS;
-            bytesWritten = sizeof(FILE_EA_INFORMATION);
+            FileInfoFillStandard(node, reply);
             break;
         }
         case FileAttributeTagInformation:
         {
-            if (inputLength < sizeof(FILE_ATTRIBUTE_TAG_INFORMATION))
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
-
-            PFILE_ATTRIBUTE_TAG_INFORMATION attributeTagInfo = systemBuffer;
-
-            PCOMMON_CONTEXT commonContext = fileObject->FsContext;
-
-            attributeTagInfo->FileAttributes = (GET_NODE_TYPE(commonContext) == BLORGFS_FCB_SIGNATURE) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY;
-
-            result = STATUS_SUCCESS;
-            bytesWritten = sizeof(FILE_ATTRIBUTE_TAG_INFORMATION);
+            C_CAST(PFILE_ATTRIBUTE_TAG_INFORMATION, reply)->FileAttributes = FileInfoAttributes(node);
             break;
         }
         case FileNetworkOpenInformation:
         {
-            if (inputLength < sizeof(FILE_NETWORK_OPEN_INFORMATION))
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
+            PFILE_NETWORK_OPEN_INFORMATION info = reply;
 
-            PFILE_NETWORK_OPEN_INFORMATION networkOpenInfo = systemBuffer;
-
-            PCOMMON_CONTEXT commonContext = fileObject->FsContext;
-
-            networkOpenInfo->AllocationSize = commonContext->Header.AllocationSize;
-            networkOpenInfo->EndOfFile = commonContext->Header.FileSize;
-            networkOpenInfo->CreationTime.QuadPart = commonContext->CreationTime;
-            networkOpenInfo->LastAccessTime.QuadPart = commonContext->LastAccessedTime;
-            networkOpenInfo->LastWriteTime.QuadPart = commonContext->LastModifiedTime;
-            networkOpenInfo->ChangeTime.QuadPart = commonContext->LastModifiedTime;
-            networkOpenInfo->FileAttributes = (GET_NODE_TYPE(commonContext) == BLORGFS_FCB_SIGNATURE) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY;
-
-            result = STATUS_SUCCESS;
-            bytesWritten = sizeof(FILE_NETWORK_OPEN_INFORMATION);
+            info->CreationTime.QuadPart = node->CreationTime;
+            info->LastAccessTime.QuadPart = node->LastAccessedTime;
+            info->LastWriteTime.QuadPart = node->LastModifiedTime;
+            info->ChangeTime.QuadPart = node->LastModifiedTime;
+            info->AllocationSize = node->Header.AllocationSize;
+            info->EndOfFile = node->Header.FileSize;
+            info->FileAttributes = FileInfoAttributes(node);
             break;
         }
         case FileAllInformation:
         {
-            ULONG baseLength = FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName);
+            PFILE_ALL_INFORMATION info = reply;
 
-            if (inputLength < baseLength)
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
+            FileInfoFillBasic(node, &info->BasicInformation);
+            FileInfoFillStandard(node, &info->StandardInformation);
+            info->PositionInformation.CurrentByteOffset = IrpSp->FileObject->CurrentByteOffset;
+            info->NameInformation.FileNameLength = node->FullPath.Length;
 
-            PFILE_ALL_INFORMATION allInfo = systemBuffer;
-            PCOMMON_CONTEXT commonContext = fileObject->FsContext;
-            BOOLEAN isFile = (GET_NODE_TYPE(commonContext) == BLORGFS_FCB_SIGNATURE);
-
-            RtlZeroMemory(allInfo, baseLength);
-
-            allInfo->BasicInformation.CreationTime.QuadPart = commonContext->CreationTime;
-            allInfo->BasicInformation.LastAccessTime.QuadPart = commonContext->LastAccessedTime;
-            allInfo->BasicInformation.LastWriteTime.QuadPart = commonContext->LastModifiedTime;
-            allInfo->BasicInformation.ChangeTime.QuadPart = commonContext->LastModifiedTime;
-            allInfo->BasicInformation.FileAttributes = isFile ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY;
-
-            allInfo->StandardInformation.AllocationSize = commonContext->Header.AllocationSize;
-            allInfo->StandardInformation.EndOfFile = commonContext->Header.FileSize;
-            allInfo->StandardInformation.NumberOfLinks = 1;
-            allInfo->StandardInformation.DeletePending = FALSE;
-            allInfo->StandardInformation.Directory = !isFile;
-
-            allInfo->PositionInformation.CurrentByteOffset = fileObject->CurrentByteOffset;
-
-            ULONG nameAvail = inputLength - baseLength;
-            ULONG nameLength = commonContext->FullPath.Length;
-            ULONG nameToCopy = (nameAvail < nameLength) ? nameAvail : nameLength;
-
-            allInfo->NameInformation.FileNameLength = nameLength;
-            RtlCopyMemory(allInfo->NameInformation.FileName, commonContext->FullPath.Buffer, nameToCopy);
-
-            bytesWritten = baseLength + nameToCopy;
-            result = (nameToCopy < nameLength) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
-            break;
+            return BlorgAppendReplyName(
+                reply,
+                replyBytes,
+                minimum,
+                node->FullPath.Buffer,
+                node->FullPath.Length,
+                &Irp->IoStatus.Information);
         }
         case FileStandardLinkInformation:
         {
-            if (inputLength < sizeof(FILE_STANDARD_LINK_INFORMATION))
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
+            PFILE_STANDARD_LINK_INFORMATION info = reply;
 
-            PFILE_STANDARD_LINK_INFORMATION linkInfo = systemBuffer;
-            PCOMMON_CONTEXT commonContext = fileObject->FsContext;
-
-            linkInfo->NumberOfAccessibleLinks = 1;
-            linkInfo->TotalNumberOfLinks = 1;
-            linkInfo->DeletePending = FALSE;
-            linkInfo->Directory = (GET_NODE_TYPE(commonContext) != BLORGFS_FCB_SIGNATURE);
-
-            result = STATUS_SUCCESS;
-            bytesWritten = sizeof(FILE_STANDARD_LINK_INFORMATION);
-            break;
-        }
-        case FileCaseSensitiveInformation:
-        {
-            if (inputLength < sizeof(FILE_CASE_SENSITIVE_INFORMATION))
-            {
-                result = STATUS_BUFFER_TOO_SMALL;
-                break;
-            }
-
-            C_CAST(PFILE_CASE_SENSITIVE_INFORMATION, systemBuffer)->Flags = 0;
-
-            result = STATUS_SUCCESS;
-            bytesWritten = sizeof(FILE_CASE_SENSITIVE_INFORMATION);
-            break;
-        }
-        case FileRemoteProtocolInformation:
-        {
-            result = STATUS_INVALID_PARAMETER;
+            info->NumberOfAccessibleLinks = 1;
+            info->TotalNumberOfLinks = 1;
+            info->Directory = (BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(node));
             break;
         }
         default:
         {
-            BLORGFS_PRINT("Unhandled QueryInformation class %d\n", fileInfoClass);
-            result = STATUS_INVALID_PARAMETER;
-            bytesWritten = 0;
+            break;
         }
     }
 
-    Irp->IoStatus.Information = bytesWritten;
-
-    return result;
+    return STATUS_SUCCESS;
 }
 
 //
-// IRP_MJ_QUERY_INFORMATION dispatch entry point: routes to
-// FileInfoQuery for the volume device, is a no-op (leaves
-// STATUS_INVALID_DEVICE_REQUEST) for the disk/FSDO devices, and always
-// completes the IRP synchronously.
+// IRP_MJ_QUERY_INFORMATION dispatch entry point: only the volume device has
+// files to describe. Always completes the IRP synchronously.
 //
 NTSTATUS BlorgQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
-    switch (BlorgDeviceKind(DeviceObject))
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject))
     {
-        case BlorgDeviceVolume:
-        {
-            result = FileInfoQuery(Irp, irpSp);
-            break;
-        }
-        case BlorgDeviceDisk:
-        {
-            break;
-        }
-        case BlorgDeviceFileSystem:
-        {
-            break;
-        }
+        result = FileInfoQuery(Irp, IoGetCurrentIrpStackLocation(Irp));
     }
 
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }
 
 //
-// IRP_MJ_SET_INFORMATION dispatch entry point: stubbed out for every
-// device type (every branch is a no-op), so this always completes with
-// STATUS_INVALID_DEVICE_REQUEST -- the volume is read-only, so file-info
-// mutation is not supported.
+// Sets a handle's file position, checked as fastfat and the I/O manager
+// check it: a handle opened without buffering may only sit on an aligned
+// offset.
+//
+static NTSTATUS FileInfoSetPosition(PIRP Irp, PIO_STACK_LOCATION IrpSp)
+{
+    const FILE_POSITION_INFORMATION* position = Irp->AssociatedIrp.SystemBuffer;
+    PFILE_OBJECT fileObject = IrpSp->FileObject;
+
+    if (IrpSp->Parameters.SetFile.Length < sizeof(FILE_POSITION_INFORMATION))
+    {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    if (0 > position->CurrentByteOffset.QuadPart ||
+        (BooleanFlagOn(fileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING) &&
+         0 != (position->CurrentByteOffset.LowPart & IrpSp->DeviceObject->AlignmentRequirement)))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    fileObject->CurrentByteOffset = position->CurrentByteOffset;
+    return STATUS_SUCCESS;
+}
+
+//
+// IRP_MJ_SET_INFORMATION dispatch entry point. The I/O manager keeps a
+// synchronous handle's file position itself, and sends the driver only that
+// of a handle opened for overlapped I/O. A .NET FileStream opened that way
+// sets it on every seek and read, so refusing it fails the whole stream.
+// Everything else that can be set would change the volume.
 //
 NTSTATUS BlorgSetInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
-    switch (BlorgDeviceKind(DeviceObject))
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject) &&
+        FilePositionInformation == irpSp->Parameters.SetFile.FileInformationClass)
     {
-        case BlorgDeviceVolume:
-        {
-            break;
-        }
-        case BlorgDeviceDisk:
-        {
-            break;
-        }
-        case BlorgDeviceFileSystem:
-        {
-            break;
-        }
+        result = FileInfoSetPosition(Irp, irpSp);
     }
 
-    Irp->IoStatus.Status = result;
+    Irp->IoStatus.Information = 0;
 
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }

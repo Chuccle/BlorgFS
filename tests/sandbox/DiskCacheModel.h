@@ -82,6 +82,12 @@ VOID DiskCacheModelFailNext(UCHAR MajorFunction, NTSTATUS Status);
 VOID DiskCacheModelHold(BOOLEAN Hold);
 ULONG DiskCacheModelCompleteHeld(VOID);
 
+//
+// Told by ZwClose of every handle. Once the file's own is closed, an IRP
+// sent to it or completed on it is a violation.
+//
+VOID DiskCacheModelClosed(HANDLE Handle);
+
 // IRPs of MajorFunction the file has been sent since the last reset.
 ULONG DiskCacheModelIrps(UCHAR MajorFunction);
 

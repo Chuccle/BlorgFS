@@ -10,7 +10,7 @@
 //
 // Two surfaces are read:
 //  - The standard FSCTL_FILESYSTEM_GET_STATISTICS_EX on the volume
-//    handle, which is also what `fsutil fsinfo statistics B:` reads.
+//    handle.
 //  - IOCTL_BLORGFS_QUERY_STATISTICS on \\.\BlorgFS, for the counters no
 //    standard type has a field for.
 //

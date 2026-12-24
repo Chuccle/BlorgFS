@@ -1,13 +1,10 @@
 //
 // Coverage for the real Statistics.c: the per-processor counter block, the
 // FSCTL_FILESYSTEM_GET_STATISTICS(_EX) / FAT_STATISTICS translation, and
-// the vendor IOCTL_BLORGFS_QUERY_STATISTICS response. DispatchSandbox is
-// the only sandbox target that links the real file -- every other target
-// links NoStatisticsStub.c instead, specifically so it does not collide
-// with this one -- so this is the only place any of it can be tested.
+// the vendor IOCTL_BLORGFS_QUERY_STATISTICS response.
 //
 // The kernel model fixes KeGetCurrentProcessorIndex() at 0 and
-// KeQueryMaximumProcessorCountEx() at 1 (DispatchModel.c), so every test
+// KeQueryMaximumProcessorCountEx() at 1 (NtShim.c), so every test
 // here runs against a single-processor table: BlorgStatisticsForCurrentProcessor()
 // always returns the same block, which is what makes direct field
 // inspection meaningful without summing across processors by hand.
@@ -20,44 +17,10 @@ extern "C" {
 #include "..\..\src\Driver.h"
 }
 
+#include "StatisticsEnvironment.h"
+
 namespace
 {
-
-//
-// BlorgStatisticsForCurrentProcessor() with no NULL check -- Statistics.h's
-// "every accessor tolerates that" promise covers the counter macros, not
-// call sites written that way. Bracketing the whole process with one
-// Initialize/Cleanup pair, the same way DriverEntry/DriverUnload bracket
-// the real driver's lifetime, is what makes the table live for every test
-// in this binary rather than only the ones that happen to run after this
-// file's.
-//
-class StatisticsEnvironment : public ::testing::Environment
-{
-public:
-    void SetUp() override
-    {
-        ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
-
-        //
-        // This table lives for the whole binary, not one test. Without
-        // this, the first test whose SetUp() calls ShimReset() would wipe
-        // it from the model's object ledger, and the first later free of
-        // it (StatisticsLifecycleTest.CleanupThenInitializeRoundTrips)
-        // would trip "destroyed more times than created" for an
-        // allocation the model no longer remembers creating.
-        //
-        KmAbsorbBaseline();
-    }
-
-    void TearDown() override
-    {
-        BlorgStatisticsCleanup();
-    }
-};
-
-::testing::Environment* const g_statisticsEnvironment =
-    ::testing::AddGlobalTestEnvironment(new StatisticsEnvironment());
 
 class StatisticsTest : public ::testing::Test
 {
@@ -65,17 +28,20 @@ protected:
     void SetUp() override
     {
         //
-        // A clean window for every test, through the real Reset() path
-        // rather than a test-only shortcut, without touching the table
-        // allocation or ProcessorCount the environment already set up.
-        // Reset() now clears everything a test can observe, in-flight
-        // depth included, because that depth is derived from the counters
-        // it zeroes rather than held beside them.
+        // A new table, since a reset keeps the fetches in flight and these
+        // tests leave some that never settle.
         //
-        BlorgStatisticsReset();
+        BlorgStatisticsCleanup();
+        ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
 
         Block = BlorgStatisticsForCurrentProcessor();
         ASSERT_NE(nullptr, Block);
+    }
+
+    void TearDown() override
+    {
+        BlorgStatisticsCleanup();
+        ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
     }
 
     PBLORGFS_STATISTICS Block = nullptr;
@@ -231,18 +197,12 @@ TEST_F(StatisticsTest, InFlightCountsAFailedFetchAsSettled)
 ///////////////////////////////////////////////////////////////////////////
 
 //
-// Reset clears the counters, and in-flight goes with them because it is
-// derived from them rather than held separately.
+// Reset clears the counters but not the fetches in flight, which settle in
+// the new window. The read-ahead policy grows a granule only while that
+// depth is low, so one that forgot them would read low by that many until
+// the next reset.
 //
-// That is a real behaviour change from the gauge this replaced, which
-// survived a reset deliberately so a window opened mid-load did not report
-// a negative depth. The derived form cannot go negative -- the difference
-// is clamped at zero -- and a fetch outstanding across a reset now settles
-// into a window that never saw it issued, which reads as zero rather than
-// as a phantom. Zero is the honest answer for a window that did not
-// observe the issue.
-//
-TEST_F(StatisticsTest, ResetZeroesCountersAndTheDepthDerivedFromThem)
+TEST_F(StatisticsTest, ResetZeroesTheCountersAndKeepsTheFetchesInFlight)
 {
     BLORGFS_STAT_ADD(FetchBytes, 999);
     BLORGFS_STAT_INC(FetchesIssued);
@@ -260,15 +220,23 @@ TEST_F(StatisticsTest, ResetZeroesCountersAndTheDepthDerivedFromThem)
     BlorgStatisticsQuery(&after);
 
     EXPECT_EQ(0u, after.Totals.FetchBytes);
-    EXPECT_EQ(0, after.FetchesActive)
-        << "depth is derived from the counters the reset just cleared";
+    EXPECT_EQ(1u, after.Totals.FetchesIssued) << "the one in flight, which settles in this window";
+    EXPECT_EQ(0u, after.Totals.FetchesCompleted);
+    EXPECT_EQ(1, after.FetchesActive);
     EXPECT_GT(after.EpochQpc, before.EpochQpc) << "Reset must restamp the epoch to start a fresh window";
+
+    BLORGFS_STAT_INC(FetchesCompleted);
+    EXPECT_EQ(0, BlorgStatisticsFetchesActive());
+
+    BLORGFS_STAT_INC(FetchesIssued);
+    EXPECT_EQ(1, BlorgStatisticsFetchesActive()) << "a fetch issued after the carried one settled must be seen";
 }
 
 //
 // Settled outrunning issued would make the subtraction wrap into an
-// enormous positive depth, which is exactly the shape a reset mid-load
-// produces.
+// enormous positive depth. A reader summing processors while they count can
+// see that: an issue on one it has passed and the completion on one it has
+// not.
 //
 TEST_F(StatisticsTest, InFlightClampsRatherThanWrappingWhenSettledLeadsIssued)
 {
@@ -302,25 +270,16 @@ TEST_F(StatisticsTest, FillFsctlBufferNonExtendedMapsFieldsAndClampsToUlong)
     Block->UserFileReads = 10;
     Block->UserFileReadBytes = 20;
     Block->UserDiskReads = 30;
-    Block->UserFileWrites = 40;
-    Block->UserFileWriteBytes = 50;
-    Block->UserDiskWrites = 60;
     Block->MetaDataReads = 70;
     Block->MetaDataReadBytes = 80;
     Block->MetaDataDiskReads = 90;
-    Block->MetaDataWrites = 100;
-    Block->MetaDataWriteBytes = 110;
-    Block->MetaDataDiskWrites = 120;
 
     Block->CreateHits = 1;
     Block->SuccessfulCreates = 2;
     Block->FailedCreates = 3;
     Block->NonCachedReads = 4;
-    Block->NonCachedReadBytes = 5;
-    Block->NonCachedWrites = 6;
-    Block->NonCachedWriteBytes = C_CAST(ULONG64, MAXULONG) + 1000; // must saturate, not wrap
+    Block->NonCachedReadBytes = C_CAST(ULONG64, MAXULONG) + 1000; // must saturate, not wrap
     Block->NonCachedDiskReads = 8;
-    Block->NonCachedDiskWrites = 9;
 
     ULONG stride = NonExtendedStride();
     std::vector<unsigned char> buffer(stride, 0xCD);
@@ -336,26 +295,26 @@ TEST_F(StatisticsTest, FillFsctlBufferNonExtendedMapsFieldsAndClampsToUlong)
     EXPECT_EQ(10u, header->UserFileReads);
     EXPECT_EQ(20u, header->UserFileReadBytes);
     EXPECT_EQ(30u, header->UserDiskReads);
-    EXPECT_EQ(40u, header->UserFileWrites);
-    EXPECT_EQ(50u, header->UserFileWriteBytes);
-    EXPECT_EQ(60u, header->UserDiskWrites);
+    EXPECT_EQ(0u, header->UserFileWrites);
+    EXPECT_EQ(0u, header->UserFileWriteBytes);
+    EXPECT_EQ(0u, header->UserDiskWrites);
     EXPECT_EQ(70u, header->MetaDataReads);
     EXPECT_EQ(80u, header->MetaDataReadBytes);
     EXPECT_EQ(90u, header->MetaDataDiskReads);
-    EXPECT_EQ(100u, header->MetaDataWrites);
-    EXPECT_EQ(110u, header->MetaDataWriteBytes);
-    EXPECT_EQ(120u, header->MetaDataDiskWrites);
+    EXPECT_EQ(0u, header->MetaDataWrites);
+    EXPECT_EQ(0u, header->MetaDataWriteBytes);
+    EXPECT_EQ(0u, header->MetaDataDiskWrites);
 
     auto* fat = reinterpret_cast<PFAT_STATISTICS>(buffer.data() + sizeof(FILESYSTEM_STATISTICS));
     EXPECT_EQ(1u, fat->CreateHits);
     EXPECT_EQ(2u, fat->SuccessfulCreates);
     EXPECT_EQ(3u, fat->FailedCreates);
     EXPECT_EQ(4u, fat->NonCachedReads);
-    EXPECT_EQ(5u, fat->NonCachedReadBytes);
-    EXPECT_EQ(6u, fat->NonCachedWrites);
-    EXPECT_EQ(MAXULONG, fat->NonCachedWriteBytes) << "a counter above MAXULONG must saturate, not wrap";
+    EXPECT_EQ(MAXULONG, fat->NonCachedReadBytes) << "a counter above MAXULONG must saturate, not wrap";
+    EXPECT_EQ(0u, fat->NonCachedWrites);
+    EXPECT_EQ(0u, fat->NonCachedWriteBytes);
     EXPECT_EQ(8u, fat->NonCachedDiskReads);
-    EXPECT_EQ(9u, fat->NonCachedDiskWrites);
+    EXPECT_EQ(0u, fat->NonCachedDiskWrites);
 }
 
 TEST_F(StatisticsTest, FillFsctlBufferExtendedPassesFullWidthCountersUnclamped)

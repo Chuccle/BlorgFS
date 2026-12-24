@@ -142,6 +142,7 @@
     <ClCompile Include="Create.c" />
     <ClCompile Include="DevIoCtrl.c" />
     <ClCompile Include="DirCtrl.c" />
+    <ClCompile Include="DirInfo.c" />
     <ClCompile Include="DiskCache.c" />
     <ClCompile Include="DiskCacheIndex.c" />
     <ClCompile Include="Driver.c" />
@@ -150,21 +151,19 @@
     <ClCompile Include="FsCtrl.c" />
     <ClCompile Include="Socket.c" />
     <ClCompile Include="Tls.c" />
+    <ClCompile Include="TlsRecord.c" />
     <ClCompile Include="TlsHandshake.c" />
     <ClCompile Include="PathCache.c" />
     <ClCompile Include="Statistics.c" />
     <ClCompile Include="..\third_party\picohttpparser\picohttpparser.c" />
-    <ClCompile Include="Shutdown.c" />
     <ClCompile Include="Structs.c" />
-    <ClCompile Include="LockCtrl.c" />
     <ClCompile Include="Ea.c" />
     <ClCompile Include="FileInfo.c" />
     <ClCompile Include="Security.c" />
     <ClCompile Include="VolumeInfo.c" />
     <ClCompile Include="Read.c" />
     <ClCompile Include="Registry.c" />
-    <ClCompile Include="FspWorkQueue.c" />
-    <ClCompile Include="Write.c" />
+    <ClCompile Include="Fsp.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="CacheManager.h" />
@@ -177,13 +176,14 @@
     <ClInclude Include="Socket.h" />
     <ClInclude Include="Tls.h" />
     <ClInclude Include="TlsHandshake.h" />
+    <ClInclude Include="TlsRecord.h" />
     <ClInclude Include="Statistics.h" />
     <ClInclude Include="metadata_flatbuffer_reader.h" />
     <ClInclude Include="metadata_flatbuffer_verifier.h" />
     <ClInclude Include="..\third_party\picohttpparser\picohttpparser.h" />
     <ClInclude Include="Structs.h" />
     <ClInclude Include="Util.h" />
-    <ClInclude Include="FspWorkQueue.h" />
+    <ClInclude Include="Fsp.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />

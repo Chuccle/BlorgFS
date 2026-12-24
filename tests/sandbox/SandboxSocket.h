@@ -87,7 +87,7 @@ typedef struct SANDBOX_PEER
     SIZE_T StepOffset;
 
     // Bytes the client sent, for asserting on the request it built.
-    unsigned char SentBuffer[8192];
+    unsigned char SentBuffer[128 * 1024];
     SIZE_T SentLength;
 
     BOOLEAN Stalled;
@@ -104,12 +104,10 @@ VOID SandboxCleanup(VOID);
 
 VOID SandboxSetPeerScript(const SANDBOX_STEP* Steps, SIZE_T StepCount);
 
-// Fails the next N socket acquisitions, for the connect-failure paths.
-VOID SandboxFailNextAcquires(ULONG Count);
-
 //
-// The same, with the status a failed connect reports: STATUS_IO_TIMEOUT is
-// what the real connect watchdog produces, and the client retries only that.
+// Fails the next N socket acquisitions with Status, for the connect-failure
+// paths: STATUS_IO_TIMEOUT is what the real connect watchdog produces, and
+// the client retries only that.
 //
 VOID SandboxFailNextAcquiresWith(ULONG Count, NTSTATUS Status);
 
@@ -138,8 +136,28 @@ ULONG SandboxHandshakesAbovePassive(VOID);
 //
 VOID SandboxSetTrafficKeys(const UCHAR* ClientKey, const UCHAR* ClientIv, const UCHAR* ServerKey, const UCHAR* ServerIv);
 
-// Runs deferred (non-inline) completions until none remain.
+//
+// What DriverEntry asked of the transport: the host and port it resolved
+// and the connections it asked to pre-warm. The next client start or
+// resolution fails with a status set here.
+//
+VOID SandboxFailNextClientInitWith(NTSTATUS Status);
+VOID SandboxFailNextResolveWith(NTSTATUS Status);
+PCWSTR SandboxResolvedHost(VOID);
+PCWSTR SandboxResolvedPort(VOID);
+ULONG SandboxPrewarmRequested(VOID);
+
+// Runs deferred connects until none remain, which sends their requests.
+VOID SandboxDrainAcquires(VOID);
+
+// Runs deferred (non-inline) completions until none remain, connects included.
 VOID SandboxDrainCompletions(VOID);
+
+// Whether a deferred connect or completion is waiting to be run.
+BOOLEAN SandboxCompletionsPending(VOID);
+
+// Runs deferred connects and then one other completion, if there is one.
+VOID SandboxCompleteOne(VOID);
 
 //
 // Lets every receive parked on a Stall step carry on with the step after
@@ -154,9 +172,7 @@ ULONG SandboxSocketsParked(VOID);
 
 // Counters a scenario asserts on.
 ULONG SandboxSocketsCreated(VOID);
-ULONG SandboxSocketsClosed(VOID);
 ULONG SandboxSocketsPooled(VOID);
-ULONG SandboxSocketsLive(VOID);
 
 VOID SandboxSocketsReset(VOID);
 

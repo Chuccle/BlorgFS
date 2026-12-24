@@ -35,10 +35,12 @@ typedef struct _KM_THREAD_STATE
 
     //
     // Generic per-modelled-thread slots for shim state that NT keeps
-    // per thread (the top-level IRP). Follows whatever identity scheme
-    // is active -- see KmThreadState.
+    // per thread (the top-level IRP, and the one being dispatched).
+    // Follows whatever identity scheme is active -- see KmThreadState.
     //
     void* Scratch[2];
+
+    KM_APC_STATE Apc;
 } KM_THREAD_STATE;
 
 //
@@ -99,6 +101,11 @@ void* KmGetThreadScratch(int Slot)
 void KmSetThreadScratch(int Slot, void* Value)
 {
     KmThreadState()->Scratch[Slot] = Value;
+}
+
+KM_APC_STATE* KmApcState(void)
+{
+    return &KmThreadState()->Apc;
 }
 
 void KmResetPerThreadModelState(void)
@@ -221,6 +228,7 @@ void KmRequireIrqlAtMost(unsigned char Max, const char* Api)
 //
 static unsigned char LockOrder[KM_MAX_LOCKS][KM_MAX_LOCKS];
 static const char* LockNames[KM_MAX_LOCKS];
+static const KM_LOCK* SpinLocks[KM_MAX_LOCKS]; // The spin lock that has each id
 static long NextLockId = 0;
 
 //
@@ -358,11 +366,31 @@ void KmResetLockOrder(void)
     LeaveCriticalSection(&OrderCs);
 }
 
+//
+// The id a spin lock had before the driver zeroed the structure it is in and
+// initialised it again, as BlorgDiskCacheIndexInitialize does, or 0. The
+// lock that had it is gone, since this one is where it was.
+//
+static int KmSpinLockIdAt(const KM_LOCK* Lock)
+{
+    const long minted = (NextLockId < KM_MAX_LOCKS) ? NextLockId : KM_MAX_LOCKS - 1;
+
+    for (int id = 1; id <= minted; ++id)
+    {
+        if (Lock == SpinLocks[id])
+        {
+            return id;
+        }
+    }
+
+    return 0;
+}
+
 void KmInitializeLock(KM_LOCK* Lock, const char* Name)
 {
     KmSchedNoteFootprint(Lock, 1, 1);
 
-    const int previousId = Lock->Initialized ? Lock->Id : 0;
+    const int previousId = Lock->Initialized ? Lock->Id : KmSpinLockIdAt(Lock);
 
     memset(Lock, 0, sizeof(*Lock));
     InitializeCriticalSection(&Lock->Cs);
@@ -387,6 +415,7 @@ void KmInitializeLock(KM_LOCK* Lock, const char* Name)
     KmEnsureOrderCs();
     EnterCriticalSection(&OrderCs);
     LockNames[Lock->Id] = Lock->Name;
+    SpinLocks[Lock->Id] = Lock;
     LeaveCriticalSection(&OrderCs);
 }
 
@@ -562,6 +591,7 @@ void KmReleaseLockId(int Id)
     KmClearLockEdges(Id);
 
     LockNames[Id] = NULL;
+    SpinLocks[Id] = NULL;
 
     if (FreeLockIdCount < KM_MAX_LOCKS)
     {
@@ -674,8 +704,24 @@ static void KmSpinLockSharedClaim(void* Context)
     ((KM_LOCK*)Context)->SchedState++;
 }
 
+static int LocksRetired = 0;
+static int LocksRetiredBy = -1;
+
+void KmRetireLocks(void)
+{
+    LocksRetired = 1;
+    LocksRetiredBy = KmSchedSelfIndex();
+}
+
 unsigned char KmAcquireLock(KM_LOCK* Lock)
 {
+    if (LocksRetired && KmSchedSelfIndex() >= 0 && KmSchedSelfIndex() != LocksRetiredBy)
+    {
+        KmReportViolation(KmViolationLifetime, "%s taken after the teardown that waits for its last user returned", Lock->Name);
+    }
+
+    KmSchedAtomicYield();
+
     KmRequireIrqlAtMost(KM_DISPATCH_LEVEL, "KeAcquireSpinLock");
 
     KM_THREAD_STATE* state = KmThreadState();
@@ -754,6 +800,8 @@ void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql)
 
 void KmAcquireLockShared(KM_LOCK* Lock)
 {
+    KmSchedAtomicYield();
+
     //
     // Push locks are APC_LEVEL-or-below and must be held inside a
     // critical region; the IRQL check is what catches the classic
@@ -867,44 +915,6 @@ BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2)
     return TRUE;
 }
 
-BOOLEAN KmRemoveQueueDpc(KM_DPC* Dpc)
-{
-    KmEnsureDpcCs();
-    EnterCriticalSection(&DpcCs);
-
-    if (!Dpc->Queued)
-    {
-        LeaveCriticalSection(&DpcCs);
-        return FALSE;
-    }
-
-    KM_DPC** link = &DpcQueueHead;
-    KM_DPC* previous = NULL;
-
-    while (*link && *link != Dpc)
-    {
-        previous = *link;
-        link = &(*link)->Next;
-    }
-
-    if (*link == Dpc)
-    {
-        *link = Dpc->Next;
-
-        if (DpcQueueTail == Dpc)
-        {
-            DpcQueueTail = previous;
-        }
-    }
-
-    Dpc->Queued = 0;
-    Dpc->Next = NULL;
-
-    LeaveCriticalSection(&DpcCs);
-
-    return TRUE;
-}
-
 int KmDrainDpcs(void)
 {
     int ran = 0;
@@ -968,10 +978,6 @@ void KmResetClock(void)
     LeaveCriticalSection(&DpcCs);
 }
 
-long long KmNow(void)
-{
-    return VirtualNow;
-}
 
 void KmInitializeTimer(KM_TIMER* Timer)
 {
@@ -1121,7 +1127,7 @@ void KmObjectDestroyed(KM_OBJECT Kind)
 
 long KmObjectsLive(KM_OBJECT Kind)
 {
-    return ObjectCounts[Kind];
+    return ObjectCounts[Kind] - ObjectFloor[Kind];
 }
 
 void KmAssertQuiescent(const char* Where)
@@ -1288,6 +1294,7 @@ void KmReset(void)
     KmResetClock();
     KmResetObjects();
     KmResetLockOrder();
+    LocksRetired = 0;
 
     ExpectedViolation = KmViolationNone;
     RecordedViolation = KmViolationNone;

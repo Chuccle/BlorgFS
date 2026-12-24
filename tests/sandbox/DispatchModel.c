@@ -36,19 +36,40 @@
 
 VOID CcInitializeCacheMap(PFILE_OBJECT F, PCC_FILE_SIZES S, BOOLEAN P, PCACHE_MANAGER_CALLBACKS C, PVOID Ctx)
 {
-    (void)F; (void)S; (void)P; (void)C; (void)Ctx;
+    (void)S; (void)P; (void)C; (void)Ctx;
+    KmSchedNoteAccess(&F->PrivateCacheMap, 1);
+    F->PrivateCacheMap = F;
 }
 
 BOOLEAN CcUninitializeCacheMap(PFILE_OBJECT F, PLARGE_INTEGER T, PVOID E)
 {
-    (void)F; (void)T; (void)E;
+    (void)T; (void)E;
+    KmSchedNoteAccess(&F->PrivateCacheMap, 1);
+    F->PrivateCacheMap = NULL;
     return TRUE;
+}
+
+//
+// The real copies go through PrivateCacheMap without looking for one. The
+// caller must also keep it from being torn down meanwhile, so the access is
+// registered: an exploration with race detection on reports a teardown that
+// nothing orders against the copy.
+//
+static VOID CcUseCacheMap(PFILE_OBJECT F, const char* Api)
+{
+    KmSchedNoteAccess(&F->PrivateCacheMap, 0);
+
+    if (!F->PrivateCacheMap)
+    {
+        KmReportViolation(KmViolationLifetime, "%s on a file object with no cache map", Api);
+    }
 }
 
 //
 // Cc keeps the read-ahead granule in each file object's private cache map,
 // which the model does not have, so what the driver last told it is kept
-// here instead, for the first eight file objects a test reads through.
+// here instead, for the first eight file objects a test reads through. The
+// real one writes through PrivateCacheMap too (CcUseCacheMap).
 //
 #define SHIM_READ_AHEAD_FILES 8
 
@@ -63,6 +84,8 @@ static volatile LONG ShimReadAheadGranularitySetCount = 0;
 VOID CcSetReadAheadGranularity(PFILE_OBJECT F, ULONG G)
 {
     InterlockedIncrement(&ShimReadAheadGranularitySetCount);
+
+    CcUseCacheMap(F, "CcSetReadAheadGranularity");
 
     for (ULONG i = 0; i < SHIM_READ_AHEAD_FILES; ++i)
     {
@@ -130,19 +153,13 @@ BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS Sections, MMFLUSH_TYPE Flus
     (void)Sections; (void)FlushType;
     return TRUE;
 }
-VOID CcSetAdditionalCacheAttributes(PFILE_OBJECT F, BOOLEAN NoRa, BOOLEAN NoWb) { (void)F; (void)NoRa; (void)NoWb; }
 
 //
-// A cache miss at PASSIVE with Wait=FALSE is what Cc uses to tell the
-// caller "this would block, come back on a thread that can wait" -- Read.c
-// answers by reposting to the FSP worker pool, which is the entire reason
-// that pool exists (see FspWorkQueue.c's header comment). An always-TRUE
-// stub makes that branch structurally unreachable: no dispatch test could
-// ever exercise it, whatever it wrote, because the driver would never see
-// the FALSE that triggers it. ShimForceNextCcCopyReadMiss makes it
-// reachable on demand instead of leaving it permanently dead. It answers
-// the next Wait=TRUE copy, the one a synchronous file object's read makes,
-// since that is the call a test can drive without a worker thread.
+// A FALSE from CcCopyReadEx is Cc telling a caller that would not wait that
+// the pages are not there, which Read.c answers with CcAsyncCopyRead. An
+// always-TRUE stub would make that branch unreachable from any test;
+// ShimForceNextCcCopyReadMiss makes it reachable on demand. As in the
+// kernel, a copy that may wait never misses.
 //
 static volatile LONG CcCopyReadForceMiss = 0;
 
@@ -174,11 +191,9 @@ VOID ShimSetNextCcCopyReadInformation(ULONG Information)
     InterlockedExchange(&CcCopyReadInformation, (LONG)Information);
 }
 
-BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T)
+static BOOLEAN CcCopy(BOOLEAN W, PIO_STATUS_BLOCK S)
 {
-    (void)F; (void)O; (void)L; (void)B; (void)T;
-
-    if (W && InterlockedCompareExchange(&CcCopyReadForceMiss, 0, 1))
+    if (!W && InterlockedCompareExchange(&CcCopyReadForceMiss, 0, 1))
     {
         return FALSE;
     }
@@ -194,13 +209,106 @@ BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID
     return TRUE;
 }
 
+BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T)
+{
+    (void)O; (void)L; (void)B; (void)T;
+
+    CcUseCacheMap(F, "CcCopyReadEx");
+
+    return CcCopy(W, S);
+}
+
+//
+// Cc's asynchronous copy, as measured on the kernel: TRUE means taken, and
+// the callback runs later at PASSIVE_LEVEL on another thread, with the MDL
+// still locked. The work item stands in for that thread; the IoStatus is
+// written before the callback, as Cc writes it, so a completion that ignores a
+// failure is caught. The callback can also finish before the call returns, so
+// the return is a step of its own that depends on the IRP S is in.
+//
+static SHIM_CC_ASYNC CcAsyncNext = ShimCcAsyncPends;
+static NTSTATUS CcAsyncStatus = STATUS_SUCCESS;
+
+typedef struct _CC_ASYNC_PENDED
+{
+    PIO_WORKITEM WorkItem;
+    PCC_ASYNC_READ_CONTEXT Async;
+    PIO_STATUS_BLOCK IoStatus;
+    NTSTATUS Status;
+    ULONG Length;
+} CC_ASYNC_PENDED;
+
+VOID ShimForceNextCcAsyncCopyRead(SHIM_CC_ASYNC How, NTSTATUS Status)
+{
+    CcAsyncNext = How;
+    CcAsyncStatus = Status;
+}
+
+VOID ShimClearCcMisses(VOID)
+{
+    InterlockedExchange(&CcCopyReadForceMiss, 0);
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncPends, STATUS_SUCCESS);
+}
+
+static VOID CcAsyncWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    (void)DeviceObject;
+
+    const CC_ASYNC_PENDED pended = *(CC_ASYNC_PENDED*)Context;
+
+    IoFreeWorkItem(pended.WorkItem);
+    free(Context);
+
+    pended.IoStatus->Status = pended.Status;
+    pended.IoStatus->Information = NT_SUCCESS(pended.Status) ? pended.Length : 0;
+    pended.Async->CompletionRoutine(pended.Async->Context);
+}
+
+BOOLEAN CcAsyncCopyRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T, PCC_ASYNC_READ_CONTEXT C)
+{
+    (void)O; (void)W; (void)B; (void)T;
+
+    CcUseCacheMap(F, "CcAsyncCopyRead");
+
+    const SHIM_CC_ASYNC how = CcAsyncNext;
+    const NTSTATUS status = CcAsyncStatus;
+
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncPends, STATUS_SUCCESS);
+
+    if (ShimCcAsyncRaises == how)
+    {
+        RaiseException((DWORD)status, 0, 0, NULL);
+    }
+
+    if (ShimCcAsyncRefuses == how)
+    {
+        return FALSE;
+    }
+
+    CC_ASYNC_PENDED* pended = malloc(sizeof(*pended));
+
+    pended->WorkItem = IoAllocateWorkItem(F->DeviceObject);
+    pended->Async = C;
+    pended->IoStatus = S;
+    pended->Status = status;
+    pended->Length = L;
+
+    IoQueueWorkItem(pended->WorkItem, CcAsyncWorker, DelayedWorkQueue, pended);
+
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(S, sizeof(*S), 0);
+
+    return TRUE;
+}
+
 //
 // FsRtlCopyRead is the real fast-I/O read helper, which takes the FCB
 // resource and calls CcCopyRead. The driver wraps it only to time the
-// wait, so the model reproduces the part the wrapper depends on -- the
-// TRUE/FALSE contract -- and routes the copy through the same
-// CcCopyReadEx stub above so ShimForceNextCcCopyReadMiss still steers
-// both paths from one place.
+// wait, so the model reproduces what the wrapper and cleanup depend on --
+// the TRUE/FALSE contract, and that the cache map is looked for and used
+// under the resource -- and routes the copy through the same CcCopy as
+// CcCopyReadEx so ShimForceNextCcCopyReadMiss still steers both paths from
+// one place.
 //
 BOOLEAN FsRtlCopyRead(
     PFILE_OBJECT FileObject,
@@ -212,25 +320,24 @@ BOOLEAN FsRtlCopyRead(
     PIO_STATUS_BLOCK IoStatus,
     PDEVICE_OBJECT DeviceObject)
 {
-    (void)LockKey; (void)DeviceObject;
+    (void)FileOffset; (void)Length; (void)LockKey; (void)Buffer; (void)DeviceObject;
 
-    return CcCopyReadEx(FileObject, FileOffset, Length, Wait, Buffer, IoStatus, NULL);
-}
+    const PERESOURCE resource = ((PFSRTL_ADVANCED_FCB_HEADER)FileObject->FsContext)->Resource;
+    BOOLEAN handled = FALSE;
 
-VOID CcMdlRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, PMDL* M, PIO_STATUS_BLOCK S)
-{
-    (void)F; (void)O; (void)L;
+    FsRtlEnterFileSystem();
 
-    if (M)
+    if (ExAcquireResourceSharedLite(resource, Wait))
     {
-        *M = NULL;
+        KmSchedNoteAccess(&FileObject->PrivateCacheMap, 0);
+
+        handled = (NULL != FileObject->PrivateCacheMap) && CcCopy(Wait, IoStatus);
+        ExReleaseResourceLite(resource);
     }
 
-    if (S)
-    {
-        S->Status = STATUS_SUCCESS;
-        S->Information = 0;
-    }
+    FsRtlExitFileSystem();
+
+    return handled;
 }
 
 VOID CcFlushCache(PVOID S, PLARGE_INTEGER O, ULONG L, PIO_STATUS_BLOCK St)
@@ -253,9 +360,15 @@ VOID CcFlushCache(PVOID S, PLARGE_INTEGER O, ULONG L, PIO_STATUS_BLOCK St)
 // an existing opener did not share, or shares less than an existing
 // opener already holds.
 //
+// The counts are plain fields the caller must serialise, so each routine
+// registers its access: an exploration with race detection on reports two
+// openers whose updates nothing orders.
+//
 VOID IoSetShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 {
     (void)FileObject;
+
+    KmSchedNoteAccess(ShareAccess, 1);
 
     ShareAccess->OpenCount = 1;
     ShareAccess->Readers = (Desired & FILE_READ_DATA) ? 1 : 0;
@@ -273,6 +386,8 @@ NTSTATUS IoCheckShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileO
     const BOOLEAN wantsRead = (BOOLEAN)((Desired & FILE_READ_DATA) != 0);
     const BOOLEAN wantsWrite = (BOOLEAN)((Desired & FILE_WRITE_DATA) != 0);
     const BOOLEAN wantsDelete = (BOOLEAN)((Desired & DELETE) != 0);
+
+    KmSchedNoteAccess(ShareAccess, Update);
 
     if ((wantsRead && ShareAccess->SharedRead < ShareAccess->OpenCount) ||
         (wantsWrite && ShareAccess->SharedWrite < ShareAccess->OpenCount) ||
@@ -302,6 +417,8 @@ VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 {
     (void)FileObject;
 
+    KmSchedNoteAccess(ShareAccess, 1);
+
     if (ShareAccess->OpenCount > 0)
     {
         ShareAccess->OpenCount--;
@@ -313,25 +430,72 @@ VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 ///////////////////////////////////////////////////////////////////////////
 
 //
-// STATUS_PENDING here means the oplock package took ownership of the IRP
-// and will re-drive the caller from BlorgOplockComplete -- the single most
-// dangerous status this file returns, per Create.c's own comment above
-// CreateOpenExistingFcb. An always-SUCCESS stub makes every oplock-pending path
-// in Create.c (three call sites) and Read.c permanently unreachable: not
-// merely untested today, but incapable of ever being tested against this
-// stub. ShimForceNextOplockCheck makes the branch reachable.
+// The oplock package grants every request unless a test forces the next
+// answer. STATUS_PENDING means it took the IRP: it calls the driver's
+// PostIrp routine, parks the IRP and hands it back through the completion
+// routine once the holder acknowledges the break
+// (ShimAcknowledgeOplockBreak), which it may do before the check returns.
 //
 static volatile LONG OplockForcedStatus = STATUS_SUCCESS;
+static volatile LONG OplockForcedHandleBreak = STATUS_SUCCESS;
+
+static struct
+{
+    PIRP Irp;
+    PVOID Context;
+    POPLOCK_WAIT_COMPLETE_ROUTINE Complete;
+} OplockParked;
 
 VOID ShimForceNextOplockCheck(NTSTATUS Status)
 {
     InterlockedExchange(&OplockForcedStatus, Status);
 }
 
-NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, PVOID W, PVOID P)
+VOID ShimForceNextOplockHandleBreak(NTSTATUS Status)
 {
-    (void)O; (void)I; (void)C; (void)W; (void)P;
-    return InterlockedExchange(&OplockForcedStatus, STATUS_SUCCESS);
+    InterlockedExchange(&OplockForcedHandleBreak, Status);
+}
+
+BOOLEAN ShimOplockParked(VOID)
+{
+    KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 0);
+
+    return NULL != OplockParked.Irp;
+}
+
+VOID ShimAcknowledgeOplockBreak(VOID)
+{
+    KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
+
+    PIRP irp = OplockParked.Irp;
+
+    OplockParked.Irp = NULL;
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    OplockParked.Complete(OplockParked.Context, irp);
+}
+
+static NTSTATUS OplockAnswer(NTSTATUS Status, PIRP Irp, PVOID Context,
+    POPLOCK_WAIT_COMPLETE_ROUTINE Complete, POPLOCK_FS_PREPOST_IRP PostIrp)
+{
+    if (STATUS_PENDING == Status)
+    {
+        PostIrp(Context, Irp);
+
+        KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
+        OplockParked.Irp = Irp;
+        OplockParked.Context = Context;
+        OplockParked.Complete = Complete;
+
+        KmSchedYield();
+    }
+
+    return Status;
+}
+
+NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, POPLOCK_WAIT_COMPLETE_ROUTINE W, POPLOCK_FS_PREPOST_IRP P)
+{
+    (void)O;
+    return OplockAnswer(InterlockedExchange(&OplockForcedStatus, STATUS_SUCCESS), I, C, W, P);
 }
 
 BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK O) { (void)O; return TRUE; }
@@ -353,10 +517,10 @@ BOOLEAN FsRtlOplockIsSharedRequest(PIRP I)
     return (BOOLEAN)(0 == InterlockedExchange(&OplockNextExclusive, 0));
 }
 
-NTSTATUS FsRtlOplockBreakH(POPLOCK O, PIRP I, ULONG F, PVOID C, PVOID Cb, PVOID P)
+NTSTATUS FsRtlOplockBreakH(POPLOCK O, PIRP I, ULONG F, PVOID C, POPLOCK_WAIT_COMPLETE_ROUTINE W, POPLOCK_FS_PREPOST_IRP P)
 {
-    (void)O; (void)I; (void)F; (void)C; (void)Cb; (void)P;
-    return STATUS_SUCCESS;
+    (void)O; (void)F;
+    return OplockAnswer(InterlockedExchange(&OplockForcedHandleBreak, STATUS_SUCCESS), I, C, W, P);
 }
 
 BOOLEAN FsRtlFastUnlockAll(PFILE_LOCK L, PFILE_OBJECT F, PEPROCESS P, PVOID C)
@@ -369,12 +533,17 @@ BOOLEAN FsRtlCheckLockForReadAccess(PFILE_LOCK L, PIRP I) { (void)L; (void)I; re
 
 VOID FsRtlNotifyCleanup(PNOTIFY_SYNC S, PLIST_ENTRY L, PVOID C) { (void)S; (void)L; (void)C; }
 
+//
+// The package marks the IRP it holds until something changes.
+//
 VOID FsRtlNotifyFullChangeDirectory(
     PNOTIFY_SYNC S, PLIST_ENTRY L, PVOID C, PSTRING F, BOOLEAN W, BOOLEAN I,
     ULONG Filter, PIRP Irp, PVOID Cb, PVOID Sub)
 {
     (void)S; (void)L; (void)C; (void)F; (void)W; (void)I;
-    (void)Filter; (void)Irp; (void)Cb; (void)Sub;
+    (void)Filter; (void)Cb; (void)Sub;
+
+    IoMarkIrpPending(Irp);
 }
 
 //
@@ -476,6 +645,21 @@ BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name
     return (BOOLEAN)(e == expLen);
 }
 
+BOOLEAN FsRtlDoesNameContainWildCards(PUNICODE_STRING Name)
+{
+    for (USHORT i = 0; i < Name->Length / sizeof(WCHAR); ++i)
+    {
+        const WCHAR ch = Name->Buffer[i];
+
+        if (ch == L'*' || ch == L'?' || ch == DOS_DOT || ch == DOS_QM || ch == DOS_STAR)
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
 BOOLEAN FsRtlAreNamesEqual(PCUNICODE_STRING A, PCUNICODE_STRING B, BOOLEAN IgnoreCase, PCWCH Upcase)
 {
     (void)Upcase;
@@ -496,25 +680,11 @@ PEPROCESS IoGetRequestorProcess(PIRP Irp) { (void)Irp; return PsGetCurrentProces
 VOID IoAcquireVpbSpinLock(PKIRQL Irql) { if (Irql) { *Irql = 0; } }
 VOID IoReleaseVpbSpinLock(KIRQL Irql) { (void)Irql; }
 
-NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT D, PDEVICE_OBJECT* V)
-{
-    (void)D;
-
-    if (V)
-    {
-        *V = NULL;
-    }
-
-    return STATUS_NOT_IMPLEMENTED;
-}
-
-BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE R) { return (BOOLEAN)(R->ExclusiveOwner == KmSchedThreadId()); }
-
 //
 // Exclusive becomes shared with no window between, as in the kernel. Under
 // the scheduler the shared holders it lets in are real, so a path that
 // converts and then still needs the resource exclusive fails the check
-// above. Outside it the SRW lock cannot convert, and the resource stays
+// in ExIsResourceAcquiredExclusiveLite. Outside it the SRW lock cannot convert, and the resource stays
 // exclusive, which only serialises.
 //
 VOID ExConvertExclusiveToSharedLite(PERESOURCE R)
@@ -533,61 +703,97 @@ VOID ExConvertExclusiveToSharedLite(PERESOURCE R)
 VOID ObReferenceObject(PVOID O) { (void)O; }
 VOID ObDereferenceObject(PVOID O) { (void)O; }
 
-NTSTATUS ObReferenceObjectByHandle(HANDLE H, ACCESS_MASK A, POBJECT_TYPE T, KPROCESSOR_MODE M, PVOID* O, PVOID I)
+//
+// The one system thread the driver has at a time, the change feed's. Its
+// handle is its address, and it starts with the event a wait on a thread
+// object waits for. During an exploration's setup it is spawned as one of
+// the explored threads; otherwise it runs nothing and has no handle.
+//
+static struct
 {
-    (void)A; (void)M; (void)I;
+    KEVENT Exited;
+    KSTART_ROUTINE* Routine;
+    PVOID Context;
+    BOOLEAN Referenced;
+} SystemThread;
 
-    //
-    // A file handle is its file object's address (DiskCacheModel.c);
-    // anything else has no object behind it.
-    //
-    if (O)
+static void SystemThreadBody(void* Context)
+{
+    (void)Context;
+
+    const KM_APC_STATE outer = ShimEnterBareThread();
+
+    SystemThread.Routine(SystemThread.Context);
+
+    ShimLeaveBareThread(outer);
+    KeSetEvent(&SystemThread.Exited, 0, FALSE);
+}
+
+ULONG ShimSystemThreadAttributes;
+
+NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG Access, POBJECT_ATTRIBUTES ObjectAttributes,
+    HANDLE ProcessHandle, PVOID ClientId, KSTART_ROUTINE* StartRoutine, PVOID StartContext)
+{
+    (void)Access; (void)ProcessHandle; (void)ClientId;
+
+    ShimSystemThreadAttributes = ObjectAttributes ? ObjectAttributes->Attributes : 0;
+    *ThreadHandle = NULL;
+
+    if (KmSchedActive())
     {
-        *O = (T == *IoFileObjectType) ? (PVOID)H : NULL;
+        KeInitializeEvent(&SystemThread.Exited, NotificationEvent, FALSE);
+        SystemThread.Routine = StartRoutine;
+        SystemThread.Context = StartContext;
+        SystemThread.Referenced = FALSE;
+        *ThreadHandle = (HANDLE)&SystemThread;
+
+        KmSchedSpawn(SystemThreadBody, NULL);
     }
 
-    //
-    // A NULL handle must fail, matching real Windows -- callers (e.g.
-    // FspWorkQueue.c's FspStopWorkQueueThreads, when PsCreateSystemThread's
-    // own no-op stub leaves ThreadHandle[i] NULL) rely on the failure to
-    // skip a wait on an object that was never created. An unconditional
-    // success here previously produced a NULL PVOID* that
-    // KeWaitForSingleObject then dereferenced.
-    //
-    if (!H)
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus) { return ExitStatus; }
+
+BOOLEAN ShimSystemThreadReferenced(VOID)
+{
+    KmSchedNoteFootprint(&SystemThread.Referenced, 1, 0);
+
+    return SystemThread.Referenced;
+}
+
+//
+// A file handle is its file object's address (DiskCacheModel.c), and a
+// thread handle the thread's. A NULL one fails, as on Windows, which the
+// change feed's stop relies on to skip waiting for a thread that never ran.
+//
+NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK Access, POBJECT_TYPE Type,
+    KPROCESSOR_MODE Mode, PVOID* Object, PVOID HandleInformation)
+{
+    (void)Access; (void)Type; (void)Mode; (void)HandleInformation;
+
+    *Object = (PVOID)Handle;
+
+    if (!Handle)
     {
         return STATUS_INVALID_HANDLE;
     }
 
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS ZwClose(HANDLE H) { (void)H; return STATUS_SUCCESS; }
-
-ULONG ShimSystemThreadAttributes;
-
-NTSTATUS PsCreateSystemThread(PHANDLE T, ULONG A, POBJECT_ATTRIBUTES Ob, HANDLE P, PVOID C, PVOID S, PVOID Ctx)
-{
-    (void)A; (void)P; (void)C; (void)S; (void)Ctx;
-
-    ShimSystemThreadAttributes = Ob ? Ob->Attributes : 0;
-
-    if (T)
+    if ((HANDLE)&SystemThread == Handle)
     {
-        *T = NULL;
+        KmSchedNoteFootprint(&SystemThread.Referenced, 1, 1);
+        SystemThread.Referenced = TRUE;
     }
 
     return STATUS_SUCCESS;
 }
 
-NTSTATUS PsTerminateSystemThread(NTSTATUS S) { return S; }
+NTSTATUS ZwClose(HANDLE Handle)
+{
+    DiskCacheModelClosed(Handle);
 
-PVOID KeGetCurrentThread(VOID) { return PsGetCurrentThread(); }
-LONG KeSetBasePriorityThread(PVOID T, LONG P) { (void)T; (void)P; return 0; }
-
-ULONG KeGetCurrentProcessorIndex(VOID) { return 0; }
-ULONG KeQueryActiveProcessorCountEx(USHORT G) { (void)G; return 1; }
-ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return 1; }
+    return STATUS_SUCCESS;
+}
 
 //
 // KeQueryPerformanceCounter's backing counter ticks once per call, not
@@ -606,62 +812,6 @@ VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns)
 {
     InterlockedExchangeAdd64(&InterruptTimeOffset, (LONG64)Ticks100ns);
 }
-
-//
-// A real wait, same rationale as KeWaitForSingleObject's (NtShim.c): the
-// signal that satisfies FspWorkQueue.c's BlorgFspDispatch loop -- work posted,
-// or shutdown requested -- comes from a genuinely different thread, so a
-// stub that does not actually block cannot distinguish "no work yet" from
-// "terminating" and cannot be driven by a real producer/consumer test.
-// Object[] entries are PKEVENT, the same struct KeInitializeEvent/
-// KeSetEvent use, so this waits on their real Win32 handles directly.
-//
-// Bounded rather than INFINITE for the same reason KeWaitForSingleObject
-// is: a driver bug that never signals should fail the test with a
-// diagnostic, not hang the suite.
-//
-NTSTATUS KeWaitForMultipleObjects(
-    ULONG Count, PVOID Object[], WAIT_TYPE Type, KWAIT_REASON Reason,
-    KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlock)
-{
-    (void)Reason; (void)Mode; (void)Alertable; (void)Timeout; (void)WaitBlock;
-
-    KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeWaitForMultipleObjects");
-
-    if (KmSchedActive())
-    {
-        //
-        // Same hazard as KeWaitForSingleObject under the executor: a
-        // real wait parks the only host thread. Fail loudly rather than
-        // hang.
-        //
-        KmReportViolation(KmViolationLifetime,
-            "KeWaitForMultipleObjects under systematic exploration");
-        return STATUS_TIMEOUT;
-    }
-
-    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
-
-    for (ULONG i = 0; i < Count; ++i)
-    {
-        PKEVENT event = (PKEVENT)Object[i];
-        handles[i] = event->Handle;
-    }
-
-    DWORD result = WaitForMultipleObjects(Count, handles, (WaitAll == Type), 30000);
-
-    if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + Count)
-    {
-        return STATUS_WAIT_0 + (result - WAIT_OBJECT_0);
-    }
-
-    KmReportViolation(KmViolationLifetime,
-        "KeWaitForMultipleObjects timed out -- a signal never arrived");
-
-    return STATUS_TIMEOUT;
-}
-
-VOID KdBreakPoint(VOID) { }
 
 ///////////////////////////////////////////////////////////////////////////
 // Rtl
@@ -772,15 +922,26 @@ NTSTATUS RtlSetDaclSecurityDescriptor(PVOID D, BOOLEAN P, PVOID A, BOOLEAN Def) 
 NTSTATUS RtlSetOwnerSecurityDescriptor(PVOID D, PSID O, BOOLEAN Def) { (void)D; (void)O; (void)Def; return STATUS_SUCCESS; }
 NTSTATUS RtlSetGroupSecurityDescriptor(PVOID D, PSID G, BOOLEAN Def) { (void)D; (void)G; (void)Def; return STATUS_SUCCESS; }
 
+//
+// Asked with too small a buffer, reports the size it needs, as the real one
+// does; the driver sizes its copy that way.
+//
+#define SHIM_SELF_RELATIVE_LENGTH 64
+
 NTSTATUS RtlAbsoluteToSelfRelativeSD(PVOID A, PVOID S, PULONG L)
 {
-    (void)A; (void)S;
+    (void)A;
 
-    if (L)
+    const ULONG available = *L;
+
+    *L = SHIM_SELF_RELATIVE_LENGTH;
+
+    if (!S || available < SHIM_SELF_RELATIVE_LENGTH)
     {
-        *L = 0;
+        return STATUS_BUFFER_TOO_SMALL;
     }
 
+    memset(S, 0, SHIM_SELF_RELATIVE_LENGTH);
     return STATUS_SUCCESS;
 }
 

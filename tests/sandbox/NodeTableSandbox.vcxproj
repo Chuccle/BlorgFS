@@ -130,16 +130,17 @@
     <ClCompile Include="NtShimSync.c" />
     <ClCompile Include="WskModel.c" />
     <ClCompile Include="StructsModel.c" />
-    <ClCompile Include="NoStatisticsStub.c" />
-    <ClCompile Include="NoTlsHandshakeStub.c" />
-    <ClCompile Include="NoClientStub.c" />
     <ClCompile Include="..\..\src\Structs.c" />
     <ClCompile Include="..\..\src\Tls.c" />
+    <ClCompile Include="..\..\src\DirInfo.c" />
+    <ClCompile Include="..\..\src\Statistics.c" />
+    <ClCompile Include="NoDriverStub.c" />
     <ClCompile Include="..\..\third_party\googletest\googletest\src\gtest-all.cc" />
     <ClCompile Include="..\..\third_party\googletest\googlemock\src\gmock-all.cc" />
     <ClCompile Include="..\..\third_party\googletest\googlemock\src\gmock_main.cc" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="InsertUnderVcb.h" />
     <ClInclude Include="KernelModel.h" />
     <ClInclude Include="NtShim.h" />
     <ClInclude Include="FsRtlShim.h" />

@@ -21,6 +21,12 @@
 // shared-oplock grants already consult FileLock, so a dead handle's
 // locks must not outlive it once IRP_MJ_LOCK_CONTROL lands.
 //
+// The handle's cache map goes only once no read is using it, and none can
+// start to (ReadAcquireCacheMap, Read.c). That is waited for before the
+// resource is taken, so only this close waits, and not other handles' opens
+// and closes of the file. The map is torn down under the resource, which is
+// what fast I/O holds while it uses one.
+//
 static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
 {
     PFILE_OBJECT fileObject = IrpSp->FileObject;
@@ -32,22 +38,24 @@ static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT
     switch (GET_NODE_TYPE(node))
     {
         case BLORGFS_FCB_SIGNATURE:
-        {
-            if (fileObject->PrivateCacheMap)
-            {
-                CcUninitializeCacheMap(fileObject, NULL, NULL);
-            }
-
-            __fallthrough;
-        }
         case BLORGFS_DCB_SIGNATURE:
         case BLORGFS_ROOT_DCB_SIGNATURE:
         {
+            if (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node))
+            {
+                ExWaitForRundownProtectionRelease(&C_CAST(PCCB, fileObject->FsContext2)->CacheMapRundown);
+            }
+
             ExAcquireResourceExclusiveLite(node->Header.Resource, TRUE);
             IoRemoveShareAccess(fileObject, &node->ShareAccess);
 
             if (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node))
             {
+                if (fileObject->PrivateCacheMap)
+                {
+                    CcUninitializeCacheMap(fileObject, NULL, NULL);
+                }
+
                 C_CAST(PFCB, node)->UncleanCount--;
                 FsRtlFastUnlockAll(&C_CAST(PFCB, node)->FileLock, fileObject, IoGetRequestorProcess(Irp), NULL);
             }
@@ -105,8 +113,5 @@ NTSTATUS BlorgCleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
     FsRtlExitFileSystem();
 
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }

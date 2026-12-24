@@ -5,7 +5,7 @@
 // and the NTSTATUS values the driver returns.
 //
 // This is the layer that lets the dispatch translation units -- every
-// IRP_MJ handler, the FSP work queue, the cache-manager callbacks --
+// IRP_MJ handler, second passes, the cache-manager callbacks --
 // compile and run against the kernel model. It is separated from NtShim.h
 // because it is a different kind of thing: NtShim models kernel
 // *behaviour* (pool that can fail, DPCs that run at DISPATCH, IRPs that
@@ -45,6 +45,9 @@ extern "C" {
 #endif
 #ifndef STATUS_NO_MORE_FILES
 #define STATUS_NO_MORE_FILES             ((NTSTATUS)0x80000006L)
+#endif
+#ifndef STATUS_FILE_CLOSED
+#define STATUS_FILE_CLOSED               ((NTSTATUS)0xC0000128L)
 #endif
 #ifndef STATUS_END_OF_FILE
 #define STATUS_END_OF_FILE               ((NTSTATUS)0xC0000011L)
@@ -100,6 +103,9 @@ extern "C" {
 #ifndef STATUS_OPLOCK_NOT_GRANTED
 #define STATUS_OPLOCK_NOT_GRANTED        ((NTSTATUS)0xC00000E2L)
 #endif
+#ifndef STATUS_OPLOCK_BREAK_IN_PROGRESS
+#define STATUS_OPLOCK_BREAK_IN_PROGRESS  ((NTSTATUS)0x00000108L)
+#endif
 #ifndef STATUS_CANNOT_DELETE
 #define STATUS_CANNOT_DELETE             ((NTSTATUS)0xC0000121L)
 #endif
@@ -115,45 +121,36 @@ extern "C" {
 #define IRP_MJ_QUERY_INFORMATION        0x05
 #define IRP_MJ_SET_INFORMATION          0x06
 #define IRP_MJ_QUERY_EA                 0x07
-#define IRP_MJ_SET_EA                   0x08
 #define IRP_MJ_FLUSH_BUFFERS            0x09
 #define IRP_MJ_QUERY_VOLUME_INFORMATION 0x0a
-#define IRP_MJ_SET_VOLUME_INFORMATION   0x0b
 #define IRP_MJ_DIRECTORY_CONTROL        0x0c
 #define IRP_MJ_FILE_SYSTEM_CONTROL      0x0d
 #define IRP_MJ_DEVICE_CONTROL           0x0e
-#define IRP_MJ_SHUTDOWN                 0x10
-#define IRP_MJ_LOCK_CONTROL             0x11
 #define IRP_MJ_CLEANUP                  0x12
 #define IRP_MJ_QUERY_SECURITY           0x14
-#define IRP_MJ_SET_SECURITY             0x15
 
 #define IRP_MN_QUERY_DIRECTORY          0x01
 #define IRP_MN_NOTIFY_CHANGE_DIRECTORY  0x02
 #define IRP_MN_USER_FS_REQUEST          0x00
 #define IRP_MN_MOUNT_VOLUME             0x01
-#define IRP_MN_VERIFY_VOLUME            0x02
-#define IRP_MN_MDL                      0x01
-#define IRP_MN_COMPLETE                 0x02
-#define IRP_MN_COMPRESSED               0x08
+#define IRP_MN_DPC                      0x01
 
 #define IO_NO_INCREMENT                 0
 #define IO_DISK_INCREMENT               1
 
+#define SL_PENDING_RETURNED             0x01
 #define SL_RESTART_SCAN                 0x01
 #define SL_RETURN_SINGLE_ENTRY          0x02
 #define SL_INDEX_SPECIFIED              0x04
 #define SL_WATCH_TREE                   0x01
 
-#define FILE_SUPERSEDED                 0x00000000
 #define FILE_OPENED                     0x00000001
-#define FILE_CREATED                    0x00000002
 
 #define FILE_DIRECTORY_FILE             0x00000001
 #define FILE_NON_DIRECTORY_FILE         0x00000040
-#define FILE_DELETE_ON_CLOSE            0x00001000
 
 #define FO_SYNCHRONOUS_IO               0x00000002
+#define FO_NO_INTERMEDIATE_BUFFERING    0x00000008
 
 ///////////////////////////////////////////////////////////////////////////
 // I/O stack location
@@ -339,9 +336,7 @@ VOID ShimAdvancePerformanceCounter(LONG64 Ticks);
 // these directly, so the layouts have to match ntifs.h field for field --
 // fsutil parses them by offset.
 //
-#define FILESYSTEM_STATISTICS_TYPE_NTFS 1
 #define FILESYSTEM_STATISTICS_TYPE_FAT  2
-#define FILESYSTEM_STATISTICS_TYPE_EXFAT 3
 
 typedef struct _FILESYSTEM_STATISTICS
 {

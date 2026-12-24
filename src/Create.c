@@ -4,8 +4,8 @@
 //  IRP_MJ_CREATE handling: access/share-access checks, oplock breaks on
 //  sharing violations, path resolution against in-memory FCB/DCB tree,
 //  path-cache and parent-listing lookups, and the async network fallback
-//  (BlorgHttpGetFileInformation) that re-drives the create via the FSP
-//  once remote metadata is available.
+//  (BlorgHttpGetFileInformation) that runs the create again once remote
+//  metadata is available.
 //
 
 //
@@ -42,61 +42,36 @@
 //
 //  What a directory grants on top of that: adding or removing a child is a
 //  normal directory operation, not a data write in the file sense. This
-//  difference is the entire reason the two checks below are separate.
+//  difference is the entire reason CreateIsAccessPermitted asks what is opened.
 //
 #define BLORGFS_DIRECTORY_CHILD_ACCESS (FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE | FILE_DELETE_CHILD)
 
 //
-//  Rejects a desired-access mask this read-only volume cannot honour.
+//  Whether this read-only volume can honour a desired-access mask.
 //
-//  Deliberately no KdBreakPoint() here or in CreateCheckDirectoryAccess/the
-//  disposition check below. Refusing a write on a read-only volume is an
+//  Deliberately no KdBreakPoint() on a refusal, here or on the disposition
+//  check in BlorgVolumeCreate. Refusing a write on a read-only volume is an
 //  expected, well-defined outcome, not an anomaly: Explorer, Defender and
 //  SearchHost probe files with write masks unprompted, and anything that
 //  registers a library or saves settings (Steam, game launchers) opens for
 //  write as a matter of course. KdBreakPoint() is an `int 3` in Debug
 //  builds, so trapping here halted the entire guest -- indistinguishable
 //  from VM/VIX flakiness, and the cause of many "frozen VM" incidents.
-//  See deploy/DEBUGGING.md.
-//
-//  Both checks used to run a second, wider mask first -- the set of bits
-//  this volume understands at all -- gated on an IsReadOnly parameter that
-//  every one of the four call sites passed TRUE. That made the wider mask
-//  unreachable in two senses at once: the parameter was never FALSE, and
-//  the read-only set it guarded is a strict subset of it, so no mask could
-//  be rejected by the first test that the second did not reject anyway. It
-//  cost two verbatim copies of a sixteen-flag list whose only job was to be
-//  kept in step with a list that already decided every answer.
+//  See "Debugging the VM" in AGENTS.md.
 //
 //  ReadOnlyAccessMaskIsDecidedBitByBit in
 //  tests\sandbox\CreateDirectoryTest.cpp drives all 32 bits through a real
-//  open against the sets above. Both predicates reject on "any bit outside
-//  the permitted set", which is monotone in bits, so deciding every single
-//  bit correctly decides every combination -- that test was written against
-//  the two-mask version and passed unchanged here, which is what says the
-//  collapse changed no answer.
+//  open against the sets above. A mask is refused for any bit outside the
+//  permitted set, so deciding every single bit correctly decides every
+//  combination.
 //
-static inline BOOLEAN CreateCheckFileAccess(const ACCESS_MASK* DesiredAccess)
+static BOOLEAN CreateIsAccessPermitted(ACCESS_MASK DesiredAccess, BOOLEAN IsDirectory)
 {
-    if (FlagOn(*DesiredAccess, ~BLORGFS_READ_ONLY_ACCESS))
-    {
-        return FALSE;
-    }
+    const ACCESS_MASK permitted = IsDirectory ?
+        (BLORGFS_READ_ONLY_ACCESS | BLORGFS_DIRECTORY_CHILD_ACCESS) :
+        BLORGFS_READ_ONLY_ACCESS;
 
-    return TRUE;
-}
-
-//
-//  Same check for directories, widened by the child-mutation bits.
-//
-static inline BOOLEAN CreateCheckDirectoryAccess(const ACCESS_MASK* DesiredAccess)
-{
-    if (FlagOn(*DesiredAccess, ~(BLORGFS_READ_ONLY_ACCESS | BLORGFS_DIRECTORY_CHILD_ACCESS)))
-    {
-        return FALSE;
-    }
-
-    return TRUE;
+    return !FlagOn(DesiredAccess, ~permitted);
 }
 
 //
@@ -104,7 +79,7 @@ static inline BOOLEAN CreateCheckDirectoryAccess(const ACCESS_MASK* DesiredAcces
 //  node seeds the SHARE_ACCESS state via IoSetShareAccess, every
 //  subsequent handle is validated against it via IoCheckShareAccess.
 //
-static inline NTSTATUS CreateApplyShareAccess(PFILE_OBJECT FileObject, const ACCESS_MASK* DesiredAccess, USHORT ShareAccess, PSHARE_ACCESS Sa, BOOLEAN FirstOpen)
+static NTSTATUS CreateApplyShareAccess(PFILE_OBJECT FileObject, const ACCESS_MASK* DesiredAccess, USHORT ShareAccess, PSHARE_ACCESS Sa, BOOLEAN FirstOpen)
 {
     if (FirstOpen)
     {
@@ -116,10 +91,10 @@ static inline NTSTATUS CreateApplyShareAccess(PFILE_OBJECT FileObject, const ACC
 }
 
 //
-//  Called from the open-existing paths when CreateApplyShareAccess returns
+//  Called from CreateOpenNode when CreateApplyShareAccess returns
 //  a sharing violation. A handle (RH/RWH) oplock holder may be keeping the
 //  file open for caching; break it so the holder closes and the conflict
-//  can resolve when the FSP re-drives this create -- without this a handle
+//  can resolve when this create runs again (Fsp.c) -- without this a handle
 //  oplock locks the conflicting opener out permanently. Mirrors fastfat's
 //  FsRtlOplockBreakH on the sharing-violation path (create.c). Must be
 //  called under the node resource. Returns STATUS_PENDING if the break was
@@ -128,7 +103,7 @@ static inline NTSTATUS CreateApplyShareAccess(PFILE_OBJECT FileObject, const ACC
 //  status. Honors FILE_COMPLETE_IF_OPLOCKED: that caller explicitly asked
 //  not to trigger a break, so we just hand its sharing violation back.
 //
-static inline NTSTATUS CreateBreakHandleOplockOnSharingViolation(POPLOCK Oplock, PIRP Irp, NTSTATUS ShareStatus)
+static NTSTATUS CreateBreakHandleOplockOnSharingViolation(POPLOCK Oplock, PIRP Irp, NTSTATUS ShareStatus)
 {
     if ((STATUS_SHARING_VIOLATION != ShareStatus) ||
         FlagOn(IoGetCurrentIrpStackLocation(Irp)->Parameters.Create.Options, FILE_COMPLETE_IF_OPLOCKED))
@@ -142,10 +117,10 @@ static inline NTSTATUS CreateBreakHandleOplockOnSharingViolation(POPLOCK Oplock,
 }
 
 //
-//  Opens a handle to an already-resident FCB: checks access, breaks any
-//  conflicting oplock, bumps RefCount, and applies share access -- all
-//  under the Fcb resource so the oplock break is atomic with the
-//  RefCount/share-access update (see
+//  Opens a handle to a resident file or directory: checks what the caller
+//  asked for against what the node is, breaks any conflicting oplock, bumps
+//  RefCount, and applies share access -- all under the node's resource so the
+//  oplock break is atomic with the RefCount/share-access update (see
 //  CreateBreakHandleOplockOnSharingViolation). That atomicity is the point:
 //  OplockRequest grants under this same resource using UncleanCount as
 //  OpenCount, so without it a grant could slip into the gap between the
@@ -154,77 +129,146 @@ static inline NTSTATUS CreateBreakHandleOplockOnSharingViolation(POPLOCK Oplock,
 //  OPLOCK structure, not this open-count invariant. FsRtlCheckOplock is
 //  called unconditionally (it fast-returns SUCCESS with no oplock). On a
 //  pending break it posts the IRP and returns STATUS_PENDING;
-//  BlorgOplockComplete re-queues it to the FSP, which re-drives this create
+//  BlorgOplockComplete posts it (Fsp.c), and the create runs again
 //  from the top, releasing the resource so the re-drive starts from a clean
-//  slate. On success wires FsContext/Vpb/SectionObjectPointer onto the file
-//  object, and the handle's CCB, which carries the read-ahead granule Cc is
-//  told on this file object (ReadAdaptGranularity, Read.c), allocated after
-//  the oplock check as CreateOpenExistingDcb does. Clears the FCB's
-//  read-ahead idle stamp on every open, which is not bookkeeping but a
-//  correctness fix. An FCB outlives its handles -- a closed file is parked
-//  on the delayed close list and revived on re-open -- so a stale stamp
-//  charges the first read of a new session the gap since the last read of
-//  the previous one. Measured, that was a single 402-second sample reported
-//  as a consumer idling 99.7% of a run lasting seconds. Cleared on every
-//  open rather than only the first: a second handle arriving mid-session
-//  costs one lost sample, where keeping the stamp risks a fabricated one,
-//  and the statistics block's standard is that a counter may be lossy and
-//  may never be invented.
+//  slate. STATUS_OPLOCK_BREAK_IN_PROGRESS is a success, given to a caller that
+//  asked not to wait (FILE_COMPLETE_IF_OPLOCKED): its handle is opened, and
+//  that is the status it gets. Returned without opening, it left the caller a
+//  handle with no node behind it.
 //
-static inline NTSTATUS CreateOpenExistingFcb(PIRP Irp, PFILE_OBJECT FileObject, const ACCESS_MASK* DesiredAccess, USHORT ShareAccess, PFCB Fcb, const DEVICE_OBJECT* VolumeDeviceObject)
+//  The node must not be reapable meanwhile: pinned by the warm path, held by
+//  the VCB resource on the cold one, or the root, which is never reaped.
+//
+//  The handle's CCB carries a directory's enumeration state or the
+//  read-ahead granule Cc is told on a file's file object
+//  (ReadAdaptGranularity, Read.c). It is allocated after the oplock check so
+//  a pending break leaks nothing.
+//
+//  Clears a file's read-ahead idle stamp on every open, which is not
+//  bookkeeping but a correctness fix. An FCB outlives its handles -- a
+//  closed file is parked on the delayed close list and revived on re-open --
+//  so a stale stamp charges the first read of a new session the gap since
+//  the last read of the previous one. Measured, that was a single 402-second
+//  sample reported as a consumer idling 99.7% of a run lasting seconds.
+//  Cleared on every open rather than only the first: a second handle
+//  arriving mid-session costs one lost sample, where keeping the stamp risks
+//  a fabricated one, and the statistics block's standard is that a counter
+//  may be lossy and may never be invented.
+//
+static NTSTATUS CreateOpenNode(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTEXT Node, const DEVICE_OBJECT* VolumeDeviceObject)
 {
-    if (!CreateCheckFileAccess(DesiredAccess))
+    PFILE_OBJECT fileObject = IrpSp->FileObject;
+    const ACCESS_MASK* desiredAccess = &IrpSp->Parameters.Create.SecurityContext->DesiredAccess;
+    const BOOLEAN isDirectory = (BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(Node));
+
+    if (isDirectory && FlagOn(IrpSp->Parameters.Create.Options, FILE_NON_DIRECTORY_FILE))
+    {
+        return STATUS_FILE_IS_A_DIRECTORY;
+    }
+
+    if (!isDirectory && FlagOn(IrpSp->Parameters.Create.Options, FILE_DIRECTORY_FILE))
+    {
+        return STATUS_NOT_A_DIRECTORY;
+    }
+
+    if (!CreateIsAccessPermitted(*desiredAccess, isDirectory))
     {
         return STATUS_ACCESS_DENIED;
     }
 
-    ASSERT((0 < Fcb->PinCount) ||
-           ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(Fcb->VolumeDeviceObject)->Vcb->Header.Resource));
+    ASSERT((BLORGFS_ROOT_DCB_SIGNATURE == GET_NODE_TYPE(Node)) ||
+           (0 < Node->PinCount) ||
+           ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb->Header.Resource));
 
-    ExAcquireResourceExclusiveLite(Fcb->Header.Resource, TRUE);
+    ExAcquireResourceExclusiveLite(Node->Header.Resource, TRUE);
 
-    NTSTATUS oplockStatus = FsRtlCheckOplock(&Fcb->Header.Oplock, Irp, NULL, BlorgOplockComplete, BlorgOplockPrePostIrp);
+    const NTSTATUS oplockStatus = FsRtlCheckOplock(&Node->Header.Oplock, Irp, NULL, BlorgOplockComplete, BlorgOplockPrePostIrp);
 
-    if (STATUS_SUCCESS != oplockStatus)
+    if (STATUS_SUCCESS != oplockStatus && STATUS_OPLOCK_BREAK_IN_PROGRESS != oplockStatus)
     {
-        ExReleaseResourceLite(Fcb->Header.Resource);
+        ExReleaseResourceLite(Node->Header.Resource);
         return oplockStatus;
     }
 
-    PCCB pCcb;
+    PCCB ccb;
 
-    NTSTATUS result = BlorgCreateCCB(&pCcb, VolumeDeviceObject);
-
-    if (!NT_SUCCESS(result))
-    {
-        ExReleaseResourceLite(Fcb->Header.Resource);
-        return result;
-    }
-
-    const BOOLEAN firstOpen = (1 == InterlockedIncrement64(&Fcb->RefCount));
-
-    Fcb->ReadIdleLastEndQpc = 0;
-
-    result = CreateApplyShareAccess(FileObject, DesiredAccess, ShareAccess, &Fcb->ShareAccess, firstOpen);
+    NTSTATUS result = BlorgCreateCCB(&ccb, VolumeDeviceObject);
 
     if (!NT_SUCCESS(result))
     {
-        InterlockedDecrement64(&Fcb->RefCount);
-        result = CreateBreakHandleOplockOnSharingViolation(&Fcb->Header.Oplock, Irp, result);
-        ExReleaseResourceLite(Fcb->Header.Resource);
-        BlorgFreeFileContext(pCcb, VolumeDeviceObject);
+        ExReleaseResourceLite(Node->Header.Resource);
         return result;
     }
 
-    Fcb->UncleanCount++;
+    const BOOLEAN firstOpen = (1 == InterlockedIncrement64(&Node->RefCount));
 
-    ExReleaseResourceLite(Fcb->Header.Resource);
+    result = CreateApplyShareAccess(fileObject, desiredAccess, IrpSp->Parameters.Create.ShareAccess, &Node->ShareAccess, firstOpen);
+
+    if (!NT_SUCCESS(result))
+    {
+        InterlockedDecrement64(&Node->RefCount);
+        result = CreateBreakHandleOplockOnSharingViolation(&Node->Header.Oplock, Irp, result);
+        ExReleaseResourceLite(Node->Header.Resource);
+        BlorgFreeFileContext(ccb, VolumeDeviceObject);
+        return result;
+    }
+
+    if (!isDirectory)
+    {
+        PFCB fcb = C_CAST(PFCB, Node);
+
+        fcb->ReadIdleLastEndQpc = 0;
+        fcb->UncleanCount++;
+        fileObject->SectionObjectPointer = &fcb->NonPaged->SectionObjectPointers;
+    }
+
+    ExReleaseResourceLite(Node->Header.Resource);
 
 #pragma warning(suppress: 28175)
-    FileObject->Vpb = global.DiskDeviceObject->Vpb;
-    FileObject->FsContext = Fcb;
-    FileObject->FsContext2 = pCcb;
-    FileObject->SectionObjectPointer = &Fcb->NonPaged->SectionObjectPointers;
+    fileObject->Vpb = global.DiskDeviceObject->Vpb;
+    fileObject->FsContext = Node;
+    fileObject->FsContext2 = ccb;
+    Irp->IoStatus.Information = FILE_OPENED;
+
+    return oplockStatus;
+}
+
+//
+//  Opens a handle to the volume object itself (empty file name, no
+//  related file object). No oplock handling -- the VCB has no oplock --
+//  just access check, RefCount bump, and share access under the VCB
+//  resource.
+//
+static NTSTATUS CreateOpenVcb(PIRP Irp, PIO_STACK_LOCATION IrpSp, PVCB Vcb)
+{
+    PFILE_OBJECT fileObject = IrpSp->FileObject;
+    const ACCESS_MASK* desiredAccess = &IrpSp->Parameters.Create.SecurityContext->DesiredAccess;
+
+    if (!CreateIsAccessPermitted(*desiredAccess, FALSE))
+    {
+        return STATUS_ACCESS_DENIED;
+    }
+
+    ExAcquireResourceExclusiveLite(Vcb->Header.Resource, TRUE);
+
+    const BOOLEAN firstOpen = (1 == InterlockedIncrement64(&Vcb->RefCount));
+
+    NTSTATUS result = CreateApplyShareAccess(fileObject, desiredAccess, IrpSp->Parameters.Create.ShareAccess, &Vcb->ShareAccess, firstOpen);
+
+    if (!NT_SUCCESS(result))
+    {
+        InterlockedDecrement64(&Vcb->RefCount);
+        ExReleaseResourceLite(Vcb->Header.Resource);
+        return result;
+    }
+
+    ExReleaseResourceLite(Vcb->Header.Resource);
+
+#pragma warning(suppress: 28175)
+    fileObject->Vpb = global.DiskDeviceObject->Vpb;
+    fileObject->FsContext = Vcb;
+    fileObject->FsContext2 = NULL;
+    fileObject->SectionObjectPointer = &Vcb->NonPaged->SectionObjectPointers;
     Irp->IoStatus.Information = FILE_OPENED;
 
     return STATUS_SUCCESS;
@@ -263,7 +307,7 @@ static BOOLEAN CreateFcbIsCurrent(PFCB Fcb)
 
     DIRECTORY_ENTRY_METADATA cached;
 
-    if (PathCacheExists != BlorgPathCachePeek(&Fcb->FullPath, &cached))
+    if (PathCacheExists != BlorgPathCacheLookup(&Fcb->FullPath, &cached, NULL))
     {
         return FALSE;
     }
@@ -274,18 +318,18 @@ static BOOLEAN CreateFcbIsCurrent(PFCB Fcb)
 }
 
 //
-//  Applies current metadata, read under Ticket, to a resident FCB on the
-//  cold path, under the VCB resource exclusive and before
-//  CreateOpenExistingFcb. When the size and write time match, which is the
-//  usual case, only the stamp moves: the FCB is known current as of Ticket.
-//  Otherwise what Cc and Mm hold of the old contents is dropped and the FCB
-//  takes the new size and times. Dropping them needs no handle open, no
-//  user-mapped view left (a view outlives its handle) and no image section
-//  (a running executable). When any of those holds the old pages the FCB
-//  keeps the old copy, which is still internally consistent, and is stamped
-//  anyway: every open would otherwise take the VCB resource exclusive to
-//  fail the same purge, so the next attempt waits for the stamp to lapse, a
-//  lifetime or the next invalidation on.
+//  Applies current metadata, read under Ticket, to a resident FCB on the cold
+//  path, under the VCB resource exclusive and before CreateOpenNode. For an
+//  FCB this open just inserted that is the first stamp it gets. When the size
+//  and write time match, which is the usual case, only the stamp moves: the
+//  FCB is known current as of Ticket. Otherwise what Cc and Mm hold of the
+//  old contents is dropped and the FCB takes the new size and times. Dropping
+//  them needs no handle open, no user-mapped view left (a view outlives its
+//  handle) and no image section (a running executable). When any of those
+//  holds the old pages the FCB keeps the old copy, which is still internally
+//  consistent, and is stamped anyway: every open would otherwise take the VCB
+//  resource exclusive to fail the same purge, so the next attempt waits for
+//  the stamp to lapse, a lifetime or the next invalidation on.
 //
 //  The sizes change under the paging resource as well, which is what Mm
 //  reads them under. A shared cache map can outlive the purge until Cc's
@@ -336,162 +380,6 @@ static VOID CreateFcbRefresh(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, con
     ExReleaseResourceLite(Fcb->Header.Resource);
 }
 
-//
-//  Opens a handle to an already-resident non-root DCB: same pattern as
-//  CreateOpenExistingFcb (access check, oplock break, CCB allocation,
-//  RefCount bump, share access, all under the Dcb resource); here the CCB
-//  holds this directory handle's enumeration/notify state. The oplock break
-//  happens before the CCB is allocated so a pending break leaks nothing;
-//  the resource is released on every early-out path.
-//
-static inline NTSTATUS CreateOpenExistingDcb(PIRP Irp, PFILE_OBJECT FileObject, const ACCESS_MASK* DesiredAccess, USHORT ShareAccess, PDCB Dcb, const DEVICE_OBJECT* VolumeDeviceObject)
-{
-    if (!CreateCheckDirectoryAccess(DesiredAccess))
-    {
-        return STATUS_ACCESS_DENIED;
-    }
-
-    ASSERT((0 < Dcb->PinCount) ||
-           ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb->Header.Resource));
-
-    ExAcquireResourceExclusiveLite(Dcb->Header.Resource, TRUE);
-
-    NTSTATUS oplockStatus = FsRtlCheckOplock(&Dcb->Header.Oplock, Irp, NULL, BlorgOplockComplete, BlorgOplockPrePostIrp);
-
-    if (STATUS_SUCCESS != oplockStatus)
-    {
-        ExReleaseResourceLite(Dcb->Header.Resource);
-        return oplockStatus;
-    }
-
-    PCCB pCcb;
-
-    NTSTATUS result = BlorgCreateCCB(&pCcb, VolumeDeviceObject);
-
-    if (!NT_SUCCESS(result))
-    {
-        ExReleaseResourceLite(Dcb->Header.Resource);
-        return result;
-    }
-
-    const BOOLEAN firstOpen = (1 == InterlockedIncrement64(&Dcb->RefCount));
-
-    result = CreateApplyShareAccess(FileObject, DesiredAccess, ShareAccess, &Dcb->ShareAccess, firstOpen);
-
-    if (!NT_SUCCESS(result))
-    {
-        InterlockedDecrement64(&Dcb->RefCount);
-        result = CreateBreakHandleOplockOnSharingViolation(&Dcb->Header.Oplock, Irp, result);
-        ExReleaseResourceLite(Dcb->Header.Resource);
-        BlorgFreeFileContext(pCcb, VolumeDeviceObject);
-        return result;
-    }
-
-    ExReleaseResourceLite(Dcb->Header.Resource);
-
-#pragma warning(suppress: 28175)
-    FileObject->Vpb = global.DiskDeviceObject->Vpb;
-    FileObject->FsContext = Dcb;
-    FileObject->FsContext2 = pCcb;
-    Irp->IoStatus.Information = FILE_OPENED;
-
-    return STATUS_SUCCESS;
-}
-
-//
-//  Opens a handle to the volume object itself (empty file name, no
-//  related file object). No oplock handling -- the VCB has no oplock --
-//  just access check, RefCount bump, and share access under the VCB
-//  resource.
-//
-static inline NTSTATUS CreateOpenVcb(PIRP Irp, PFILE_OBJECT FileObject, const ACCESS_MASK* DesiredAccess, USHORT ShareAccess, PVCB Vcb)
-{
-    if (!CreateCheckFileAccess(DesiredAccess))
-    {
-        return STATUS_ACCESS_DENIED;
-    }
-
-    ExAcquireResourceExclusiveLite(Vcb->Header.Resource, TRUE);
-
-    const BOOLEAN firstOpen = (1 == InterlockedIncrement64(&Vcb->RefCount));
-
-    NTSTATUS result = CreateApplyShareAccess(FileObject, DesiredAccess, ShareAccess, &Vcb->ShareAccess, firstOpen);
-
-    if (!NT_SUCCESS(result))
-    {
-        InterlockedDecrement64(&Vcb->RefCount);
-        ExReleaseResourceLite(Vcb->Header.Resource);
-        return result;
-    }
-
-    ExReleaseResourceLite(Vcb->Header.Resource);
-
-#pragma warning(suppress: 28175)
-    FileObject->Vpb = global.DiskDeviceObject->Vpb;
-    FileObject->FsContext = Vcb;
-    FileObject->FsContext2 = NULL;
-    FileObject->SectionObjectPointer = &Vcb->NonPaged->SectionObjectPointers;
-    Irp->IoStatus.Information = FILE_OPENED;
-
-    return STATUS_SUCCESS;
-}
-
-//
-//  Opens a handle to the root directory: same pattern as CreateOpenExistingDcb,
-//  minus the pin/VCB assert -- the root is never table-resident and never
-//  reaped, so reaching it via the file object is always safe.
-//
-static inline NTSTATUS CreateOpenRootDcb(PIRP Irp, PFILE_OBJECT FileObject, const ACCESS_MASK* DesiredAccess, USHORT ShareAccess, PDCB Dcb, const DEVICE_OBJECT* VolumeDeviceObject)
-{
-    if (!CreateCheckDirectoryAccess(DesiredAccess))
-    {
-        return STATUS_ACCESS_DENIED;
-    }
-
-    ExAcquireResourceExclusiveLite(Dcb->Header.Resource, TRUE);
-
-    NTSTATUS oplockStatus = FsRtlCheckOplock(&Dcb->Header.Oplock, Irp, NULL, BlorgOplockComplete, BlorgOplockPrePostIrp);
-
-    if (STATUS_SUCCESS != oplockStatus)
-    {
-        ExReleaseResourceLite(Dcb->Header.Resource);
-        return oplockStatus;
-    }
-
-    PCCB pCcb;
-
-    NTSTATUS result = BlorgCreateCCB(&pCcb, VolumeDeviceObject);
-
-    if (!NT_SUCCESS(result))
-    {
-        ExReleaseResourceLite(Dcb->Header.Resource);
-        return result;
-    }
-
-    const BOOLEAN firstOpen = (1 == InterlockedIncrement64(&Dcb->RefCount));
-
-    result = CreateApplyShareAccess(FileObject, DesiredAccess, ShareAccess, &Dcb->ShareAccess, firstOpen);
-
-    if (!NT_SUCCESS(result))
-    {
-        InterlockedDecrement64(&Dcb->RefCount);
-        result = CreateBreakHandleOplockOnSharingViolation(&Dcb->Header.Oplock, Irp, result);
-        ExReleaseResourceLite(Dcb->Header.Resource);
-        BlorgFreeFileContext(pCcb, VolumeDeviceObject);
-        return result;
-    }
-
-    ExReleaseResourceLite(Dcb->Header.Resource);
-
-#pragma warning(suppress: 28175)
-    FileObject->Vpb = global.DiskDeviceObject->Vpb;
-    FileObject->FsContext = Dcb;
-    FileObject->FsContext2 = pCcb;
-    Irp->IoStatus.Information = FILE_OPENED;
-
-    return STATUS_SUCCESS;
-}
-
 typedef struct _CREATE_NET_CONTEXT
 {
     PIRP              Irp;
@@ -501,14 +389,13 @@ typedef struct _CREATE_NET_CONTEXT
 
 //
 //  Async completion for the BlorgHttpGetFileInformation lookup issued from
-//  BlorgVolumeCreate. Memoizes the result in the path cache (only a
+//  CreateIssueLookup. Memoizes the result in the path cache (only a
 //  definitive not-found, never a transient failure, and neither if an
-//  invalidation overtook the request -- see PATH_CACHE_TICKET), stashes the
-//  metadata on the IRP, and re-queues it with NET_DONE set so
-//  BlorgVolumeCreate resumes from the top with the result already in hand.
-//  If the re-queue fails (FSP threads tearing down), the stash is freed and
-//  the create is failed with the re-queue status rather than leaking the
-//  stash.
+//  invalidation overtook the request -- see PATH_CACHE_TICKET), and runs the
+//  create again from the top with the answer in hand. That pass takes the
+//  answer before it can return (CreateTakeNetResult), so it can stay on this
+//  stack. A success runs at PASSIVE_LEVEL (Client.c bounces deserialization
+//  there); a failure only completes the IRP.
 //
 static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* FileInfo, PVOID CallerContext)
 {
@@ -521,7 +408,9 @@ static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* File
 
         if (STATUS_OBJECT_NAME_NOT_FOUND == Status)
         {
+            FsRtlEnterFileSystem();
             BlorgPathCacheInsertNotFound(&netCtx->Path, &netCtx->Ticket);
+            FsRtlExitFileSystem();
         }
 
         ExFreePool(netCtx->Path.Buffer);
@@ -533,83 +422,20 @@ static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* File
 
     BLORGFS_LOG("Create net result OK (dir=%u size=%llu)\n", FileInfo->IsDirectory, FileInfo->Size);
 
+    FsRtlEnterFileSystem();
+
     BlorgPathCacheInsertExists(&netCtx->Path, FileInfo, &netCtx->Ticket);
 
-    PCREATE_NET_RESULT stash = ExAllocatePoolUninitialized(NonPagedPoolNx, sizeof(CREATE_NET_RESULT), 'CRET');
-
-    if (!stash)
-    {
-        ExFreePool(netCtx->Path.Buffer);
-        ExFreePool(netCtx);
-        BlorgCountCreate(STATUS_INSUFFICIENT_RESOURCES);
-        BlorgCompleteRequest(irp, STATUS_INSUFFICIENT_RESOURCES, IO_DISK_INCREMENT);
-        return;
-    }
-
-    stash->Meta = *FileInfo;
-    stash->Ticket = netCtx->Ticket;
-    irp->Tail.Overlay.DriverContext[1] = stash;
-
-    BlorgSetIrpContextFlag(irp, IRP_CONTEXT_FLAG_NET_DONE);
-
-    NTSTATUS requeue = BlorgFsdRequeueRequest(irp);
+    CREATE_NET_RESULT answer = { .Ticket = netCtx->Ticket, .Meta = *FileInfo };
 
     ExFreePool(netCtx->Path.Buffer);
     ExFreePool(netCtx);
 
-    if (STATUS_PENDING != requeue)
-    {
-        ExFreePool(stash);
-        irp->Tail.Overlay.DriverContext[1] = NULL;
-        BlorgCountCreate(requeue);
-        BlorgCompleteRequest(irp, requeue, IO_DISK_INCREMENT);
-    }
-}
+    irp->Tail.Overlay.DriverContext[1] = &answer;
+    BlorgSetIrpContextFlag(irp, IRP_CONTEXT_FLAG_NET_DONE);
+    BlorgFspDispatch(irp);
 
-//
-//  Splits a full path into its parent directory portion and final
-//  component (leaf) by locating the last backslash. Both outputs alias
-//  Path's buffer -- no allocation or copy.
-//
-static BOOLEAN CreateSplitPathLeaf(const UNICODE_STRING* Path, PUNICODE_STRING ParentPath, PUNICODE_STRING Leaf)
-{
-    if (!Path->Buffer || Path->Length < sizeof(WCHAR))
-    {
-        return FALSE;
-    }
-
-    LONG chars = C_CAST(LONG, Path->Length / sizeof(WCHAR));
-    LONG sep = -1;
-
-    for (LONG i = chars - 1; i >= 0; i--)
-    {
-        if (L'\\' == Path->Buffer[i])
-        {
-            sep = i;
-            break;
-        }
-    }
-
-    if (sep < 0)
-    {
-        Leaf->Buffer = Path->Buffer;
-        Leaf->Length = Path->Length;
-        Leaf->MaximumLength = Path->Length;
-        ParentPath->Buffer = Path->Buffer;
-        ParentPath->Length = 0;
-        ParentPath->MaximumLength = 0;
-        return TRUE;
-    }
-
-    Leaf->Buffer = Path->Buffer + sep + 1;
-    Leaf->Length = C_CAST(USHORT, (chars - (sep + 1)) * sizeof(WCHAR));
-    Leaf->MaximumLength = Leaf->Length;
-
-    ParentPath->Buffer = Path->Buffer;
-    ParentPath->Length = C_CAST(USHORT, sep * sizeof(WCHAR));
-    ParentPath->MaximumLength = ParentPath->Length;
-
-    return 0 != Leaf->Length;
+    FsRtlExitFileSystem();
 }
 
 //
@@ -649,647 +475,385 @@ static BOOLEAN CreateFindEntryByName(PDIRECTORY_INFO Listing, const UNICODE_STRI
 }
 
 //
-//  Core IRP_MJ_CREATE handler for the volume device: resolves the target
-//  path against the node table (one bucket probe under a shared push
-//  lock, no VCB resource -- see the protocol note in Structs.c), falling
-//  back to the path cache, then a parent's cached listing, then an async
-//  network lookup (re-driven through the FSP via NET_DONE) before taking
-//  the VCB resource exclusive for the cold tree work and handing off to
-//  the appropriate Open*/OpenExisting* helper. Designed to re-run
-//  top-to-bottom on each FSP pass, consuming any stashed async result at
-//  entry so no early return can leak it. The warm path holds only the
-//  node's pin (taken by BlorgNodeTableLookupPin, dropped by
-//  BlorgNodeUnpin after the open helper returns); the unpin defers the
-//  node to the reap worker when a failed or filtered open leaves it with
-//  no handles. The path cache absorbs the shell's repeated probe storm
-//  the same way it always has; the parent-listing probe takes a reference
-//  to the parent's snapshot from the listing cache by path -- fresh only,
-//  since a miss in it is answered as not-found outright -- and needs no
-//  node at all, so it also answers for a parent nobody has open. Results
-//  it and the network lookup produce are inserted with the ticket taken
-//  before the read, so neither re-caches what an invalidation in between
-//  removed (PATH_CACHE_TICKET). If neither table nor path cache nor listing
-//  resolves the path, existence is verified on the remote store: on the
-//  first pass the lookup is issued asynchronously and CreateComplete
-//  stashes the result on the IRP and re-queues it with NET_DONE set, so
-//  on the second pass the result is already in hand and this function
-//  falls through to the existence checks and tree insert without another
-//  network round trip. NET_DONE and its stash are consumed together as a
-//  single shot at entry (BlorgClearIrpContextFlag): the same IRP can be
-//  re-driven a third time by an oplock break (BlorgOplockComplete re-queues
-//  it), and a still-set NET_DONE with the stash already freed would
-//  dereference the NULLed DriverContext[1]. A re-drive after consumption
-//  re-resolves normally -- node table, then the path cache this pass
-//  already seeded. The async completion needs its own copy of the
-//  resolved path (to seed the path cache), since filePath is freed before
-//  the completion runs. Once BlorgHttpGetFileInformation is issued,
-//  STATUS_PENDING means CreateComplete owns the IRP and netCtx and
-//  frees both; any other (synchronous) result means the completion never
-//  ran, so netCtx is freed here and the FSP worker loop completes the IRP
-//  with the returned status. The cold path re-searches the tree under the
-//  VCB resource exclusive, since another thread may have inserted the
-//  node after the warm miss. Only a fully successful cold open publishes
-//  the node into the table -- STATUS_SUCCESS exactly, not NT_SUCCESS,
-//  which would also pass an oplock-pended STATUS_PENDING: a pended open
-//  has taken no reference, so its node is left for the re-driven create
-//  to re-resolve, and if it is a pre-existing zero-handle node it is
-//  deferred to the reap worker (safe even though the re-drive may revive
-//  it first: the worker re-checks both counts under the bucket lock, and
-//  the parked IRP holds no node pointer, so a worker that wins re-creates
-//  nothing stale) rather than stranded parked forever should the break
-//  fail and the create never be re-driven. A failed open of a node
-//  inserted by this pass reaps it
-//  and any now-empty intermediate DCBs inline (fresh nodes are
-//  unpublished -- unreachable by the lock-free path, so no pin can exist
-//  and the free is safe under the exclusive hold), while a failed open of
-//  a pre-existing zero-handle node is deferred to the reap worker, which
-//  re-checks pins under the bucket lock before freeing.
+// Takes the answer CreateComplete handed this pass, if it follows a network
+// lookup. The flag and the pointer are cleared together before anything can
+// pend: the answer is on CreateComplete's stack, and an oplock break may
+// run the create again after it is gone. That pass resolves normally, from
+// what CreateComplete seeded.
 //
-//  A resident FCB answers on the warm path only while CreateFcbIsCurrent
-//  holds. Otherwise its open resolves like a miss, and CreateFcbRefresh
-//  brings the FCB up to date on the cold path before opening it.
+// Ticket stays zero, which is never current, for an answer the server
+// marked no-store.
 //
-//  A relative open (RelatedFileObject set --
-//  OBJECT_ATTRIBUTES.RootDirectory at the Nt layer) is the one shape where
-//  the full path has to be built here rather than taken from
-//  FileObject->FileName. The parent half is the related DCB's FullPath, not
-//  the related file object's FileName: that is whatever its own opener
-//  passed, which for a relative open is only the leaf. The joined path is a
-//  full path, so it is walked and inserted from the root like any other.
-//  Both halves of the join have a trap in them. The separator is
-//  conditional: the parent's path already ends in one when it is the root,
-//  and appending a second produces a path ("\\leaf") that matches nothing
-//  the equivalent absolute open resolves to. The destination offsets are
-//  byte offsets into a PWCH, so they are cast rather than added to the
-//  pointer -- pointer arithmetic on UNICODE_STRING.Buffer scales by
-//  sizeof(WCHAR) and would place the leaf at twice its offset, past the end
-//  of the block for any parent deeper than the root. joinedLength is
-//  computed in a ULONG because the two USHORT lengths plus a separator can
-//  exceed what a UNICODE_STRING can describe; a path that long is rejected
-//  rather than truncated into a buffer smaller than what is about to be
-//  copied into it (STATUS_OBJECT_NAME_INVALID, matching the
-//  leading-separator rejection just above it).
-//
-//  The KdBreakPoint() on the final fallthrough is deliberate and is the
-//  only one left in the driver -- every other one was removed because it
-//  trapped on outcomes that are normal (see CreateCheckFileAccess above and
-//  deploy/DEBUGGING.md). This one is different: reaching the bottom of this
-//  function means the create matched no case at all, which is a state the
-//  logic above says cannot happen. If it ever does, stopping in the
-//  debugger with the IRP still in hand is worth far more than the
-//  STATUS_INVALID_DEVICE_REQUEST that follows it. Anyone grepping for
-//  KdBreakPoint and finding one survivor should read this rather than
-//  assume it was missed.
-//
-//  CreateHits is raised on the path-cache and cached-listing hits, which is
-//  what FAT_STATISTICS means by the name: a create answered from what the
-//  driver already had, with no request to the backend.
-//
-NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
+static BOOLEAN CreateTakeNetResult(PIRP Irp, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket)
 {
-    struct OwnedString
+    if (!BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_NET_DONE))
     {
-        BOOLEAN IsAllocated;
-        UNICODE_STRING String;
-    };
+        return FALSE;
+    }
 
-    PFILE_OBJECT fileObject = IrpSp->FileObject;
-    PFILE_OBJECT relatedFileObject = fileObject->RelatedFileObject;
+    const CREATE_NET_RESULT* answer = Irp->Tail.Overlay.DriverContext[1];
 
-    struct OwnedString filePath = { 0 };
-    PDCB parentDcb = BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->RootDcb;
-    ULONG options = IrpSp->Parameters.Create.Options;
-    USHORT shareAccess = IrpSp->Parameters.Create.ShareAccess;
-    UCHAR createDisposition = (options >> 24) & 0x000000ff;
-    PACCESS_MASK desiredAccess = &IrpSp->Parameters.Create.SecurityContext->DesiredAccess;
+    *Meta = answer->Meta;
 
-    ULONG_PTR irpFlags = C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]);
-    DIRECTORY_ENTRY_METADATA dirEntInfo = { 0 };
-    PATH_CACHE_TICKET resolvedTicket = { 0 };
-    BOOLEAN haveDirEntInfo = FALSE;
-
-    if (BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_NET_DONE))
+    if (!answer->Meta.NoStore)
     {
-        BlorgClearIrpContextFlag(Irp, IRP_CONTEXT_FLAG_NET_DONE);
-        ClearFlag(irpFlags, IRP_CONTEXT_FLAG_NET_DONE);
+        *Ticket = answer->Ticket;
+    }
 
-        PCREATE_NET_RESULT stash = Irp->Tail.Overlay.DriverContext[1];
+    BlorgClearIrpContextFlag(Irp, IRP_CONTEXT_FLAG_NET_DONE);
+    Irp->Tail.Overlay.DriverContext[1] = NULL;
 
-        if (stash)
+    return TRUE;
+}
+
+//
+//  Builds the full path of a relative open (OBJECT_ATTRIBUTES.RootDirectory
+//  at the Nt layer) in a pool buffer the caller frees. The parent half is
+//  the related DCB's FullPath, not the related file object's FileName: that
+//  is whatever its own opener passed, which for a relative open is only the
+//  leaf. The length is computed in a SIZE_T because the two USHORT lengths
+//  plus a separator can exceed what a UNICODE_STRING can describe; a path
+//  that long is refused rather than truncated.
+//
+static NTSTATUS CreateJoinRelatedPath(const FILE_OBJECT* FileObject, PUNICODE_STRING Path)
+{
+    const UNICODE_STRING* name = &FileObject->FileName;
+    const COMMON_CONTEXT* related = FileObject->RelatedFileObject->FsContext;
+
+    if ((0 < name->Length) && (L'\\' == name->Buffer[0]))
+    {
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+
+    if ((BLORGFS_DCB_SIGNATURE != GET_NODE_TYPE(related)) &&
+        (BLORGFS_ROOT_DCB_SIGNATURE != GET_NODE_TYPE(related)))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const SIZE_T capacity = C_CAST(SIZE_T, related->FullPath.Length) + sizeof(WCHAR) + name->Length;
+
+    if (MAXUSHORT < capacity)
+    {
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+
+    Path->Buffer = ExAllocatePoolUninitialized(PagedPool, capacity, 'CRET');
+
+    if (!Path->Buffer)
+    {
+        return STATUS_NO_MEMORY;
+    }
+
+    Path->MaximumLength = C_CAST(USHORT, capacity);
+    Path->Length = related->FullPath.Length;
+    RtlCopyMemory(Path->Buffer, related->FullPath.Buffer, related->FullPath.Length);
+    BlorgAppendPathComponent(Path, name->Buffer, name->Length / sizeof(WCHAR));
+
+    return STATUS_SUCCESS;
+}
+
+//
+// Resolves Path from the path cache, then from the parent's cached listing,
+// which needs no open parent. Only a fresh listing is used, since a name
+// missing from it is answered as not-found. Meta and Ticket are filled when
+// the path exists.
+//
+// What the listing answers is inserted into the path cache with the
+// listing's own ticket, so it cannot re-cache what an invalidation since
+// removed (PATH_CACHE_TICKET).
+//
+// CreateHits is raised when either says the path exists: a create answered
+// without a request to the backend.
+//
+static PATH_CACHE_RESULT CreateResolveCached(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket)
+{
+    const PATH_CACHE_RESULT cached = BlorgPathCacheLookup(Path, Meta, Ticket);
+
+    if (PathCacheMiss != cached)
+    {
+        BLORGFS_LOG("Create path-cache HIT (exists=%u): %wZ\n", PathCacheExists == cached, Path);
+        BlorgPathCacheCountLookup(cached);
+
+        if (PathCacheExists == cached)
         {
-            dirEntInfo = stash->Meta;
+            BLORGFS_STAT_INC(CreateHits);
+        }
 
-            if (!dirEntInfo.NoStore)
-            {
-                resolvedTicket = stash->Ticket;
-            }
+        return cached;
+    }
 
-            ExFreePool(stash);
-            Irp->Tail.Overlay.DriverContext[1] = NULL;
-            haveDirEntInfo = TRUE;
+    UNICODE_STRING parentPath, leaf;
+
+    if (!BlorgSplitPath(Path, &parentPath, &leaf))
+    {
+        return PathCacheMiss;
+    }
+
+    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&parentPath, FALSE, NULL, NULL, Ticket);
+
+    if (!listing)
+    {
+        return PathCacheMiss;
+    }
+
+    const BOOLEAN found = CreateFindEntryByName(listing, &leaf, Meta);
+
+    BlorgReleaseDirectoryInfo(listing);
+    BlorgPathCacheCountLookup(PathCacheMiss);
+    BLORGFS_LOG("Create listing HIT (exists=%u): %wZ\n", found, Path);
+
+    if (!found)
+    {
+        BlorgPathCacheInsertNotFound(Path, Ticket);
+        return PathCacheNotFound;
+    }
+
+    BLORGFS_STAT_INC(CreateHits);
+    BlorgPathCacheInsertExists(Path, Meta, Ticket);
+
+    return PathCacheExists;
+}
+
+//
+// Asks the server what Path is. The completion gets its own copy of the
+// path, since the caller's is gone before it runs. STATUS_PENDING means
+// CreateComplete owns the IRP and the context. Any other result means it
+// never ran: the context is freed here and the IRP completed.
+//
+static NTSTATUS CreateIssueLookup(PIRP Irp, const UNICODE_STRING* Path)
+{
+    PCREATE_NET_CONTEXT netCtx = ExAllocatePoolZero(NonPagedPoolNx, sizeof(CREATE_NET_CONTEXT), 'CRET');
+
+    if (!netCtx)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    netCtx->Path.Buffer = ExAllocatePoolUninitialized(NonPagedPoolNx, Path->Length, 'CRET');
+
+    if (!netCtx->Path.Buffer)
+    {
+        ExFreePool(netCtx);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlCopyMemory(netCtx->Path.Buffer, Path->Buffer, Path->Length);
+    netCtx->Path.Length = Path->Length;
+    netCtx->Path.MaximumLength = Path->Length;
+    netCtx->Irp = Irp;
+    BlorgPathCacheTakeTicket(&netCtx->Ticket);
+
+    NTSTATUS result = BlorgHttpGetFileInformation(Path, CreateComplete, netCtx);
+
+    if (STATUS_PENDING != result)
+    {
+        ExFreePool(netCtx->Path.Buffer);
+        ExFreePool(netCtx);
+    }
+
+    return result;
+}
+
+//
+// Opens Path, known to exist as Meta says, under the VCB resource
+// exclusive. The tree is searched again there, since another thread may
+// have inserted the node after the warm miss.
+//
+// The type is checked first, so a mismatch costs no node. CreateOpenNode
+// checks it again: a resident node may be of the other type if the server
+// replaced one with the other, and is then not refreshed from metadata that
+// does not describe it.
+//
+// A directory takes its times here, not when it is inserted: one inserted
+// as an ancestor is known only by name until it is opened.
+//
+// Only STATUS_SUCCESS publishes the node into the table. NT_SUCCESS would
+// also pass an oplock-pended STATUS_PENDING, which has taken no reference,
+// so its node is left for the re-driven create to resolve again. An idle
+// node that was already there goes to the reap worker, which re-checks both
+// counts under the bucket lock. The parked IRP holds no node pointer, so
+// either may win. A node inserted by this pass is freed here with any empty
+// intermediate DCBs: it is unpublished, so no pin can exist.
+//
+static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket, const DEVICE_OBJECT* VolumeDeviceObject)
+{
+    if (Meta->IsDirectory && FlagOn(IrpSp->Parameters.Create.Options, FILE_NON_DIRECTORY_FILE))
+    {
+        return STATUS_FILE_IS_A_DIRECTORY;
+    }
+
+    if (!Meta->IsDirectory && FlagOn(IrpSp->Parameters.Create.Options, FILE_DIRECTORY_FILE))
+    {
+        return STATUS_NOT_A_DIRECTORY;
+    }
+
+    PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
+    NTSTATUS result;
+
+    ExAcquireResourceExclusiveLite(devExt->Vcb->Header.Resource, TRUE);
+
+    PCOMMON_CONTEXT node = BlorgSearchByPath(devExt->RootDcb, Path);
+    const BOOLEAN inserted = !node;
+
+    if (inserted)
+    {
+        result = BlorgInsertByPath(devExt->RootDcb, Path, Meta, VolumeDeviceObject, &node);
+
+        if (!NT_SUCCESS(result))
+        {
+            ExReleaseResourceLite(devExt->Vcb->Header.Resource);
+            return result;
         }
     }
 
-    if (FILE_OPEN != createDisposition && FILE_OPEN_IF != createDisposition)
+    if (Meta->IsDirectory && (BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)))
+    {
+        node->CreationTime = Meta->CreationTime;
+        node->LastAccessedTime = Meta->LastAccessedTime;
+        node->LastModifiedTime = Meta->LastModifiedTime;
+    }
+    else if (!Meta->IsDirectory && (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node)))
+    {
+        CreateFcbRefresh(C_CAST(PFCB, node), Meta, Ticket, IrpSp->FileObject);
+    }
+
+    result = CreateOpenNode(Irp, IrpSp, node, VolumeDeviceObject);
+
+    if (NT_SUCCESS(result) && STATUS_PENDING != result)
+    {
+        BlorgNodeTablePublish(node);
+    }
+    else if (inserted)
+    {
+        PDCB parentDcb = node->ParentDcb;
+
+        BlorgFreeFileContext(node, VolumeDeviceObject);
+        BlorgReapEmptyAncestorDcbs(parentDcb, VolumeDeviceObject);
+    }
+    else
+    {
+        BlorgNodeDeferReapIfIdle(node);
+    }
+
+    ExReleaseResourceLite(devExt->Vcb->Header.Resource);
+
+    return result;
+}
+
+//
+// Opens the node at Path, its full path without a trailing separator.
+// Resolved is whether Meta and Ticket already hold the server's answer.
+//
+// The warm path is one bucket probe under a shared push lock, with no VCB
+// resource (see the protocol note in Structs.c). It holds only the pin
+// BlorgNodeTableLookupPin took, and the unpin defers a node left with no
+// handles to the reap worker. A resident FCB answers there only while
+// CreateFcbIsCurrent holds; otherwise the open resolves like a miss and
+// CreateFcbRefresh brings it up to date.
+//
+// Past that the caches are asked, then the server. The lookup can complete
+// the IRP before the call that issues it returns, so the IRP is marked
+// pending first. CreateComplete runs the create again with the answer,
+// which finds Resolved set.
+//
+static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNICODE_STRING* Path, BOOLEAN Resolved, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket, const DEVICE_OBJECT* VolumeDeviceObject)
+{
+    if ((sizeof(WCHAR) == Path->Length) && (L'\\' == Path->Buffer[0]))
+    {
+        return CreateOpenNode(Irp, IrpSp, C_CAST(PCOMMON_CONTEXT, BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->RootDcb), VolumeDeviceObject);
+    }
+
+    PCOMMON_CONTEXT node = BlorgNodeTableLookupPin(Path);
+
+    if (node)
+    {
+        const BOOLEAN current = (BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(node)) || CreateFcbIsCurrent(C_CAST(PFCB, node));
+        const NTSTATUS result = current ? CreateOpenNode(Irp, IrpSp, node, VolumeDeviceObject) : STATUS_SUCCESS;
+
+        BlorgNodeUnpin(node);
+
+        if (current)
+        {
+            return result;
+        }
+    }
+
+    const PATH_CACHE_RESULT cached = Resolved ? PathCacheExists : CreateResolveCached(Path, Meta, Ticket);
+
+    if (PathCacheNotFound == cached)
+    {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    if (PathCacheExists == cached)
+    {
+        return CreateOpenResolved(Irp, IrpSp, Path, Meta, Ticket, VolumeDeviceObject);
+    }
+
+    BlorgPathCacheCountLookup(PathCacheMiss);
+    BLORGFS_LOG("Create cache MISS -> network: %wZ\n", Path);
+
+    IoMarkIrpPending(Irp);
+
+    return CreateIssueLookup(Irp, Path);
+}
+
+//
+// IRP_MJ_CREATE on the volume. A pass runs top to bottom and may run again.
+// The answer to a network lookup is taken off the IRP before anything can
+// return, since it does not outlive the pass.
+//
+// An empty name with no related file object is the volume itself. The path
+// is the file object's own name, or for a relative open the joined one,
+// whose buffer is this function's. The IRP and its file object may be gone
+// once CreateOpenPath has pended, so which it was is decided first.
+//
+NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
+{
+    DIRECTORY_ENTRY_METADATA meta = { 0 };
+    PATH_CACHE_TICKET ticket = { 0 };
+    const BOOLEAN resolved = CreateTakeNetResult(Irp, &meta, &ticket);
+    const ULONG disposition = IrpSp->Parameters.Create.Options >> 24;
+
+    if ((FILE_OPEN != disposition) && (FILE_OPEN_IF != disposition))
     {
         return STATUS_ACCESS_DENIED;
     }
 
-    if (!relatedFileObject)
+    const BOOLEAN relative = (NULL != IrpSp->FileObject->RelatedFileObject);
+    UNICODE_STRING path = IrpSp->FileObject->FileName;
+
+    if (relative)
     {
-        if (0 == fileObject->FileName.Length)
+        NTSTATUS result = CreateJoinRelatedPath(IrpSp->FileObject, &path);
+
+        if (!NT_SUCCESS(result))
         {
-            return CreateOpenVcb(Irp, fileObject, desiredAccess, shareAccess, BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb);
-        }
-
-        filePath.String = fileObject->FileName;
-    }
-    else
-    {
-        if ((0 < fileObject->FileName.Length) &&
-            (L'\\' == fileObject->FileName.Buffer[0]))
-        {
-            return STATUS_OBJECT_NAME_INVALID;
-        }
-
-        if ((BLORGFS_DCB_SIGNATURE != GET_NODE_TYPE(relatedFileObject->FsContext))
-            && (BLORGFS_ROOT_DCB_SIGNATURE != GET_NODE_TYPE(relatedFileObject->FsContext)))
-        {
-            return STATUS_INVALID_PARAMETER;
-        }
-
-        const UNICODE_STRING* parentPath = &C_CAST(PDCB, relatedFileObject->FsContext)->FullPath;
-
-        USHORT parentLength = parentPath->Length;
-
-        BOOLEAN parentEndsWithSeparator = (0 < parentLength) &&
-            (L'\\' == parentPath->Buffer[(parentLength / sizeof(WCHAR)) - 1]);
-
-        USHORT separatorLength = parentEndsWithSeparator ? 0 : C_CAST(USHORT, sizeof(WCHAR));
-
-        ULONG joinedLength = parentLength + C_CAST(ULONG, separatorLength) + fileObject->FileName.Length;
-
-        if (MAXUSHORT < joinedLength)
-        {
-            return STATUS_OBJECT_NAME_INVALID;
-        }
-
-        filePath.String.Buffer = ExAllocatePoolUninitialized(PagedPool, joinedLength, 'CRET');
-
-        if (!filePath.String.Buffer)
-        {
-            return STATUS_NO_MEMORY;
-        }
-
-        filePath.IsAllocated = TRUE;
-
-        RtlCopyMemory(filePath.String.Buffer, parentPath->Buffer, parentLength);
-
-        if (separatorLength)
-        {
-            filePath.String.Buffer[parentLength / sizeof(WCHAR)] = L'\\';
-        }
-
-        RtlCopyMemory(
-            C_CAST(PUCHAR, filePath.String.Buffer) + parentLength + separatorLength,
-            fileObject->FileName.Buffer,
-            fileObject->FileName.Length);
-
-        filePath.String.Length = C_CAST(USHORT, joinedLength);
-        filePath.String.MaximumLength = C_CAST(USHORT, joinedLength);
-    }
-
-    if (((sizeof(WCHAR) * 2) <= filePath.String.Length) &&
-        (L'\\' == filePath.String.Buffer[(filePath.String.Length / sizeof(WCHAR)) - 1]))
-    {
-        filePath.String.Length -= sizeof(WCHAR);
-    }
-
-    if (sizeof(WCHAR) == filePath.String.Length && L'\\' == filePath.String.Buffer[0])
-    {
-        if (BooleanFlagOn(options, FILE_NON_DIRECTORY_FILE))
-        {
-            if (filePath.IsAllocated)
-            {
-                ExFreePool(filePath.String.Buffer);
-            }
-
-            return STATUS_FILE_IS_A_DIRECTORY;
-        }
-
-        if (filePath.IsAllocated)
-        {
-            ExFreePool(filePath.String.Buffer);
-        }
-
-        return CreateOpenRootDcb(Irp, fileObject, desiredAccess, shareAccess, parentDcb, VolumeDeviceObject);
-    }
-
-    BLORGFS_PRINT(" ->NormalisedFileName             = %wZ\n", &filePath.String);
-
-    PVCB vcb = BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb;
-
-    PCOMMON_CONTEXT desiredNode = BlorgNodeTableLookupPin(&filePath.String);
-
-    if (desiredNode)
-    {
-        switch (GET_NODE_TYPE(desiredNode))
-        {
-            case BLORGFS_DCB_SIGNATURE:
-            {
-                NTSTATUS result;
-
-                if (BooleanFlagOn(options, FILE_NON_DIRECTORY_FILE))
-                {
-                    result = STATUS_FILE_IS_A_DIRECTORY;
-                }
-                else
-                {
-                    result = CreateOpenExistingDcb(Irp, fileObject, desiredAccess, shareAccess, C_CAST(PDCB, desiredNode), VolumeDeviceObject);
-                }
-
-                BlorgNodeUnpin(desiredNode);
-
-                if (filePath.IsAllocated)
-                {
-                    ExFreePool(filePath.String.Buffer);
-                }
-
-                return result;
-            }
-            case BLORGFS_FCB_SIGNATURE:
-            {
-                if (!CreateFcbIsCurrent(C_CAST(PFCB, desiredNode)))
-                {
-                    BlorgNodeUnpin(desiredNode);
-                    break;
-                }
-
-                NTSTATUS result;
-
-                if (BooleanFlagOn(options, FILE_DIRECTORY_FILE))
-                {
-                    result = STATUS_NOT_A_DIRECTORY;
-                }
-                else
-                {
-                    result = CreateOpenExistingFcb(Irp, fileObject, desiredAccess, shareAccess, C_CAST(PFCB, desiredNode), VolumeDeviceObject);
-                }
-
-                BlorgNodeUnpin(desiredNode);
-
-                if (filePath.IsAllocated)
-                {
-                    ExFreePool(filePath.String.Buffer);
-                }
-
-                return result;
-            }
+            return result;
         }
     }
-
-    if (!haveDirEntInfo)
+    else if (0 == path.Length)
     {
-        BlorgPathCacheTakeTicket(&resolvedTicket);
-
-        DIRECTORY_ENTRY_METADATA cached;
-        PATH_CACHE_RESULT pc = BlorgPathCacheLookupDated(&filePath.String, &cached, &resolvedTicket);
-
-        if (PathCacheMiss != pc)
-        {
-            BlorgPathCacheCountLookup(pc);
-        }
-
-        if (PathCacheExists == pc)
-        {
-            BLORGFS_STAT_INC(CreateHits);
-            BLORGFS_LOG("Create path-cache HIT (exists): %wZ\n", &filePath.String);
-            dirEntInfo = cached;
-            haveDirEntInfo = TRUE;
-        }
-        else if (PathCacheNotFound == pc)
-        {
-            BLORGFS_LOG("Create path-cache HIT (not found): %wZ\n", &filePath.String);
-
-            if (filePath.IsAllocated)
-            {
-                ExFreePool(filePath.String.Buffer);
-            }
-
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        }
+        return CreateOpenVcb(Irp, IrpSp, BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb);
     }
 
-    if (!haveDirEntInfo)
+    if (((sizeof(WCHAR) * 2) <= path.Length) &&
+        (L'\\' == path.Buffer[(path.Length / sizeof(WCHAR)) - 1]))
     {
-        UNICODE_STRING parentPath, leaf;
-
-        if (CreateSplitPathLeaf(&filePath.String, &parentPath, &leaf))
-        {
-            if (0 == parentPath.Length)
-            {
-                parentPath = BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->RootDcb->FullPath;
-            }
-
-            PATH_CACHE_TICKET ticket;
-            BlorgPathCacheTakeTicket(&ticket);
-
-            PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&parentPath, FALSE, NULL, NULL, &ticket);
-
-            if (listing)
-            {
-                BOOLEAN found = CreateFindEntryByName(listing, &leaf, &dirEntInfo);
-                BlorgReleaseDirectoryInfo(listing);
-                BlorgPathCacheCountLookup(PathCacheMiss);
-
-                if (found)
-                {
-                    BLORGFS_STAT_INC(CreateHits);
-                    BLORGFS_LOG("Create listing HIT (exists): %wZ\n", &filePath.String);
-                    BlorgPathCacheInsertExists(&filePath.String, &dirEntInfo, &ticket);
-                    resolvedTicket = ticket;
-                    haveDirEntInfo = TRUE;
-                }
-                else
-                {
-                    BLORGFS_LOG("Create listing HIT (not found): %wZ\n", &filePath.String);
-                    BlorgPathCacheInsertNotFound(&filePath.String, &ticket);
-
-                    if (filePath.IsAllocated)
-                    {
-                        ExFreePool(filePath.String.Buffer);
-                    }
-
-                    return STATUS_OBJECT_NAME_NOT_FOUND;
-                }
-            }
-        }
+        path.Length -= sizeof(WCHAR);
     }
 
-    if (!haveDirEntInfo)
+    BLORGFS_PRINT(" ->NormalisedFileName             = %wZ\n", &path);
+
+    NTSTATUS result = CreateOpenPath(Irp, IrpSp, &path, resolved, &meta, &ticket, VolumeDeviceObject);
+
+    if (relative)
     {
-        if (!BooleanFlagOn(irpFlags, IRP_CONTEXT_FLAG_IN_FSP))
-        {
-            BLORGFS_PRINT("BlorgVolumeCreate: Enqueue to Fsp\n");
-
-            if (filePath.IsAllocated)
-            {
-                ExFreePool(filePath.String.Buffer);
-            }
-
-            return BlorgFsdPostRequest(Irp, IrpSp);
-        }
-
-        BlorgPathCacheCountLookup(PathCacheMiss);
-        BLORGFS_LOG("Create cache MISS -> network: %wZ\n", &filePath.String);
-
-        PCREATE_NET_CONTEXT netCtx = ExAllocatePoolZero(NonPagedPoolNx, sizeof(CREATE_NET_CONTEXT), 'CRET');
-
-        if (!netCtx)
-        {
-            if (filePath.IsAllocated)
-            {
-                ExFreePool(filePath.String.Buffer);
-            }
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        netCtx->Path.Buffer = ExAllocatePoolUninitialized(NonPagedPoolNx, filePath.String.Length, 'CRET');
-
-        if (!netCtx->Path.Buffer)
-        {
-            ExFreePool(netCtx);
-            if (filePath.IsAllocated)
-            {
-                ExFreePool(filePath.String.Buffer);
-            }
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        RtlCopyMemory(netCtx->Path.Buffer, filePath.String.Buffer, filePath.String.Length);
-        netCtx->Path.Length = filePath.String.Length;
-        netCtx->Path.MaximumLength = filePath.String.Length;
-        netCtx->Irp = Irp;
-        BlorgPathCacheTakeTicket(&netCtx->Ticket);
-
-        NTSTATUS issueResult = BlorgHttpGetFileInformation(&filePath.String, CreateComplete, netCtx);
-
-        if (filePath.IsAllocated)
-        {
-            ExFreePool(filePath.String.Buffer);
-        }
-
-        if (STATUS_PENDING != issueResult)
-        {
-            ExFreePool(netCtx->Path.Buffer);
-            ExFreePool(netCtx);
-        }
-
-        return issueResult;
+        ExFreePool(path.Buffer);
     }
 
-    NTSTATUS result;
-
-    if (dirEntInfo.IsDirectory && BooleanFlagOn(options, FILE_NON_DIRECTORY_FILE))
-    {
-        if (filePath.IsAllocated)
-        {
-            ExFreePool(filePath.String.Buffer);
-        }
-
-        return STATUS_FILE_IS_A_DIRECTORY;
-    }
-    else if (!dirEntInfo.IsDirectory && BooleanFlagOn(options, FILE_DIRECTORY_FILE))
-    {
-        if (filePath.IsAllocated)
-        {
-            ExFreePool(filePath.String.Buffer);
-        }
-
-        return STATUS_NOT_A_DIRECTORY;
-    }
-
-    ExAcquireResourceExclusiveLite(vcb->Header.Resource, TRUE);
-
-    desiredNode = BlorgSearchByPath(parentDcb, &filePath.String);
-
-    if (desiredNode)
-    {
-        switch (GET_NODE_TYPE(desiredNode))
-        {
-            case BLORGFS_DCB_SIGNATURE:
-            {
-                if (BooleanFlagOn(options, FILE_NON_DIRECTORY_FILE))
-                {
-                    ExReleaseResourceLite(vcb->Header.Resource);
-
-                    if (filePath.IsAllocated)
-                    {
-                        ExFreePool(filePath.String.Buffer);
-                    }
-
-                    return STATUS_FILE_IS_A_DIRECTORY;
-                }
-
-                result = CreateOpenExistingDcb(Irp, fileObject, desiredAccess, shareAccess, C_CAST(PDCB, desiredNode), VolumeDeviceObject);
-
-                if (STATUS_SUCCESS == result)
-                {
-                    BlorgNodeTablePublish(desiredNode);
-                }
-                else
-                {
-                    BlorgNodeDeferReapIfIdle(desiredNode);
-                }
-
-                ExReleaseResourceLite(vcb->Header.Resource);
-
-                if (filePath.IsAllocated)
-                {
-                    ExFreePool(filePath.String.Buffer);
-                }
-
-                return result;
-            }
-            case BLORGFS_FCB_SIGNATURE:
-            {
-                if (BooleanFlagOn(options, FILE_DIRECTORY_FILE))
-                {
-                    ExReleaseResourceLite(vcb->Header.Resource);
-
-                    if (filePath.IsAllocated)
-                    {
-                        ExFreePool(filePath.String.Buffer);
-                    }
-
-                    return STATUS_NOT_A_DIRECTORY;
-                }
-
-                CreateFcbRefresh(C_CAST(PFCB, desiredNode), &dirEntInfo, &resolvedTicket, fileObject);
-
-                result = CreateOpenExistingFcb(Irp, fileObject, desiredAccess, shareAccess, C_CAST(PFCB, desiredNode), VolumeDeviceObject);
-
-                if (STATUS_SUCCESS == result)
-                {
-                    BlorgNodeTablePublish(desiredNode);
-                }
-                else
-                {
-                    BlorgNodeDeferReapIfIdle(desiredNode);
-                }
-
-                ExReleaseResourceLite(vcb->Header.Resource);
-
-                if (filePath.IsAllocated)
-                {
-                    ExFreePool(filePath.String.Buffer);
-                }
-
-                return result;
-            }
-        }
-    }
-
-    result = BlorgInsertByPath(parentDcb, &filePath.String, &dirEntInfo, VolumeDeviceObject, &desiredNode);
-
-    if (!NT_SUCCESS(result))
-    {
-        ExReleaseResourceLite(vcb->Header.Resource);
-
-        if (filePath.IsAllocated)
-        {
-            ExFreePool(filePath.String.Buffer);
-        }
-
-        return result;
-    }
-
-    if (desiredNode)
-    {
-        switch (GET_NODE_TYPE(desiredNode))
-        {
-            case BLORGFS_DCB_SIGNATURE:
-            {
-                result = CreateOpenExistingDcb(Irp, fileObject, desiredAccess, shareAccess, C_CAST(PDCB, desiredNode), VolumeDeviceObject);
-
-                if (STATUS_SUCCESS == result)
-                {
-                    BlorgNodeTablePublish(desiredNode);
-                }
-                else
-                {
-                    PDCB orphanParentDcb = desiredNode->ParentDcb;
-                    BlorgFreeFileContext(desiredNode, VolumeDeviceObject);
-                    BlorgReapEmptyAncestorDcbs(orphanParentDcb, VolumeDeviceObject);
-                }
-
-                ExReleaseResourceLite(vcb->Header.Resource);
-
-                if (filePath.IsAllocated)
-                {
-                    ExFreePool(filePath.String.Buffer);
-                }
-
-                return result;
-            }
-            case BLORGFS_FCB_SIGNATURE:
-            {
-                C_CAST(PFCB, desiredNode)->MetaTicket = resolvedTicket;
-
-                result = CreateOpenExistingFcb(Irp, fileObject, desiredAccess, shareAccess, C_CAST(PFCB, desiredNode), VolumeDeviceObject);
-
-                if (STATUS_SUCCESS == result)
-                {
-                    BlorgNodeTablePublish(desiredNode);
-                }
-                else
-                {
-                    PDCB orphanParentDcb = desiredNode->ParentDcb;
-                    BlorgFreeFileContext(desiredNode, VolumeDeviceObject);
-                    BlorgReapEmptyAncestorDcbs(orphanParentDcb, VolumeDeviceObject);
-                }
-
-                ExReleaseResourceLite(vcb->Header.Resource);
-
-                if (filePath.IsAllocated)
-                {
-                    ExFreePool(filePath.String.Buffer);
-                }
-
-                return result;
-            }
-        }
-    }
-
-    ExReleaseResourceLite(vcb->Header.Resource);
-
-    if (filePath.IsAllocated)
-    {
-        ExFreePool(filePath.String.Buffer);
-    }
-
-    KdBreakPoint();
-    return STATUS_INVALID_DEVICE_REQUEST;
-}
-
-//
-//  IRP_MJ_CREATE handler for the disk device object: no real open
-//  semantics, just reports success.
-//
-static NTSTATUS CreateDisk(PIRP Irp)
-{
-    Irp->IoStatus.Information = FILE_OPENED;
-    return STATUS_SUCCESS;
-}
-
-//
-//  IRP_MJ_CREATE handler for the file system device object: no real open
-//  semantics, just reports success.
-//
-static NTSTATUS CreateFileSystem(PIRP Irp)
-{
-    Irp->IoStatus.Information = FILE_OPENED;
-    return STATUS_SUCCESS;
+    return result;
 }
 
 //
@@ -1297,8 +861,8 @@ static NTSTATUS CreateFileSystem(PIRP Irp)
 //  status it is completed with. Called wherever a volume create is
 //  completed rather than at each return inside BlorgVolumeCreate, since
 //  only the completion knows the final status: BlorgCreate for one finished
-//  in the FSD pass, the FSP worker for one finished there or cancelled in
-//  the queue, and CreateComplete for one it fails itself. A create that
+//  in the FSD pass, Fsp.c for one finished in a later pass, and
+//  CreateComplete for one it fails itself. A create that
 //  pends is counted once, by whichever completion finishes it.
 //
 VOID BlorgCountCreate(NTSTATUS Status)
@@ -1316,8 +880,9 @@ VOID BlorgCountCreate(NTSTATUS Status)
 //
 //  IRP_MJ_CREATE dispatch entry: sets up the IRP context/top-level state,
 //  dispatches by device type, and completes the IRP unless the volume
-//  path returned STATUS_PENDING (async network lookup or FSP requeue in
-//  flight).
+//  path returned STATUS_PENDING (a network lookup or an oplock break in
+//  flight). The disk and file system devices have nothing to open and just
+//  report success.
 //
 //  The default case is unreachable through the I/O manager today -- only
 //  this driver's three device objects carry its major table -- but the
@@ -1326,8 +891,6 @@ VOID BlorgCountCreate(NTSTATUS Status)
 //
 NTSTATUS BlorgCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
@@ -1343,26 +906,20 @@ NTSTATUS BlorgCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             if (STATUS_PENDING != result)
             {
                 BlorgCountCreate(result);
-                BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+                result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             }
             break;
         }
         case BlorgDeviceDisk:
-        {
-            result = CreateDisk(Irp);
-            BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
-            break;
-        }
         case BlorgDeviceFileSystem:
         {
-            result = CreateFileSystem(Irp);
-            BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+            Irp->IoStatus.Information = FILE_OPENED;
+            result = BlorgCompleteDispatched(Irp, STATUS_SUCCESS, IO_DISK_INCREMENT);
             break;
         }
-
         default:
         {
-            BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+            result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             break;
         }
     }

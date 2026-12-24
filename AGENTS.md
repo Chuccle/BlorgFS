@@ -94,7 +94,7 @@ a task needs it.
 |---|---|---|
 | Guest looks completely frozen | `vmrun`/VIX host-side flakiness (often low host RAM), or a `KdBreakPoint()` trap in a **Debug** build | A real bugcheck — confirm via KD: is `System Uptime` advancing? |
 | `sc stop BlorgFS` hangs in `STOP_PENDING` | No `IRP_MN_DISMOUNT_VOLUME` handler (known, unfixed) — reboot the guest | A refcount leak (already ruled out) |
-| `B:\` gives "semaphore timeout period has expired" | Backend unreachable — the INF's default `RemoteHost` resolves to a dead host; use `10.0.50.17:8080` | A filesystem bug |
+| `B:\` gives "semaphore timeout period has expired" | Backend unreachable — check `Parameters\RemoteHost` and that server-rs is up on `10.0.50.17:8080` | A filesystem bug |
 | Bugcheck `0x80 NMI_HARDWARE_FAILURE` | Known environmental false alarm (correlates with host memory pressure) — confirm bucket via `Get-CrashVerdict.ps1` | A BlorgFS defect |
 | `cmd.exe` via `runProgramInGuest` hangs or returns exit 1 on a healthy guest | A known VIX quirk — drive the guest with `powershell.exe` only | A guest health problem |
 
@@ -108,6 +108,7 @@ Full derivation in [Read-ahead policy: current state](#read-ahead-policy-current
 | Growth ceiling | 2 MB | `ReadAheadMaxGranularityKb` |
 | Adaptive feedback loop | on | `ReadAheadAdapt=0` pins the granule |
 | Slack-based growth | on | `ReadAheadSlackGrowth=0` disables it |
+| Fetches in flight before a file waits its turn | 16 | `ReadFairFetches` (1 to 32) |
 
 ### Disk cache: current settings
 
@@ -227,7 +228,7 @@ correct drift when you find it.
   `SIZE_T bodyOffset = Ctx->BodyOffset;` inside.
 - **Functions are `PascalCase` with a module prefix, and the prefix says
   whether the name leaves the file.** A file-static helper takes the bare
-  module name (`ReadClaimStream`, `HttpFail`, `TlsHandshakeFail`). Anything
+  module name (`ReadClaimStream`, `HttpFail`, `TlsHandshakeFinish`). Anything
   with external linkage takes `Blorg`, with no exceptions for layer or
   ancestry -- `BlorgSendWskAsync`, `BlorgTlsSha256`, `BlorgFspDispatch`,
   `BlorgVolumeRead`. The fastfat-inherited names (`FsdPostRequest`,
@@ -237,7 +238,7 @@ correct drift when you find it.
   So `grep -n '^[A-Za-z].*Blorg'` is the export list, and a bare module
   name at file scope is a promise that it is `static`.
 - **File-scope statics are `PascalCase` with the module prefix**
-  (`SocketMaxPoolSize`, `HttpActiveRequests`). Driver-wide mutable state
+  (`SocketPrewarmInFlight`, `HttpActiveRequests`). Driver-wide mutable state
   lives in the `global` struct rather than as loose globals — prefer adding
   a field there to introducing a new one.
 - **Struct fields are `PascalCase`; macros and constants are
@@ -272,7 +273,57 @@ correct drift when you find it.
   `SeQuerySecurityDescriptorInfo` write into it. Both run under SEH, so a
   fault is caught rather than prevented, and neither has an accessor form:
   the copy happens inside the routine. Do not "fix" either without reading
-  why fastfat does the same.
+  why fastfat does the same. A cached read finished asynchronously
+  (`ReadCachedAsync`) is not a third: the buffer is locked first, and
+  `CcAsyncCopyRead` is given the locked pages' system address.
+- **Kernel APCs are disabled once, by whoever brings the thread.** A push
+  lock or ERESOURCE needs them disabled, or a suspend APC can stop a thread
+  that holds one. Every dispatch routine does it (`FsRtlEnterFileSystem`),
+  and so does each work item, HTTP completion or driver thread that takes a
+  lock, around everything it does. The path cache, the node table and
+  `BlorgFspDispatch` assert it (`NT_ASSERT(KeAreApcsDisabled())`) instead of
+  nesting a region of their own, and the sandbox fails a test that takes a
+  lock without it on a work item's or completion's thread
+  (`ShimRequireApcsDisabled`).
+
+  A new thread needs its own region. Measured in the guest,
+  `KeAreApcsDisabled()` is FALSE on an `IoQueueWorkItem` or
+  `ExQueueWorkItem` worker, in the cache manager's completion callback, and
+  at the start of a `PsCreateSystemThread` thread, although Microsoft's page
+  for that routine says it begins in a critical region.
+- **Queue work with `IoAllocateWorkItem`/`IoQueueWorkItem`, never
+  `ExQueueWorkItem`.** Both run on the system's workers, but only the Io form
+  references the device object until the routine returns, which is what stops
+  the driver unloading under it.
+- **An IRP marked pending is answered `STATUS_PENDING`,** even when the step
+  it was marked for failed to start. Returning the failure as well makes the
+  I/O manager finish the request twice. Dispatch routines complete through
+  `BlorgCompleteDispatched`, which returns the right one; the failure is in
+  `Irp->IoStatus`. Everything else completes through `BlorgCompleteRequest`,
+  the only caller of `IoCompleteRequest`. A package that takes the IRP over,
+  as `FsRtlOplockFsctrl` does, has its own status returned: `FsCtrlUser` once
+  said `STATUS_PENDING` for every oplock request, so a refused one, already
+  completed, left its caller waiting for good. A success that is not
+  `STATUS_SUCCESS` still has work to do: `STATUS_OPLOCK_BREAK_IN_PROGRESS`
+  once ended a create that had opened nothing.
+- **IRP rules are checked, not only stated.** A sandbox test sends a request
+  through `ShimCallDriver`, never by calling the dispatch routine. It and
+  `IoCompleteRequest` in `NtShim.c` report an IRP marked but not answered
+  `STATUS_PENDING` or the reverse, one returned uncompleted or with another
+  status, one completed twice, late without the mark, with `STATUS_PENDING`,
+  with a lock held or with more bytes than its buffer holds, one used after
+  completion, and a completion routine that lets go of an IRP the driver
+  allocated. `IrpContract` in `DispatchTest.cpp` breaks each on purpose. In
+  the driver, `NT_ASSERT` covers what one routine can see, and Driver
+  Verifier the rest in the guest.
+- **State a calling contract as an assert, not only in the comment.** Where a
+  function needs an IRQL, a lock its caller holds or APCs disabled, assert it
+  on entry (`NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql())`,
+  `ExIsResourceAcquiredExclusiveLite`). A Release driver compiles it out; the
+  sandbox reports it in every test that reaches it. For a new kind of
+  contract, add a test that breaks it and expects the report
+  (`KmExpectViolation`). A push lock has no owner to ask, so that contract
+  stays a comment.
 - **Never `%wZ`/`%Z` in a `DbgPrint` that can run above `PASSIVE_LEVEL`** —
   the formatting touches paged code and bugchecks. In practice that means
   anywhere on a completion chain (`HttpFail`, `HttpComplete`,
@@ -324,13 +375,24 @@ correct drift when you find it.
   on that path was paid on every fetch for nothing. Where atomicity is
   genuinely required — a cross-thread reference count (`Fcb`/`Dcb`/
   `Vcb->RefCount`), a claim/idempotency flag two threads can race to set
-  (`OnReapList`, `FspQueue.ThreadsActive`) — use `Interlocked*`, not a
+  (`OnReapList`) — use `Interlocked*`, not a
   lock, and say in a comment why the operation has to be atomic so the
   next person doesn't mistake it for a leftover habit.
 - **Minimise syscalls and blocking calls.** Batch and amortise instead of
   repeating a call per item; prefer an async completion over anything that
   waits. A blocking call on a hot or completion path is a design bug, not a
   detail — it occupies a worker for the whole duration.
+- **The driver has no request threads of its own, and no worker waits for the
+  network.** A cached read that misses is finished by the cache manager
+  (`ReadCachedAsync`), or fetched into the caller's buffer if the cache manager
+  will not take it; every other fetch completes from its own completion.
+  Only a synchronous caller waits, on its own thread. Closing a handle waits
+  for the reads using its cache map (`ReadAcquireCacheMap`), which only a
+  synchronous read holds across the network, and holds up nothing else of that
+  file. `Fsp.c` posts to the system's workers what cannot run where it is: a
+  create or query whose lock is held, a request whose oplock break has
+  finished, a read that arrived at raised IRQL. `Read.c` posts a held read only
+  when its completion cannot send it (`ReadFairIssueHeld`).
 - **Collapse branches with overlapping or shared predicates.** If two
   conditions test the same thing, evaluate it once and branch once. Repeated
   or nested tests of the same predicate should be merged rather than left
@@ -344,19 +406,12 @@ correct drift when you find it.
 powershell -File tools/Invoke-BlorgChecks.ps1 -Tier Fast
 ```
 
-Tiers, cheapest first:
-
-| Tier | What it does | Needs |
-|---|---|---|
-| `Build` | Compile + link everything with PREfast | nothing |
-| `Fast` (default) | Build, plus RFC 8448 crypto vectors and the fuzz corpus | nothing |
-| `Perf` | Fast, plus PerfHarness workloads compared to a stored baseline | driver loaded, backend reachable |
-| `All` | every tier | as above |
-
-Exit code is 0 only if everything in the tier passed, so it gates cleanly.
-
-Run `-Tier Fast` before calling any change done — the crypto tests are what
-catch a `Tls.c` regression, and cheaper tiers do not run them.
+[README.md](README.md#building-and-testing) has the table of tiers and what
+each needs. `Fast` leaves out the exhaustive interleaving explorations
+(`*SchedTest.*`, `*StressTest.*`) and most of the fuzz corpus, which take
+minutes; `-Tier Proof` runs exactly those, so run it too before landing
+anything that touches node lifetime, dispatch, the path cache, the socket
+watchdog or the HTTP parser.
 
 (In Claude Code specifically, a `Stop` hook in a local `.claude/settings.json`
 — a personal, gitignored setup, not something checked into this repo — may
@@ -401,6 +456,21 @@ than relaxed is a site (`KmSchedOrderAt`, `KmSchedFenceAt`, through the
 fence. verify.yml's Ordering mutants job runs the weak-memory proofs once
 per site and fails if they pass with any one weakened, so every ordering
 the proofs reach is one they show the driver needs.
+
+### What the tests link
+
+Every test target compiles the driver's own `.c` files; `tests/sandbox`
+stands in for the kernel and re-implements nothing the driver defines.
+DispatchSandbox links the whole driver except `Socket.c`, whose place
+`SandboxSocket.c` takes so a test can script each reply. SocketSandbox links
+the real one over `WskModel.c`. `DriverModel.c` is the I/O manager under
+`Driver.c`, and `DriverTest.cpp` fails each allocation, device and transport
+step of a load in turn, asserting nothing is left. Targets without
+`Driver.c` link `NoDriverStub.c`, which defines `global` and nothing else.
+
+When a target needs something from the driver, link the file rather than
+stubbing the function: a stub that freed a listing had stopped freeing the
+listings beneath it, and no test could notice.
 
 ### Registry configuration tests
 
@@ -970,14 +1040,10 @@ attaches to `\Device\BlorgDrive`) and `SearchHost` all probe files with
 write masks, and anything registering a library or saving settings (Steam,
 game launchers) opens for write as a matter of course.
 
-**Five of the six are now gone** — refusing a write on a read-only volume is
+**All of them are gone** — refusing a write on a read-only volume is
 an expected outcome, not an anomaly worth trapping (see the comment above
-`CreateCheckFileAccess`). **Do not re-add them.** One deliberately remains, on the
-terminal `STATUS_INVALID_DEVICE_REQUEST` fallthrough at the end of
-`BlorgVolumeCreate`, which is a genuine "should not get here" -- the create
-matched no case at all. Its own reason is recorded in that function's header
-comment too, so grepping for `KdBreakPoint` and landing on the survivor
-turns up the explanation without having to find this file first.
+`CreateIsAccessPermitted`). **Do not re-add them.** The last one guarded a
+create that matched no case at all; `CreateOpenNode` has no such case left.
 
 **Confirm it in one command.** Attach KD, break in, and resolve the
 instruction pointer:
@@ -990,9 +1056,8 @@ Landing anywhere inside the `BlorgFS` module — `BlorgFS!CheckFileAccess+0x46`
 was the original signature — is a driver breakpoint, not a debugger
 break-in artifact. Contrast with `nt!DbgBreakPointWithStatus`, which is the
 normal forced break-in (see below). Check the module range with
-`lm m Blorg*` if the symbol does not resolve. Since the fix this should only
-resolve to the `BlorgCreate` fallthrough; anything else means a breakpoint
-was reintroduced.
+`lm m Blorg*` if the symbol does not resolve. The driver has no breakpoints
+of its own now, so this means one was reintroduced.
 
 **Use a Release build for any correctness or performance testing.**
 `KdBreakPoint()` compiles to nothing there, and the statistics counters are
@@ -1278,17 +1343,18 @@ Enumerating `B:\` failing with *"The semaphore timeout period has expired"*
 (an `IOException` from `Get-ChildItem`) means the driver loaded and mounted
 fine and is simply not reaching its HTTP backend.
 
-The INF-seeded default `RemoteHost` is `blorgfs.blorg.lan`, which **resolves
-in this environment to `10.0.60.10` and is not reachable on port 8080**. The
-working backend is **`10.0.50.17:8080`**. Deploy with `-RemoteHost
-10.0.50.17` (or fix `HKLM:\SYSTEM\CurrentControlSet\Services\BlorgFS\Parameters\RemoteHost`
-and restart the service).
+The INF seeds `Parameters\RemoteHost` with the driver's own default,
+**`10.0.50.17`**, and the port defaults to 8080. A guest installed before the
+two were made to match still holds `blorgfs.blorg.lan`, which resolves to a
+host that does not answer. Deploy with `-RemoteHost 10.0.50.17` (or fix
+`HKLM:\SYSTEM\CurrentControlSet\Services\BlorgFS\Parameters\RemoteHost`
+and reboot the guest, since the driver cannot be restarted).
 
 Confirm which side is at fault from inside the guest before touching driver
 code:
 
 ```powershell
-Resolve-DnsName blorgfs.blorg.lan
+(Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\BlorgFS\Parameters).RemoteHost
 Test-NetConnection -ComputerName 10.0.50.17 -Port 8080
 ```
 
@@ -1426,11 +1492,14 @@ correctness work and off for measurement, and which one is in force must be
 stated alongside the numbers.
 
 Counters are **always on**, including in release builds (`Statistics.h`/`.c`),
-stored per-processor and read two ways:
+stored per-processor and read through two surfaces, both printed by
+`PerfHarness.exe stats`:
 
-- `fsutil fsinfo statistics B:` — the standard `FILESYSTEM_STATISTICS` /
-  `FAT_STATISTICS` surface, via `FSCTL_FILESYSTEM_GET_STATISTICS(_EX)`.
-- `PerfHarness.exe` — the driver-specific counters (read dispatch mix,
+- The standard `FILESYSTEM_STATISTICS` / `FAT_STATISTICS` one, via
+  `FSCTL_FILESYSTEM_GET_STATISTICS(_EX)` on `\\.\B:`. `fsutil fsinfo
+  statistics B:` cannot read it: fsutil refuses any file system not named
+  NTFS, ReFS or one of the FAT family.
+- The driver-specific counters (read dispatch mix,
   chunk-fetch latency histogram, connection pool, TLS) over `IOCTL_BLORGFS_QUERY_STATISTICS` on `\\.\BlorgFS`.
 
 Two things to know before reading read numbers:
@@ -1650,7 +1719,7 @@ budget are gone (git history only) and are not coming back as-is — see
 | Feedback loop | On by default; `ReadAheadAdapt=0` pins the granule (useful for A/B measurement). |
 | Whose state | The window (fetched against consumed, idle and busy ticks, largest paging read) is the file's, on the FCB, because every handle shares one cache. The granule and the run of agreeing votes are the handle's, on its CCB, because Cc acts on the mask of the file object it was told on: a window is judged against, and moves, the granule of the handle whose read closed it. Each handle starts at the starting granule on its first cached read. |
 | Slack-based growth | On by default; `ReadAheadSlackGrowth=0` disables it. |
-| Fair share | Past `ReadFairBudgetKb` (default **2 MB**) of fetches in flight, read-ahead from a file that already has a fetch in flight is **held** and admitted on each completion in start-time fair order, by bytes per file (`ReadFair` in `Read.c`): a file that has fetched less recently goes first, and every backlogged file gets the same bytes whatever its fetch size. A file with nothing in flight is never held (Cc keeps a player to one read-ahead at a time), nor are demand faults and uncached reads; and when a file's last fetch settles, its earliest held read is admitted whatever the budget, because other files' demand can keep the link past it for as long as they run (that stranded a player for 25 s beside two copies). Under the budget, which is everything a lone reader on a quiet link does, nothing waits. Counted as `ReadsHeld`; `ReadFairBudgetKb=0` never holds. Separately, at most `READ_FAIR_MAX_FETCHES` (32) fetches are in flight at once, demand included, and demand waiting for that goes first: a mapped read faulting a page at a time once issued 10,100 4 KB fetches together, overran the server's accept queue and failed `PrefetchVirtualMemory`. Whether a fetch waits is decided under the lock only; one that must wait and cannot get the work item that would release it fails with `STATUS_INSUFFICIENT_RESOURCES` rather than going out past the limit. |
+| Fair share | Past `ReadFairBudgetKb` (default **2 MB**) of fetches in flight, read-ahead from a file that already has a fetch in flight is **held** and admitted on each completion in start-time fair order, by bytes per file (`ReadFair` in `Read.c`): a file that has fetched less recently goes first, and every backlogged file gets the same bytes whatever its fetch size. A file with nothing in flight is never held (Cc keeps a player to one read-ahead at a time), nor are demand faults and uncached reads; and when a file's last fetch settles, its earliest held read is admitted whatever the budget, because other files' demand can keep the link past it for as long as they run (that stranded a player for 25 s beside two copies). Under the budget, which is everything a lone reader on a quiet link does, nothing waits. Counted as `ReadsHeld`; `ReadFairBudgetKb=0` never holds. Separately, once `ReadFairFetches` (default **16**, see "The fetch limit" below) are in flight, a file with one among them sends no more, demand included, and what waits goes out in the same fair order; a file with none in flight still goes at once, up to 32 in all. Unbounded, a mapped read faulting a page at a time once issued 10,100 4 KB fetches together, overran the server's accept queue and failed `PrefetchVirtualMemory`. Whether a fetch waits is decided under the lock only; one that must wait and cannot get the work item that would release it fails with `STATUS_INSUFFICIENT_RESOURCES` rather than going out past the limit. |
 | **Removed**: "loaded transport grows the granule" | Was in the tree, measured to be up to **12x worse** on paced/deadline workloads, deleted outright. Growth today is slack-only. |
 
 **What this gets right, measured:** a greedy sequential reader (file copy)
@@ -1666,6 +1735,80 @@ missed 5-14% and got 5.0-5.6 MiB/s. A fetch's wait for its first byte under
 that load fell from 129-189 ms to 11-24 ms, and the four-stream worst read
 from 2.0-3.8 s to 1.2-1.4 s. It costs a lone copy 3-4% (28.1 to 27.0-27.4
 MiB/s), and the paced player alone is unchanged at 0 late.
+
+**The starting granule, measured across links** (128, 512 and 1024 KB, two
+interleaved passes on a LAN, at 5 ms, and at 250 Mbit/5 ms): sequential
+throughput is about equal at all three. On the 250 Mbit link four paced
+players missed 0% of deadlines from 128 KB, 1.8-1.9% from 512 and 3.3-3.5%
+from 1024, and sixteen streams' p99 read went from 228 ms to 640 and 740-836.
+
+**Finishing a cached miss.** `CcAsyncCopyRead` replaced a worker of the
+driver's own that waited for the pages. 64 KB random overlapped reads, before
+and after:
+
+| MB/s | 32 in flight | 64 in flight |
+|---|---|---|
+| 20 ms link | 48 to 86 | 48 to 94 |
+| 50 ms link | 19 to 37 | 19 to 38 |
+
+The worker pool had also capped fetches at 8 on two processors, and losing
+that cap is what the fetch limit below makes up for. Three other designs were
+measured in one guest and dropped:
+
+- **A system worker that waits for the copy**, as fastfat does: no faster
+  (97-109 MB/s at depths 16 and 32 on a LAN, against 101-131).
+- **A fetch straight into the caller's buffer**: 137-151 MB/s, but it leaves
+  nothing in the Windows cache. Random reads over a 64 MB file ran at 48 MB/s
+  on a 20 ms link, first pass and second, against over 4000.
+- **A system worker that sends the cache manager's asynchronous reads**, which
+  otherwise all go out on its one `CcAsyncReadWorker` thread: 205 to 178 MB/s
+  with 8 in flight on a LAN, 222 to 188 with 16.
+
+**Closing a handle mid-read.** An overlapped handle can be closed while a read
+uses its cache map, so each handle has rundown protection that its reads hold
+and its cleanup waits for (`ReadAcquireCacheMap`). Holding the FCB resource
+across the read, as fastfat does, was measured beside it in two guests on a
+20 ms link, against no protection, and dropped. Medians of six rounds in each:
+
+| | None | Resource | Rundown |
+|---|---|---|---|
+| Open during another handle's first synchronous miss, ms | 0.03 | 31 to 36 | 0.03 |
+| Close of another handle during it, ms | 0.01 | 16 to 36 | 0.01 to 0.02 |
+| Cached 4 KB overlapped read, three threads, us | 4.6 to 4.7 | 4.9 to 5.1 | 4.6 to 4.8 |
+
+A later synchronous miss is fast I/O, which holds the resource over the
+network in `FsRtlCopyRead`, as Cc's read-ahead does: opens and closes of that
+file wait for either.
+
+**The fetch limit** is a setting, `ReadFairFetches`, 1 to 32. It binds only a
+file read many ways at once: a player or a copy has too few fetches in flight
+to reach it. 64 KB random reads in the guest, MB/s, mean of repeats:
+
+| Limit | 20 ms, 2 processors | 20 ms, 4 | LAN, 2 | LAN, 4 |
+|---|---|---|---|---|
+| 8 | 24 | 24 | 163 | 222 |
+| **16** | 49 | 49 | 75 | 180 |
+| 32 | 57 | 98 | 54 | 173 |
+
+A longer round trip needs more in flight, so 8, the worker pool's old cap on
+two processors, halves a slow link. The LAN loss is the guest's network card,
+which has Windows' default of 256 receive buffers: with 2048, 16 and 32 run as
+fast as 8 (196-266 and 173-252 MB/s against 196-223), and plain sockets behave
+the same. Give the card more buffers rather than lowering the limit. At
+250 Mbit all three fill the link. A copy at 20 ms, before or after such a
+burst, runs at 21-35 MB/s at every limit with 2048 buffers; with 256 one after
+a burst sometimes fell to 8-15, at 32 most often.
+
+The limit once adjusted itself, judging the wait for a first byte against the
+shortest seen lately. That was dropped: it was built around that network card,
+it judged badly when a server's own answers varied, and TCP already does this
+for each connection. Real network cards and ARM are not measured.
+
+A held read is sent by the completion that frees its slot
+(`ReadFairIssueHeld`), as the request text is built once per file. A worker
+sends it only when no connection is pooled, the stack is short or the disk
+cache is on; sending every held read from a worker cost a 4-processor LAN
+170-207 MB/s against 207-291 with 32 in flight.
 
 **What is not solved, and isn't a granularity problem:** eight paced
 consumers demanding the *entire* link at once miss 0.5%-33% of deadlines in

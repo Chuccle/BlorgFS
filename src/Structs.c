@@ -24,70 +24,55 @@ static VOID NodeDeferReapIfIdleLocked(PCOMMON_CONTEXT Node);
 //
 static VOID NodeChildUnlink(PCOMMON_CONTEXT Node);
 
+VOID BlorgInitializeNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject)
+{
+    PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
+
+    ExInitializeNPagedLookasideList(&devExt->NonPagedNodeLookasideList, NULL, NULL, POOL_NX_ALLOCATION, sizeof(NON_PAGED_NODE), 'NPN', 0);
+    ExInitializePagedLookasideList(&devExt->FcbLookasideList, NULL, NULL, 0, sizeof(FCB), 'FCB', 0);
+    ExInitializePagedLookasideList(&devExt->DcbLookasideList, NULL, NULL, 0, sizeof(DCB), 'DCB', 0);
+    ExInitializePagedLookasideList(&devExt->CcbLookasideList, NULL, NULL, 0, sizeof(CCB), 'CCB', 0);
+}
+
+VOID BlorgDeleteNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject)
+{
+    PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
+
+    ExDeleteNPagedLookasideList(&devExt->NonPagedNodeLookasideList);
+    ExDeletePagedLookasideList(&devExt->FcbLookasideList);
+    ExDeletePagedLookasideList(&devExt->DcbLookasideList);
+    ExDeletePagedLookasideList(&devExt->CcbLookasideList);
+}
+
 //
-//  Allocates and initializes an FCB (file node) from the volume's
-//  lookaside lists: non-paged header resources, paged node, copied name,
-//  and advanced header/oplock setup. Zeroes exactly
-//  nonPagedLookaside->L.Size bytes -- the same field
+//  Initializes what every node has in common on Node, which is zeroed: its
+//  non-paged half from the volume's lookaside list, a copy of its path
+//  (empty for the VCB), and its header, resources and oplock. On failure
+//  everything taken here is given back and only Node itself is left, for the
+//  caller to free. Zeroes exactly lookaside->L.Size bytes -- the same field
 //  ExAllocateFromNPagedLookasideList's own SAL contract already ties the
 //  returned buffer's writable size to -- instead of the separate (if by
-//  construction equal, see ExInitializeNPagedLookasideList in Driver.c)
+//  construction equal, see BlorgInitializeNodeLookasides)
 //  sizeof(NON_PAGED_NODE) literal, so PREfast can verify this directly
 //  rather than needing to trust that the two never drift apart.
 //
-_Success_(return >= 0)
-NTSTATUS BlorgCreateFCB(_Outptr_result_nullonfailure_ FCB** Fcb, CSHORT NodeType, const UNICODE_STRING* Name, const DEVICE_OBJECT* VolumeDeviceObject, ULONGLONG Size)
+static NTSTATUS NodeInitialize(PCOMMON_CONTEXT Node, CSHORT NodeType, CSHORT NodeByteSize, const UNICODE_STRING* Path, const DEVICE_OBJECT* VolumeDeviceObject)
 {
-    *Fcb = NULL;
-
-    PNPAGED_LOOKASIDE_LIST nonPagedLookaside = &BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList;
-    PNON_PAGED_NODE nonPaged = ExAllocateFromNPagedLookasideList(nonPagedLookaside);
+    PNPAGED_LOOKASIDE_LIST lookaside = &BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList;
+    PNON_PAGED_NODE nonPaged = ExAllocateFromNPagedLookasideList(lookaside);
 
     if (!nonPaged)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlZeroMemory(nonPaged, nonPagedLookaside->L.Size);
-
-    PFCB fcb = ExAllocateFromPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->FcbLookasideList);
-
-    if (!fcb)
-    {
-        ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, nonPaged);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlZeroMemory(fcb, sizeof(FCB));
-
-    if (Name && (0 < Name->Length))
-    {
-        PWCHAR nameBuffer = ExAllocatePoolZero(PagedPool, Name->Length, 'FCB');
-
-        if (!nameBuffer)
-        {
-            ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->FcbLookasideList, fcb);
-            ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, nonPaged);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        RtlCopyMemory(nameBuffer, Name->Buffer, Name->Length);
-
-        fcb->FullPath.Buffer = nameBuffer;
-        fcb->FullPath.Length = Name->Length;
-        fcb->FullPath.MaximumLength = Name->Length;
-    }
+    RtlZeroMemory(nonPaged, lookaside->L.Size);
 
     NTSTATUS result = ExInitializeResourceLite(&nonPaged->HdrResource);
 
     if (!NT_SUCCESS(result))
     {
-        if (fcb->FullPath.Buffer)
-        {
-            ExFreePool(fcb->FullPath.Buffer);
-        }
-        ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->FcbLookasideList, fcb);
-        ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, nonPaged);
+        ExFreeToNPagedLookasideList(lookaside, nonPaged);
         return result;
     }
 
@@ -96,34 +81,106 @@ NTSTATUS BlorgCreateFCB(_Outptr_result_nullonfailure_ FCB** Fcb, CSHORT NodeType
     if (!NT_SUCCESS(result))
     {
         ExDeleteResourceLite(&nonPaged->HdrResource);
-        if (fcb->FullPath.Buffer)
-        {
-            ExFreePool(fcb->FullPath.Buffer);
-        }
-        ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->FcbLookasideList, fcb);
-        ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, nonPaged);
+        ExFreeToNPagedLookasideList(lookaside, nonPaged);
         return result;
     }
 
+    if (Path)
+    {
+        Node->FullPath.Buffer = ExAllocatePoolUninitialized(PagedPool, Path->Length, 'NODE');
+
+        if (!Node->FullPath.Buffer)
+        {
+            ExDeleteResourceLite(&nonPaged->HdrPagingIoResource);
+            ExDeleteResourceLite(&nonPaged->HdrResource);
+            ExFreeToNPagedLookasideList(lookaside, nonPaged);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        RtlCopyMemory(Node->FullPath.Buffer, Path->Buffer, Path->Length);
+        Node->FullPath.Length = Path->Length;
+        Node->FullPath.MaximumLength = Path->Length;
+    }
+
+    InitializeListHead(&nonPaged->ReadWaiting);
     ExInitializeFastMutex(&nonPaged->HdrFastMutex);
+    FsRtlInitializeOplock(&Node->Header.Oplock);
+    FsRtlSetupAdvancedHeader(&Node->Header, &nonPaged->HdrFastMutex);
+
+    Node->Header.NodeTypeCode = NodeType;
+    Node->Header.NodeByteSize = NodeByteSize;
+    Node->Header.IsFastIoPossible = FastIoIsQuestionable;
+    Node->Header.ValidDataLength.QuadPart = MAXLONGLONG;
+    Node->Header.Resource = &nonPaged->HdrResource;
+    Node->Header.PagingIoResource = &nonPaged->HdrPagingIoResource;
+
+    Node->NonPaged = nonPaged;
+    Node->VolumeDeviceObject = C_CAST(PDEVICE_OBJECT, VolumeDeviceObject);
+    Node->TableBucketIndex = NodeTableBucketIndexFor(&Node->FullPath);
+
+    return STATUS_SUCCESS;
+}
+
+//
+//  Undoes NodeInitialize, and takes a node below the root out of its
+//  parent's children and the child index first, while its path is still
+//  there to find it by. The caller frees Node itself.
+//
+static VOID NodeUninitialize(PCOMMON_CONTEXT Node, const DEVICE_OBJECT* VolumeDeviceObject)
+{
+    if (Node->ParentDcb)
+    {
+        NodeChildUnlink(Node);
+        RemoveEntryList(&Node->Links);
+    }
+
+    FsRtlUninitializeOplock(&Node->Header.Oplock);
+    FsRtlTeardownPerStreamContexts(&Node->Header);
+    ExDeleteResourceLite(&Node->NonPaged->HdrPagingIoResource);
+    ExDeleteResourceLite(&Node->NonPaged->HdrResource);
+
+    if (Node->NonPaged->FileRequest)
+    {
+        ExFreePool(Node->NonPaged->FileRequest);
+    }
+
+    ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, Node->NonPaged);
+
+    if (Node->FullPath.Buffer)
+    {
+        ExFreePool(Node->FullPath.Buffer);
+    }
+}
+
+//
+//  Allocates and initializes an FCB, a file's node or the VCB, from the
+//  volume's lookaside lists.
+//
+_Success_(return >= 0)
+NTSTATUS BlorgCreateFCB(_Outptr_result_nullonfailure_ FCB** Fcb, CSHORT NodeType, const UNICODE_STRING* Name, const DEVICE_OBJECT* VolumeDeviceObject, ULONGLONG Size)
+{
+    *Fcb = NULL;
+
+    PPAGED_LOOKASIDE_LIST lookaside = &BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->FcbLookasideList;
+    PFCB fcb = ExAllocateFromPagedLookasideList(lookaside);
+
+    if (!fcb)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(fcb, sizeof(FCB));
+
+    NTSTATUS result = NodeInitialize(C_CAST(PCOMMON_CONTEXT, fcb), NodeType, sizeof(FCB), Name, VolumeDeviceObject);
+
+    if (!NT_SUCCESS(result))
+    {
+        ExFreeToPagedLookasideList(lookaside, fcb);
+        return result;
+    }
 
     FsRtlInitializeFileLock(&fcb->FileLock, NULL, NULL);
-
-    FsRtlInitializeOplock(&fcb->Header.Oplock);
-
-    FsRtlSetupAdvancedHeader(&fcb->Header, &nonPaged->HdrFastMutex);
-
-    fcb->Header.NodeTypeCode = NodeType;
-    fcb->Header.NodeByteSize = sizeof(FCB);
-    fcb->Header.FileSize.QuadPart = fcb->Header.AllocationSize.QuadPart = fcb->Header.ValidDataLength.QuadPart = Size;
-    fcb->Header.IsFastIoPossible = FastIoIsQuestionable;
-    fcb->Header.ValidDataLength.QuadPart = MAXLONGLONG;
-    fcb->Header.Resource = &nonPaged->HdrResource;
-    fcb->Header.PagingIoResource = &nonPaged->HdrPagingIoResource;
-
-    fcb->NonPaged = nonPaged;
-    fcb->VolumeDeviceObject = C_CAST(PDEVICE_OBJECT, VolumeDeviceObject);
-    fcb->TableBucketIndex = NodeTableBucketIndexFor(&fcb->FullPath);
+    fcb->Header.FileSize.QuadPart = fcb->Header.AllocationSize.QuadPart = Size;
 
     *Fcb = fcb;
 
@@ -131,96 +188,33 @@ NTSTATUS BlorgCreateFCB(_Outptr_result_nullonfailure_ FCB** Fcb, CSHORT NodeType
 }
 
 //
-// Allocates and initializes a DCB (directory node) from the volume's
-// lookaside lists: non-paged header resources, paged node, copied name,
-// and advanced header/oplock setup. Mirrors BlorgCreateFCB's allocation
-// and rollback ordering.
+// Allocates and initializes a DCB, a directory's node, from the volume's
+// lookaside lists.
 //
 _Success_(return >= 0)
 NTSTATUS BlorgCreateDCB(_Outptr_result_nullonfailure_ DCB** Dcb, CSHORT NodeType, const UNICODE_STRING* Name, const DEVICE_OBJECT* VolumeDeviceObject)
 {
     *Dcb = NULL;
 
-    PNPAGED_LOOKASIDE_LIST nonPagedLookaside = &BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList;
-    PNON_PAGED_NODE nonPaged = ExAllocateFromNPagedLookasideList(nonPagedLookaside);
-
-    if (!nonPaged)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlZeroMemory(nonPaged, nonPagedLookaside->L.Size);
-
-    PDCB dcb = ExAllocateFromPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->DcbLookasideList);
+    PPAGED_LOOKASIDE_LIST lookaside = &BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->DcbLookasideList;
+    PDCB dcb = ExAllocateFromPagedLookasideList(lookaside);
 
     if (!dcb)
     {
-        ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, nonPaged);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     RtlZeroMemory(dcb, sizeof(DCB));
 
+    NTSTATUS result = NodeInitialize(C_CAST(PCOMMON_CONTEXT, dcb), NodeType, sizeof(DCB), Name, VolumeDeviceObject);
+
+    if (!NT_SUCCESS(result))
+    {
+        ExFreeToPagedLookasideList(lookaside, dcb);
+        return result;
+    }
+
     InitializeListHead(&dcb->ChildrenList);
-
-    PWCHAR nameBuffer = ExAllocatePoolUninitialized(PagedPool, Name->Length, 'DCB');
-
-    if (!nameBuffer)
-    {
-        ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->DcbLookasideList, dcb);
-        ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, nonPaged);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    RtlCopyMemory(nameBuffer, Name->Buffer, Name->Length);
-
-    dcb->FullPath.Buffer = nameBuffer;
-    dcb->FullPath.Length = Name->Length;
-    dcb->FullPath.MaximumLength = Name->Length;
-
-    NTSTATUS result = ExInitializeResourceLite(&nonPaged->HdrResource);
-
-    if (!NT_SUCCESS(result))
-    {
-        if (dcb->FullPath.Buffer)
-        {
-            ExFreePool(dcb->FullPath.Buffer);
-        }
-        ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->DcbLookasideList, dcb);
-        ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, nonPaged);
-        return result;
-    }
-
-    result = ExInitializeResourceLite(&nonPaged->HdrPagingIoResource);
-
-    if (!NT_SUCCESS(result))
-    {
-        ExDeleteResourceLite(&nonPaged->HdrResource);
-        if (dcb->FullPath.Buffer)
-        {
-            ExFreePool(dcb->FullPath.Buffer);
-        }
-        ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->DcbLookasideList, dcb);
-        ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, nonPaged);
-        return result;
-    }
-
-    ExInitializeFastMutex(&nonPaged->HdrFastMutex);
-
-    FsRtlInitializeOplock(&dcb->Header.Oplock);
-
-    FsRtlSetupAdvancedHeader(&dcb->Header, &nonPaged->HdrFastMutex);
-
-    dcb->Header.NodeTypeCode = NodeType;
-    dcb->Header.NodeByteSize = sizeof(DCB);
-    dcb->Header.IsFastIoPossible = FastIoIsQuestionable;
-    dcb->Header.ValidDataLength.QuadPart = MAXLONGLONG;
-    dcb->Header.Resource = &nonPaged->HdrResource;
-    dcb->Header.PagingIoResource = &nonPaged->HdrPagingIoResource;
-
-    dcb->NonPaged = nonPaged;
-    dcb->VolumeDeviceObject = C_CAST(PDEVICE_OBJECT, VolumeDeviceObject);
-    dcb->TableBucketIndex = NodeTableBucketIndexFor(&dcb->FullPath);
 
     *Dcb = dcb;
 
@@ -248,75 +242,36 @@ NTSTATUS BlorgCreateCCB(_Outptr_result_nullonfailure_ CCB** Ccb, const DEVICE_OB
     ccb->NodeTypeCode = BLORGFS_CCB_SIGNATURE;
     ccb->NodeByteSize = sizeof(CCB);
     ccb->SearchPattern.Buffer = NULL;
+    ExInitializeRundownProtection(&ccb->CacheMapRundown);
 
     *Ccb = ccb;
 
     return STATUS_SUCCESS;
 }
 
-#define DEALLOCATE_COMMON_CONTEXT(ctx)                                                                                               \
-do                                                                                                                                   \
-{                                                                                                                                    \
-    PCOMMON_CONTEXT commonContext = ctx;                                                                                             \
-    FsRtlTeardownPerStreamContexts(&commonContext->Header);                                                                          \
-    ExDeleteResourceLite(&commonContext->NonPaged->HdrPagingIoResource);                                                             \
-    ExDeleteResourceLite(&commonContext->NonPaged->HdrResource);                                                                     \
-    ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, commonContext->NonPaged);  \
-}                                                                                                                                    \
-while(0)
-
 //
-// Tears down and frees an FCB/DCB/VCB/root-DCB/CCB node back to its
-// lookaside list, dispatching on node-type signature since the four
-// common-context kinds share teardown but differ in extra per-type state
-// (file locks, oplocks, search pattern, listing snapshot). For a CCB,
-// ccb->Entries is the handle's own reference to a listing snapshot, dropped
-// here; the snapshot is freed only if nothing else (the listing cache,
-// another handle) still holds it.
+// Tears down and frees a node or a CCB back to its lookaside list. For a
+// CCB, ccb->Entries is the handle's own reference to a listing snapshot,
+// dropped here; the snapshot is freed only if nothing else (the listing
+// cache, another handle) still holds it.
 //
 VOID BlorgFreeFileContext(PVOID Context, const DEVICE_OBJECT* VolumeDeviceObject)
 {
     switch (GET_NODE_TYPE(Context))
     {
         case BLORGFS_FCB_SIGNATURE:
+        case BLORGFS_VCB_SIGNATURE:
         {
-            PFCB fcb = Context;
-            FsRtlUninitializeFileLock(&fcb->FileLock);
-            FsRtlUninitializeOplock(&fcb->Header.Oplock);
-            DEALLOCATE_COMMON_CONTEXT(Context);
-            NodeChildUnlink(C_CAST(PCOMMON_CONTEXT, fcb));
-            ExFreePool(fcb->FullPath.Buffer);
-            RemoveEntryList(&(fcb->Links));
-            ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->FcbLookasideList, fcb);
+            FsRtlUninitializeFileLock(&C_CAST(PFCB, Context)->FileLock);
+            NodeUninitialize(Context, VolumeDeviceObject);
+            ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->FcbLookasideList, Context);
             break;
         }
         case BLORGFS_DCB_SIGNATURE:
-        {
-            PDCB dcb = Context;
-            FsRtlUninitializeOplock(&dcb->Header.Oplock);
-            DEALLOCATE_COMMON_CONTEXT(Context);
-            NodeChildUnlink(C_CAST(PCOMMON_CONTEXT, dcb));
-            ExFreePool(dcb->FullPath.Buffer);
-            RemoveEntryList(&(dcb->Links));
-            ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->DcbLookasideList, dcb);
-            break;
-        }
-        case BLORGFS_VCB_SIGNATURE:
-        {
-            PVCB vcb = Context;
-            FsRtlUninitializeFileLock(&vcb->FileLock);
-            FsRtlUninitializeOplock(&vcb->Header.Oplock);
-            DEALLOCATE_COMMON_CONTEXT(Context);
-            ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->FcbLookasideList, vcb);
-            break;
-        }
         case BLORGFS_ROOT_DCB_SIGNATURE:
         {
-            PDCB dcb = Context;
-            FsRtlUninitializeOplock(&dcb->Header.Oplock);
-            DEALLOCATE_COMMON_CONTEXT(Context);
-            ExFreePool(dcb->FullPath.Buffer);
-            ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->DcbLookasideList, dcb);
+            NodeUninitialize(Context, VolumeDeviceObject);
+            ExFreeToPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->DcbLookasideList, Context);
             break;
         }
         case BLORGFS_CCB_SIGNATURE:
@@ -443,14 +398,7 @@ typedef struct _NODE_REAP_STATE
     SINGLE_LIST_ENTRY List;         // claimed nodes awaiting the worker
     PIO_WORKITEM      WorkItem;     // preallocated at volume create
 
-    //
-    // Interlocked gate: worker queued/running. NOT lock-owned -- unlike
-    // the demoted Queued/ShuttingDown below, its writers span locks that
-    // never nest (claimers hold bucket or VCB; the worker tail holds
-    // NodeReap alone), so the atomic is load-bearing here.
-    //
-    LONG              Queued;
-
+    LONG              Queued;       // Worker queued or running: Lock owns every write; see NodeReapKick.
     LONG              ShuttingDown; // Latch: NodeReap.Lock owns every write; see BlorgNodeTableTeardown.
 } NODE_REAP_STATE;
 
@@ -509,7 +457,7 @@ static ULONG NodeTableBucketIndexFor(const UNICODE_STRING* Path)
 // The claim and the ShuttingDown check are ONE locked decision under
 // NodeReap.Lock -- the same baton every pusher and the drain hold --
 // which linearizes this against teardown's latch-set the way the
-// README's claim-under-the-baton rule requires. The previous shape
+// claim-under-the-baton rule in AGENTS.md requires. The previous shape
 // claimed Queued with a bare CAS and then read ShuttingDown bare: two
 // independently-atomic words with no ordering edge between the read
 // and the other side's write, which on weakly ordered silicon is a
@@ -522,14 +470,14 @@ static ULONG NodeTableBucketIndexFor(const UNICODE_STRING* Path)
 // NodeReap.Lock owns every write to them, so atomics would only obscure
 // that ownership while costing a LOCK prefix.
 //
-// IRQL: every caller here is PASSIVE-guaranteed and holds a critical
-// region -- closes via BlorgNodeDeferReap (inside FsRtlEnterFileSystem),
-// the worker tail via its own KeEnterCriticalRegion after
-// FsRtlExitFileSystem. Nothing on a DISPATCH completion chain reaches it.
-// The push lock's <=APC requirement is therefore met on every path.
+// IRQL: every caller here is PASSIVE-guaranteed with kernel APCs disabled --
+// closes by their dispatch routine, the worker by its own region. Nothing on
+// a DISPATCH completion chain reaches it. The push lock's requirements are
+// therefore met on every path.
 //
 static VOID NodeReapKick(VOID)
 {
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
 
     if (NodeReap.Queued)
@@ -565,6 +513,7 @@ VOID BlorgNodeDeferReap(PCOMMON_CONTEXT Node)
         return;
     }
 
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
     PushEntryList(&NodeReap.List, &Node->ReapLink);
     ExReleasePushLockExclusive(&NodeReap.Lock);
@@ -590,6 +539,7 @@ VOID BlorgNodeDeferReapIfIdle(PCOMMON_CONTEXT Node)
 {
     NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
 
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockShared(&bucket->Lock);
     NodeDeferReapIfIdleLocked(Node);
     ExReleasePushLockShared(&bucket->Lock);
@@ -623,7 +573,7 @@ static BOOLEAN NodeTableTryRetire(PCOMMON_CONTEXT Node)
     NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
     BOOLEAN retired = FALSE;
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
     if (0 == ReadNoFence64(&Node->RefCount) &&
@@ -640,7 +590,6 @@ static BOOLEAN NodeTableTryRetire(PCOMMON_CONTEXT Node)
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     return retired;
 }
@@ -653,6 +602,7 @@ static BOOLEAN NodeTableTryRetire(PCOMMON_CONTEXT Node)
 VOID BlorgNodeTablePublish(PCOMMON_CONTEXT Node)
 {
     NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
     if (NULL == Node->TableLink.Flink)
@@ -674,7 +624,7 @@ PCOMMON_CONTEXT BlorgNodeTableLookupPin(const UNICODE_STRING* Path)
     NODE_TABLE_BUCKET* bucket = &NodeTable[NodeTableBucketIndexFor(Path)];
     PCOMMON_CONTEXT found = NULL;
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockShared(&bucket->Lock);
 
     for (PLIST_ENTRY entry = bucket->List.Flink; entry != &bucket->List; entry = entry->Flink)
@@ -691,7 +641,6 @@ PCOMMON_CONTEXT BlorgNodeTableLookupPin(const UNICODE_STRING* Path)
     }
 
     ExReleasePushLockShared(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     return found;
 }
@@ -709,14 +658,13 @@ VOID BlorgNodeUnpin(PCOMMON_CONTEXT Node)
 {
     NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockShared(&bucket->Lock);
 
     InterlockedDecrement(&Node->PinCount);
     NodeDeferReapIfIdleLocked(Node);
 
     ExReleasePushLockShared(&bucket->Lock);
-    KeLeaveCriticalRegion();
 }
 
 //
@@ -730,6 +678,7 @@ VOID BlorgNodeDereference(PCOMMON_CONTEXT Node)
 {
     NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
 
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockShared(&bucket->Lock);
 
     InterlockedDecrement64(&Node->RefCount);
@@ -764,7 +713,8 @@ NTSTATUS BlorgNodeTableInit(PDEVICE_OBJECT VolumeDeviceObject)
 // Volume teardown: suppresses further kicks, waits out an in-flight
 // worker pass, then discards the queue (the nodes themselves are freed by
 // DriverFreeFileContextTree immediately after) and resets the buckets. Runs at
-// PASSIVE after the FSP queue is drained, so no new pushes can race it.
+// PASSIVE with no handle or request left on the volume, so no new pushes can
+// race it.
 //
 // Teardown latches under the same lock the kicks claim through, so a kick
 // running after that section observes ShuttingDown set and rolls back, and
@@ -780,10 +730,10 @@ VOID BlorgNodeTableTeardown(VOID)
     }
 
     KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
     NodeReap.ShuttingDown = TRUE;
     ExReleasePushLockExclusive(&NodeReap.Lock);
-    KeLeaveCriticalRegion();
 
     LARGE_INTEGER interval = { .QuadPart = -10LL * 10 * 1000 };
 
@@ -792,7 +742,7 @@ VOID BlorgNodeTableTeardown(VOID)
         KeDelayExecutionThread(KernelMode, FALSE, &interval);
     }
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
     PSINGLE_LIST_ENTRY entry = NodeReap.List.Next;
     NodeReap.List.Next = NULL;
@@ -833,6 +783,8 @@ VOID BlorgNodeTableTeardown(VOID)
 //
 VOID BlorgReapEmptyAncestorDcbs(PDCB Dcb, const DEVICE_OBJECT* VolumeDeviceObject)
 {
+    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb->Header.Resource));
+
     while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(Dcb)) &&
            IsListEmpty(&Dcb->ChildrenList) &&
            NodeTableTryRetire(C_CAST(PCOMMON_CONTEXT, Dcb)))
@@ -873,9 +825,7 @@ VOID BlorgReapEmptyAncestorDcbs(PDCB Dcb, const DEVICE_OBJECT* VolumeDeviceObjec
 // queues the worker through its own kick. The baton is what replaces the
 // previous barrier argument for two bare operations.
 //
-// That tail takes KeEnterCriticalRegion of its own: FsRtlExitFileSystem
-// above has already released the dispatch region, and NodeReapKick's own
-// push-lock acquisition needs the <= APC guarantee.
+// One critical region covers the whole pass; a system worker has none.
 //
 static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 {
@@ -883,16 +833,15 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 
     PVCB vcb = BlorgGetVolumeDeviceExtension(DeviceObject)->Vcb;
 
-    KeEnterCriticalRegion();
+    FsRtlEnterFileSystem();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
     PSINGLE_LIST_ENTRY entry = NodeReap.List.Next;
     NodeReap.List.Next = NULL;
     ExReleasePushLockExclusive(&NodeReap.Lock);
-    KeLeaveCriticalRegion();
 
     if (entry)
     {
-        FsRtlEnterFileSystem();
         ExAcquireResourceExclusiveLite(vcb->Header.Resource, TRUE);
 
         while (entry)
@@ -903,6 +852,7 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
             NODE_TABLE_BUCKET* bucket = &NodeTable[node->TableBucketIndex];
             BOOLEAN freeNode = FALSE;
 
+            NT_ASSERT(KeAreApcsDisabled());
             ExAcquirePushLockExclusive(&bucket->Lock);
 
             if ((0 == ReadNoFence64(&node->RefCount)) &&
@@ -936,10 +886,9 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
         }
 
         ExReleaseResourceLite(vcb->Header.Resource);
-        FsRtlExitFileSystem();
     }
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&NodeReap.Lock);
     NodeReap.Queued = FALSE;
     BOOLEAN pending = (NULL != NodeReap.List.Next);
@@ -950,52 +899,70 @@ static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
         NodeReapKick();
     }
 
-    KeLeaveCriticalRegion();
+    FsRtlExitFileSystem();
 }
 
 //
-// Returns the final path component (substring, not a copy) of Path,
-// skipping one trailing separator if present.
+// Splits Path at its last separator, both halves aliasing its buffer: Leaf is
+// the final component, and Parent the directory it sits in, which is the root
+// ("\") for a path directly beneath it. A path with no separator is all leaf,
+// with an empty Parent. FALSE, with nothing written, for a path that names no
+// component of its own: empty, or ending in a separator as the root does.
 //
-static UNICODE_STRING NodeGetLastComponent(const UNICODE_STRING* Path)
+_Success_(return)
+BOOLEAN BlorgSplitPath(const UNICODE_STRING* Path, _Out_opt_ PUNICODE_STRING Parent, _Out_opt_ PUNICODE_STRING Leaf)
 {
-    UNICODE_STRING lastComponent = { 0 };
+    const USHORT chars = Path->Length / sizeof(WCHAR);
+    USHORT leafStart = chars;
 
-    if (Path == NULL || Path->Length == 0 || Path->Buffer == NULL)
+    while (leafStart > 0 && L'\\' != Path->Buffer[leafStart - 1])
     {
-        return lastComponent;
+        leafStart--;
     }
 
-    PWCHAR pathEnd = Path->Buffer + (Path->Length / sizeof(WCHAR)) - 1;
-    PWCHAR current = pathEnd;
-
-    if (*current == L'\\' && current > Path->Buffer)
+    if (leafStart == chars)
     {
-        current--;
-        pathEnd = current;
+        return FALSE;
     }
 
-    while (current >= Path->Buffer)
+    if (Parent)
     {
-        if (*current == L'\\')
-        {
-            break;
-        }
-        current--;
+        Parent->Buffer = Path->Buffer;
+        Parent->Length = C_CAST(USHORT, ((1 < leafStart) ? leafStart - 1u : leafStart) * sizeof(WCHAR));
+        Parent->MaximumLength = Parent->Length;
     }
 
-    PWCHAR start = (current < Path->Buffer) ? Path->Buffer : current + 1;
-
-    USHORT componentLength = C_CAST(USHORT, (pathEnd - start + 1) * sizeof(WCHAR));
-
-    if (componentLength > 0)
+    if (Leaf)
     {
-        lastComponent.Length = componentLength;
-        lastComponent.MaximumLength = componentLength;
-        lastComponent.Buffer = start;
+        Leaf->Buffer = Path->Buffer + leafStart;
+        Leaf->Length = C_CAST(USHORT, (chars - leafStart) * sizeof(WCHAR));
+        Leaf->MaximumLength = Leaf->Length;
     }
 
-    return lastComponent;
+    return TRUE;
+}
+
+//
+// Appends a component to the directory path in Path, with a separator unless
+// the path already ends in one, which only the root does: a second would make
+// a path that matches nothing. NameLength is in characters. FALSE, with Path
+// unchanged, when the result does not fit in Path's MaximumLength.
+//
+BOOLEAN BlorgAppendPathComponent(PUNICODE_STRING Path, const WCHAR* Name, SIZE_T NameLength)
+{
+    const SIZE_T chars = Path->Length / sizeof(WCHAR);
+    const SIZE_T nameStart = (0 < chars && L'\\' == Path->Buffer[chars - 1]) ? chars : chars + 1;
+
+    if ((nameStart + NameLength) * sizeof(WCHAR) > Path->MaximumLength)
+    {
+        return FALSE;
+    }
+
+    Path->Buffer[nameStart - 1] = L'\\';
+    RtlCopyMemory(Path->Buffer + nameStart, Name, NameLength * sizeof(WCHAR));
+    Path->Length = C_CAST(USHORT, (nameStart + NameLength) * sizeof(WCHAR));
+
+    return TRUE;
 }
 
 //
@@ -1026,7 +993,8 @@ static PCOMMON_CONTEXT NodeChildren[NODE_CHILD_BUCKETS];
 
 static VOID NodeChildLink(PCOMMON_CONTEXT Node)
 {
-    UNICODE_STRING name = NodeGetLastComponent(&Node->FullPath);
+    UNICODE_STRING name = { 0 };
+    BlorgSplitPath(&Node->FullPath, NULL, &name);
     PCOMMON_CONTEXT* bucket = &NodeChildren[BlorgNodeChildBucket(Node->ParentDcb, &name)];
 
     Node->ChildNext = *bucket;
@@ -1039,7 +1007,8 @@ static VOID NodeChildLink(PCOMMON_CONTEXT Node)
 //
 static VOID NodeChildUnlink(PCOMMON_CONTEXT Node)
 {
-    UNICODE_STRING name = NodeGetLastComponent(&Node->FullPath);
+    UNICODE_STRING name = { 0 };
+    BlorgSplitPath(&Node->FullPath, NULL, &name);
 
     for (PCOMMON_CONTEXT* link = &NodeChildren[BlorgNodeChildBucket(Node->ParentDcb, &name)]; *link; link = &(*link)->ChildNext)
     {
@@ -1064,7 +1033,8 @@ static PCOMMON_CONTEXT NodeSearchByName(const DCB* ParentDcb, const UNICODE_STRI
             continue;
         }
 
-        UNICODE_STRING lastComponent = NodeGetLastComponent(&child->FullPath);
+        UNICODE_STRING lastComponent = { 0 };
+        BlorgSplitPath(&child->FullPath, NULL, &lastComponent);
 
         if (NodeArePathComponentsEqual(Name, &lastComponent))
         {
@@ -1145,6 +1115,8 @@ PCOMMON_CONTEXT BlorgSearchByPath(const DCB* ParentDcb, const UNICODE_STRING* Pa
 //
 NTSTATUS BlorgInsertByPath(PDCB ParentDcb, const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* DirEntryInfo, const DEVICE_OBJECT* VolumeDeviceObject, PCOMMON_CONTEXT* Out)
 {
+    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb->Header.Resource));
+
     *Out = NULL;
     UNICODE_STRING remainingPath = *Path;
     UNICODE_STRING firstPart, remainingPart;

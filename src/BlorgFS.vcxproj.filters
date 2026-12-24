@@ -46,9 +46,6 @@
     <ClCompile Include="Read.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="Write.c">
-      <Filter>Source Files</Filter>
-    </ClCompile>
     <ClCompile Include="FileInfo.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -64,10 +61,10 @@
     <ClCompile Include="DirCtrl.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="FsCtrl.c">
+    <ClCompile Include="DirInfo.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="LockCtrl.c">
+    <ClCompile Include="FsCtrl.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="Cleanup.c">
@@ -80,9 +77,6 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="DevIoCtrl.c">
-      <Filter>Source Files</Filter>
-    </ClCompile>
-    <ClCompile Include="Shutdown.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="Socket.c">
@@ -100,13 +94,16 @@
     <ClCompile Include="CacheManager.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="FspWorkQueue.c">
+    <ClCompile Include="Fsp.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="Tls.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="TlsHandshake.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="TlsRecord.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="PathCache.c">
@@ -159,7 +156,7 @@
     <ClInclude Include="CacheManager.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="FspWorkQueue.h">
+    <ClInclude Include="Fsp.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="ChangeFeed.h">
@@ -169,6 +166,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="TlsHandshake.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="TlsRecord.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

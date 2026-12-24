@@ -35,24 +35,6 @@
                                            BLORGFS_DISK_BYTES_PER_SECTOR)
 
 //
-//  Pushes a new TLS certificate pin (32-byte SHA-256 of the leaf's DER
-//  SubjectPublicKeyInfo -- see BlorgTlsSetPin/BlorgTlsCheckPin in
-//  TlsHandshake.c) without a driver reload. 0x800 is the first function
-//  code in Microsoft's reserved-for-vendor-use range. METHOD_BUFFERED:
-//  fixed 32-byte payload. FILE_WRITE_ACCESS: this changes what the driver
-//  trusts, so it requires the same access an admin-only write would; also
-//  enforced by the FSDO device SDDL (BLORGFS_FSDO_DEVICE_SDDL_STRING in
-//  Driver.h), which grants World no write access. Device type is
-//  FILE_DEVICE_UNKNOWN, not FILE_DEVICE_FILE_SYSTEM: the latter makes the
-//  I/O manager route the request as IRP_MJ_FILE_SYSTEM_CONTROL instead of
-//  the IRP_MJ_DEVICE_CONTROL this is handled under, so it would never reach
-//  DevIoCtrlFsdo at all (see the same note on the statistics IOCTLs in
-//  Statistics.h).
-//
-#define IOCTL_BLORGFS_SET_TLS_PIN \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_WRITE_ACCESS)
-
-//
 //  IRP_MJ_DEVICE_CONTROL handler for the FSDO: the vendor IOCTLs --
 //  IOCTL_BLORGFS_SET_TLS_PIN to push a new cert pin at runtime, and the
 //  statistics query/reset pair (Statistics.h) the perf harness samples.
@@ -93,7 +75,8 @@ static NTSTATUS DevIoCtrlFsdo(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             }
 
             Irp->IoStatus.Information = 0;
-            return BlorgTlsSetPin(C_CAST(const UCHAR*, Irp->AssociatedIrp.SystemBuffer));
+            BlorgTlsSetPin(C_CAST(const UCHAR*, Irp->AssociatedIrp.SystemBuffer));
+            return STATUS_SUCCESS;
         }
 
         case IOCTL_BLORGFS_QUERY_STATISTICS:
@@ -173,7 +156,7 @@ static NTSTATUS DevIoCtrlFsdo(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 //  file operation and the image section succeed, so both report a synthetic
 //  disk number/extent kept consistent with each other.
 //
-static NTSTATUS DevIoCtrlDisk(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
+static NTSTATUS DevIoCtrlDisk(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     ULONG outLength = IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
 
@@ -181,10 +164,7 @@ static NTSTATUS DevIoCtrlDisk(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_L
     {
         case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME:
         {
-            UNICODE_STRING ddoName = RTL_CONSTANT_STRING(BLORGFS_DDO_STRING);
-            UNICODE_STRING vdoName = RTL_CONSTANT_STRING(BLORGFS_VDO_STRING);
-            UNICODE_STRING deviceName =
-                (BlorgDeviceDisk == BlorgDeviceKind(DeviceObject)) ? ddoName : vdoName;
+            UNICODE_STRING deviceName = RTL_CONSTANT_STRING(BLORGFS_DDO_STRING);
 
             if (outLength < sizeof(MOUNTDEV_NAME))
             {
@@ -337,8 +317,6 @@ static NTSTATUS DevIoCtrlDisk(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_L
 //
 NTSTATUS BlorgDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
@@ -351,7 +329,7 @@ NTSTATUS BlorgDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         }
         case BlorgDeviceDisk:
         {
-            result = DevIoCtrlDisk(DeviceObject, Irp, irpSp);
+            result = DevIoCtrlDisk(Irp, irpSp);
             break;
         }
         case BlorgDeviceFileSystem:
@@ -362,8 +340,5 @@ NTSTATUS BlorgDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
     FsRtlExitFileSystem();
 
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }
