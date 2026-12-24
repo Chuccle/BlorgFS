@@ -210,7 +210,7 @@ typedef struct _BLORGFS_STATISTICS
     ULONG64 NonCachedDiskReads;
 
     // --- read dispatch, BlorgFS-specific -------------------------------
-    ULONG64 ReadsCached;                 // served through Cc (copy or MDL)
+    ULONG64 ReadsCached;                 // served through Cc
     ULONG64 ReadsPagingInline;           // paging read issued on the calling thread
     ULONG64 ReadsPosted;                 // non-cached read posted to the FSP queue
 
@@ -244,6 +244,7 @@ typedef struct _BLORGFS_STATISTICS
     // the depth without anything shared being written on the path.
     ULONG64 FspPosts;
     ULONG64 FspDispatches;
+    ULONG64 ReadsCachedAsync;            // cached reads finished by the cache manager after the caller returned
     ULONG64 ReadsSequential;             // started exactly where a previous read ended
     ULONG64 ReadsEndOfFile;              // rejected at or past EOF
 

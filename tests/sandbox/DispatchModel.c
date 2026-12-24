@@ -320,25 +320,24 @@ BOOLEAN FsRtlCopyRead(
     PIO_STATUS_BLOCK IoStatus,
     PDEVICE_OBJECT DeviceObject)
 {
-    (void)LockKey; (void)DeviceObject;
+    (void)FileOffset; (void)Length; (void)LockKey; (void)Buffer; (void)DeviceObject;
 
-    return CcCopyReadEx(FileObject, FileOffset, Length, Wait, Buffer, IoStatus, NULL);
-}
+    const PERESOURCE resource = ((PFSRTL_ADVANCED_FCB_HEADER)FileObject->FsContext)->Resource;
+    BOOLEAN handled = FALSE;
 
-VOID CcMdlRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, PMDL* M, PIO_STATUS_BLOCK S)
-{
-    (void)F; (void)O; (void)L;
+    FsRtlEnterFileSystem();
 
-    if (M)
+    if (ExAcquireResourceSharedLite(resource, Wait))
     {
-        *M = NULL;
+        KmSchedNoteAccess(&FileObject->PrivateCacheMap, 0);
+
+        handled = (NULL != FileObject->PrivateCacheMap) && CcCopy(Wait, IoStatus);
+        ExReleaseResourceLite(resource);
     }
 
-    if (S)
-    {
-        S->Status = STATUS_SUCCESS;
-        S->Information = 0;
-    }
+    FsRtlExitFileSystem();
+
+    return handled;
 }
 
 VOID CcFlushCache(PVOID S, PLARGE_INTEGER O, ULONG L, PIO_STATUS_BLOCK St)

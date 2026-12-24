@@ -771,7 +771,7 @@ VOID BlorgDiskCacheCleanup(VOID)
 // once they are done, to be fetched whole. A part that starts takes over one
 // of the holds the issuer has, and settles it when it is done.
 //
-static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* Path, ULONG64 Offset, ULONG64 At, ULONG Length, ULONG Slot)
+static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, PCSTR FileRequest, ULONG64 Offset, ULONG64 At, ULONG Length, ULONG Slot)
 {
     PMDL source = Read->Irp->MdlAddress;
     NTSTATUS status;
@@ -794,7 +794,7 @@ static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* P
 
         BLORGFS_STAT_INC(FetchesIssued);
 
-        status = BlorgHttpGetFile(Path, C_CAST(SIZE_T, At), Length, DiskCacheReadFetched, fetch);
+        status = BlorgHttpGetFile(FileRequest, C_CAST(SIZE_T, At), Length, DiskCacheReadFetched, fetch);
 
         if (STATUS_PENDING == status)
         {
@@ -846,8 +846,10 @@ static ULONG DiskCacheRunsToFetch(const ULONG* Slots, ULONG Count)
     return runs;
 }
 
-BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_STRING* Path, ULONG64 Offset, ULONG Length, ULONG Valid, PULONG Fetches, PDISK_CACHE_READ_COMPLETION Completion)
+BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, PCSTR FileRequest, ULONG64 Offset, ULONG Length, ULONG Valid, PULONG Fetches, PDISK_CACHE_READ_COMPLETION Completion)
 {
+    NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql());
+
     const ULONG allowed = *Fetches;
 
     *Fetches = 0;
@@ -944,7 +946,7 @@ BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_ST
         const ULONG stop = (DISK_CACHE_NO_SLOT == slot) ? Valid : span;
         const ULONG length = C_CAST(ULONG, min(runEnd - at, C_CAST(ULONG64, stop - issued)));
 
-        const NTSTATUS status = DiskCacheReadPart(read, Path, Offset, at, length, slot);
+        const NTSTATUS status = DiskCacheReadPart(read, FileRequest, Offset, at, length, slot);
 
         if (!NT_SUCCESS(status))
         {

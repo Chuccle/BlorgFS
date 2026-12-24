@@ -108,6 +108,7 @@ Full derivation in [Read-ahead policy: current state](#read-ahead-policy-current
 | Growth ceiling | 2 MB | `ReadAheadMaxGranularityKb` |
 | Adaptive feedback loop | on | `ReadAheadAdapt=0` pins the granule |
 | Slack-based growth | on | `ReadAheadSlackGrowth=0` disables it |
+| Fetches in flight before a file waits its turn | 16 | `ReadFairFetches` (1 to 32) |
 
 ### Disk cache: current settings
 
@@ -1664,7 +1665,7 @@ budget are gone (git history only) and are not coming back as-is — see
 | Feedback loop | On by default; `ReadAheadAdapt=0` pins the granule (useful for A/B measurement). |
 | Whose state | The window (fetched against consumed, idle and busy ticks, largest paging read) is the file's, on the FCB, because every handle shares one cache. The granule and the run of agreeing votes are the handle's, on its CCB, because Cc acts on the mask of the file object it was told on: a window is judged against, and moves, the granule of the handle whose read closed it. Each handle starts at the starting granule on its first cached read. |
 | Slack-based growth | On by default; `ReadAheadSlackGrowth=0` disables it. |
-| Fair share | Past `ReadFairBudgetKb` (default **2 MB**) of fetches in flight, read-ahead from a file that already has a fetch in flight is **held** and admitted on each completion in start-time fair order, by bytes per file (`ReadFair` in `Read.c`): a file that has fetched less recently goes first, and every backlogged file gets the same bytes whatever its fetch size. A file with nothing in flight is never held (Cc keeps a player to one read-ahead at a time), nor are demand faults and uncached reads; and when a file's last fetch settles, its earliest held read is admitted whatever the budget, because other files' demand can keep the link past it for as long as they run (that stranded a player for 25 s beside two copies). Under the budget, which is everything a lone reader on a quiet link does, nothing waits. Counted as `ReadsHeld`; `ReadFairBudgetKb=0` never holds. Separately, at most `READ_FAIR_MAX_FETCHES` (32) fetches are in flight at once, demand included, and demand waiting for that goes first: a mapped read faulting a page at a time once issued 10,100 4 KB fetches together, overran the server's accept queue and failed `PrefetchVirtualMemory`. Whether a fetch waits is decided under the lock only; one that must wait and cannot get the work item that would release it fails with `STATUS_INSUFFICIENT_RESOURCES` rather than going out past the limit. |
+| Fair share | Past `ReadFairBudgetKb` (default **2 MB**) of fetches in flight, read-ahead from a file that already has a fetch in flight is **held** and admitted on each completion in start-time fair order, by bytes per file (`ReadFair` in `Read.c`): a file that has fetched less recently goes first, and every backlogged file gets the same bytes whatever its fetch size. A file with nothing in flight is never held (Cc keeps a player to one read-ahead at a time), nor are demand faults and uncached reads; and when a file's last fetch settles, its earliest held read is admitted whatever the budget, because other files' demand can keep the link past it for as long as they run (that stranded a player for 25 s beside two copies). Under the budget, which is everything a lone reader on a quiet link does, nothing waits. Counted as `ReadsHeld`; `ReadFairBudgetKb=0` never holds. Separately, once `ReadFairFetches` (default **16**, see "The fetch limit" below) are in flight, a file with one among them sends no more, demand included, and what waits goes out in the same fair order; a file with none in flight still goes at once, up to 32 in all. Unbounded, a mapped read faulting a page at a time once issued 10,100 4 KB fetches together, overran the server's accept queue and failed `PrefetchVirtualMemory`. Whether a fetch waits is decided under the lock only; one that must wait and cannot get the work item that would release it fails with `STATUS_INSUFFICIENT_RESOURCES` rather than going out past the limit. |
 | **Removed**: "loaded transport grows the granule" | Was in the tree, measured to be up to **12x worse** on paced/deadline workloads, deleted outright. Growth today is slack-only. |
 
 **What this gets right, measured:** a greedy sequential reader (file copy)
@@ -1680,6 +1681,80 @@ missed 5-14% and got 5.0-5.6 MiB/s. A fetch's wait for its first byte under
 that load fell from 129-189 ms to 11-24 ms, and the four-stream worst read
 from 2.0-3.8 s to 1.2-1.4 s. It costs a lone copy 3-4% (28.1 to 27.0-27.4
 MiB/s), and the paced player alone is unchanged at 0 late.
+
+**The starting granule, measured across links** (128, 512 and 1024 KB, two
+interleaved passes on a LAN, at 5 ms, and at 250 Mbit/5 ms): sequential
+throughput is about equal at all three. On the 250 Mbit link four paced
+players missed 0% of deadlines from 128 KB, 1.8-1.9% from 512 and 3.3-3.5%
+from 1024, and sixteen streams' p99 read went from 228 ms to 640 and 740-836.
+
+**Finishing a cached miss.** `CcAsyncCopyRead` replaced a worker of the
+driver's own that waited for the pages. 64 KB random overlapped reads, before
+and after:
+
+| MB/s | 32 in flight | 64 in flight |
+|---|---|---|
+| 20 ms link | 48 to 86 | 48 to 94 |
+| 50 ms link | 19 to 37 | 19 to 38 |
+
+The worker pool had also capped fetches at 8 on two processors, and losing
+that cap is what the fetch limit below makes up for. Three other designs were
+measured in one guest and dropped:
+
+- **A system worker that waits for the copy**, as fastfat does: no faster
+  (97-109 MB/s at depths 16 and 32 on a LAN, against 101-131).
+- **A fetch straight into the caller's buffer**: 137-151 MB/s, but it leaves
+  nothing in the Windows cache. Random reads over a 64 MB file ran at 48 MB/s
+  on a 20 ms link, first pass and second, against over 4000.
+- **A system worker that sends the cache manager's asynchronous reads**, which
+  otherwise all go out on its one `CcAsyncReadWorker` thread: 205 to 178 MB/s
+  with 8 in flight on a LAN, 222 to 188 with 16.
+
+**Closing a handle mid-read.** An overlapped handle can be closed while a read
+uses its cache map, so each handle has rundown protection that its reads hold
+and its cleanup waits for (`ReadAcquireCacheMap`). Holding the FCB resource
+across the read, as fastfat does, was measured beside it in two guests on a
+20 ms link, against no protection, and dropped. Medians of six rounds in each:
+
+| | None | Resource | Rundown |
+|---|---|---|---|
+| Open during another handle's first synchronous miss, ms | 0.03 | 31 to 36 | 0.03 |
+| Close of another handle during it, ms | 0.01 | 16 to 36 | 0.01 to 0.02 |
+| Cached 4 KB overlapped read, three threads, us | 4.6 to 4.7 | 4.9 to 5.1 | 4.6 to 4.8 |
+
+A later synchronous miss is fast I/O, which holds the resource over the
+network in `FsRtlCopyRead`, as Cc's read-ahead does: opens and closes of that
+file wait for either.
+
+**The fetch limit** is a setting, `ReadFairFetches`, 1 to 32. It binds only a
+file read many ways at once: a player or a copy has too few fetches in flight
+to reach it. 64 KB random reads in the guest, MB/s, mean of repeats:
+
+| Limit | 20 ms, 2 processors | 20 ms, 4 | LAN, 2 | LAN, 4 |
+|---|---|---|---|---|
+| 8 | 24 | 24 | 163 | 222 |
+| **16** | 49 | 49 | 75 | 180 |
+| 32 | 57 | 98 | 54 | 173 |
+
+A longer round trip needs more in flight, so 8, the worker pool's old cap on
+two processors, halves a slow link. The LAN loss is the guest's network card,
+which has Windows' default of 256 receive buffers: with 2048, 16 and 32 run as
+fast as 8 (196-266 and 173-252 MB/s against 196-223), and plain sockets behave
+the same. Give the card more buffers rather than lowering the limit. At
+250 Mbit all three fill the link. A copy at 20 ms, before or after such a
+burst, runs at 21-35 MB/s at every limit with 2048 buffers; with 256 one after
+a burst sometimes fell to 8-15, at 32 most often.
+
+The limit once adjusted itself, judging the wait for a first byte against the
+shortest seen lately. That was dropped: it was built around that network card,
+it judged badly when a server's own answers varied, and TCP already does this
+for each connection. Real network cards and ARM are not measured.
+
+A held read is sent by the completion that frees its slot
+(`ReadFairIssueHeld`), as the request text is built once per file. A worker
+sends it only when no connection is pooled, the stack is short or the disk
+cache is on; sending every held read from a worker cost a 4-processor LAN
+170-207 MB/s against 207-291 with 32 in flight.
 
 **What is not solved, and isn't a granularity problem:** eight paced
 consumers demanding the *entire* link at once miss 0.5%-33% of deadlines in

@@ -259,7 +259,7 @@ inline PDIRECTORY_FILE_METADATA BlorgGetFileEntry(PDIRECTORY_INFO DirInfo, SIZE_
 /////////////////////////////////////////////
 
 //
-// Holds file data read from the backend (or, for zero-copy MDL reads, just
+// Holds file data read from the backend (or, for zero-copy reads, just
 // the transferred byte count with BodyBuffer/BaseAddress left NULL).
 //
 typedef struct _FILE_BUFFER
@@ -392,12 +392,26 @@ typedef struct _NON_PAGED_NODE
     UCHAR   Reserved[4];             // Pad to 8-byte alignment
 
     //
+    // Its demand reads held for the fetch limit, in arrival order, and its
+    // place among the files that have any. Under the same lock.
+    //
+    LIST_ENTRY ReadWaiting;
+    LIST_ENTRY ReadWaitingLink;      // Linked while ReadWaiting is not empty
+
+    //
     // The two hashes of this file's path its blocks are stored under in the
     // disk cache (BlorgDiskCacheHashPath). Set when the node is created and
     // never changed, as the path is not. Here so a fetch completion at
     // DISPATCH_LEVEL can key what it admits. Zero on a directory or the VCB.
     //
     ULONG64 DiskCacheFile[2];
+
+    //
+    // What every fetch of this file's data starts its request with
+    // (BlorgHttpBuildFileRequest), built by its first non-cached read and
+    // NULL until then. Here so a fetch can be made at DISPATCH_LEVEL.
+    //
+    PCHAR FileRequest;
 } NON_PAGED_NODE, * PNON_PAGED_NODE;
 
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, SectionObjectPointers, HdrFastMutex);
@@ -406,8 +420,11 @@ CHECK_PADDING_BETWEEN(NON_PAGED_NODE, HdrResource, HdrPagingIoResource);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, HdrPagingIoResource, ReadFinishTag);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFinishTag, ReadFetchesInFlight);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFetchesInFlight, Reserved);
-CHECK_PADDING_BETWEEN(NON_PAGED_NODE, Reserved, DiskCacheFile);
-CHECK_PADDING_END(NON_PAGED_NODE, DiskCacheFile);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, Reserved, ReadWaiting);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadWaiting, ReadWaitingLink);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadWaitingLink, DiskCacheFile);
+CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheFile, FileRequest);
+CHECK_PADDING_END(NON_PAGED_NODE, FileRequest);
 
 //
 // Fields shared by every file-context node (FCB/DCB); embedded as the first
@@ -497,10 +514,8 @@ CHECK_PADDING_END(COMMON_CONTEXT, TableBucketIndex);
 // each keep their own streak instead of resetting a single shared one --
 // see ReadClaimStream (Read.c) for the claim/replace policy.
 //
-// These outlived the prefetch ring they were built for. They feed the
-// ReadsSequential statistic, which is what established that this driver's
-// paging reads are ~100% sequential, and an on-disk hot cache will want the
-// same signal to decide what to admit (see the design note in README.md).
+// They feed the ReadsSequential statistic, and the run length that decides
+// whether the read-ahead granule may grow (ReadAdaptGranularity).
 //
 typedef struct _READ_STREAM_TRACKER
 {
@@ -744,6 +759,8 @@ typedef struct _CCB
     // changed.
     //
     LONG ReadAheadAgreement;
+
+    EX_RUNDOWN_REF CacheMapRundown; // Held by each use of the handle's cache map, waited for by cleanup (Read.c)
 } CCB, * PCCB;
 
 #define CCB_FLAG_MATCH_ALL 0x0001
@@ -755,7 +772,8 @@ CHECK_PADDING_BETWEEN(CCB, CurrentIndex, SearchPattern);
 CHECK_PADDING_BETWEEN(CCB, SearchPattern, Entries);
 CHECK_PADDING_BETWEEN(CCB, Entries, ReadAheadGranularity);
 CHECK_PADDING_BETWEEN(CCB, ReadAheadGranularity, ReadAheadAgreement);
-CHECK_PADDING_END(CCB, ReadAheadAgreement);
+CHECK_PADDING_BETWEEN(CCB, ReadAheadAgreement, CacheMapRundown);
+CHECK_PADDING_END(CCB, CacheMapRundown);
 
 typedef PFCB PVCB;
 

@@ -102,6 +102,7 @@ static NTSTATUS NodeInitialize(PCOMMON_CONTEXT Node, CSHORT NodeType, CSHORT Nod
         Node->FullPath.MaximumLength = Path->Length;
     }
 
+    InitializeListHead(&nonPaged->ReadWaiting);
     ExInitializeFastMutex(&nonPaged->HdrFastMutex);
     FsRtlInitializeOplock(&Node->Header.Oplock);
     FsRtlSetupAdvancedHeader(&Node->Header, &nonPaged->HdrFastMutex);
@@ -137,6 +138,11 @@ static VOID NodeUninitialize(PCOMMON_CONTEXT Node, const DEVICE_OBJECT* VolumeDe
     FsRtlTeardownPerStreamContexts(&Node->Header);
     ExDeleteResourceLite(&Node->NonPaged->HdrPagingIoResource);
     ExDeleteResourceLite(&Node->NonPaged->HdrResource);
+
+    if (Node->NonPaged->FileRequest)
+    {
+        ExFreePool(Node->NonPaged->FileRequest);
+    }
 
     ExFreeToNPagedLookasideList(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NonPagedNodeLookasideList, Node->NonPaged);
 
@@ -241,6 +247,7 @@ NTSTATUS BlorgCreateCCB(_Outptr_result_nullonfailure_ CCB** Ccb, const DEVICE_OB
     ccb->NodeTypeCode = BLORGFS_CCB_SIGNATURE;
     ccb->NodeByteSize = sizeof(CCB);
     ccb->SearchPattern.Buffer = NULL;
+    ExInitializeRundownProtection(&ccb->CacheMapRundown);
 
     *Ccb = ccb;
 

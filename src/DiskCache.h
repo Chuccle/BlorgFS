@@ -263,12 +263,12 @@ VOID BlorgDiskCacheCleanup(VOID);
 // on entry or on return. Offset and Length must be page multiples; Valid
 // is how much of the read lies before end of file. PASSIVE_LEVEL:
 // BlorgVolumeRead issues a paging read inline only at PASSIVE_LEVEL and
-// posts any other to the FSP.
+// posts any other (Fsp.c).
 //
 typedef VOID DISK_CACHE_READ_COMPLETION(PIRP Irp, NTSTATUS Status, ULONG Valid, ULONG Fetches, BOOLEAN Refetch);
 typedef DISK_CACHE_READ_COMPLETION* PDISK_CACHE_READ_COMPLETION;
 
-BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_STRING* Path, ULONG64 Offset, ULONG Length, ULONG Valid, PULONG Fetches, PDISK_CACHE_READ_COMPLETION Completion);
+BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, PCSTR FileRequest, ULONG64 Offset, ULONG Length, ULONG Valid, PULONG Fetches, PDISK_CACHE_READ_COMPLETION Completion);
 
 //
 // Whether the cache is taking fills. A fetch made while it is lands in a

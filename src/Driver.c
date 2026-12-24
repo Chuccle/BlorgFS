@@ -601,6 +601,7 @@ static NTSTATUS DriverConfigure(PUNICODE_STRING RegistryPath, PUNICODE_STRING Di
     global.ReadAheadAdapt = TRUE;
     global.ReadAheadMaxGranularity = READ_AHEAD_MAX_GRANULARITY;
     global.ReadFairBudget = READ_FAIR_BUDGET;
+    global.ReadFairFetches = READ_FAIR_FETCHES;
     global.ChangeFeed = TRUE;
     global.SubtreeEntries = SUBTREE_ENTRIES;
     global.DiskCacheMb = 0;
@@ -777,8 +778,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     BlorgFsFastDispatch.SizeOfFastIoDispatch = sizeof(FAST_IO_DISPATCH);
     BlorgFsFastDispatch.FastIoCheckIfPossible = BlorgFastIoCheckIfPossible;
     BlorgFsFastDispatch.FastIoRead = BlorgFastIoRead;
-    BlorgFsFastDispatch.MdlRead = FsRtlMdlReadDev;
-    BlorgFsFastDispatch.MdlReadComplete = FsRtlMdlReadCompleteDev;
 
     NTSTATUS result = BlorgInitialiseHttpClient();
 

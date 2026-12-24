@@ -135,13 +135,6 @@ typedef struct _UNICODE_STRING
 typedef const UNICODE_STRING* PCUNICODE_STRING;
 typedef const WCHAR* PCWCH;
 
-typedef struct _UTF8_STRING
-{
-    USHORT Length;
-    USHORT MaximumLength;
-    PCHAR  Buffer;
-} UTF8_STRING, * PUTF8_STRING;
-
 typedef struct _STRING
 {
     USHORT Length;
@@ -995,8 +988,7 @@ ULONG ShimPendingWorkItems(VOID);
 ///////////////////////////////////////////////////////////////////////////
 
 BOOLEAN RtlEqualString(const STRING* String1, const STRING* String2, BOOLEAN CaseInSensitive);
-NTSTATUS RtlUnicodeStringToUTF8String(PUTF8_STRING Destination, const UNICODE_STRING* Source, BOOLEAN AllocateDestination);
-VOID RtlFreeUTF8String(PUTF8_STRING Utf8String);
+NTSTATUS RtlUnicodeToUTF8N(PCHAR Destination, ULONG MaxBytes, PULONG ActualBytes, PCWCH Source, ULONG SourceBytes);
 NTSTATUS RtlUTF8ToUnicodeN(PWSTR Destination, ULONG MaxBytes, PULONG ActualBytes, const CHAR* Source, ULONG SourceBytes);
 NTSTATUS RtlStringCbLengthA(const char* Source, SIZE_T MaxLength, SIZE_T* Length);
 NTSTATUS RtlStringCbPrintfA(char* Destination, SIZE_T DestinationBytes, const char* Format, ...);

@@ -62,8 +62,15 @@ NTSTATUS BlorgHttpGetFileInformation(
     PVOID CallerContext
 );
 
+NTSTATUS BlorgHttpBuildFileRequest(const UNICODE_STRING* Path, PCHAR* FileRequest);
+
+//
+// Issues an async GET of Length bytes of a file at StartOffset, at
+// <= DISPATCH_LEVEL. FileRequest is what BlorgHttpBuildFileRequest built for
+// the file, and is not needed once this returns.
+//
 NTSTATUS BlorgHttpGetFile(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PBLORG_FILEREAD_COMPLETION CompletionRoutine,
@@ -80,7 +87,7 @@ NTSTATUS BlorgHttpGetFile(
 // data is already in place.
 //
 NTSTATUS BlorgHttpGetFileMdl(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PMDL TargetMdl,

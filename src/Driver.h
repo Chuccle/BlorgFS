@@ -160,6 +160,7 @@
 // read many ways at once. No setting takes the link past
 // READ_FAIR_MAX_FETCHES, whichever files they are for.
 //
+#define READ_FAIR_FETCHES 16
 #define READ_FAIR_MAX_FETCHES 32
 
 //
@@ -258,18 +259,7 @@ _Dispatch_type_(IRP_MJ_READ)                     DRIVER_DISPATCH BlorgRead;
 // becomes an IRP at all -- measured, a 780-read playback produced one
 // IRP_MJ_READ, the first, taken before the cache map existed. Timing only
 // the IRP path therefore measures almost nothing an application does.
-//
-// Spelled out rather than declared as FAST_IO_READ: the usermode sandbox
-// compiles this header against NtShim.h, which has no such typedef.
-BOOLEAN BlorgFastIoRead(
-    PFILE_OBJECT FileObject,
-    PLARGE_INTEGER FileOffset,
-    ULONG Length,
-    BOOLEAN Wait,
-    ULONG LockKey,
-    PVOID Buffer,
-    PIO_STATUS_BLOCK IoStatus,
-    PDEVICE_OBJECT DeviceObject);
+FAST_IO_READ BlorgFastIoRead;
 
 // Initializes the read path's fair-share state (Read.c). DriverEntry,
 // before any read can arrive.
@@ -435,6 +425,13 @@ extern struct GLOBAL
     // value; zero never holds. Defaults to READ_FAIR_BUDGET.
     //
     ULONG ReadFairBudget;
+
+    //
+    // Fetches in flight past which a file with one among them waits
+    // (Read.c, ReadFair), from the ReadFairFetches registry value, 1 to
+    // READ_FAIR_MAX_FETCHES. Defaults to READ_FAIR_FETCHES.
+    //
+    ULONG ReadFairFetches;
 
     //
     //  A single self-relative security descriptor handed out (in the
