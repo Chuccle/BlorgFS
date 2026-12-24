@@ -1575,6 +1575,7 @@ TEST_F(ReadTest, FastIoReadCountsOnlyHandledReads)
     unsigned char buffer[64] = {};
 
     file.FsContext = Fcb;
+    file.PrivateCacheMap = &file;
 
     const ULONG64 samples = BlorgStatisticsForCurrentProcessor()->UserReadSamples;
     const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
@@ -1685,16 +1686,13 @@ protected:
 
     //
     // A handle's first cached read, which sets up its cache map and tells
-    // Cc the starting granule. The model's CcInitializeCacheMap leaves
-    // PrivateCacheMap alone, so it is set here the way the real one sets it.
+    // Cc the starting granule.
     //
     ReadRequest* OpenHandle()
     {
         ReadRequest* req = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
 
         EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgRead, Volume, &req->Irp));
-
-        req->FileObject.PrivateCacheMap = &req->Ccb;
 
         return req;
     }
@@ -1798,6 +1796,70 @@ TEST_F(ReadAheadHandleTest, AShrinkVotedOnOneHandleHalvesThatHandlesOwnGranule)
     EXPECT_EQ(READ_AHEAD_MAX_GRANULARITY, ShimReadAheadGranularity(&copy->FileObject));
 }
 
+//
+// A handle can be closed while an overlapped read of it is outstanding, and
+// its cache map is gone by the time the cache manager finishes that read. The
+// read may still be the one whose window moves the granule. Telling Cc then
+// writes through a null pointer in the kernel, which the model reports.
+//
+TEST_F(ReadAheadHandleTest, AReadFinishingAfterCleanupDoesNotTouchTheCacheMap)
+{
+    PBLORGFS_STATISTICS stats = BlorgStatisticsForCurrentProcessor();
+    ReadRequest* handle = OpenHandle();
+    Fcb->UncleanCount = 1;
+
+    ShrinkWindow(&handle->FileObject, READ_AHEAD_GRANULARITY);
+
+    const ULONG64 votes = stats->ReadAdaptVotesShrink;
+    const LONG sets = ShimReadAheadGranularitySets();
+
+    Fcb->ReadAheadConsumedBytes = 2 * READ_AHEAD_GRANULARITY;
+    Fcb->ReadAheadFetchedBytes = 16 * READ_AHEAD_GRANULARITY;
+
+    ShimForceNextCcCopyReadMiss();
+    ReadRequest* late = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    late->Stack.FileObject = &handle->FileObject;
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &late->Irp));
+
+    ReadRequest* cleanup = PrepareRead(Fcb, 0, 0, 0);
+    cleanup->Stack.MajorFunction = IRP_MJ_CLEANUP;
+    cleanup->Stack.FileObject = &handle->FileObject;
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCleanup, Volume, &cleanup->Irp));
+
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, late->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, late->Irp.IoStatus.Status);
+    EXPECT_EQ(votes + 1, stats->ReadAdaptVotesShrink) << "the late read did not close the window this test is about";
+    EXPECT_EQ(sets, ShimReadAheadGranularitySets());
+}
+
+//
+// An oplock break can let a read go after its handle was closed. Cleanup has
+// run by then, so a cache map made for that read would never be torn down, and
+// would hold the file open for good.
+//
+TEST_F(ReadAheadHandleTest, AReadReleasedAfterCleanupIsRefusedACacheMap)
+{
+    Fcb->UncleanCount = 1;
+
+    ShimForceNextOplockCheck(STATUS_PENDING);
+    ReadRequest* parked = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &parked->Irp));
+
+    ReadRequest* cleanup = PrepareRead(Fcb, 0, 0, 0);
+    cleanup->Stack.MajorFunction = IRP_MJ_CLEANUP;
+    cleanup->Stack.FileObject = &parked->FileObject;
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCleanup, Volume, &cleanup->Irp));
+
+    ShimAcknowledgeOplockBreak();
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, parked->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_FILE_CLOSED, parked->Irp.IoStatus.Status);
+    EXPECT_EQ(nullptr, parked->FileObject.PrivateCacheMap);
+}
+
 ///////////////////////////////////////////////////////////////////////////
 // ReadAdaptGranularity
 ///////////////////////////////////////////////////////////////////////////
@@ -1848,8 +1910,7 @@ protected:
 
     //
     // The handle's first cached read, which sets up its cache map and
-    // tells Cc the starting granule. Later reads find the cache map there,
-    // as the real CcInitializeCacheMap leaves it.
+    // tells Cc the starting granule.
     //
     void Open()
     {
@@ -1858,8 +1919,6 @@ protected:
 
         ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgRead, Volume, &req->Irp));
         ASSERT_EQ(kGranule, ShimReadAheadGranularity(&Handle));
-
-        Handle.PrivateCacheMap = &Handle;
     }
 
     //

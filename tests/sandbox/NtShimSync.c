@@ -519,6 +519,85 @@ VOID ExReleaseResourceLite(PERESOURCE Resource)
     KmNoteLockRelease(Resource->Id);
 }
 
+VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    KmSchedNoteFootprint(RunRef, sizeof(*RunRef), 1);
+
+    RunRef->Count = 0;
+}
+
+BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    KmSchedYield();
+
+    KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireRundownProtection");
+    KmSchedNoteFootprint(RunRef, sizeof(*RunRef), 1);
+
+    for (;;)
+    {
+        const LONG64 count = RunRef->Count;
+
+        if (0 != (count & 1))
+        {
+            return FALSE;
+        }
+
+        if (count == InterlockedCompareExchange64(&RunRef->Count, count + 2, count))
+        {
+            return TRUE;
+        }
+    }
+}
+
+VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    KmRequireIrqlAtMost(APC_LEVEL, "ExReleaseRundownProtection");
+    KmSchedNoteFootprint(RunRef, sizeof(*RunRef), 1);
+
+    if (RunRef->Count < 2)
+    {
+        KmReportViolation(KmViolationLockOwner, "rundown protection released without a hold");
+        return;
+    }
+
+    InterlockedAdd64(&RunRef->Count, -2);
+
+    KmSchedNoteRelease(RunRef);
+    KmSchedYield();
+}
+
+static int RundownReleasedPredicate(void* Context)
+{
+    return 1 == ((PEX_RUNDOWN_REF)Context)->Count;
+}
+
+static void RundownReleasedClaim(void* Context)
+{
+    KmSchedNoteAcquire(Context);
+}
+
+VOID ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF RunRef)
+{
+    KmSchedYield();
+
+    KmRequireIrqlAtMost(APC_LEVEL, "ExWaitForRundownProtectionRelease");
+    KmSchedNoteFootprint(RunRef, sizeof(*RunRef), 1);
+
+    InterlockedOr64(&RunRef->Count, 1);
+
+    if (KmSchedActive())
+    {
+        KmSchedWaitUntilClaim(RundownReleasedPredicate, RunRef,
+            RundownReleasedClaim, RunRef, "rundown protection");
+        return;
+    }
+
+    while (!RundownReleasedPredicate(RunRef))
+    {
+        Sleep(0);
+    }
+}
+
 VOID ExInitializeFastMutex(PFAST_MUTEX Mutex)
 {
     InitializeSRWLock(&Mutex->Lock);

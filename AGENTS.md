@@ -388,7 +388,9 @@ correct drift when you find it.
   will not take it; every other fetch completes from its own completion.
   Only a synchronous caller waits, on its own thread. The one exception is an
   MDL read, because `CcMdlRead` always waits: one that an oplock break parked
-  waits on a worker. `Fsp.c` posts to the
+  waits on a worker. Closing a handle waits for the reads using its cache map
+  (`ReadAcquireCacheMap`), which only a synchronous or MDL read holds across
+  the network, and holds up nothing else of that file. `Fsp.c` posts to the
   system's workers what cannot run where it is: a create or query whose lock
   is held, a request whose oplock break has finished, a read that arrived at
   raised IRQL. `Read.c` posts a held read only when its completion
@@ -475,6 +477,8 @@ nothing running, and that a pinned cache slot is not reused;
 `PendedSchedTest.cpp` and `DispatchSchedTest.cpp` prove the requests that wait
 elsewhere: reads held for another file's fetches, reads the cache manager
 refuses, and reads and opens an oplock break parks are each finished once.
+`ReadSchedTest.cpp` proves that closing a handle never takes its cache map
+from a read, for each way a cached read uses one.
 
 Break the driver on purpose and see the proof fail before trusting it. Look
 for the passed count rather than the exit code: under wine a crash exits 0.
@@ -698,7 +702,8 @@ size; opens and reads wait for the holder of a batch oplock and finish when
 it answers (`oplocks`); a file's reads finish ahead of another's backlog
 (`turns`, plaintext pass only: the TLS one would find them in the disk
 cache); 32 overlapped `FileStream`s read a file nothing has cached yet
-(`overlapped`);
+(`overlapped`); overlapped handles are closed by another thread while their
+reads are issued and outstanding, and every read finishes (`closing`);
 `Test-BlorgCorrectness.ps1` passes; server errors reach a program as the
 Win32 error it expects (a missing file is `FileNotFound`, a missing
 directory `DirectoryNotFound`, reading past the end returns 0 bytes);
@@ -1862,6 +1867,22 @@ measured in one guest and dropped:
 - **A system worker that sends the cache manager's asynchronous reads**, which
   otherwise all go out on its one `CcAsyncReadWorker` thread: 205 to 178 MB/s
   with 8 in flight on a LAN, 222 to 188 with 16.
+
+**Closing a handle mid-read.** An overlapped handle can be closed while a read
+uses its cache map, so each handle has rundown protection that its reads hold
+and its cleanup waits for (`ReadAcquireCacheMap`). Holding the FCB resource
+across the read, as fastfat does, was measured beside it in two guests on a
+20 ms link, against no protection, and dropped. Medians of six rounds in each:
+
+| | None | Resource | Rundown |
+|---|---|---|---|
+| Open during another handle's first synchronous miss, ms | 0.03 | 31 to 36 | 0.03 |
+| Close of another handle during it, ms | 0.01 | 16 to 36 | 0.01 to 0.02 |
+| Cached 4 KB overlapped read, three threads, us | 4.6 to 4.7 | 4.9 to 5.1 | 4.6 to 4.8 |
+
+A later synchronous miss is fast I/O, which holds the resource over the
+network in `FsRtlCopyRead`, as Cc's read-ahead does: opens and closes of that
+file wait for either.
 
 **The fetch limit** is a setting, `ReadFairFetches`, 1 to 32. It binds only a
 file read many ways at once: a player or a copy has too few fetches in flight

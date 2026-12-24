@@ -384,6 +384,17 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait);
 VOID ExReleaseResourceLite(PERESOURCE Resource);
 BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource);
 
+//
+// Count is as the kernel keeps it: two for each holder, and one once a
+// wait has begun, after which no acquire succeeds.
+//
+typedef struct _EX_RUNDOWN_REF { volatile LONG64 Count; } EX_RUNDOWN_REF, * PEX_RUNDOWN_REF;
+
+VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF RunRef);
+BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF RunRef);
+VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF RunRef);
+VOID ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF RunRef);
+
 typedef struct _FAST_MUTEX { SRWLOCK Lock; } FAST_MUTEX, * PFAST_MUTEX;
 
 VOID ExInitializeFastMutex(PFAST_MUTEX Mutex);

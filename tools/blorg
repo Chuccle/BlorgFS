@@ -1666,6 +1666,7 @@ def main():
     add("large/overlapped.bin", 8 * MIB + 3)
     add("large/backlog.bin", 128 * MIB)
     add("large/beside.bin", MIB)
+    add("large/closing.bin", 32 * MIB)
     for i in range(300):
         add(f"many/entry-{i:04d}.dat", (i * 37) % 3000 + 1)
     for name in ("with spaces.bin",
