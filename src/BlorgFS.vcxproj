@@ -163,7 +163,7 @@
     <ClCompile Include="VolumeInfo.c" />
     <ClCompile Include="Read.c" />
     <ClCompile Include="Registry.c" />
-    <ClCompile Include="FspWorkQueue.c" />
+    <ClCompile Include="Fsp.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="CacheManager.h" />
@@ -183,7 +183,7 @@
     <ClInclude Include="..\third_party\picohttpparser\picohttpparser.h" />
     <ClInclude Include="Structs.h" />
     <ClInclude Include="Util.h" />
-    <ClInclude Include="FspWorkQueue.h" />
+    <ClInclude Include="Fsp.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />

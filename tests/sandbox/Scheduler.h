@@ -8,7 +8,7 @@
 //
 // This exists because the two tools either side of it cannot do this job.
 // A stress test with real threads samples interleavings -- it passed a
-// node table whose reap worker did not revalidate PinCount at all. CBMC
+// node table whose reap worker did not check the count at all. CBMC
 // encodes interleavings symbolically, but refuses any program with a
 // shared variable of pointer type, and LIST_ENTRY.Flink is exactly that,
 // so it checks nothing at all on this code.
@@ -401,12 +401,10 @@ void* KmSchedInterlockedCompareExchangePointer(void* volatile* Target, void* Exc
 //
 // Yielding only at locks and interlocked operations covers every
 // interleaving only when nothing else is shared without a lock -- and
-// these accesses exist precisely because something is. A node's RefCount
-// and PinCount are dropped by interlocked operations under different
-// locks and read back with ReadNoFence to decide whether the node is
-// idle. Without a scheduling point at the read, the explorer runs each
-// drop and its read as one step, and never reaches the schedule in which
-// both droppers drop first and then both read.
+// these accesses exist precisely because something is. Without a
+// scheduling point at the read, the explorer runs an interlocked operation
+// and the read after it as one step, and never reaches the schedule in
+// which another thread changes the value between the two.
 //
 long KmSchedReadLong(long volatile* Source, int Order);
 __int64 KmSchedReadLong64(__int64 volatile* Source, int Order);

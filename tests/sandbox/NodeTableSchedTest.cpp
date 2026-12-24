@@ -1,16 +1,16 @@
 //
-// Exhaustive interleaving proof of the node table's pin protocol, on the
+// Exhaustive interleaving proof of the node table's references, on the
 // real Structs.c.
 //
 // The claim, from Structs.h, that every warm open depends on:
 //
-//   A node handed back by BlorgNodeTableLookupPin is not freed while the
-//   caller still holds that pin.
+//   A node handed back by BlorgNodeTableLookup is not freed while the
+//   caller still holds that reference.
 //
 // This is the third attempt at that claim and the first that establishes
 // it. The stress test in NodeTableTest.cpp samples interleavings, and an
 // earlier version of it passed against a driver whose reap worker did not
-// check PinCount at all. CBMC could not be made to check anything here:
+// check the count at all. CBMC could not be made to check anything here:
 // its concurrency encoding refuses programs with shared pointer-typed
 // variables, and LIST_ENTRY.Flink is one.
 //
@@ -36,8 +36,8 @@ namespace
 
 //
 // Shared observable state. PinHeld is raised strictly between the lookup
-// returning a node and the matching unpin -- exactly the window the
-// invariant is about.
+// returning a node and the matching dereference, which pins the node there --
+// exactly the window the invariant is about.
 //
 struct PinProof
 {
@@ -161,15 +161,15 @@ static void ExpectReductionReachesFullOutcomes(
 }
 
 //
-// The warm-open path. Callers of BlorgNodeTableLookupPin go on to read the
+// The warm-open path. Callers of BlorgNodeTableLookup go on to read the
 // node's size, share access and oplock through the returned pointer, so it
-// must stay valid until the pin is dropped.
+// must stay valid until the reference is dropped.
 //
 void PinningThread(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
 
-    PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&proof->Path);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&proof->Path);
 
     if (!found)
     {
@@ -182,7 +182,7 @@ void PinningThread(void* Parameter)
     //
     // Each check below is followed by a bail-out rather than a continue.
     // Once the node has been freed under us, going on to read it or to
-    // unpin it walks a poisoned TableBucketIndex into the bucket array and
+    // dereference it walks a poisoned TableBucketIndex into the bucket array and
     // crashes -- which is a detection, but a crash reports "something
     // touched bad memory" and takes the whole exploration down with it,
     // losing the schedule count. Recording the violation and stopping
@@ -196,12 +196,12 @@ void PinningThread(void* Parameter)
     }
 
     //
-    // Read through the pin. A freed node reads back the guarded pool's
+    // Read through the reference. A freed node reads back the guarded pool's
     // poison, 0xDDDDDDDD, which is negative.
     //
-    KmSchedNoteFootprint(&found->PinCount, sizeof(found->PinCount), 0);
+    KmSchedNoteFootprint(&found->RefCount, sizeof(found->RefCount), 0);
 
-    if (found->PinCount <= 0)
+    if (found->RefCount <= 0)
     {
         InterlockedIncrement(&proof->Violations);
         InterlockedExchange(&proof->PinHeld, 0);
@@ -219,12 +219,12 @@ void PinningThread(void* Parameter)
 
     InterlockedExchange(&proof->PinHeld, 0);
 
-    BlorgNodeUnpin(found);
+    BlorgNodeDereference(found);
 }
 
 //
-// The close path: drop the node to the reap queue and let the worker run.
-// This is the shipping route -- BlorgNodeDeferReap plus NodeReapWorker,
+// The close path: drop the handle's reference and let the reap worker run.
+// This is the shipping route -- BlorgNodeDereference plus NodeReapWorker,
 // both real -- rather than a test-only entry point into the retire gate,
 // which would have meant exporting a static and verifying a door the
 // driver does not have.
@@ -233,7 +233,7 @@ void RetiringThread(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
 
-    BlorgNodeDeferReap(proof->Node);
+    BlorgNodeDereference(proof->Node);
 
     ShimDrainWorkItems();
 
@@ -286,7 +286,7 @@ void PinProofSetup(void* Parameter)
 
 //
 // What one run ended in: which of the two threads got through, whether the
-// node was freed, and, when it was not, the counts it was left with.
+// node was freed, and, when it was not, the count it was left with.
 //
 unsigned __int64 PinOutcome(const PinProof* proof)
 {
@@ -299,18 +299,17 @@ unsigned __int64 PinOutcome(const PinProof* proof)
 
     if (!proof->Freed)
     {
-        outcome |= ((unsigned __int64)(proof->Node->PinCount & 0xFF) << 8) |
-            ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 16) |
-            ((unsigned __int64)(proof->Node->OnReapList != 0) << 24);
+        outcome |= ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 8) |
+            ((unsigned __int64)(proof->Node->OnReapList != 0) << 16);
     }
 
     return outcome;
 }
 
 //
-// A schedule in which the reap declined leaves the node published and
-// alive. It has to go before the next replay, or the table accumulates one
-// node per interleaving and the pool never balances.
+// A schedule in which the reap declined leaves the node to the last drop,
+// which queued it again. It has to go before the next replay, or the table
+// accumulates one node per interleaving and the pool never balances.
 //
 void PinProofTeardown(void* Parameter)
 {
@@ -325,14 +324,9 @@ void PinProofTeardown(void* Parameter)
 
     KmSchedNoteOutcome(PinOutcome(proof));
 
-    if (!proof->Freed)
-    {
-        BlorgNodeDeferReap(proof->Node);
-    }
-
     //
     // Drain unconditionally, and to empty. A schedule can finish with a
-    // reap still queued -- the pinning thread's unpin defers one and
+    // reap still queued -- the pinning thread's drop queues one and
     // nothing has run the worker yet -- and the work queue is global shim
     // state, so anything left behind is inherited by the next replay.
     // That makes the next run a different program from this one, which the
@@ -344,16 +338,17 @@ void PinProofTeardown(void* Parameter)
 
     //
     // A replay must hand the next one an empty table. A node still findable
-    // here means the reap declined and the node stayed linked, so the next
-    // replay's lookup walks a longer chain -- a different program, which
-    // the explorer sees as replay divergence.
+    // here means nothing reaped it, so the next replay's lookup would walk a
+    // longer chain -- a different program, which the explorer sees as replay
+    // divergence. Counted, and reaped here.
     //
-    PCOMMON_CONTEXT stale = BlorgNodeTableLookupPin(&proof->Path);
+    PCOMMON_CONTEXT stale = BlorgNodeTableLookup(&proof->Path);
 
     if (stale)
     {
-        BlorgNodeUnpin(stale);
         InterlockedIncrement(&proof->LeftBehind);
+        BlorgNodeDereference(stale);
+        ShimDrainWorkItems();
     }
 
     proof->Node = nullptr;
@@ -391,7 +386,8 @@ void AncestorRetiringThread(void* Parameter)
 
 //
 // PinProofSetup with an empty directory in place of the file, which is the
-// only kind of node the ancestor walk retires.
+// only kind of node the ancestor walk retires. It was closed while it still
+// had children, so nothing references it and it is not queued.
 //
 void DirectoryPinProofSetup(void* Parameter)
 {
@@ -413,7 +409,7 @@ void DirectoryPinProofSetup(void* Parameter)
         return;
     }
 
-    BlorgNodeTablePublish(node);
+    PublishIdle(node);
 
     proof->Node = node;
 
@@ -476,10 +472,10 @@ protected:
 };
 
 //
-// The proof. A published node with no handles and no pins is idle, and so
-// eligible for retirement the moment nothing holds it -- the only state in
-// which the race is reachable at all. Holding a handle reference here is
-// exactly the mistake that made the earlier stress test vacuous.
+// The proof. The one handle on the node is closed while a second open looks
+// it up, so the node is eligible for retirement unless the lookup got its
+// reference first. A handle kept open for the whole run is exactly the
+// mistake that made the earlier stress test vacuous.
 //
 TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
 {
@@ -502,7 +498,7 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
     // 100000, not 20000: raised 2026-08-20 when making ERESOURCE
     // cooperative under exploration (needed for the dispatch proof)
     // revealed that NodeReapWorker's real VCB-resource acquisition -- which
-    // this proof's RetiringThread reaches via BlorgNodeDeferReap +
+    // this proof's RetiringThread reaches via BlorgNodeDereference +
     // ShimDrainWorkItems -- had never actually been a scheduling point
     // before. It silently used the OS-blocking SRWLOCK path even under
     // exploration, worked only because it happened to be uncontended in
@@ -538,7 +534,9 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
 // the lock-id release made proportional to its own edges the full spaces
 // finish (82 s and about 25 min in Release), so the caps leave headroom
 // and hitting one is a failure again. verify.yml splits both between
-// runners with KM_SCHED_SHARD; the caps are per shard.
+// runners with KM_SCHED_SHARD; the caps are per shard. 6,712,016 here since
+// 2026-12-26, when the pin and the handle count became one count that only
+// the exclusive bucket lock guards.
     //
     const int shards = ShardFromEnvironment();
     ASSERT_NE(0, shards) << "KM_SCHED_SHARD is not index/count";
@@ -585,14 +583,14 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
 
 //
 // Revival: the second way a node is lifted off zero, and the one with no
-// pin anywhere in it.
+// lookup anywhere in it.
 //
-// The proof above covers the warm path, where BlorgNodeTableLookupPin
-// hands back a pinned node and the pin is what the worker checks. The cold
-// path does not go through the table at all. BlorgVolumeCreate takes the
+// The proof above covers the warm path, where BlorgNodeTableLookup hands
+// back a referenced node and the reference is what the worker checks. The
+// cold path does not go through the table at all. BlorgVolumeCreate takes the
 // VCB resource exclusive, finds a node with BlorgSearchByPath, and opens
-// it -- and if that node is idle, the open is what takes RefCount from 0
-// to 1 (Create.c, the firstOpen tests). Nothing holds a pin at any point.
+// it -- and if that node is idle, BlorgNodeTablePublish is what takes
+// RefCount from 0 to 1. Nothing references the node before that.
 //
 // So a different thing has to be doing the work here, and the claim is
 // that it is the VCB resource: NodeReapWorker acquires it before it
@@ -612,6 +610,7 @@ struct RevivalProof
     UNICODE_STRING Path;
 
     volatile long HandleHeld;
+    volatile long Queued; // The close has queued the node to the worker
     volatile LONG Freed;
     volatile long Violations;
 
@@ -661,16 +660,14 @@ void RevivingThread(void* Parameter)
     // case this test exists for is the one where the claim is already
     // taken and the worker is on its way.
     //
-    if (ReadNoFence(&found->OnReapList))
+    if (ReadNoFence(&proof->Queued))
     {
         InterlockedIncrement(&proof->RevivedWhileQueued);
     }
 
-    InterlockedIncrement64(&found->RefCount);
+    BlorgNodeTablePublish(found);
     InterlockedExchange(&proof->HandleHeld, 1);
     InterlockedIncrement(&proof->RevivalsObserved);
-
-    BlorgNodeTablePublish(found);
 
     ExReleaseResourceLite(proof->Vcb->Header.Resource);
     FsRtlExitFileSystem();
@@ -706,7 +703,8 @@ void RevivalRetiringThread(void* Parameter)
 {
     RevivalProof* proof = (RevivalProof*)Parameter;
 
-    BlorgNodeDeferReap(proof->Node);
+    BlorgNodeDereference(proof->Node);
+    InterlockedExchange(&proof->Queued, 1);
 
     ShimDrainWorkItems();
 
@@ -743,6 +741,7 @@ void RevivalProofSetup(void* Parameter)
     ShimReset();
 
     proof->HandleHeld = 0;
+    proof->Queued = 0;
     proof->Freed = 0;
     proof->RevivalsBefore = proof->RevivalsObserved;
     proof->QueuedBefore = proof->RevivedWhileQueued;
@@ -801,9 +800,8 @@ unsigned __int64 RevivalOutcome(const RevivalProof* proof)
 
     if (!proof->Freed)
     {
-        outcome |= ((unsigned __int64)(proof->Node->PinCount & 0xFF) << 16) |
-            ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 24) |
-            ((unsigned __int64)(proof->Node->OnReapList != 0) << 32);
+        outcome |= ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 16) |
+            ((unsigned __int64)(proof->Node->OnReapList != 0) << 24);
     }
 
     return outcome;
@@ -820,18 +818,13 @@ void RevivalProofTeardown(void* Parameter)
         KmSchedNoteOutcome(RevivalOutcome(proof));
     }
 
-    if (proof->Node && !proof->Freed)
-    {
-        BlorgNodeDeferReap(proof->Node);
-    }
-
     while (ShimDrainWorkItems() > 0)
     {
     }
 
     //
     // Asked of the tree rather than of the table, deliberately. The pin
-    // proof asks BlorgNodeTableLookupPin because its table outlives every
+    // proof asks BlorgNodeTableLookup because its table outlives every
     // replay and a node left in a bucket changes the next replay's program.
     // This one builds a fresh table per replay, so the same question --
     // did every schedule end with the node actually reaped -- is the tree's
@@ -945,11 +938,9 @@ TEST_F(NodeTableRevivalSchedTest, NoInterleavingFreesARevivedNode)
 // Atomic-granularity proofs.
 //
 // What they add over those proofs is scheduling points at every
-// interlocked operation, not just around locks. That is strictly stronger
-// -- it is the granularity at which a protocol's own counters can be
-// observed mid-update -- and for the revival path it is the granularity
-// that matters, because the thing being revived is an InterlockedIncrement64
-// on a counter the worker reads to decide whether to free.
+// interlocked operation and unlocked access, not just around locks, and
+// weak memory. The node table has none of its own, so this shows that the
+// locks alone keep the proofs' own observations of it in order.
 //
 // The full atomic space does not finish: the pin body ran 140 million
 // schedules in an hour without exhausting it. These run with
@@ -1069,14 +1060,11 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedDirectory)
 }
 
 //
-// The last unpin and the last close race to notice the node is idle. Each
-// drops its own count and reads the other's, under the bucket lock shared,
-// which orders neither against the other: the shape of store buffering.
-// What keeps both from reading the other's count from before its drop is
-// the full barrier of the interlocked drop, and nothing else. Lose it and
-// in some execution neither defers the node, which then stays idle and
-// published with nothing left to reap it. Atomic granularity under weak
-// memory, the full search checked against the reduction.
+// The last two references drop at once. Each drop decides under the bucket
+// lock whether it was the last, so exactly one queues the node. Neither, and
+// the node stays idle and published with nothing left to reap it; both, and
+// it is on the reap list twice. Atomic granularity under weak memory, the
+// full search checked against the reduction.
 //
 struct DropProof
 {
@@ -1089,18 +1077,13 @@ struct DropProof
     long Reaped;
 };
 
-void UnpinningThread(void* Parameter)
-{
-    BlorgNodeUnpin(((DropProof*)Parameter)->Node);
-}
-
-void ClosingThread(void* Parameter)
+void DroppingThread(void* Parameter)
 {
     BlorgNodeDereference(((DropProof*)Parameter)->Node);
 }
 
 //
-// A node opened once and pinned once, both through the driver.
+// A node opened twice, both through the driver.
 //
 void DropProofSetup(void* Parameter)
 {
@@ -1122,24 +1105,22 @@ void DropProofSetup(void* Parameter)
 
     BlorgNodeTablePublish(node);
 
-    if (node != BlorgNodeTableLookupPin(&proof->Path))
+    if (node != BlorgNodeTableLookup(&proof->Path))
     {
         return;
     }
-
-    InterlockedIncrement64(&node->RefCount);
 
     proof->Node = node;
 
     ShimWatchFree(node, &proof->Freed);
 
-    KmSchedSpawn(UnpinningThread, proof);
-    KmSchedSpawn(ClosingThread, proof);
+    KmSchedSpawn(DroppingThread, proof);
+    KmSchedSpawn(DroppingThread, proof);
 }
 
 //
 // Runs the reap worker for whatever the two queued. A node it did not
-// free was never deferred: count it, and reap it here so the next replay
+// free was never queued: count it, and reap it here so the next replay
 // starts from an empty table.
 //
 void DropProofTeardown(void* Parameter)
@@ -1169,7 +1150,10 @@ void DropProofTeardown(void* Parameter)
     {
         proof->Stranded++;
 
-        BlorgNodeDeferReap(proof->Node);
+        if (BlorgNodeTableLookup(&proof->Path))
+        {
+            BlorgNodeDereference(proof->Node);
+        }
 
         while (ShimDrainWorkItems() > 0)
         {
@@ -1199,8 +1183,7 @@ TEST_F(NodeTableSchedTest, NoInterleavingStrandsAnIdleNode)
     KmSchedSetRaceDetection(0);
 
     EXPECT_EQ(0, proof.Stranded)
-        << "an execution left the node idle and unreaped: each dropper read the other's "
-           "count from before its drop";
+        << "an execution left the node idle and unreaped";
 
     //
     // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
@@ -1940,9 +1923,9 @@ TEST(SchedulerAudit, ReplayDivergenceInThreadStateIsCaught)
 // the interlocked operations, and the ReadNoFence family the driver uses
 // to read what they write.
 //
-// Two droppers each decrement their own counter and read the other's --
-// the shape of BlorgNodeUnpin racing BlorgNodeDereference over a node's
-// PinCount and RefCount. When the read is not a scheduling point, each
+// Two droppers each decrement their own counter and read the other's, as
+// two reference counts that must notice together that neither is held
+// would. When the read is not a scheduling point, each
 // drop runs together with its read and the schedule in which both see the
 // other at zero is never explored. When an operation is not a scheduling
 // point, a two-thread body using only that operation has exactly the two

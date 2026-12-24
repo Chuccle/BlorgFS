@@ -73,7 +73,7 @@ TEST_F(PathCacheTest, InsertExistsThenLookupHitsWithMetadataWithinTtl)
     BlorgPathCacheInsertExists(&path, &meta, nullptr);
 
     DIRECTORY_ENTRY_METADATA out = {};
-    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, &out));
+    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, &out, nullptr));
     EXPECT_EQ(meta.Size, out.Size);
     EXPECT_EQ(meta.CreationTime, out.CreationTime);
     EXPECT_EQ(meta.LastAccessedTime, out.LastAccessedTime);
@@ -87,14 +87,14 @@ TEST_F(PathCacheTest, InsertNotFoundThenLookupReturnsNotFoundWithinTtl)
 
     BlorgPathCacheInsertNotFound(&path, nullptr);
 
-    EXPECT_EQ(PathCacheNotFound, BlorgPathCacheLookup(&path, nullptr));
+    EXPECT_EQ(PathCacheNotFound, BlorgPathCacheLookup(&path, nullptr, nullptr));
 }
 
 TEST_F(PathCacheTest, LookupOfNeverInsertedPathMisses)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\media\\movies\\never-inserted.mkv");
 
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&path, nullptr));
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&path, nullptr, nullptr));
 }
 
 //
@@ -112,7 +112,7 @@ TEST_F(PathCacheTest, ReinsertingACachedPathRefreshesItInPlace)
     BlorgPathCacheInsertExists(&path, &second, nullptr);
 
     DIRECTORY_ENTRY_METADATA out = {};
-    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, &out));
+    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, &out, nullptr));
     EXPECT_EQ(second.Size, out.Size) << "the refresh must overwrite the stale metadata";
     EXPECT_EQ(second.IsDirectory, out.IsDirectory);
 }
@@ -129,13 +129,13 @@ TEST_F(PathCacheTest, LookupAfterTtlExpiryMisses)
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(42, FALSE);
 
     BlorgPathCacheInsertExists(&path, &meta, nullptr);
-    ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, nullptr))
+    ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, nullptr, nullptr))
         << "sanity: the entry must be live before it can prove expiry";
 
     // PATH_CACHE_TTL_100NS is 4 seconds; 60 seconds clears it with margin.
     ShimAdvanceInterruptTime(60ULL * 10ULL * 1000ULL * 1000ULL);
 
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&path, nullptr));
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&path, nullptr, nullptr));
 }
 
 TEST_F(PathCacheTest, TargetedInvalidationRemovesExactlyThatPath)
@@ -149,8 +149,8 @@ TEST_F(PathCacheTest, TargetedInvalidationRemovesExactlyThatPath)
 
     BlorgPathCacheInvalidate(&victim);
 
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&victim, nullptr));
-    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&bystander, nullptr))
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&victim, nullptr, nullptr));
+    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&bystander, nullptr, nullptr))
         << "invalidating one path evicted an unrelated one";
 }
 
@@ -160,7 +160,7 @@ TEST_F(PathCacheTest, InvalidatingAnUncachedPathIsANoOp)
 
     BlorgPathCacheInvalidate(&path);
 
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&path, nullptr));
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&path, nullptr, nullptr));
 }
 
 //
@@ -188,15 +188,15 @@ TEST_F(PathCacheTest, PrefixInvalidationRemovesSubtreeButNotSiblings)
 
     BlorgPathCacheInvalidatePrefix(&dir);
 
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&inDirA, nullptr));
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&inDirB, nullptr));
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&dirItself, nullptr))
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&inDirA, nullptr, nullptr));
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&inDirB, nullptr, nullptr));
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&dirItself, nullptr, nullptr))
         << "the directory itself is within its own prefix";
 
-    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&sibling, nullptr))
+    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&sibling, nullptr, nullptr))
         << "\\Foobar is not under \\Foo -- a prefix match without the "
            "boundary check would wrongly evict it";
-    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&unrelated, nullptr));
+    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&unrelated, nullptr, nullptr));
 }
 
 //
@@ -233,16 +233,16 @@ TEST_F(PathCacheTest, RootPrefixInvalidationRemovesItsChildren)
     BlorgPathCacheInsertNotFound(&rootChild, nullptr);
     BlorgPathCacheInsertNotFound(&deeperChild, nullptr);
 
-    ASSERT_EQ(PathCacheNotFound, BlorgPathCacheLookup(&rootChild, nullptr))
+    ASSERT_EQ(PathCacheNotFound, BlorgPathCacheLookup(&rootChild, nullptr, nullptr))
         << "sanity: the negative entry must be live before invalidation can prove anything";
 
     BlorgPathCacheInvalidatePrefix(&root);
 
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&rootChild, nullptr))
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&rootChild, nullptr, nullptr))
         << "a root listing refresh must drop memoized results for root-level children -- "
            "otherwise a file that has since appeared on the backend stays unopenable "
            "until the TTL lapses, while being visible in the listing";
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&deeperChild, nullptr))
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&deeperChild, nullptr, nullptr))
         << "the root's subtree is the whole volume, so deeper paths must go too";
 }
 
@@ -258,11 +258,11 @@ TEST_F(PathCacheTest, NonRootPrefixInvalidationRemovesItsChildren)
     UNICODE_STRING child = RTL_CONSTANT_STRING(L"\\media\\controlcase.bin");
 
     BlorgPathCacheInsertNotFound(&child, nullptr);
-    ASSERT_EQ(PathCacheNotFound, BlorgPathCacheLookup(&child, nullptr));
+    ASSERT_EQ(PathCacheNotFound, BlorgPathCacheLookup(&child, nullptr, nullptr));
 
     BlorgPathCacheInvalidatePrefix(&dir);
 
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&child, nullptr));
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&child, nullptr, nullptr));
 }
 
 //
@@ -294,13 +294,13 @@ TEST_F(PathCacheTest, InsertUnderPressureEvictsRatherThanGrowingUnbounded)
         BlorgPathCacheInsertExists(&paths[i], &meta, nullptr);
     }
 
-    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&paths[kPaths - 1], nullptr))
+    EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&paths[kPaths - 1], nullptr, nullptr))
         << "the most recently inserted entry must survive its own insert";
 
     int hits = 0;
     for (int i = 0; i < kPaths; ++i)
     {
-        if (PathCacheExists == BlorgPathCacheLookup(&paths[i], nullptr))
+        if (PathCacheExists == BlorgPathCacheLookup(&paths[i], nullptr, nullptr))
         {
             hits++;
         }
@@ -343,7 +343,7 @@ protected:
     static PATH_CACHE_RESULT Lookup(const std::wstring& Text, DIRECTORY_ENTRY_METADATA* Meta = nullptr)
     {
         UNICODE_STRING path = Path(Text);
-        return BlorgPathCacheLookup(&path, Meta);
+        return BlorgPathCacheLookup(&path, Meta, nullptr);
     }
 };
 
@@ -1177,7 +1177,7 @@ TEST_F(PathCacheFeedTest, ALookupHandsBackTheTicketItsEntryWasReadUnder)
 
     PATH_CACHE_TICKET ticket;
     BlorgPathCacheTakeTicket(&ticket);
-    ASSERT_EQ(PathCacheExists, BlorgPathCacheLookupDated(&path, &meta, &ticket));
+    ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, &meta, &ticket));
 
     EXPECT_EQ(read.Sequence, ticket.Sequence);
     EXPECT_EQ(read.IssueTime, ticket.IssueTime);

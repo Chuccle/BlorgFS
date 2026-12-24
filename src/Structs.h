@@ -73,12 +73,14 @@ typedef struct _PATH_CACHE_TICKET
 CHECK_PADDING_BETWEEN(PATH_CACHE_TICKET, Sequence, IssueTime);
 CHECK_PADDING_END(PATH_CACHE_TICKET, IssueTime);
 
+// A sequence no ticket is taken under: the real one starts at zero and rises.
+#define PATH_CACHE_SEQUENCE_NEVER (-1LL)
+
 //
-//  What a create's network lookup leaves on the IRP for its re-drive
+//  What a create's network lookup hands the create's next pass
 //  (CreateComplete in Create.c): the metadata, and the ticket it was read
-//  under, which stamps an FCB the re-drive inserts or refreshes unless the
-//  server marked the answer no-store. Freed by whichever consumes it, or by
-//  the work queue when the re-drive never runs (FspWorkQueue.c).
+//  under, which stamps an FCB the pass inserts or refreshes unless the
+//  server marked the answer no-store.
 //
 typedef struct _CREATE_NET_RESULT
 {
@@ -439,16 +441,14 @@ typedef struct _COMMON_CONTEXT
 
     //
     // Node-table bucket linkage - Flink == NULL means the node
-    // is unpublished: unreachable by the lock-free open path, so it can
-    // carry no pins and may be freed inline under the VCB resource.
-    // Linked/unlinked only under the owning bucket's push lock exclusive.
+    // is unpublished: unreachable by path, so it has no references and may
+    // be freed inline under the VCB resource. Linked/unlinked only under the
+    // owning bucket's push lock.
     //
     LIST_ENTRY TableLink;
 
     //
-    // Deferred-reap list linkage, owned by the reap worker while
-    // OnReapList != 0. A node is pushed at most once at a time: the
-    // OnReapList claim (interlocked 0 -> 1) gates every push.
+    // Deferred-reap list linkage, in use while OnReapList is set.
     //
     SINGLE_LIST_ENTRY ReapLink;
 
@@ -463,28 +463,24 @@ typedef struct _COMMON_CONTEXT
     SHARE_ACCESS ShareAccess; // Share access state for open handles
 
     //
-    // Transient references from the lock-free open path: taken under the
-    // node's bucket push lock by BlorgNodeTableLookupPin, dropped by
-    // BlorgNodeUnpin. A nonzero pin count blocks retirement; it never
-    // affects share-access/oplock first-open semantics (that is RefCount).
+    // Opens in progress and open handles (Structs.c, the node table), under
+    // the node's bucket lock. Share access and oplocks count handles of
+    // their own. Unused on the root and the VCB, which are never reaped.
     //
-    LONG PinCount;
+    LONG RefCount;
 
     ULONG64 CreationTime;     // Creation time, NT FILETIME
     ULONG64 LastAccessedTime; // Last access time, NT FILETIME
     ULONG64 LastModifiedTime; // Last write time, NT FILETIME
 
-    LONG64 RefCount; // Open-handle count, updated via Interlocked ops
-
-    LONG OnReapList; // Interlocked claim: nonzero while queued for the reap worker
+    LONG OnReapList; // Nonzero while queued for the reap worker, under the bucket lock
 
     //
     // Node-table bucket index for FullPath, stamped once at node creation
     // (BlorgCreateFCB/BlorgCreateDCB) and immutable after, like FullPath
-    // itself. Lets the hot count-drop paths (BlorgNodeUnpin/
-    // BlorgNodeDereference), publish, retire, and the reap worker index
-    // their bucket directly instead of re-hashing the full path on every
-    // drop. Occupies what was the struct's 8-byte tail-alignment pad.
+    // itself. Lets BlorgNodeDereference, publish, retire, and the reap
+    // worker index their bucket directly instead of re-hashing the full
+    // path on every drop.
     //
     ULONG TableBucketIndex;
 } COMMON_CONTEXT, * PCOMMON_CONTEXT;
@@ -498,12 +494,11 @@ CHECK_PADDING_BETWEEN(COMMON_CONTEXT, FullPath, VolumeDeviceObject);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, VolumeDeviceObject, ParentDcb);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ParentDcb, ChildNext);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ChildNext, ShareAccess);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ShareAccess, PinCount);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, PinCount, CreationTime);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ShareAccess, RefCount);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, RefCount, CreationTime);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, CreationTime, LastAccessedTime);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, LastAccessedTime, LastModifiedTime);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, LastModifiedTime, RefCount);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, RefCount, OnReapList);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, LastModifiedTime, OnReapList);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, OnReapList, TableBucketIndex);
 CHECK_PADDING_END(COMMON_CONTEXT, TableBucketIndex);
 
@@ -680,12 +675,11 @@ CHECK_PADDING_BETWEEN(FCB, FullPath, VolumeDeviceObject);
 CHECK_PADDING_BETWEEN(FCB, VolumeDeviceObject, ParentDcb);
 CHECK_PADDING_BETWEEN(FCB, ParentDcb, ChildNext);
 CHECK_PADDING_BETWEEN(FCB, ChildNext, ShareAccess);
-CHECK_PADDING_BETWEEN(FCB, ShareAccess, PinCount);
-CHECK_PADDING_BETWEEN(FCB, PinCount, CreationTime);
+CHECK_PADDING_BETWEEN(FCB, ShareAccess, RefCount);
+CHECK_PADDING_BETWEEN(FCB, RefCount, CreationTime);
 CHECK_PADDING_BETWEEN(FCB, CreationTime, LastAccessedTime);
 CHECK_PADDING_BETWEEN(FCB, LastAccessedTime, LastModifiedTime);
-CHECK_PADDING_BETWEEN(FCB, LastModifiedTime, RefCount);
-CHECK_PADDING_BETWEEN(FCB, RefCount, OnReapList);
+CHECK_PADDING_BETWEEN(FCB, LastModifiedTime, OnReapList);
 CHECK_PADDING_BETWEEN(FCB, OnReapList, TableBucketIndex);
 CHECK_PADDING_BETWEEN(FCB, TableBucketIndex, FileLock);
 CHECK_PADDING_BETWEEN(FCB, FileLock, MetaTicket);
@@ -722,12 +716,11 @@ CHECK_PADDING_BETWEEN(DCB, FullPath, VolumeDeviceObject);
 CHECK_PADDING_BETWEEN(DCB, VolumeDeviceObject, ParentDcb);
 CHECK_PADDING_BETWEEN(DCB, ParentDcb, ChildNext);
 CHECK_PADDING_BETWEEN(DCB, ChildNext, ShareAccess);
-CHECK_PADDING_BETWEEN(DCB, ShareAccess, PinCount);
-CHECK_PADDING_BETWEEN(DCB, PinCount, CreationTime);
+CHECK_PADDING_BETWEEN(DCB, ShareAccess, RefCount);
+CHECK_PADDING_BETWEEN(DCB, RefCount, CreationTime);
 CHECK_PADDING_BETWEEN(DCB, CreationTime, LastAccessedTime);
 CHECK_PADDING_BETWEEN(DCB, LastAccessedTime, LastModifiedTime);
-CHECK_PADDING_BETWEEN(DCB, LastModifiedTime, RefCount);
-CHECK_PADDING_BETWEEN(DCB, RefCount, OnReapList);
+CHECK_PADDING_BETWEEN(DCB, LastModifiedTime, OnReapList);
 CHECK_PADDING_BETWEEN(DCB, OnReapList, TableBucketIndex);
 CHECK_PADDING_BETWEEN(DCB, TableBucketIndex, ChildrenList);
 CHECK_PADDING_END(DCB, ChildrenList);
@@ -832,28 +825,17 @@ VOID BlorgDeleteNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject);
 //  Node table (Structs.c): sharded push-locked hash keyed by FullPath,
 //  mapping a path to its resident FCB/DCB so the open hot path resolves
 //  in one bucket probe with no VCB acquire and no tree walk. Lifetime
-//  protocol: lookups pin under the bucket lock; retirement (the only
-//  free of a published node) happens on the deferred reap worker under
-//  VCB exclusive + bucket exclusive with both counts re-checked, so a
-//  held pin or handle always blocks the free. See the protocol note
-//  above BlorgNodeTableLookupPin in Structs.c.
+//  protocol: lookup and publish take a reference under the bucket lock,
+//  which the handle they open keeps until close; retirement happens under
+//  VCB exclusive + the bucket lock with the count checked, so a held
+//  reference always blocks the free. See the protocol note above the node
+//  table in Structs.c.
 //
 NTSTATUS BlorgNodeTableInit(PDEVICE_OBJECT VolumeDeviceObject);
 VOID BlorgNodeTableTeardown(VOID);
-PCOMMON_CONTEXT BlorgNodeTableLookupPin(const UNICODE_STRING* Path);
+PCOMMON_CONTEXT BlorgNodeTableLookup(const UNICODE_STRING* Path);
 VOID BlorgNodeTablePublish(PCOMMON_CONTEXT Node);
-VOID BlorgNodeUnpin(PCOMMON_CONTEXT Node);
 VOID BlorgNodeDereference(PCOMMON_CONTEXT Node);
-VOID BlorgNodeDeferReap(PCOMMON_CONTEXT Node);
-
-//
-// Defers an idle node (no handles, no pins) to the reap worker, taking the
-// node's bucket lock shared around the idle test. For callers that hold no
-// lock over the node's counts -- the failed-open arms in Create.c, whose
-// bare RefCount read could otherwise be stale in the direction that
-// strands a node forever.
-//
-VOID BlorgNodeDeferReapIfIdle(PCOMMON_CONTEXT Node);
 
 //
 //  Full-path resolution cache (PathCache.c). Memoizes create-time existence
@@ -871,10 +853,8 @@ VOID BlorgPathCacheInit(VOID);
 VOID BlorgPathCacheCleanup(VOID);
 VOID BlorgPathCacheTakeTicket(PPATH_CACHE_TICKET Ticket);
 BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket);
-PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta);
-PATH_CACHE_RESULT BlorgPathCacheLookupDated(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket);
+PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket);
 VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result);
-PATH_CACHE_RESULT BlorgPathCachePeek(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta);
 VOID BlorgPathCacheInsertExists(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 
@@ -907,7 +887,7 @@ SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_IN
 //  the directory-listing refresh (DirCtrlComplete): it drops the
 //  directory's subtree and re-seeds its children from the listing; it is
 //  not an invalidation and does not advance the sequence. InvalidateAll is
-//  the O(1) wholesale flush for a feed reset or reconnect.
+//  the wholesale flush for a feed reset or reconnect.
 //
 //  FollowFeed tells the cache whether the change feed is live, which is
 //  what decides how long an entry is trusted: the short TTL without it, a

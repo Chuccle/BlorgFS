@@ -273,7 +273,57 @@ correct drift when you find it.
   `SeQuerySecurityDescriptorInfo` write into it. Both run under SEH, so a
   fault is caught rather than prevented, and neither has an accessor form:
   the copy happens inside the routine. Do not "fix" either without reading
-  why fastfat does the same.
+  why fastfat does the same. A cached read finished asynchronously
+  (`ReadCachedAsync`) is not a third: the buffer is locked first, and
+  `CcAsyncCopyRead` is given the locked pages' system address.
+- **Kernel APCs are disabled once, by whoever brings the thread.** A push
+  lock or ERESOURCE needs them disabled, or a suspend APC can stop a thread
+  that holds one. Every dispatch routine does it (`FsRtlEnterFileSystem`),
+  and so does each work item, HTTP completion or driver thread that takes a
+  lock, around everything it does. The path cache, the node table and
+  `BlorgFspDispatch` assert it (`NT_ASSERT(KeAreApcsDisabled())`) instead of
+  nesting a region of their own, and the sandbox fails a test that takes a
+  lock without it on a work item's or completion's thread
+  (`ShimRequireApcsDisabled`).
+
+  A new thread needs its own region. Measured in the guest,
+  `KeAreApcsDisabled()` is FALSE on an `IoQueueWorkItem` or
+  `ExQueueWorkItem` worker, in the cache manager's completion callback, and
+  at the start of a `PsCreateSystemThread` thread, although Microsoft's page
+  for that routine says it begins in a critical region.
+- **Queue work with `IoAllocateWorkItem`/`IoQueueWorkItem`, never
+  `ExQueueWorkItem`.** Both run on the system's workers, but only the Io form
+  references the device object until the routine returns, which is what stops
+  the driver unloading under it.
+- **An IRP marked pending is answered `STATUS_PENDING`,** even when the step
+  it was marked for failed to start. Returning the failure as well makes the
+  I/O manager finish the request twice. Dispatch routines complete through
+  `BlorgCompleteDispatched`, which returns the right one; the failure is in
+  `Irp->IoStatus`. Everything else completes through `BlorgCompleteRequest`,
+  the only caller of `IoCompleteRequest`. A package that takes the IRP over,
+  as `FsRtlOplockFsctrl` does, has its own status returned: `FsCtrlUser` once
+  said `STATUS_PENDING` for every oplock request, so a refused one, already
+  completed, left its caller waiting for good. A success that is not
+  `STATUS_SUCCESS` still has work to do: `STATUS_OPLOCK_BREAK_IN_PROGRESS`
+  once ended a create that had opened nothing.
+- **IRP rules are checked, not only stated.** A sandbox test sends a request
+  through `ShimCallDriver`, never by calling the dispatch routine. It and
+  `IoCompleteRequest` in `NtShim.c` report an IRP marked but not answered
+  `STATUS_PENDING` or the reverse, one returned uncompleted or with another
+  status, one completed twice, late without the mark, with `STATUS_PENDING`,
+  with a lock held or with more bytes than its buffer holds, one used after
+  completion, and a completion routine that lets go of an IRP the driver
+  allocated. `IrpContract` in `DispatchTest.cpp` breaks each on purpose. In
+  the driver, `NT_ASSERT` covers what one routine can see, and Driver
+  Verifier the rest in the guest.
+- **State a calling contract as an assert, not only in the comment.** Where a
+  function needs an IRQL, a lock its caller holds or APCs disabled, assert it
+  on entry (`NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql())`,
+  `ExIsResourceAcquiredExclusiveLite`). A Release driver compiles it out; the
+  sandbox reports it in every test that reaches it. For a new kind of
+  contract, add a test that breaks it and expects the report
+  (`KmExpectViolation`). A push lock has no owner to ask, so that contract
+  stays a comment.
 - **Never `%wZ`/`%Z` in a `DbgPrint` that can run above `PASSIVE_LEVEL`** —
   the formatting touches paged code and bugchecks. In practice that means
   anywhere on a completion chain (`HttpFail`, `HttpComplete`,
@@ -314,23 +364,44 @@ correct drift when you find it.
 - **Avoid atomics except where correctness genuinely requires them.** An
   `Interlocked*` op is a full memory barrier and a cache line the whole
   system can serialize on; on a hot or completion path it can cost more
-  than the work it's guarding. Reach for a non-atomic, thread- or
-  processor-confined design first — a per-processor counter summed by the
-  reader, or reformulating a shared mutable gauge into two independent
-  monotone counters whose difference the reader computes. `Statistics.h`
-  did exactly that: a shared interlocked "fetches in flight" gauge was
-  removed in favour of `FetchesIssued - (FetchesCompleted +
-  FetchesFailed)`, each term a per-processor counter, because the gauge
-  was redundant with counters that already existed and an interlocked op
-  on that path was paid on every fetch for nothing. Where atomicity is
-  `Vcb->RefCount`), a claim/idempotency flag two threads can race to set
-  (`OnReapList`, `FspQueue.ThreadsActive`) — use `Interlocked*`, not a
-  lock, and say in a comment why the operation has to be atomic so the
-  next person doesn't mistake it for a leftover habit.
+  than the work it's guarding, and what several of them mean together has
+  to be reasoned out one interleaving at a time. Reach for a non-atomic,
+  thread- or processor-confined design first, such as a per-processor
+  counter summed by the reader. If the path takes a lock anyway, or can take
+  one nobody else is likely to hold, keep plain fields under that lock and
+  decide everything that depends on them there: the disk cache's pins are
+  also its count of work in flight (`DiskCacheIndex.c`), the HTTP drain is a
+  count and a flag (`HttpRequests`, `Client.c`), and a node's users are one
+  count under its own table bucket's lock (`Structs.c`). Keep such locks
+  fine-grained: one per bucket or per object, never one that unrelated files
+  meet on. Keep one copy of each fact. A flag, hint or second count derived
+  from another can disagree with it, so read the original: the read-ahead
+  policy asks the fair share how many fetches are in flight rather than
+  working it out from the statistics, `IoCheckShareAccess` already knows
+  whether an open is the first, and a cancelled timer already says its DPC
+  will not run. What depends only on something that never changes is worked
+  out when that is created. A file's read request is the exception
+  (`ReadPrepareFile`): building it with the node, for files that may never
+  be read, slowed opens of files nobody has open by 15 to 23%. Where
+  atomicity is genuinely required, as for a reference count whose holders
+  share no lock (`DIRECTORY_INFO`), use `Interlocked*`, not a lock, and say
+  in a comment why the operation has to be atomic so the next person doesn't
+  mistake it for a leftover habit.
 - **Minimise syscalls and blocking calls.** Batch and amortise instead of
   repeating a call per item; prefer an async completion over anything that
   waits. A blocking call on a hot or completion path is a design bug, not a
   detail — it occupies a worker for the whole duration.
+- **The driver has no request threads of its own, and no worker waits for the
+  network.** A cached read that misses is finished by the cache manager
+  (`ReadCachedAsync`), or fetched into the caller's buffer if the cache manager
+  will not take it; every other fetch completes from its own completion.
+  Only a synchronous caller waits, on its own thread. Closing a handle waits
+  for the reads using its cache map (`ReadAcquireCacheMap`), which only a
+  synchronous read holds across the network, and holds up nothing else of that
+  file. `Fsp.c` posts to the system's workers what cannot run where it is: a
+  create or query whose lock is held, a request whose oplock break has
+  finished, a read that arrived at raised IRQL. `Read.c` posts a held read only
+  when its completion cannot send it (`ReadFairIssueHeld`).
 - **Collapse branches with overlapping or shared predicates.** If two
   conditions test the same thing, evaluate it once and branch once. Repeated
   or nested tests of the same predicate should be merged rather than left
@@ -391,9 +462,10 @@ Every access or fence a driver file asks for with an ordering stronger
 than relaxed is a site (`KmSchedOrderAt`, `KmSchedFenceAt`, through the
 `NtShim.h` macros). `KM_ORDER_SITES=1` prints each site a run reaches, and
 `KM_ORDER_MUTANT=n` weakens site n to relaxed, or drops it if it is a
-fence. verify.yml's Ordering mutants job runs the weak-memory proofs once
-per site and fails if they pass with any one weakened, so every ordering
-the proofs reach is one they show the driver needs.
+fence. Run both by hand on the proof of any code that orders itself with an
+atomic rather than a lock: a site the proof still passes without is either
+not needed or not reached. CI does not run them, since the code it did that
+for, the node table, now counts under its bucket locks.
 
 ### What the tests link
 
@@ -979,14 +1051,10 @@ attaches to `\Device\BlorgDrive`) and `SearchHost` all probe files with
 write masks, and anything registering a library or saving settings (Steam,
 game launchers) opens for write as a matter of course.
 
-**Five of the six are now gone** — refusing a write on a read-only volume is
+**All of them are gone** — refusing a write on a read-only volume is
 an expected outcome, not an anomaly worth trapping (see the comment above
-`CreateCheckFileAccess`). **Do not re-add them.** One deliberately remains, on the
-terminal `STATUS_INVALID_DEVICE_REQUEST` fallthrough at the end of
-`BlorgVolumeCreate`, which is a genuine "should not get here" -- the create
-matched no case at all. Its own reason is recorded in that function's header
-comment too, so grepping for `KdBreakPoint` and landing on the survivor
-turns up the explanation without having to find this file first.
+`CreateIsAccessPermitted`). **Do not re-add them.** The last one guarded a
+create that matched no case at all; `CreateOpenNode` has no such case left.
 
 **Confirm it in one command.** Attach KD, break in, and resolve the
 instruction pointer:
@@ -999,9 +1067,8 @@ Landing anywhere inside the `BlorgFS` module — `BlorgFS!CheckFileAccess+0x46`
 was the original signature — is a driver breakpoint, not a debugger
 break-in artifact. Contrast with `nt!DbgBreakPointWithStatus`, which is the
 normal forced break-in (see below). Check the module range with
-`lm m Blorg*` if the symbol does not resolve. Since the fix this should only
-resolve to the `BlorgCreate` fallthrough; anything else means a breakpoint
-was reintroduced.
+`lm m Blorg*` if the symbol does not resolve. The driver has no breakpoints
+of its own now, so this means one was reintroduced.
 
 **Use a Release build for any correctness or performance testing.**
 `KdBreakPoint()` compiles to nothing there, and the statistics counters are

@@ -2030,9 +2030,9 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
         if (!alreadyInFsp && PASSIVE_LEVEL != KeGetCurrentIrql())
         {
-            BLORGFS_PRINT("BlorgVolumeRead: Enqueue to Fsp\n");
+            BLORGFS_PRINT("BlorgVolumeRead: posted, raised IRQL\n");
             BLORGFS_STAT_INC(ReadsPosted);
-            return BlorgFsdPostRequest(Irp, IrpSp);
+            return BlorgFsdPostRequest(Irp);
         }
 
         BOOLEAN speculative = FALSE;

@@ -183,7 +183,7 @@
 #include "ChangeFeed.h"
 #include "Statistics.h"
 #include "CacheManager.h"
-#include "FspWorkQueue.h"
+#include "Fsp.h"
 
 #define BLORGFS_FSDO_STRING  L"\\BlorgFS"
 #define BLORGFS_FSDO_DEVICE_SDDL_STRING L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;WD)"

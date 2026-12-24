@@ -4,12 +4,12 @@
 // internal function called directly.
 //
 // Every proof before this one in the project tested a function BELOW
-// dispatch: BlorgNodeTableLookupPin, the socket
+// dispatch: BlorgNodeTableLookup, the socket
 // watchdog's completion routine. This one tests the thing a real I/O
 // request actually goes through first: two threads opening the SAME file
 // at the same time, both landing in BlorgVolumeCreate's warm-node branch,
 // both taking Fcb->Header.Resource exclusive around the composite
-// RefCount-increment-plus-CreateApplyShareAccess mutation Create.c's own
+// IoCheckShareAccess-plus-RefCount-increment mutation Create.c's own
 // comment calls out as needing to be atomic.
 //
 // The claim under proof: no interleaving of two concurrent opens
@@ -19,52 +19,17 @@
 // - leaves ShareAccess.OpenCount or the FCB's RefCount inconsistent with
 //   the number of opens that actually reported success.
 //
-// CreateOpenExistingFcb and CreateApplyShareAccess are `static inline` in
-// Create.c, so they are not reachable from a different translation unit --
-// which is exactly why this drives BlorgCreate itself rather than them: the
+// CreateOpenNode is `static` in Create.c, so it is not reachable from a
+// different translation unit -- which is exactly why this drives
+// BlorgCreate itself rather than it: the
 // alternative would be re-declaring driver internals as external, testing
 // a copy of the contract rather than the contract.
 //
-// BLIND SPOT, FOUND BY MUTATION, NOT CLOSED. Deleting
-// ExAcquireResourceExclusiveLite(Fcb->Header.Resource, TRUE) /
-// ExReleaseResourceLite from CreateOpenExistingFcb -- removing the lock
-// entirely, the exact class of bug "concurrent dispatch synchronisation"
-// names -- does NOT fail this test. It runs FEWER schedules (252 vs the
-// real code's 3432) and passes clean.
-//
-// The reason is structural, not a bug in this test to fix: this scheduler
-// only creates a scheduling point at a lock acquire/release or an
-// interlocked op. CreateApplyShareAccess's actual field mutations
-// (ShareAccess->OpenCount++ and friends) are PLAIN increments, not
-// Interlocked ones -- they were never scheduling points even with the lock
-// present; the lock's acquire/release were the only scheduling points in
-// this whole function. Delete the lock and the entire open sequence
-// becomes one uninterrupted block per thread, so two threads either run it
-// fully serialized or not at all as far as this scheduler can arrange --
-// it cannot preempt mid-instruction the way real hardware can, because it
-// only preempts where the code itself calls out a synchronization
-// primitive. A missing lock removes the only hook the scheduler had.
-//
-// ASan does not help either: nothing here is out-of-bounds, freed, or
-// double-freed -- the corruption this mutant causes is a lost update on
-// live, valid memory, which is a data-race class ASan does not detect.
-// And there is no TSan on Windows to fall back to (verified earlier this
-// project). So this specific bug class -- a lock removed entirely, as
-// opposed to a lock present but raced around it -- currently has NO
-// exhaustive or sanitizer-backed detector in this toolchain. A real-thread
-// stress version could catch it on some run, given enough iterations and
-// luck, the same way the ORIGINAL vacuous node-table stress test could
-// have caught its bug on a lucky run and did not. That is not a
-// substitute for what this file's name promises.
-//
-// What this test DOES prove, honestly: no interleaving of the real
-// BlorgCreate/BlorgCleanup/BlorgClose -- AS WRITTEN, with the
-// synchronization primitives the driver actually calls -- corrupts
-// Header.Resource (double release, wrong-owner release, recursive
-// acquisition) or leaves the counters inconsistent GIVEN those primitives
-// are present and are the only things guarding the mutation. It is a real
-// result. It is not the stronger claim "no synchronization bug can exist
-// here", and the mutant above is the proof that the two are different.
+// The last is what notices the resource not being taken at all. The share
+// counts are plain fields, so without the lock an open is one step to the
+// scheduler, the two openers run one after the other, and every count ends
+// right. The model's share access routines register each access instead,
+// and race detection reports two that no lock orders.
 //
 
 #include <gtest/gtest.h>
@@ -73,10 +38,10 @@ extern "C" {
 #include "..\..\src\Driver.h"
 #include "Scheduler.h"
 
-NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 }
 
 #include "ListingBuilder.h"
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -118,7 +83,7 @@ struct DispatchProof
 
     //
     // The B: symlink's backing disk device object, normally set once by
-    // DriverCreateDiskDeviceObject at mount and read by CreateOpenExistingFcb
+    // DriverCreateDiskDeviceObject at mount and read by CreateOpenNode
     // to wire FileObject->Vpb on a successful open. Modelled here as a bare
     // DEVICE_OBJECT with a VPB, not through the real disk-device creation
     // path -- BlorgVolumeCreate never touches its contents beyond this one
@@ -173,7 +138,7 @@ void OpenerThreadA(void* Parameter)
 {
     DispatchProof* proof = (DispatchProof*)Parameter;
 
-    BlorgCreate(proof->Volume, &proof->OpenerA.CreateIrp);
+    ShimCallDriver(BlorgCreate, proof->Volume, &proof->OpenerA.CreateIrp);
 
     InterlockedIncrement(&proof->OpenerA.Ran);
 }
@@ -182,7 +147,7 @@ void OpenerThreadB(void* Parameter)
 {
     DispatchProof* proof = (DispatchProof*)Parameter;
 
-    BlorgCreate(proof->Volume, &proof->OpenerB.CreateIrp);
+    ShimCallDriver(BlorgCreate, proof->Volume, &proof->OpenerB.CreateIrp);
 
     InterlockedIncrement(&proof->OpenerB.Ran);
 }
@@ -237,9 +202,9 @@ void DispatchProofSetup(void* Parameter)
     meta.Size = 4096;
 
     PCOMMON_CONTEXT node = nullptr;
-    BlorgInsertByPath(proof->Root, &proof->Path, &meta, proof->Volume, &node);
+    InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node);
     BlorgPathCacheTakeTicket(&((PFCB)node)->MetaTicket);
-    BlorgNodeTablePublish(node);
+    PublishIdle(node);
     proof->Node = node;
 
     PrepareOpener(&proof->OpenerA, proof);
@@ -273,7 +238,7 @@ void DispatchProofTeardown(void* Parameter)
             InterlockedIncrement(&proof->Violations);
         }
 
-        if (ReadNoFence64(&proof->Node->RefCount) != expectedOpens)
+        if (proof->Node->RefCount != expectedOpens)
         {
             InterlockedIncrement(&proof->Violations);
         }
@@ -286,14 +251,14 @@ void DispatchProofTeardown(void* Parameter)
         //
         if (succeededA)
         {
-            BlorgCleanup(proof->Volume, &proof->OpenerA.CleanupIrp);
-            BlorgClose(proof->Volume, &proof->OpenerA.CloseIrp);
+            ShimCallDriver(BlorgCleanup, proof->Volume, &proof->OpenerA.CleanupIrp);
+            ShimCallDriver(BlorgClose, proof->Volume, &proof->OpenerA.CloseIrp);
         }
 
         if (succeededB)
         {
-            BlorgCleanup(proof->Volume, &proof->OpenerB.CleanupIrp);
-            BlorgClose(proof->Volume, &proof->OpenerB.CloseIrp);
+            ShimCallDriver(BlorgCleanup, proof->Volume, &proof->OpenerB.CleanupIrp);
+            ShimCallDriver(BlorgClose, proof->Volume, &proof->OpenerB.CloseIrp);
         }
 
         ShimDrainWorkItems();
@@ -380,9 +345,8 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
 // that converts fails that assertion.
 //
 // The directory's listing is cached, so neither query reaches the network.
-// Both carry IN_FSP and WAIT, as DirCtrlTest's do, so a query that sets
-// the pattern runs inline rather than posting to an FSP queue that is not
-// running here. The restart always enumerates from the start; the first
+// Both carry WAIT, as DirCtrlTest's do, so neither is posted when it meets
+// the other's hold. The restart always enumerates from the start; the first
 // query finds nothing left when the restart ran ahead of it and took every
 // entry, which is the one other answer either order allows.
 //
@@ -426,22 +390,21 @@ void PrepareQuery(QueryState* query, DirCtrlProof* proof, UCHAR slFlags)
     query->Irp.StackLocation = &query->Stack;
     query->Irp.UserBuffer = query->Buffer;
     query->Irp.RequestorMode = KernelMode;
-    query->Irp.Tail.Overlay.DriverContext[0] =
-        (PVOID)(ULONG_PTR)(IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_WAIT);
+    query->Irp.Flags = IRP_SYNCHRONOUS_API;
 }
 
 void FirstQueryThread(void* Parameter)
 {
     DirCtrlProof* proof = (DirCtrlProof*)Parameter;
 
-    proof->First.Status = BlorgVolumeDirectoryControl(&proof->First.Irp, &proof->First.Stack);
+    proof->First.Status = ShimCallDriver(BlorgDirectoryControl, proof->Volume, &proof->First.Irp);
 }
 
 void RestartScanThread(void* Parameter)
 {
     DirCtrlProof* proof = (DirCtrlProof*)Parameter;
 
-    proof->Restart.Status = BlorgVolumeDirectoryControl(&proof->Restart.Irp, &proof->Restart.Stack);
+    proof->Restart.Status = ShimCallDriver(BlorgDirectoryControl, proof->Volume, &proof->Restart.Irp);
 }
 
 void DirCtrlProofSetup(void* Parameter)

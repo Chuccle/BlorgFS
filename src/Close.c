@@ -1,14 +1,13 @@
 ﻿#include "Driver.h"
 
 //
-//  IRP_MJ_CLOSE handling: drops the final reference on a node (FCB/DCB/VCB).
+//  IRP_MJ_CLOSE handling: drops the handle's reference on a node (FCB/DCB).
 //  Never takes the VCB resource: FCB/DCB closes go through
-//  BlorgNodeDereference (one interlocked decrement under the node's table
-//  bucket lock shared), and a node whose last handle leaves is deferred to
+//  BlorgNodeDereference (one decrement under the node's table bucket
+//  lock), and a node whose last handle leaves is deferred to
 //  the reap worker, which retires idle nodes and their newly empty
 //  ancestors in batches under a single VCB-exclusive acquire. The root DCB
-//  and VCB are never table-resident or reaped, so their counts are plain
-//  interlocked drops.
+//  and the VCB are never reaped, so they keep no count.
 //
 
 static NTSTATUS CloseVolume(const FILE_OBJECT* FileObject, const DEVICE_OBJECT* VolumeDeviceObject)

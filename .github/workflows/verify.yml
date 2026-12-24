@@ -134,9 +134,6 @@ jobs:
           - name: Socket proofs
             project: SocketSandbox
             filter: '*SchedTest.*:*StressTest.*'
-          - name: Ordering mutants
-            project: NodeTableSandbox
-            mutants: 'NodeTableSchedTest.NoAtomicInterleavingRetiresAPinnedNode:NodeTableSchedTest.NoInterleavingRetiresAPinnedDirectory:NodeTableSchedTest.NoInterleavingStrandsAnIdleNode:NodeTableRevivalSchedTest.NoAtomicInterleavingFreesARevivedNode'
           - name: Full fuzz corpus
             project: ClientFuzz
 

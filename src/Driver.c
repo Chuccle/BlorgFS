@@ -292,7 +292,6 @@ static VOID DriverDeleteVolumeDeviceObject(PDEVICE_OBJECT VolumeDeviceObject)
         BlorgChangeFeedStop();
         FsRtlNotifyUninitializeSync(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NotifySync);
 
-        BlorgDestroyWorkQueue();
         BlorgNodeTableTeardown();
         DriverDeleteVolumeNodes(VolumeDeviceObject);
     }

@@ -748,49 +748,6 @@ typedef struct _CACHE_MANAGER_CALLBACKS
     CACHE_RELEASE_ROUTINE* ReleaseFromReadAhead;
 } CACHE_MANAGER_CALLBACKS, * PCACHE_MANAGER_CALLBACKS;
 
-///////////////////////////////////////////////////////////////////////////
-// Cancel-safe queue
-///////////////////////////////////////////////////////////////////////////
-
-//
-// The FSP work queue parks IRPs on an IO_CSQ. The one behaviour that
-// matters to anything testing it is the one that is easy to forget:
-// IoCsqInsertIrp marks the IRP pending itself, so a caller that also
-// calls IoMarkIrpPending is not being careful, it is double-marking. The
-// model therefore does the marking, exactly as the kernel does.
-//
-typedef struct _IO_CSQ IO_CSQ, * PIO_CSQ;
-typedef struct _IO_CSQ_IRP_CONTEXT IO_CSQ_IRP_CONTEXT, * PIO_CSQ_IRP_CONTEXT;
-
-typedef VOID IO_CSQ_INSERT_IRP(PIO_CSQ Csq, PIRP Irp);
-typedef VOID IO_CSQ_REMOVE_IRP(PIO_CSQ Csq, PIRP Irp);
-typedef PIRP IO_CSQ_PEEK_NEXT_IRP(PIO_CSQ Csq, PIRP Irp, PVOID PeekContext);
-typedef VOID IO_CSQ_ACQUIRE_LOCK(PIO_CSQ Csq, PKIRQL Irql);
-typedef VOID IO_CSQ_RELEASE_LOCK(PIO_CSQ Csq, KIRQL Irql);
-typedef VOID IO_CSQ_COMPLETE_CANCELED_IRP(PIO_CSQ Csq, PIRP Irp);
-
-struct _IO_CSQ
-{
-    IO_CSQ_INSERT_IRP* CsqInsertIrp;
-    IO_CSQ_REMOVE_IRP* CsqRemoveIrp;
-    IO_CSQ_PEEK_NEXT_IRP* CsqPeekNextIrp;
-    IO_CSQ_ACQUIRE_LOCK* CsqAcquireLock;
-    IO_CSQ_RELEASE_LOCK* CsqReleaseLock;
-    IO_CSQ_COMPLETE_CANCELED_IRP* CsqCompleteCanceledIrp;
-};
-
-NTSTATUS IoCsqInitialize(
-    PIO_CSQ Csq,
-    IO_CSQ_INSERT_IRP* CsqInsertIrp,
-    IO_CSQ_REMOVE_IRP* CsqRemoveIrp,
-    IO_CSQ_PEEK_NEXT_IRP* CsqPeekNextIrp,
-    IO_CSQ_ACQUIRE_LOCK* CsqAcquireLock,
-    IO_CSQ_RELEASE_LOCK* CsqReleaseLock,
-    IO_CSQ_COMPLETE_CANCELED_IRP* CsqCompleteCanceledIrp);
-
-VOID IoCsqInsertIrp(PIO_CSQ Csq, PIRP Irp, PIO_CSQ_IRP_CONTEXT Context);
-PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext);
-
 //
 // Top-level IRP sentinel values. FSRTL_CACHE_TOP_LEVEL_IRP is what a
 // filesystem sets while it is inside the Cache Manager, so a recursive

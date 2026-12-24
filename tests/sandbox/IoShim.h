@@ -121,7 +121,6 @@ extern "C" {
 #define IRP_MJ_QUERY_INFORMATION        0x05
 #define IRP_MJ_SET_INFORMATION          0x06
 #define IRP_MJ_QUERY_EA                 0x07
-#define IRP_MJ_SET_EA                   0x08
 #define IRP_MJ_FLUSH_BUFFERS            0x09
 #define IRP_MJ_QUERY_VOLUME_INFORMATION 0x0a
 #define IRP_MJ_DIRECTORY_CONTROL        0x0c
@@ -134,10 +133,6 @@ extern "C" {
 #define IRP_MN_NOTIFY_CHANGE_DIRECTORY  0x02
 #define IRP_MN_USER_FS_REQUEST          0x00
 #define IRP_MN_MOUNT_VOLUME             0x01
-#define IRP_MN_VERIFY_VOLUME            0x02
-#define IRP_MN_MDL                      0x01
-#define IRP_MN_COMPLETE                 0x02
-#define IRP_MN_COMPRESSED               0x08
 #define IRP_MN_DPC                      0x01
 
 #define IO_NO_INCREMENT                 0

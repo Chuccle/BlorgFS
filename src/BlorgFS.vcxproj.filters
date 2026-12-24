@@ -94,7 +94,7 @@
     <ClCompile Include="CacheManager.c">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="FspWorkQueue.c">
+    <ClCompile Include="Fsp.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="Tls.c">
@@ -156,7 +156,7 @@
     <ClInclude Include="CacheManager.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="FspWorkQueue.h">
+    <ClInclude Include="Fsp.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="ChangeFeed.h">

@@ -181,6 +181,9 @@ static VOID ChangeFeedApply(const CHANGE_BATCH* Batch)
 // comparable with the one applied so far. The server sends a reset in that
 // case anyway; this does not rely on it.
 //
+// One critical region covers the batch: the thread that polls has none, and
+// the caches' locks need one.
+//
 VOID BlorgChangeFeedReceive(NTSTATUS Status, _In_opt_ PCHANGE_BATCH Batch)
 {
     if (!NT_SUCCESS(Status) || !Batch)
@@ -194,6 +197,8 @@ VOID BlorgChangeFeedReceive(NTSTATUS Status, _In_opt_ PCHANGE_BATCH Batch)
         return;
     }
 
+    FsRtlEnterFileSystem();
+
     if (Batch->Reset || Batch->Epoch != ChangeFeed.Epoch)
     {
         BLORGFS_STAT_INC(ChangeFeedResets);
@@ -203,6 +208,8 @@ VOID BlorgChangeFeedReceive(NTSTATUS Status, _In_opt_ PCHANGE_BATCH Batch)
     {
         ChangeFeedApply(Batch);
     }
+
+    FsRtlExitFileSystem();
 
     ChangeFeed.Epoch = Batch->Epoch;
     ChangeFeed.Since = Batch->Generation;
@@ -321,10 +328,9 @@ VOID BlorgChangeFeedStart(PDEVICE_OBJECT VolumeDeviceObject)
 }
 
 //
-// Signals the thread and reaps it, as FspStopWorkQueueThreads does
-// (FspWorkQueue.c), then takes the feed down so nothing outlives the volume
-// on the long lifetime. The feed is taken down even with no thread to reap,
-// so a stop always leaves the caches on their short TTL.
+// Signals the thread and reaps it, then takes the feed down so nothing
+// outlives the volume on the long lifetime. The feed is taken down even with
+// no thread to reap, so a stop always leaves the caches on their short TTL.
 //
 VOID BlorgChangeFeedStop(VOID)
 {

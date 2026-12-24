@@ -3,12 +3,12 @@
 //
 // The node table is the driver's answer to "how does a warm open find an
 // existing node without taking a global lock, while a close somewhere
-// else may be freeing it". The answer is a pin taken under the owning
+// else may be freeing it". The answer is a reference taken under the owning
 // bucket's push lock, and a deferred-reap worker that is the single freer
 // of published nodes. Its central claim:
 //
-//   A node returned by BlorgNodeTableLookupPin is never freed while the
-//   caller holds the pin.
+//   A node returned by BlorgNodeTableLookup is never freed while the
+//   caller holds its reference.
 //
 // That is a claim about interleavings, so it is tested with real threads
 // against the real code, with the model watching for lock-order
@@ -131,7 +131,7 @@ protected:
 
         if (node)
         {
-            BlorgNodeTablePublish(node);
+            PublishIdle(node);
         }
 
         return node;
@@ -186,24 +186,24 @@ TEST_F(NodeTableTest, UnpublishedNodeIsNotFound)
     ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
     ASSERT_NE(nullptr, node);
 
-    EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&name))
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name))
         << "a node that exists in the tree but was never published must not "
            "be reachable through the lock-free path";
 }
 
-TEST_F(NodeTableTest, PublishedNodeIsFoundAndPinned)
+TEST_F(NodeTableTest, PublishedNodeIsFoundAndReferenced)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
     UNICODE_STRING name = Path(L"\\a\\b.txt");
 
-    PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&name);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
 
     ASSERT_EQ(node, found);
-    EXPECT_EQ(1, found->PinCount) << "lookup must return the node already pinned";
+    EXPECT_EQ(1, found->RefCount) << "lookup must return the node already referenced";
 
-    BlorgNodeUnpin(found);
+    BlorgNodeDereference(found);
 }
 
 //
@@ -219,12 +219,12 @@ TEST_F(NodeTableTest, LookupIsCaseInsensitiveAndHashAgreesWithCompare)
 
     UNICODE_STRING lower = Path(L"\\media\\big.mkv");
 
-    PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&lower);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&lower);
 
     ASSERT_EQ(node, found)
         << "case-folded lookup missed -- hash and compare disagree";
 
-    BlorgNodeUnpin(found);
+    BlorgNodeDereference(found);
 }
 
 TEST_F(NodeTableTest, MissReturnsNull)
@@ -233,33 +233,33 @@ TEST_F(NodeTableTest, MissReturnsNull)
 
     UNICODE_STRING other = Path(L"\\a\\c.txt");
 
-    EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&other));
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&other));
 }
 
 ///////////////////////////////////////////////////////////////////////////
-// The pin protocol
+// The reference protocol
 ///////////////////////////////////////////////////////////////////////////
 
 //
-// The central claim, single-threaded first: a pinned node survives every
-// reap opportunity. The reap worker revalidates both counts under the
-// bucket lock, so a nonzero pin must block the free -- and the model's
-// guarded pool would report the use-after-free if it did not.
+// The central claim, single-threaded first: a node referenced after it was
+// queued to the reap worker survives the reap. The worker checks the count
+// under the bucket lock -- and the model's guarded pool would report the
+// use-after-free if it did not.
 //
-TEST_F(NodeTableTest, PinnedNodeSurvivesReap)
+TEST_F(NodeTableTest, NodeReferencedWhileQueuedSurvivesReap)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
     UNICODE_STRING name = Path(L"\\a\\b.txt");
 
-    PCOMMON_CONTEXT pinned = BlorgNodeTableLookupPin(&name);
-    ASSERT_NE(nullptr, pinned);
+    ASSERT_EQ(node, BlorgNodeTableLookup(&name));
+    BlorgNodeDereference(node);
 
-    //
-    // Drive every reap path there is while the pin is held.
-    //
-    BlorgNodeDeferReap(pinned);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
+    ASSERT_NE(nullptr, found);
+    EXPECT_TRUE(found->OnReapList);
+
     ShimDrainWorkItems();
 
     //
@@ -267,82 +267,85 @@ TEST_F(NodeTableTest, PinnedNodeSurvivesReap)
     // pool turns a premature free into an immediate, attributable abort
     // rather than a silent read of poisoned memory.
     //
-    EXPECT_EQ(1, pinned->PinCount);
-    EXPECT_EQ(node, pinned);
+    EXPECT_EQ(1, found->RefCount);
+    EXPECT_FALSE(found->OnReapList);
+    EXPECT_EQ(node, found);
 
-    BlorgNodeUnpin(pinned);
+    BlorgNodeDereference(found);
     ShimDrainWorkItems();
+
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
 }
 
 //
-// Dropping the last pin on an idle node is what queues it for the worker.
-// Without that, a node whose closer's reap attempt lost to this very pin
+// Dropping the last reference is what queues a node for the worker.
+// Without that, a node the worker left alone for this very reference
 // would be stranded published forever -- reachable, never freed.
 //
-TEST_F(NodeTableTest, LastUnpinOfAnIdleNodeQueuesTheReap)
+TEST_F(NodeTableTest, LastDereferenceQueuesTheReap)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
     UNICODE_STRING name = Path(L"\\a\\b.txt");
 
-    PCOMMON_CONTEXT pinned = BlorgNodeTableLookupPin(&name);
-    ASSERT_NE(nullptr, pinned);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
+    ASSERT_NE(nullptr, found);
 
-    EXPECT_EQ(0, pinned->RefCount) << "no handles were opened, so the node is idle but pinned";
-
-    BlorgNodeUnpin(pinned);
+    BlorgNodeDereference(found);
 
     ShimDrainWorkItems();
 
-    EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&name))
-        << "an idle node should have been reaped once its last pin dropped";
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name))
+        << "an idle node should have been reaped once its last reference dropped";
 }
 
 //
-// A node with an open handle is not idle, so a reap must leave it alone
-// however many times it is attempted.
+// A node with an open handle is not idle, so the end of another open of it
+// must not reap it.
 //
 TEST_F(NodeTableTest, ReferencedNodeIsNotReaped)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
-    InterlockedIncrement64(&(node)->RefCount);
-
-    BlorgNodeDeferReap(node);
-    ShimDrainWorkItems();
+    BlorgNodeTablePublish(node);
 
     UNICODE_STRING name = Path(L"\\a\\b.txt");
 
-    PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&name);
+    ASSERT_EQ(node, BlorgNodeTableLookup(&name));
+    BlorgNodeDereference(node);
+    ShimDrainWorkItems();
+
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
     ASSERT_NE(nullptr, found) << "a node with an open handle was reaped";
 
-    BlorgNodeUnpin(found);
+    BlorgNodeDereference(found);
 
     BlorgNodeDereference(node);
     ShimDrainWorkItems();
 }
 
 //
-// The deferral claim is a one-shot interlocked gate, so a node cannot be
-// pushed onto the reap list twice -- which would corrupt the singly
-// linked list it is threaded on.
+// A node opened and closed again before the worker runs is queued once. A
+// second push would corrupt the singly linked list it is threaded on.
 //
-TEST_F(NodeTableTest, RepeatedDeferralDoesNotDoubleQueue)
+TEST_F(NodeTableTest, RepeatedOpensBeforeTheReapDoNotDoubleQueue)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
+    UNICODE_STRING name = Path(L"\\a\\b.txt");
+
     for (int i = 0; i < 8; ++i)
     {
-        BlorgNodeDeferReap(node);
+        ASSERT_EQ(node, BlorgNodeTableLookup(&name));
+        BlorgNodeDereference(node);
     }
 
     ShimDrainWorkItems();
 
-    UNICODE_STRING name = Path(L"\\a\\b.txt");
-    EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&name));
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -353,17 +356,17 @@ TEST_F(NodeTableTest, RepeatedDeferralDoesNotDoubleQueue)
 // The contended-node stress. Three roles, matching what the driver
 // actually permits to run at once:
 //
-//   readers    BlorgNodeTableLookupPin / touch / BlorgNodeUnpin, taking
-//              only the bucket lock shared -- the lock-free warm-open path
+//   readers    BlorgNodeTableLookup / touch / BlorgNodeDereference, taking
+//              only the bucket lock -- the warm-open path
 //   publisher  cold open: VCB resource exclusive, BlorgInsertByPath, publish
 //   reaper     drains the work queue, so NodeReapWorker runs and takes the
-//              VCB resource and the bucket lock exclusive
+//              VCB resource and the bucket lock
 //
 // Readers therefore race the reap worker on the bucket lock with the node
-// at RefCount 0 -- genuinely reap-eligible while being pinned. An earlier
+// at RefCount 0 -- genuinely reap-eligible while being looked up. An earlier
 // version of this test held a handle reference for the whole run, which
 // made the node permanently ineligible: it passed against a build whose
-// worker did not revalidate PinCount at all. Hence ObservedReaps below --
+// worker did not check the count at all. Hence ObservedReaps below --
 // a test that never saw a node freed has not tested this.
 //
 namespace
@@ -382,8 +385,8 @@ namespace
 
         //
         // Set by the test to park the readers briefly. A node is only
-        // reap-eligible while nothing holds a pin, and readers spinning
-        // LookupPin/Unpin keep one held essentially always -- on a machine
+        // reap-eligible while nothing holds a reference, and readers spinning
+        // lookup/dereference keep one held essentially always -- on a machine
         // with fewer cores than threads the gap never opens at all, so the
         // reap this test needs to race never happens and the coverage
         // assertion below fails however long the run is given.
@@ -392,7 +395,7 @@ namespace
         // luck. It does not weaken the race: the reap work item runs as the
         // readers resume, which is exactly the overlap being tested, and
         // the use-after-free claim itself is enforced continuously by the
-        // guarded pool and the PinCount check in the reader.
+        // guarded pool and the RefCount check in the reader.
         //
         volatile long Quiet;
     };
@@ -407,9 +410,9 @@ namespace
     }
 
     //
-    // Pin, read through the pin, drop it. If a node could be freed while
-    // pinned, the read is where it shows: the guarded pool's poison is not
-    // a plausible PinCount.
+    // Look up, read through the reference, drop it. If a node could be freed
+    // while referenced, the read is where it shows: the guarded pool's poison
+    // is not a plausible RefCount.
     //
     void ContendedReader(void* Parameter)
     {
@@ -426,7 +429,7 @@ namespace
                 continue;
             }
 
-            PCOMMON_CONTEXT node = BlorgNodeTableLookupPin(&name);
+            PCOMMON_CONTEXT node = BlorgNodeTableLookup(&name);
 
             if (!node)
             {
@@ -436,15 +439,15 @@ namespace
 
             KmJitter();
 
-            volatile LONG pins = node->PinCount;
+            volatile LONG references = node->RefCount;
 
-            if (pins <= 0)
+            if (references <= 0)
             {
                 KmReportViolation(KmViolationLifetime,
-                    "pinned node reports PinCount %ld -- freed or reused while pinned", pins);
+                    "referenced node reports RefCount %ld -- freed or reused while referenced", references);
             }
 
-            BlorgNodeUnpin(node);
+            BlorgNodeDereference(node);
 
             InterlockedIncrement(&state->Hits);
         }
@@ -468,11 +471,11 @@ namespace
             FsRtlEnterFileSystem();
             ExAcquireResourceExclusiveLite(state->Vcb->Header.Resource, TRUE);
 
-            PCOMMON_CONTEXT existing = BlorgNodeTableLookupPin(&name);
+            PCOMMON_CONTEXT existing = BlorgNodeTableLookup(&name);
 
             if (existing)
             {
-                BlorgNodeUnpin(existing);
+                BlorgNodeDereference(existing);
             }
             else
             {
@@ -484,6 +487,7 @@ namespace
                 if (NT_SUCCESS(BlorgInsertByPath(state->Root, &name, &meta, state->Volume, &node)) && node)
                 {
                     BlorgNodeTablePublish(node);
+                    BlorgNodeDereference(node);
 
                     //
                     // Finding it absent means the previous incarnation was
@@ -515,7 +519,7 @@ namespace
     }
 }
 
-TEST_F(NodeTableTest, ConcurrentLookupPinAndReapNeverUseAfterFree)
+TEST_F(NodeTableTest, ConcurrentLookupAndReapNeverUseAfterFree)
 {
     const wchar_t* path = L"\\media\\contended.bin";
 
@@ -547,8 +551,8 @@ TEST_F(NodeTableTest, ConcurrentLookupPinAndReapNeverUseAfterFree)
     //
     // Alternate loud and quiet phases until the window this test exists to
     // cover has been exercised, rather than running for a fixed slice and
-    // hoping. Loud is the contention itself; quiet lets the node fall out
-    // of pin so the reap can actually happen, which is what the readers
+    // hoping. Loud is the contention itself; quiet lets the node fall
+    // idle so the reap can actually happen, which is what the readers
     // then race on the way back in.
     //
     // The deadline is a backstop: if reaps still never occur, the coverage
@@ -588,15 +592,15 @@ TEST_F(NodeTableTest, ConcurrentLookupPinAndReapNeverUseAfterFree)
 
     //
     // Coverage assertions, not behaviour ones. The behaviour claim -- no
-    // node is freed while pinned -- is enforced by the guarded pool and
-    // the PinCount check inside the reader. These two exist so a test that
+    // node is freed while referenced -- is enforced by the guarded pool and
+    // the RefCount check inside the reader. These two exist so a test that
     // stopped exercising the window fails loudly instead of passing
     // vacuously, which is exactly what the previous version did.
     //
     EXPECT_GT(state.Hits, 0) << "no lookup ever hit -- readers exercised nothing";
     EXPECT_GT(state.ObservedReaps, 0)
         << "no node was ever reaped during the run -- readers never raced the "
-           "reap worker, so this test proves nothing about the pin protocol";
+           "reap worker, so this test proves nothing about the reference protocol";
 }
 
 //
@@ -647,15 +651,15 @@ static void ShardThread(void* Parameter)
 
         KmJitter();
 
-        PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&name);
+        PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
 
         if (found)
         {
             InterlockedIncrement(&ShardFound);
-            BlorgNodeUnpin(found);
+            BlorgNodeDereference(found);
         }
 
-        BlorgNodeDeferReap(node);
+        BlorgNodeDereference(node);
     }
 }
 
@@ -738,14 +742,11 @@ TEST_F(NodeTableTest, TeardownCompletedBeforeALateKickRefusesToQueueTheFreedWork
     ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
     ASSERT_NE(nullptr, node);
 
+    //
+    // The one open handle whose close is about to happen: the node has only
+    // this reference, and its drop will queue it and kick.
+    //
     BlorgNodeTablePublish(node);
-
-    //
-    // Simulate the one open handle whose close is about to happen: the
-    // node is published, idle except for this reference, and its drop will
-    // run the idle test and kick.
-    //
-    InterlockedIncrement64(&node->RefCount);
 
     BlorgNodeTableTeardown();
 

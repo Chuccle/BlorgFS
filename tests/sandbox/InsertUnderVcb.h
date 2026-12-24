@@ -18,3 +18,22 @@ inline NTSTATUS InsertUnderVcb(PDCB Parent, const UNICODE_STRING* Path, const DI
 
     return result;
 }
+
+//
+// Publishes Node and leaves it as the reap worker leaves a directory it
+// found with children: findable, with no references and not queued. A test
+// about a node nobody has opened yet starts from here.
+//
+inline void PublishIdle(PCOMMON_CONTEXT Node)
+{
+    PERESOURCE vcb = BlorgGetVolumeDeviceExtension(Node->VolumeDeviceObject)->Vcb->Header.Resource;
+
+    FsRtlEnterFileSystem();
+    ExAcquireResourceExclusiveLite(vcb, TRUE);
+
+    BlorgNodeTablePublish(Node);
+    Node->RefCount = 0;
+
+    ExReleaseResourceLite(vcb);
+    FsRtlExitFileSystem();
+}

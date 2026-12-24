@@ -5,8 +5,8 @@
 //  check (exists+metadata, or not-found) keyed by full path, decoupled from
 //  node lifetime. Sharded into buckets each guarded by its own EX_PUSH_LOCK
 //  (shared for lookups, exclusive for insert/invalidate). Invalidation is
-//  layered: per-entry TTL, single-path drop, prefix/subtree drop, and an
-//  O(1) generation-bump full flush. Occupancy is capped per bucket with
+//  layered: per-entry TTL, single-path drop, prefix/subtree drop, and a full
+//  flush. Occupancy is capped per bucket with
 //  FIFO eviction and opportunistic reaping of stale entries.
 //
 //  Beside it, keyed the same way, the listing cache: one immutable
@@ -75,27 +75,28 @@
 #define LISTING_STALE_GRACE_100NS  (26LL * 10LL * 1000LL * 1000LL)
 
 //
-// One cached path-lookup result (exists+metadata, or not-found).
+// One cached path-lookup result (exists+metadata, or not-found), in PagedPool:
+// every access is at <= APC_LEVEL under a bucket's push lock, which the
+// caller must have disabled kernel APCs for: a dispatch routine has, and each
+// completion or thread that calls in here does so once around all it does.
 // Reserved is explicit tail padding so CHECK_PADDING_END can verify layout.
 //
 typedef struct _PATH_CACHE_ENTRY
 {
     LIST_ENTRY               Link;        // bucket list linkage
-    UNICODE_STRING           Path;        // owned copy, PagedPool (all access <= APC_LEVEL under push locks)
+    UNICODE_STRING           Path;        // characters follow the entry in its own allocation
     ULONG64                  IssueTime;   // when the read behind this result was issued (KeQueryInterruptTime)
     LONG64                   Sequence;    // PathCache.Sequence when that read's ticket was taken
     DIRECTORY_ENTRY_METADATA Meta;        // valid only when Exists
-    ULONG                    Generation;  // snapshot of PathCache.Generation at insert
     BOOLEAN                  Exists;      // whether the path resolved
-    UCHAR                    Reserved[3]; // explicit tail padding
+    UCHAR                    Reserved[7]; // explicit tail padding
 } PATH_CACHE_ENTRY, * PPATH_CACHE_ENTRY;
 
 CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Link, Path);
 CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Path, IssueTime);
 CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, IssueTime, Sequence);
 CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Sequence, Meta);
-CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Meta, Generation);
-CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Generation, Exists);
+CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Meta, Exists);
 CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Exists, Reserved);
 CHECK_PADDING_END(PATH_CACHE_ENTRY, Reserved);
 
@@ -107,23 +108,21 @@ CHECK_PADDING_END(PATH_CACHE_ENTRY, Reserved);
 typedef struct _LISTING_CACHE_ENTRY
 {
     LIST_ENTRY      Link;           // bucket list linkage
-    UNICODE_STRING  Path;           // owned copy, PagedPool
-    PDIRECTORY_INFO Listing;        // one reference, owned by this entry
-    LONG64          Bytes;          // Listing's size, charged to PathCache.ListingBytes
+    UNICODE_STRING  Path;           // characters follow the entry in its own allocation
+    PDIRECTORY_INFO Listing;        // one reference, owned by this entry; its Bytes are charged to PathCache.ListingBytes
     ULONG64         IssueTime;      // when the fetch that produced Listing was issued
     LONG64          Sequence;       // PathCache.Sequence when that fetch's ticket was taken
-    ULONG           Generation;     // snapshot of PathCache.Generation at insert
     LONG            RefreshClaimed; // Interlocked: concurrent stale lookups race to owe the one refetch
+    UCHAR           Reserved[4];    // explicit tail padding
 } LISTING_CACHE_ENTRY, * PLISTING_CACHE_ENTRY;
 
 CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, Link, Path);
 CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, Path, Listing);
-CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, Listing, Bytes);
-CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, Bytes, IssueTime);
+CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, Listing, IssueTime);
 CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, IssueTime, Sequence);
-CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, Sequence, Generation);
-CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, Generation, RefreshClaimed);
-CHECK_PADDING_END(LISTING_CACHE_ENTRY, RefreshClaimed);
+CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, Sequence, RefreshClaimed);
+CHECK_PADDING_BETWEEN(LISTING_CACHE_ENTRY, RefreshClaimed, Reserved);
+CHECK_PADDING_END(LISTING_CACHE_ENTRY, Reserved);
 
 //
 // One shard of the path cache: an independently locked bucket of entries.
@@ -147,7 +146,8 @@ typedef struct DECLSPEC_ALIGN(CACHE_LINE_SIZE) _PATH_CACHE_BUCKET
 C_ASSERT(sizeof(EX_PUSH_LOCK) != sizeof(PVOID) ||
          CACHE_LINE_SIZE == sizeof(PATH_CACHE_BUCKET));
 
-// Global path cache state: all buckets plus generation/count bookkeeping.
+// Global path cache state: all buckets, the invalidation sequence and the
+// listing budget.
 typedef struct _PATH_CACHE_STATE
 {
     PATH_CACHE_BUCKET Buckets[PATH_CACHE_BUCKETS];
@@ -173,19 +173,6 @@ typedef struct _PATH_CACHE_STATE
     LONG64   ListingBytes;
 
     BOOLEAN           Ready;
-
-    //
-    // Bumped by BlorgPathCacheInvalidateAll; entries stamped with an older
-    // generation are treated as misses. Only ever updated via
-    // InterlockedIncrement, so it doesn't need to be volatile.
-    //
-    LONG     Generation;
-
-    //
-    // Live entry count across all buckets, for tracing only. Updated via
-    // interlocked ops, so it doesn't need to be volatile.
-    //
-    LONG     Count;
 } PATH_CACHE_STATE;
 
 static PATH_CACHE_STATE PathCache;
@@ -222,14 +209,6 @@ static VOID PathCacheAdvanceSequence(VOID)
 }
 
 //
-// The bytes a listing occupies, as BlorgAllocateDirectoryInfo sized it.
-//
-static LONG64 ListingCacheSizeOf(const DIRECTORY_INFO* Listing)
-{
-    return C_CAST(LONG64, Listing->Bytes);
-}
-
-//
 // Charges Bytes to the listing budget if they fit under
 // LISTING_CACHE_MAX_BYTES, and charges nothing otherwise. The bytes are
 // added first and taken back if the sum is over, so two publishes in
@@ -249,6 +228,28 @@ static BOOLEAN ListingCacheCharge(LONG64 Bytes)
 }
 
 //
+// Allocates a zeroed cache entry of EntryBytes with a copy of Path's
+// characters behind it, and points the entry's UNICODE_STRING at
+// PathOffset at them: one allocation, freed as one.
+//
+static PVOID PathCacheAllocateEntry(SIZE_T EntryBytes, SIZE_T PathOffset, const UNICODE_STRING* Path, ULONG Tag)
+{
+    PUCHAR entry = ExAllocatePoolZero(PagedPool, EntryBytes + Path->Length, Tag);
+
+    if (entry)
+    {
+        PUNICODE_STRING entryPath = C_CAST(PUNICODE_STRING, entry + PathOffset);
+
+        entryPath->Buffer = C_CAST(PWCH, entry + EntryBytes);
+        entryPath->Length = Path->Length;
+        entryPath->MaximumLength = Path->Length;
+        RtlCopyMemory(entryPath->Buffer, Path->Buffer, Path->Length);
+    }
+
+    return entry;
+}
+
+//
 // Unlinks a listing entry, uncharges its bytes, and drops the entry's
 // reference; the snapshot itself survives while any handle still holds one.
 // Caller holds the bucket lock exclusive.
@@ -257,9 +258,8 @@ static VOID ListingCacheRemoveEntry(PATH_CACHE_BUCKET* Bucket, PLISTING_CACHE_EN
 {
     RemoveEntryList(&Entry->Link);
     Bucket->Count--;
-    InterlockedExchangeAdd64(&PathCache.ListingBytes, -Entry->Bytes);
+    InterlockedExchangeAdd64(&PathCache.ListingBytes, -C_CAST(LONG64, Entry->Listing->Bytes));
     BlorgReleaseDirectoryInfo(Entry->Listing);
-    ExFreePool(Entry->Path.Buffer);
     ExFreePool(Entry);
 }
 
@@ -289,43 +289,26 @@ static ULONG64 PathCacheLifetime(VOID)
 }
 
 //
-// Live means minted under the current generation and young enough to be
-// served at all, stale or not.
+// Live means young enough to be served at all, stale or not.
 //
-static BOOLEAN ListingCacheEntryLive(const LISTING_CACHE_ENTRY* Entry, ULONG64 Now, LONG Generation, ULONG64 Lifetime)
+static BOOLEAN ListingCacheEntryLive(const LISTING_CACHE_ENTRY* Entry, ULONG64 Now, ULONG64 Lifetime)
 {
-    return (Entry->Generation == C_CAST(ULONG, Generation)) &&
-           (PathCacheAge(Entry->IssueTime, Now) < Lifetime + C_CAST(ULONG64, LISTING_STALE_GRACE_100NS));
+    return PathCacheAge(Entry->IssueTime, Now) < Lifetime + C_CAST(ULONG64, LISTING_STALE_GRACE_100NS);
 }
 
 //
-// Frees an entry's owned path buffer and the entry itself. Caller must have
-// already unlinked it from its bucket.
-//
-static VOID PathCacheFreeEntry(PPATH_CACHE_ENTRY Entry)
-{
-    if (Entry->Path.Buffer)
-    {
-        ExFreePool(Entry->Path.Buffer);
-    }
-    ExFreePool(Entry);
-}
-
-//
-//  Unlink an entry from its bucket, drop the global counter, free it. Caller
-//  holds the bucket lock exclusive.
+//  Unlink an entry from its bucket and free it. Caller holds the bucket lock
+//  exclusive.
 //
 static VOID PathCacheRemoveEntry(PATH_CACHE_BUCKET* Bucket, PPATH_CACHE_ENTRY Entry)
 {
     RemoveEntryList(&Entry->Link);
     Bucket->Count--;
-    InterlockedDecrement(&PathCache.Count);
-    PathCacheFreeEntry(Entry);
+    ExFreePool(Entry);
 }
 
 //
-//  An entry is honoured only while unexpired AND minted under the current
-//  generation. Both a stale TTL and a stale generation make it a miss.
+//  An entry is honoured only while unexpired.
 //
 //  A not-found keeps the short TTL even while the feed is live. The server
 //  marks an answer no-store when it was reached through a symlink, but a
@@ -333,16 +316,16 @@ static VOID PathCacheRemoveEntry(PATH_CACHE_BUCKET* Bucket, PPATH_CACHE_ENTRY En
 //  the missing file is then created behind the link, the feed reports the
 //  target's path, never the one the 404 was cached under.
 //
-static BOOLEAN PathCacheEntryLive(const PATH_CACHE_ENTRY* Entry, ULONG64 Now, LONG Generation, ULONG64 Lifetime)
+static BOOLEAN PathCacheEntryLive(const PATH_CACHE_ENTRY* Entry, ULONG64 Now, ULONG64 Lifetime)
 {
     const ULONG64 lifetime = Entry->Exists ? Lifetime : C_CAST(ULONG64, PATH_CACHE_TTL_100NS);
 
-    return (PathCacheAge(Entry->IssueTime, Now) < lifetime) && (Entry->Generation == C_CAST(ULONG, Generation));
+    return PathCacheAge(Entry->IssueTime, Now) < lifetime;
 }
 
 //
-// Initializes all bucket locks/lists and resets generation/count. Called
-// once at driver load, before any lookups/inserts can occur.
+// Initializes all bucket locks and lists. Called once at driver load, before
+// any lookups/inserts can occur.
 //
 VOID BlorgPathCacheInit(VOID)
 {
@@ -360,8 +343,6 @@ VOID BlorgPathCacheInit(VOID)
         PathCache.ListingBuckets[i].Count = 0;
     }
 
-    PathCache.Generation = 0;
-    PathCache.Count = 0;
     PathCache.Sequence = 0;
     PathCache.ListingBytes = 0;
     PathCache.Ready = TRUE;
@@ -382,12 +363,12 @@ VOID BlorgPathCacheCleanup(VOID)
 
     for (ULONG i = 0; i < PATH_CACHE_BUCKETS; i++)
     {
-        while (!IsListEmpty(&PathCache.Buckets[i].List))
+        PATH_CACHE_BUCKET* bucket = &PathCache.Buckets[i];
+
+        while (!IsListEmpty(&bucket->List))
         {
-            PLIST_ENTRY e = RemoveHeadList(&PathCache.Buckets[i].List);
-            PathCacheFreeEntry(CONTAINING_RECORD(e, PATH_CACHE_ENTRY, Link));
+            PathCacheRemoveEntry(bucket, CONTAINING_RECORD(bucket->List.Flink, PATH_CACHE_ENTRY, Link));
         }
-        PathCache.Buckets[i].Count = 0;
     }
 
     for (ULONG i = 0; i < LISTING_CACHE_BUCKETS; i++)
@@ -399,8 +380,6 @@ VOID BlorgPathCacheCleanup(VOID)
             ListingCacheRemoveEntry(bucket, CONTAINING_RECORD(bucket->List.Flink, LISTING_CACHE_ENTRY, Link));
         }
     }
-
-    PathCache.Count = 0;
 }
 
 //
@@ -449,8 +428,12 @@ BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket)
 //
 // Looks up Path's cached existence result under the owning bucket's shared
 // lock, copying out Meta on a live "exists" hit. Returns a miss for
-// expired/stale-generation entries rather than reclaiming them here --
-// reclamation happens under the exclusive lock in PathCacheInsert instead.
+// expired entries rather than reclaiming them here -- reclamation happens
+// under the exclusive lock in PathCacheInsert instead.
+//
+// Not counted: the caller counts the resolution once it knows it will act
+// on it (BlorgPathCacheCountLookup), and a resident FCB checking its own
+// metadata (Create.c) is no resolution at all.
 //
 // On a live "exists" hit, Ticket (when given) becomes the ticket the entry
 // was read under: what it vouches for is as old as the read that produced
@@ -459,7 +442,7 @@ BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket)
 // bucket leaves the ticket already overtaken; one taken now would pass for
 // newer than that invalidation while vouching for what preceded it.
 //
-static PATH_CACHE_RESULT PathCacheFind(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket)
+PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket)
 {
     if (!PathCache.Ready || !Path || 0 == Path->Length || !Path->Buffer)
     {
@@ -469,10 +452,9 @@ static PATH_CACHE_RESULT PathCacheFind(const UNICODE_STRING* Path, PDIRECTORY_EN
     PATH_CACHE_BUCKET* bucket = PathCacheBucket(Path);
     ULONG64 now = KeQueryInterruptTime();
     ULONG64 lifetime = PathCacheLifetime();
-    LONG generation = ReadNoFence(&PathCache.Generation);
     PATH_CACHE_RESULT result = PathCacheMiss;
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockShared(&bucket->Lock);
 
     for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
@@ -481,7 +463,7 @@ static PATH_CACHE_RESULT PathCacheFind(const UNICODE_STRING* Path, PDIRECTORY_EN
 
         if (RtlEqualUnicodeString(&entry->Path, Path, TRUE))
         {
-            if (PathCacheEntryLive(entry, now, generation, lifetime))
+            if (PathCacheEntryLive(entry, now, lifetime))
             {
                 if (entry->Exists)
                 {
@@ -506,7 +488,6 @@ static PATH_CACHE_RESULT PathCacheFind(const UNICODE_STRING* Path, PDIRECTORY_EN
     }
 
     ExReleasePushLockShared(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     return result;
 }
@@ -519,10 +500,9 @@ static PATH_CACHE_RESULT PathCacheFind(const UNICODE_STRING* Path, PDIRECTORY_EN
 // not "metadata I/O" -- a pure cache hit moves no bytes and must not
 // inflate an I/O-shaped number.
 //
-// Counted apart from the lookup because a create that misses outside the
-// FSP posts itself and looks the path up again there; it is counted by the
-// pass that acts on the result (BlorgVolumeCreate), as a directory query's
-// listing miss is (DirCtrl.c), so a posted miss is counted once.
+// Counted apart from the lookup because a create that misses here may still
+// be answered by its parent's listing; whoever acts on the result counts it
+// (Create.c), once.
 //
 VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result)
 {
@@ -539,144 +519,84 @@ VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result)
 }
 
 //
-// Not counted: the caller counts the resolution once it knows it will act
-// on it (BlorgPathCacheCountLookup).
-//
-PATH_CACHE_RESULT BlorgPathCacheLookupDated(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket)
-{
-    return PathCacheFind(Path, Meta, Ticket);
-}
-
-PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta)
-{
-    return BlorgPathCacheLookupDated(Path, Meta, NULL);
-}
-
-//
-// A lookup that is not a create-time resolution, so it is not counted: a
-// resident FCB checking its own metadata (Create.c), whose open is counted
-// by the lookup that resolves it if it goes on to resolve.
-//
-PATH_CACHE_RESULT BlorgPathCachePeek(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta)
-{
-    return PathCacheFind(Path, Meta, NULL);
-}
-
-//
-// Inserts or refreshes a path's cached result (exists+metadata, or
-// not-found). Builds the new entry outside the bucket lock so the exclusive
-// section is pointer manipulation only, reclaims expired/stale-generation
-// entries while walking the bucket, and evicts the oldest entry (FIFO) if
-// the bucket is at capacity. If an existing entry is refreshed in place
-// instead, the prebuilt entry's ownership was never transferred to the
-// bucket, so it is freed before returning. A ticket an invalidation has
+// Inserts a path's cached result (exists+metadata, or not-found), replacing
+// the one held for the same path. Builds the new entry outside the bucket
+// lock so the exclusive section is pointer manipulation only, reclaims
+// expired entries while walking the bucket, and evicts the oldest entry
+// (FIFO) if the bucket is still at capacity. A ticket an invalidation has
 // overtaken inserts nothing (see BlorgPathCacheTakeTicket), and neither does
 // metadata the server marked no-store.
 //
 // The entry's age is counted from its ticket's issue time, when there is
 // one: the result is as old as the read that produced it, not as the insert.
-// It keeps the ticket's sequence too, for PathCacheFind to hand back; an
-// unconditional insert takes the sequence current under the bucket lock.
+// It keeps the ticket's sequence too, for BlorgPathCacheLookup to hand back;
+// an unconditional insert takes the sequence current under the bucket lock.
 //
 static VOID PathCacheInsert(const UNICODE_STRING* Path, BOOLEAN Exists, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
 {
-    BOOLEAN hasMeta = Exists && Meta;
-
     if (!PathCache.Ready || !Path || 0 == Path->Length || !Path->Buffer ||
-        Path->Length > PATH_CACHE_MAX_PATH_BYTES || (hasMeta && Meta->NoStore))
+        Path->Length > PATH_CACHE_MAX_PATH_BYTES || (Meta && Meta->NoStore))
     {
         return;
     }
 
-    PPATH_CACHE_ENTRY newEntry = ExAllocatePoolZero(PagedPool, sizeof(PATH_CACHE_ENTRY), PATH_CACHE_TAG);
+    PPATH_CACHE_ENTRY newEntry = PathCacheAllocateEntry(
+        sizeof(PATH_CACHE_ENTRY), FIELD_OFFSET(PATH_CACHE_ENTRY, Path), Path, PATH_CACHE_TAG);
 
     if (!newEntry)
     {
         return;
     }
 
-    newEntry->Path.Buffer = ExAllocatePoolUninitialized(PagedPool, Path->Length, PATH_CACHE_TAG);
+    const ULONG64 now = KeQueryInterruptTime();
+    const ULONG64 lifetime = PathCacheLifetime();
 
-    if (!newEntry->Path.Buffer)
-    {
-        ExFreePool(newEntry);
-        return;
-    }
-
-    RtlCopyMemory(newEntry->Path.Buffer, Path->Buffer, Path->Length);
-    newEntry->Path.Length = Path->Length;
-    newEntry->Path.MaximumLength = Path->Length;
     newEntry->Exists = Exists;
+    newEntry->IssueTime = Ticket ? Ticket->IssueTime : now;
 
-    if (hasMeta)
+    if (Meta)
     {
         newEntry->Meta = *Meta;
     }
 
-    ULONG64 now = KeQueryInterruptTime();
-    ULONG64 lifetime = PathCacheLifetime();
-    LONG generation = ReadNoFence(&PathCache.Generation);
-    newEntry->Generation = C_CAST(ULONG, generation);
-    newEntry->IssueTime = Ticket ? Ticket->IssueTime : now;
-
     PATH_CACHE_BUCKET* bucket = PathCacheBucket(Path);
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
-    BOOLEAN honoured = PathCacheTicketHonoured(Ticket);
-    BOOLEAN inserted = !honoured;
-    PLIST_ENTRY e = honoured ? bucket->List.Flink : &bucket->List;
-
-    newEntry->Sequence = Ticket ? Ticket->Sequence : ReadNoFence64(&PathCache.Sequence);
-
-    while (e != &bucket->List)
+    if (PathCacheTicketHonoured(Ticket))
     {
-        PPATH_CACHE_ENTRY entry = CONTAINING_RECORD(e, PATH_CACHE_ENTRY, Link);
-        PLIST_ENTRY next = e->Flink;
+        PLIST_ENTRY e = bucket->List.Flink;
 
-        if (RtlEqualUnicodeString(&entry->Path, Path, TRUE))
+        while (e != &bucket->List)
         {
-            entry->Exists = Exists;
-            if (hasMeta)
+            PPATH_CACHE_ENTRY entry = CONTAINING_RECORD(e, PATH_CACHE_ENTRY, Link);
+            PLIST_ENTRY next = e->Flink;
+
+            if (!PathCacheEntryLive(entry, now, lifetime) || RtlEqualUnicodeString(&entry->Path, Path, TRUE))
             {
-                entry->Meta = *Meta;
+                PathCacheRemoveEntry(bucket, entry);
             }
-            entry->Generation = newEntry->Generation;
-            entry->IssueTime = newEntry->IssueTime;
-            entry->Sequence = newEntry->Sequence;
-            inserted = TRUE;
-            break;
+
+            e = next;
         }
 
-        if (!PathCacheEntryLive(entry, now, generation, lifetime))
+        if (bucket->Count >= PATH_CACHE_MAX_PER_BUCKET)
         {
-            PathCacheRemoveEntry(bucket, entry);
+            PathCacheRemoveEntry(bucket, CONTAINING_RECORD(bucket->List.Flink, PATH_CACHE_ENTRY, Link));
         }
 
-        e = next;
-    }
-
-    if (!inserted)
-    {
-        if (bucket->Count >= PATH_CACHE_MAX_PER_BUCKET && !IsListEmpty(&bucket->List))
-        {
-            PLIST_ENTRY victim = bucket->List.Flink;
-            PathCacheRemoveEntry(bucket, CONTAINING_RECORD(victim, PATH_CACHE_ENTRY, Link));
-        }
-
+        newEntry->Sequence = Ticket ? Ticket->Sequence : ReadNoFence64(&PathCache.Sequence);
         InsertTailList(&bucket->List, &newEntry->Link);
         bucket->Count++;
-        InterlockedIncrement(&PathCache.Count);
         newEntry = NULL;
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     if (newEntry)
     {
-        PathCacheFreeEntry(newEntry);
+        ExFreePool(newEntry);
     }
 }
 
@@ -693,38 +613,13 @@ VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, _In_opt_ const PAT
 }
 
 //
-//  The directory a path sits in: everything before its last separator, or
-//  the root ("\") for a path directly beneath it. FALSE for the root
-//  itself, which has no parent. Parent aliases Path's buffer.
-//
-static BOOLEAN PathCacheParent(const UNICODE_STRING* Path, PUNICODE_STRING Parent)
-{
-    USHORT chars = Path->Length / sizeof(WCHAR);
-
-    while (chars > 0 && L'\\' != Path->Buffer[chars - 1])
-    {
-        chars--;
-    }
-
-    if (0 == chars || C_CAST(SIZE_T, chars) * sizeof(WCHAR) == C_CAST(SIZE_T, Path->Length))
-    {
-        return FALSE;
-    }
-
-    Parent->Buffer = Path->Buffer;
-    Parent->Length = C_CAST(USHORT, ((1 == chars) ? 1u : chars - 1u) * sizeof(WCHAR));
-    Parent->MaximumLength = Parent->Length;
-    return TRUE;
-}
-
-//
 //  Drops the cached listing of exactly Dir, if there is one.
 //
 static VOID ListingCacheDrop(const UNICODE_STRING* Dir)
 {
     PATH_CACHE_BUCKET* bucket = ListingCacheBucket(Dir);
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
     for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
@@ -739,7 +634,6 @@ static VOID ListingCacheDrop(const UNICODE_STRING* Dir)
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 }
 
 //
@@ -750,7 +644,7 @@ static VOID ListingCacheDropParent(const UNICODE_STRING* Path)
 {
     UNICODE_STRING parent;
 
-    if (PathCacheParent(Path, &parent))
+    if (BlorgSplitPath(Path, &parent, NULL))
     {
         ListingCacheDrop(&parent);
     }
@@ -772,7 +666,7 @@ VOID BlorgPathCacheInvalidate(const UNICODE_STRING* Path)
 
     PATH_CACHE_BUCKET* bucket = PathCacheBucket(Path);
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
     for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
@@ -787,7 +681,6 @@ VOID BlorgPathCacheInvalidate(const UNICODE_STRING* Path)
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     ListingCacheDrop(Path);
     ListingCacheDropParent(Path);
@@ -851,21 +744,21 @@ static BOOLEAN PathCacheIsBelowChild(const UNICODE_STRING* Dir, const UNICODE_ST
 
 //
 //  Drop everything beneath a directory, or with ChildrenOnly just its direct
-//  children, and the directory's own entry too unless KeepDir. A subtree's
-//  paths hash to different buckets, so this sweeps every bucket -- once per
-//  listing publish (BlorgPathCacheSeedListing),
+//  children, and the directory's own entry too unless KeepDir; with no Dir,
+//  everything. A subtree's paths hash to different buckets, so this sweeps
+//  every bucket -- once per listing publish (BlorgPathCacheSeedListing),
 //  which is a network round trip's worth of time apart at the very least,
 //  so 256 uncontended push-lock acquisitions are noise beside it. Each
 //  bucket is taken and released in turn, so no two locks are ever held
 //  together.
 //
-static VOID PathCacheInvalidateUnder(const UNICODE_STRING* Dir, BOOLEAN KeepDir, BOOLEAN ChildrenOnly)
+static VOID PathCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir, BOOLEAN KeepDir, BOOLEAN ChildrenOnly)
 {
     for (ULONG i = 0; i < PATH_CACHE_BUCKETS; i++)
     {
         PATH_CACHE_BUCKET* bucket = &PathCache.Buckets[i];
 
-        KeEnterCriticalRegion();
+        NT_ASSERT(KeAreApcsDisabled());
         ExAcquirePushLockExclusive(&bucket->Lock);
 
         PLIST_ENTRY e = bucket->List.Flink;
@@ -875,9 +768,10 @@ static VOID PathCacheInvalidateUnder(const UNICODE_STRING* Dir, BOOLEAN KeepDir,
             PPATH_CACHE_ENTRY entry = CONTAINING_RECORD(e, PATH_CACHE_ENTRY, Link);
             PLIST_ENTRY next = e->Flink;
 
-            if (PathCacheIsUnder(Dir, &entry->Path) &&
-                !(KeepDir && entry->Path.Length == Dir->Length) &&
-                !(ChildrenOnly && PathCacheIsBelowChild(Dir, &entry->Path)))
+            if (!Dir ||
+                (PathCacheIsUnder(Dir, &entry->Path) &&
+                 !(KeepDir && entry->Path.Length == Dir->Length) &&
+                 !(ChildrenOnly && PathCacheIsBelowChild(Dir, &entry->Path))))
             {
                 PathCacheRemoveEntry(bucket, entry);
             }
@@ -886,13 +780,12 @@ static VOID PathCacheInvalidateUnder(const UNICODE_STRING* Dir, BOOLEAN KeepDir,
         }
 
         ExReleasePushLockExclusive(&bucket->Lock);
-        KeLeaveCriticalRegion();
     }
 }
 
 //
-//  Drops every cached listing of Dir or anything beneath it. Sweeps every
-//  listing bucket, one lock at a time.
+//  Drops every cached listing of Dir or anything beneath it, or with no Dir
+//  every listing. Sweeps every listing bucket, one lock at a time.
 //
 static VOID ListingCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir)
 {
@@ -900,7 +793,7 @@ static VOID ListingCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir)
     {
         PATH_CACHE_BUCKET* bucket = &PathCache.ListingBuckets[i];
 
-        KeEnterCriticalRegion();
+        NT_ASSERT(KeAreApcsDisabled());
         ExAcquirePushLockExclusive(&bucket->Lock);
 
         PLIST_ENTRY e = bucket->List.Flink;
@@ -919,7 +812,6 @@ static VOID ListingCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir)
         }
 
         ExReleasePushLockExclusive(&bucket->Lock);
-        KeLeaveCriticalRegion();
     }
 }
 
@@ -935,7 +827,7 @@ VOID BlorgPathCacheInvalidatePrefix(const UNICODE_STRING* Dir)
     }
 
     PathCacheAdvanceSequence();
-    PathCacheInvalidateUnder(Dir, FALSE, FALSE);
+    PathCacheDropUnder(Dir, FALSE, FALSE);
     ListingCacheDropUnder(Dir);
     ListingCacheDropParent(Dir);
 }
@@ -972,20 +864,15 @@ static BOOLEAN PathCacheIsComponent(const WCHAR* Name, SIZE_T NameLength)
 //  path past the cache's own limit are skipped rather than truncated, since
 //  a truncated path would cache a result for a different file.
 //
-static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, USHORT DirLength, const WCHAR* Name, SIZE_T NameLength, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, const WCHAR* Name, SIZE_T NameLength, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
 {
-    if (!PathCacheIsComponent(Name, NameLength) ||
-        DirLength + (NameLength * sizeof(WCHAR)) > Scratch->MaximumLength)
+    const USHORT dirLength = Scratch->Length;
+
+    if (PathCacheIsComponent(Name, NameLength) && BlorgAppendPathComponent(Scratch, Name, NameLength))
     {
-        return;
+        PathCacheInsert(Scratch, TRUE, Meta, Ticket);
+        Scratch->Length = dirLength;
     }
-
-    RtlCopyMemory(C_CAST(PUCHAR, Scratch->Buffer) + DirLength, Name, NameLength * sizeof(WCHAR));
-    Scratch->Length = C_CAST(USHORT, DirLength + (NameLength * sizeof(WCHAR)));
-
-    PathCacheInsert(Scratch, TRUE, Meta, Ticket);
-
-    Scratch->Length = DirLength;
 }
 
 //
@@ -1013,8 +900,8 @@ static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, USHORT DirLength, const 
 //  (CreateFindEntryByName), which it stands in for once the DCB is gone:
 //   - Names are matched case-insensitively there, first match winning, files
 //     before subdirectories; on a case-sensitive backend two entries can
-//     collide. Insertion refreshes an existing entry in place, so entries go
-//     in subdirectories-last-first then files-last-first, and the entry
+//     collide. Insertion replaces an existing entry, so entries go in
+//     subdirectories-last-first then files-last-first, and the entry
 //     CreateFindEntryByName would have returned is the one inserted last.
 //   - At most PATH_CACHE_SEED_MAX entries, the first ones in listing order.
 //     The cache holds PATH_CACHE_BUCKETS * PATH_CACHE_MAX_PER_BUCKET entries
@@ -1037,9 +924,9 @@ VOID BlorgPathCacheSeedListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listin
         return;
     }
 
-    PathCacheInvalidateUnder(Dir, TRUE, 0 != ReadAcquire(&global.ChangeFeedLive));
+    PathCacheDropUnder(Dir, TRUE, 0 != ReadAcquire(&global.ChangeFeedLive));
 
-    if (!Listing || Dir->Length + sizeof(WCHAR) > PATH_CACHE_MAX_PATH_BYTES)
+    if (Dir->Length > PATH_CACHE_MAX_PATH_BYTES)
     {
         return;
     }
@@ -1055,15 +942,7 @@ VOID BlorgPathCacheSeedListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listin
     scratch.MaximumLength = PATH_CACHE_MAX_PATH_BYTES;
     RtlCopyMemory(scratch.Buffer, Dir->Buffer, Dir->Length);
 
-    USHORT dirLength = Dir->Length;
-
-    if (L'\\' != Dir->Buffer[(Dir->Length / sizeof(WCHAR)) - 1])
-    {
-        scratch.Buffer[dirLength / sizeof(WCHAR)] = L'\\';
-        dirLength = C_CAST(USHORT, dirLength + sizeof(WCHAR));
-    }
-
-    scratch.Length = dirLength;
+    scratch.Length = Dir->Length;
 
     const SIZE_T files = (Listing->FileCount < PATH_CACHE_SEED_MAX) ? Listing->FileCount : PATH_CACHE_SEED_MAX;
     const SIZE_T subDirs = (Listing->SubDirCount < PATH_CACHE_SEED_MAX - files) ? Listing->SubDirCount : PATH_CACHE_SEED_MAX - files;
@@ -1080,7 +959,7 @@ VOID BlorgPathCacheSeedListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listin
         meta.LastAccessedTime = sub->LastAccessedTime;
         meta.LastModifiedTime = sub->LastModifiedTime;
 
-        PathCacheSeedEntry(&scratch, dirLength, sub->Name, sub->NameLength, &meta, Ticket);
+        PathCacheSeedEntry(&scratch, sub->Name, sub->NameLength, &meta, Ticket);
     }
 
     meta.IsDirectory = FALSE;
@@ -1094,7 +973,7 @@ VOID BlorgPathCacheSeedListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listin
         meta.LastAccessedTime = file->LastAccessedTime;
         meta.LastModifiedTime = file->LastModifiedTime;
 
-        PathCacheSeedEntry(&scratch, dirLength, file->Name, file->NameLength, &meta, Ticket);
+        PathCacheSeedEntry(&scratch, file->Name, file->NameLength, &meta, Ticket);
     }
 
     ExFreePool(scratch.Buffer);
@@ -1136,9 +1015,8 @@ PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN A
         PATH_CACHE_BUCKET* bucket = ListingCacheBucket(Dir);
         ULONG64 now = KeQueryInterruptTime();
         ULONG64 lifetime = PathCacheLifetime();
-        LONG generation = ReadNoFence(&PathCache.Generation);
 
-        KeEnterCriticalRegion();
+        NT_ASSERT(KeAreApcsDisabled());
         ExAcquirePushLockShared(&bucket->Lock);
 
         for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
@@ -1150,7 +1028,7 @@ PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN A
                 continue;
             }
 
-            if (ListingCacheEntryLive(entry, now, generation, lifetime))
+            if (ListingCacheEntryLive(entry, now, lifetime))
             {
                 stale = (PathCacheAge(entry->IssueTime, now) >= lifetime);
 
@@ -1173,7 +1051,6 @@ PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN A
         }
 
         ExReleasePushLockShared(&bucket->Lock);
-        KeLeaveCriticalRegion();
     }
 
     if (Stale)
@@ -1190,21 +1067,21 @@ PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN A
 }
 
 //
-//  Drops every listing past its lifetime and stale grace, or minted under an
-//  older generation, from every listing bucket, one lock at a time. Expiry
-//  is otherwise only noticed in a bucket that takes a publish, so a dead
-//  listing in a quiet bucket stayed charged to the byte budget, and once the
-//  budget filled that way a new listing evicted live neighbours in its own
-//  bucket and could still be refused. Called by a publish that would exceed
-//  the budget, before it takes its own bucket's lock.
+//  Drops every listing past its lifetime and stale grace from every listing
+//  bucket, one lock at a time. Expiry is otherwise only noticed in a bucket
+//  that takes a publish, so a dead listing in a quiet bucket stayed charged
+//  to the byte budget, and once the budget filled that way a new listing
+//  evicted live neighbours in its own bucket and could still be refused.
+//  Called by a publish that would exceed the budget, before it takes its own
+//  bucket's lock.
 //
-static VOID ListingCacheReapDead(ULONG64 Now, LONG Generation, ULONG64 Lifetime)
+static VOID ListingCacheReapDead(ULONG64 Now, ULONG64 Lifetime)
 {
     for (ULONG i = 0; i < LISTING_CACHE_BUCKETS; i++)
     {
         PATH_CACHE_BUCKET* bucket = &PathCache.ListingBuckets[i];
 
-        KeEnterCriticalRegion();
+        NT_ASSERT(KeAreApcsDisabled());
         ExAcquirePushLockExclusive(&bucket->Lock);
 
         PLIST_ENTRY e = bucket->List.Flink;
@@ -1214,7 +1091,7 @@ static VOID ListingCacheReapDead(ULONG64 Now, LONG Generation, ULONG64 Lifetime)
             PLISTING_CACHE_ENTRY entry = CONTAINING_RECORD(e, LISTING_CACHE_ENTRY, Link);
             PLIST_ENTRY next = e->Flink;
 
-            if (!ListingCacheEntryLive(entry, Now, Generation, Lifetime))
+            if (!ListingCacheEntryLive(entry, Now, Lifetime))
             {
                 ListingCacheRemoveEntry(bucket, entry);
             }
@@ -1223,7 +1100,6 @@ static VOID ListingCacheReapDead(ULONG64 Now, LONG Generation, ULONG64 Lifetime)
         }
 
         ExReleasePushLockExclusive(&bucket->Lock);
-        KeLeaveCriticalRegion();
     }
 }
 
@@ -1262,44 +1138,28 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
         return FALSE;
     }
 
-    PLISTING_CACHE_ENTRY newEntry = ExAllocatePoolZero(PagedPool, sizeof(LISTING_CACHE_ENTRY), LISTING_CACHE_TAG);
+    PLISTING_CACHE_ENTRY newEntry = PathCacheAllocateEntry(
+        sizeof(LISTING_CACHE_ENTRY), FIELD_OFFSET(LISTING_CACHE_ENTRY, Path), Dir, LISTING_CACHE_TAG);
+
+    const ULONG64 now = KeQueryInterruptTime();
+    const ULONG64 lifetime = PathCacheLifetime();
+    const ULONG64 issueTime = Ticket ? Ticket->IssueTime : now;
+    const LONG64 bytes = C_CAST(LONG64, Listing->Bytes);
 
     if (newEntry)
     {
-        newEntry->Path.Buffer = ExAllocatePoolUninitialized(PagedPool, Dir->Length, LISTING_CACHE_TAG);
-
-        if (!newEntry->Path.Buffer)
-        {
-            ExFreePool(newEntry);
-            newEntry = NULL;
-        }
-    }
-
-    ULONG64 now = KeQueryInterruptTime();
-    ULONG64 lifetime = PathCacheLifetime();
-    ULONG64 issueTime = Ticket ? Ticket->IssueTime : now;
-    LONG generation = ReadNoFence(&PathCache.Generation);
-    LONG64 bytes = ListingCacheSizeOf(Listing);
-
-    if (newEntry)
-    {
-        RtlCopyMemory(newEntry->Path.Buffer, Dir->Buffer, Dir->Length);
-        newEntry->Path.Length = Dir->Length;
-        newEntry->Path.MaximumLength = Dir->Length;
         newEntry->Listing = Listing;
-        newEntry->Bytes = bytes;
         newEntry->IssueTime = issueTime;
-        newEntry->Generation = C_CAST(ULONG, generation);
     }
 
     if (newEntry && ReadNoFence64(&PathCache.ListingBytes) + bytes > LISTING_CACHE_MAX_BYTES)
     {
-        ListingCacheReapDead(now, generation, lifetime);
+        ListingCacheReapDead(now, lifetime);
     }
 
     PATH_CACHE_BUCKET* bucket = ListingCacheBucket(Dir);
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
     if (newEntry)
@@ -1316,7 +1176,7 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
         PLISTING_CACHE_ENTRY entry = CONTAINING_RECORD(e, LISTING_CACHE_ENTRY, Link);
         PLIST_ENTRY next = e->Flink;
 
-        if (!ListingCacheEntryLive(entry, now, generation, lifetime))
+        if (!ListingCacheEntryLive(entry, now, lifetime))
         {
             ListingCacheRemoveEntry(bucket, entry);
         }
@@ -1343,7 +1203,7 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
 
         for (e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
         {
-            bucketBytes += CONTAINING_RECORD(e, LISTING_CACHE_ENTRY, Link)->Bytes;
+            bucketBytes += C_CAST(LONG64, CONTAINING_RECORD(e, LISTING_CACHE_ENTRY, Link)->Listing->Bytes);
         }
 
         if (ReadNoFence64(&PathCache.ListingBytes) - bucketBytes + bytes <= LISTING_CACHE_MAX_BYTES)
@@ -1370,11 +1230,9 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
-    KeLeaveCriticalRegion();
 
     if (newEntry)
     {
-        ExFreePool(newEntry->Path.Buffer);
         ExFreePool(newEntry);
     }
 
@@ -1432,8 +1290,7 @@ SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_IN
             continue;
         }
 
-        BOOLEAN separator = (L'\\' != parentPath->Buffer[(parentPath->Length / sizeof(WCHAR)) - 1]);
-        SIZE_T length = parentPath->Length + (separator ? sizeof(WCHAR) : 0) + (sub->NameLength * sizeof(WCHAR));
+        const SIZE_T length = parentPath->Length + sizeof(WCHAR) + (sub->NameLength * sizeof(WCHAR));
 
         if (length > PATH_CACHE_MAX_PATH_BYTES)
         {
@@ -1449,18 +1306,13 @@ SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_IN
         }
 
         path->MaximumLength = C_CAST(USHORT, length);
-
-        RtlCopyMemory(path->Buffer, parentPath->Buffer, parentPath->Length);
         path->Length = parentPath->Length;
+        RtlCopyMemory(path->Buffer, parentPath->Buffer, parentPath->Length);
 
-        if (separator)
+        if (!BlorgAppendPathComponent(path, sub->Name, sub->NameLength))
         {
-            path->Buffer[path->Length / sizeof(WCHAR)] = L'\\';
-            path->Length = C_CAST(USHORT, path->Length + sizeof(WCHAR));
+            continue;
         }
-
-        RtlCopyMemory(C_CAST(PUCHAR, path->Buffer) + path->Length, sub->Name, sub->NameLength * sizeof(WCHAR));
-        path->Length = C_CAST(USHORT, length);
 
         if (BlorgPathCachePublishListing(path, Descendants[i].Listing, Ticket))
         {
@@ -1482,23 +1334,21 @@ SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_IN
 }
 
 //
-//  Wholesale flush in O(1) for the path cache: bump the generation so every
-//  existing entry is now stale (a miss on lookup, a reap target on the next
-//  insert). Memory is reclaimed lazily rather than eagerly, which is fine --
-//  the bucket cap still bounds it, and inserts sweep the dead entries as they
-//  go. Listings are swept eagerly instead: they are charged against one
-//  global byte budget, and a dead listing left charged in a quiet bucket
-//  would hold budget every other bucket needs.
+//  Drops everything both caches hold, for a feed reset or reconnect. Rare,
+//  so the sweep of every bucket costs nothing that matters, and what it
+//  leaves behind is nothing: an insert whose read preceded it is refused by
+//  its ticket like any other.
 //
 VOID BlorgPathCacheInvalidateAll(VOID)
 {
-    PathCacheAdvanceSequence();
-    InterlockedIncrement(&PathCache.Generation);
-
-    if (PathCache.Ready)
+    if (!PathCache.Ready)
     {
-        ListingCacheDropUnder(NULL);
+        return;
     }
+
+    PathCacheAdvanceSequence();
+    PathCacheDropUnder(NULL, FALSE, FALSE);
+    ListingCacheDropUnder(NULL);
 }
 
 //
@@ -1506,8 +1356,8 @@ VOID BlorgPathCacheInvalidateAll(VOID)
 //  change feed comes up and goes down.
 //
 //  Going live drops everything first, and the order is the whole argument.
-//  An entry read before the flush was not covered by any feed: it is minted
-//  under the old generation and is dead. An insert ticketed before the
+//  An entry read before the flush was not covered by any feed, and the flush
+//  drops it. An insert ticketed before the
 //  flush and landing after it is refused by its ticket. So every entry the
 //  long lifetime can apply to was read after the flush, and so after the
 //  feed answered with the generation this driver now follows; anything that
