@@ -330,7 +330,7 @@ static struct
     ULONG64 VirtualTime;        // Start tag of the latest fetch admitted
     ULONG InFlightFetches;      // Admitted fetches not yet settled
     LIST_ENTRY Held;            // Held read-ahead IRPs, in arrival order
-    LIST_ENTRY Waiting;         // Files with demand held for the fetch limit (NON_PAGED_NODE.ReadWaiting)
+    LIST_ENTRY Waiting;         // Demand held for the fetch limit, in arrival order
 } ReadFair;
 
 VOID BlorgReadInit(VOID)
@@ -445,13 +445,7 @@ static NTSTATUS ReadFairAdmit(PIRP Irp, ULONG Valid, BOOLEAN MayHold)
         Irp->Tail.Overlay.DriverContext[1] = C_CAST(PVOID, C_CAST(ULONG_PTR, start));
         Irp->Tail.Overlay.DriverContext[2] = workItem;
         Irp->IoStatus.Information = Valid;
-
-        if (!MayHold && IsListEmpty(&node->ReadWaiting))
-        {
-            InsertTailList(&ReadFair.Waiting, &node->ReadWaitingLink);
-        }
-
-        InsertTailList(MayHold ? &ReadFair.Held : &node->ReadWaiting, &Irp->Tail.Overlay.ListEntry);
+        InsertTailList(MayHold ? &ReadFair.Held : &ReadFair.Waiting, &Irp->Tail.Overlay.ListEntry);
     }
     else
     {
@@ -481,31 +475,26 @@ static NTSTATUS ReadFairAdmit(PIRP Irp, ULONG Valid, BOOLEAN MayHold)
 
 //
 // Admits every held read that need wait no longer (ReadFairMustHold), lowest
-// start tag first. Only the first of a file's demand is looked at: it has the
-// lowest tag of them, and a mapped file can have thousands waiting. Every
-// file's first is, or a file with nothing in flight would wait out another's
-// faults. Called under the lock; what it admits is moved to Released, for
-// ReadFairIssueHeld once the lock is dropped.
+// start tag first. Demand is held in arrival order and only its first is
+// looked at, since a mapped file can have thousands waiting. Called under
+// the lock; what it admits is moved to Released, for ReadFairIssueHeld once
+// the lock is dropped.
 //
 static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
 {
     for (;;)
     {
         PIRP next = NULL;
-        PNON_PAGED_NODE nextWaiting = NULL;
         ULONG64 nextStart = MAXULONG64;
 
-        for (PLIST_ENTRY entry = ReadFair.Waiting.Flink; entry != &ReadFair.Waiting; entry = entry->Flink)
+        if (!IsListEmpty(&ReadFair.Waiting))
         {
-            PNON_PAGED_NODE node = CONTAINING_RECORD(entry, NON_PAGED_NODE, ReadWaitingLink);
-            PIRP waiting = CONTAINING_RECORD(node->ReadWaiting.Flink, IRP, Tail.Overlay.ListEntry);
-            const ULONG64 start = C_CAST(ULONG64, C_CAST(ULONG_PTR, waiting->Tail.Overlay.DriverContext[1]));
+            PIRP waiting = CONTAINING_RECORD(ReadFair.Waiting.Flink, IRP, Tail.Overlay.ListEntry);
 
-            if (start < nextStart && !ReadFairMustHold(node, FALSE))
+            if (!ReadFairMustHold(ReadFairNode(waiting), FALSE))
             {
                 next = waiting;
-                nextWaiting = node;
-                nextStart = start;
+                nextStart = C_CAST(ULONG64, C_CAST(ULONG_PTR, waiting->Tail.Overlay.DriverContext[1]));
             }
         }
 
@@ -517,7 +506,6 @@ static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
             if (start < nextStart && !ReadFairMustHold(ReadFairNode(held), TRUE))
             {
                 next = held;
-                nextWaiting = NULL;
                 nextStart = start;
             }
         }
@@ -528,11 +516,6 @@ static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
         }
 
         RemoveEntryList(&next->Tail.Overlay.ListEntry);
-
-        if (nextWaiting && IsListEmpty(&nextWaiting->ReadWaiting))
-        {
-            RemoveEntryList(&nextWaiting->ReadWaitingLink);
-        }
 
         if (nextStart > ReadFair.VirtualTime)
         {
@@ -658,35 +641,6 @@ static VOID ReadFairGiveBack(ULONG Fetches)
 }
 
 //
-// Tells Cc this handle's read-ahead granule, and returns whether it did. The
-// granule is in the handle's private cache map, which Cc writes without
-// looking for one, and a handle can be cleaned up while a read of it is still
-// finishing. So the map is checked and written under the FCB resource, which
-// cleanup holds to tear it down (CleanupVolume).
-//
-// Cc holds the resource shared while it reads ahead, so another handle's open
-// or cleanup may be queued for it behind the network. Passing those waiters
-// (ExAcquireSharedStarveExclusive) keeps this from waiting there with them.
-//
-static BOOLEAN ReadSetGranularity(PFCB Fcb, PFILE_OBJECT FileObject, ULONG Granularity)
-{
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquireSharedStarveExclusive(Fcb->Header.Resource, TRUE);
-
-    const BOOLEAN mapped = (NULL != FileObject->PrivateCacheMap);
-
-    if (mapped)
-    {
-        CcSetReadAheadGranularity(FileObject, Granularity);
-        C_CAST(PCCB, FileObject->FsContext2)->ReadAheadGranularity = Granularity;
-    }
-
-    ExReleaseResourceLite(Fcb->Header.Resource);
-
-    return mapped;
-}
-
-//
 // Re-tunes Cc's read-ahead granularity for this file from what the reader
 // has actually been doing.
 //
@@ -756,9 +710,10 @@ static BOOLEAN ReadSetGranularity(PFCB Fcb, PFILE_OBJECT FileObject, ULONG Granu
 // configuration that raised the start above that maximum keeps its own
 // value as the ceiling rather than being quietly clamped down.
 //
-// PASSIVE_LEVEL, with kernel APCs disabled. CcSetReadAheadGranularity is
-// re-callable on a live file object; that is not documented and was measured
-// before this was built ("Evidence trail" in AGENTS.md).
+// PASSIVE_LEVEL, on a file object whose cache map is initialised -- the
+// caller is the cached-read path, which has both. CcSetReadAheadGranularity
+// is re-callable on a live file object; that is not documented and was
+// measured before this was built ("Evidence trail" in AGENTS.md).
 //
 static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
 {
@@ -851,10 +806,14 @@ static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
         ? ((current > PAGE_SIZE) ? (current / 2) : PAGE_SIZE)
         : ((current < ceiling) ? (current * 2) : ceiling);
 
-    if (next == current || !ReadSetGranularity(Fcb, FileObject, next))
+    if (next == current)
     {
         return;
     }
+
+    ccb->ReadAheadGranularity = next;
+
+    CcSetReadAheadGranularity(FileObject, next);
 
     if (next < current)
     {
@@ -958,7 +917,8 @@ static PFCB ReadFileFcb(const FILE_OBJECT* FileObject)
 // synchronous reads of a cached file never become an IRP at all -- so the
 // policy has to count them or its denominator is a small unrepresentative
 // slice and every file looks like pure waste. FsRtlCopyRead returning TRUE
-// means this ran at PASSIVE_LEVEL, which ReadAdaptGranularity needs.
+// means the cache map is initialised and this ran at PASSIVE_LEVEL, which
+// is what CcSetReadAheadGranularity needs.
 //
 BOOLEAN BlorgFastIoRead(
     PFILE_OBJECT FileObject,
@@ -984,10 +944,7 @@ BOOLEAN BlorgFastIoRead(
         if (fcb)
         {
             fcb->ReadAheadConsumedBytes += IoStatus->Information;
-
-            FsRtlEnterFileSystem();
             ReadAdaptGranularity(fcb, FileObject);
-            FsRtlExitFileSystem();
         }
     }
 
@@ -1468,62 +1425,9 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 }
 
 //
-// Gets a read's bytes from the disk cache or the server into its locked
-// buffer, waiting for neither. Valid is its length trimmed by Version. Marks
-// the IRP pending, so STATUS_PENDING means a completion owns it, and any other
-// status that none will and the caller completes it. PASSIVE_LEVEL.
-//
-static NTSTATUS ReadUncached(PIRP Irp, PFCB Fcb, const READ_FILE_VERSION* Version, ULONG Valid, BOOLEAN Speculative)
-{
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-    const ULONG64 offset = C_CAST(ULONG64, irpSp->Parameters.Read.ByteOffset.QuadPart);
-    const ULONG length = irpSp->Parameters.Read.Length;
-
-    const NTSTATUS requestStatus = ReadPrepareFile(Fcb);
-
-    if (!NT_SUCCESS(requestStatus))
-    {
-        return requestStatus;
-    }
-
-    DISK_CACHE_KEY cacheKey;
-
-    BlorgDiskCacheNoteFile(Fcb->NonPaged, &Fcb->FullPath, C_CAST(ULONG64, Version->Size.QuadPart), Version->ModifiedTime, &cacheKey);
-
-    IoMarkIrpPending(Irp);
-
-    ULONG runs = 0;
-
-    if (BlorgDiskCacheRead(Irp, &cacheKey, Fcb->NonPaged->FileRequest, offset, length, Valid, &runs, ReadDiskComplete))
-    {
-        return STATUS_PENDING;
-    }
-
-    const NTSTATUS admitStatus = ReadFairAdmit(Irp, Valid, Speculative);
-
-    if (STATUS_SUCCESS != admitStatus)
-    {
-        return admitStatus;
-    }
-
-    if (0 != runs && ReadFromDiskCache(Irp, Fcb, &cacheKey, offset, length, Valid, runs))
-    {
-        return STATUS_PENDING;
-    }
-
-    const NTSTATUS fetchStatus = ReadIssueFetch(Irp, Valid);
-
-    if (STATUS_PENDING != fetchStatus)
-    {
-        ReadFairSettle(Irp);
-    }
-
-    return fetchStatus;
-}
-
-//
 // Counts a cached read whose bytes have been copied, and has the read-ahead
-// policy look at them. PASSIVE_LEVEL, with kernel APCs disabled.
+// policy look at them. PASSIVE_LEVEL, on a file object whose cache map is
+// initialised, which CcSetReadAheadGranularity needs.
 //
 static VOID ReadCachedSucceeded(PIRP Irp, PFCB Fcb, ULONG Length)
 {
@@ -1569,8 +1473,6 @@ static BOOLEAN ReadCachedComplete(PVOID Context)
     PFCB fcb = IoGetCurrentIrpStackLocation(irp)->FileObject->FsContext;
     const NTSTATUS status = irp->IoStatus.Status;
 
-    FsRtlEnterFileSystem();
-
     if (NT_SUCCESS(status))
     {
         BLORGFS_STAT_INC(ReadsCachedAsync);
@@ -1582,25 +1484,22 @@ static BOOLEAN ReadCachedComplete(PVOID Context)
     ReadRecordUserLatency(fcb, C_CAST(LONG64, C_CAST(ULONG_PTR, irp->Tail.Overlay.DriverContext[3])));
     BlorgCompleteRequest(irp, status, IO_DISK_INCREMENT);
 
-    FsRtlExitFileSystem();
-
     return TRUE;
 }
 
 //
 // Has the cache manager finish a cached read that missed, so no thread
-// waits for the pages. STATUS_PENDING means a completion owns the IRP;
-// anything else, that none ever will, and the caller completes it.
+// waits for the pages. STATUS_PENDING means ReadCachedComplete owns the
+// IRP; anything else, that it never will, and the caller finishes the read.
 //
 // TRUE from CcAsyncCopyRead means it has taken the read, and the completion
 // runs on another thread, possibly before the call returns. FALSE means it
-// has not, and the read is fetched into its own buffer as an uncached one is,
-// since a copy here would wait for the network. It accepts a locked MDL
+// has not, and the read is copied here, waiting. It accepts a locked MDL
 // and leaves it locked (measured, not documented), so the buffer is locked
 // here, in the requester's context, and unlocked with the IRP. It copies to
 // the locked pages' system address.
 //
-static NTSTATUS ReadCachedAsync(PIRP Irp, PFCB Fcb, PFILE_OBJECT FileObject, PLARGE_INTEGER Offset, ULONG Length)
+static NTSTATUS ReadCachedAsync(PIRP Irp, PFILE_OBJECT FileObject, PLARGE_INTEGER Offset, ULONG Length)
 {
     NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql());
 
@@ -1628,33 +1527,27 @@ static NTSTATUS ReadCachedAsync(PIRP Irp, PFCB Fcb, PFILE_OBJECT FileObject, PLA
 
     IoMarkIrpPending(Irp);
 
-    BOOLEAN taken = FALSE;
-    NTSTATUS result = STATUS_SUCCESS;
+    NTSTATUS result = STATUS_PENDING;
 
     __try
     {
-        taken = CcAsyncCopyRead(FileObject, Offset, Length, FALSE, buffer, &Irp->IoStatus, Irp->Tail.Overlay.Thread, &async->Cc);
+        if (!CcAsyncCopyRead(FileObject, Offset, Length, FALSE, buffer, &Irp->IoStatus, Irp->Tail.Overlay.Thread, &async->Cc))
+        {
+            CcCopyReadEx(FileObject, Offset, Length, TRUE, buffer, &Irp->IoStatus, Irp->Tail.Overlay.Thread);
+            result = Irp->IoStatus.Status;
+        }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
         result = GetExceptionCode();
     }
 
-    if (taken)
+    if (STATUS_PENDING != result)
     {
-        return STATUS_PENDING;
+        ExFreePool(async);
     }
 
-    ExFreePool(async);
-
-    if (!NT_SUCCESS(result))
-    {
-        return result;
-    }
-
-    const READ_FILE_VERSION version = ReadSnapshotFile(Fcb);
-
-    return ReadUncached(Irp, Fcb, &version, Length, FALSE);
+    return result;
 }
 
 //
@@ -1708,9 +1601,7 @@ static NTSTATUS ReadCachedAsync(PIRP Irp, PFCB Fcb, PFILE_OBJECT FileObject, PLA
 // misses blocks in CcCopyReadEx on the caller's own thread. Any other, and
 // one on a system worker whoever asked, is finished by the cache manager when
 // its pages arrive (ReadCachedAsync), so no thread of anyone's is held for a
-// network round trip. An MDL read is the exception: CcMdlRead has no form that
-// does not wait, so it waits wherever it runs, and one an oplock break parked
-// runs on a system worker.
+// network round trip.
 //
 // Paging reads advance this reader's stream tracker and then go straight
 // to a direct fetch. Lookahead is Cc's alone: it reads ahead of the
@@ -1810,7 +1701,8 @@ static NTSTATUS ReadCachedAsync(PIRP Irp, PFCB Fcb, PFILE_OBJECT FileObject, PLA
 // causes. A cached read is the application asking for bytes, which is the
 // denominator the policy compares fetches against. It is counted, and the
 // policy evaluated, on the cached path rather than at the fetch site,
-// because that path runs at PASSIVE_LEVEL, which ReadSetGranularity needs.
+// because that path runs at PASSIVE_LEVEL with the file object's cache map
+// initialised, which CcSetReadAheadGranularity needs.
 //
 NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
@@ -1963,7 +1855,51 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             }
         }
 
-        return ReadUncached(Irp, fcb, &version, realLength, speculative);
+        const NTSTATUS requestStatus = ReadPrepareFile(fcb);
+
+        if (!NT_SUCCESS(requestStatus))
+        {
+            return requestStatus;
+        }
+
+        DISK_CACHE_KEY cacheKey;
+
+        BlorgDiskCacheNoteFile(
+            fcb->NonPaged,
+            &fcb->FullPath,
+            C_CAST(ULONG64, version.Size.QuadPart),
+            version.ModifiedTime,
+            &cacheKey);
+
+        IoMarkIrpPending(Irp);
+
+        ULONG runs = 0;
+
+        if (BlorgDiskCacheRead(Irp, &cacheKey, fcb->NonPaged->FileRequest, C_CAST(ULONG64, startingByte.QuadPart), bytesLength, realLength, &runs, ReadDiskComplete))
+        {
+            return STATUS_PENDING;
+        }
+
+        NTSTATUS admitStatus = ReadFairAdmit(Irp, realLength, speculative);
+
+        if (STATUS_SUCCESS != admitStatus)
+        {
+            return admitStatus;
+        }
+
+        if (0 != runs && ReadFromDiskCache(Irp, fcb, &cacheKey, C_CAST(ULONG64, startingByte.QuadPart), bytesLength, realLength, runs))
+        {
+            return STATUS_PENDING;
+        }
+
+        NTSTATUS fetchStatus = ReadIssueFetch(Irp, realLength);
+
+        if (STATUS_PENDING != fetchStatus)
+        {
+            ReadFairSettle(Irp);
+        }
+
+        return fetchStatus;
     }
 
     if (!IrpSp->FileObject->PrivateCacheMap)
@@ -1972,8 +1908,12 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
         CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, fcb);
 
-        if (0 != global.ReadAheadGranularity && ReadSetGranularity(fcb, IrpSp->FileObject, global.ReadAheadGranularity))
+        if (0 != global.ReadAheadGranularity)
         {
+            PCCB ccb = IrpSp->FileObject->FsContext2;
+
+            CcSetReadAheadGranularity(IrpSp->FileObject, global.ReadAheadGranularity);
+            ccb->ReadAheadGranularity = global.ReadAheadGranularity;
             fcb->ReadAheadFetchedBytes = 0;
             fcb->ReadAheadConsumedBytes = 0;
         }
@@ -2009,7 +1949,12 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
                 &Irp->IoStatus,
                 Irp->Tail.Overlay.Thread))
             {
-                return ReadCachedAsync(Irp, fcb, IrpSp->FileObject, &startingByte, realLength);
+                result = ReadCachedAsync(Irp, IrpSp->FileObject, &startingByte, realLength);
+
+                if (STATUS_SUCCESS != result)
+                {
+                    return result;
+                }
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
