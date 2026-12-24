@@ -21,6 +21,10 @@
 // shared-oplock grants already consult FileLock, so a dead handle's
 // locks must not outlive it once IRP_MJ_LOCK_CONTROL lands.
 //
+// The handle's cache map is torn down under the resource too, as fastfat
+// does: a read of the handle can still be finishing, and may be about to
+// change the map's read-ahead granule (ReadSetGranularity, Read.c).
+//
 static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
 {
     PFILE_OBJECT fileObject = IrpSp->FileObject;
@@ -32,14 +36,6 @@ static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT
     switch (GET_NODE_TYPE(node))
     {
         case BLORGFS_FCB_SIGNATURE:
-        {
-            if (fileObject->PrivateCacheMap)
-            {
-                CcUninitializeCacheMap(fileObject, NULL, NULL);
-            }
-
-            __fallthrough;
-        }
         case BLORGFS_DCB_SIGNATURE:
         case BLORGFS_ROOT_DCB_SIGNATURE:
         {
@@ -48,6 +44,11 @@ static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT
 
             if (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node))
             {
+                if (fileObject->PrivateCacheMap)
+                {
+                    CcUninitializeCacheMap(fileObject, NULL, NULL);
+                }
+
                 C_CAST(PFCB, node)->UncleanCount--;
                 FsRtlFastUnlockAll(&C_CAST(PFCB, node)->FileLock, fileObject, IoGetRequestorProcess(Irp), NULL);
             }

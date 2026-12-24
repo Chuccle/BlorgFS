@@ -36,19 +36,23 @@
 
 VOID CcInitializeCacheMap(PFILE_OBJECT F, PCC_FILE_SIZES S, BOOLEAN P, PCACHE_MANAGER_CALLBACKS C, PVOID Ctx)
 {
-    (void)F; (void)S; (void)P; (void)C; (void)Ctx;
+    (void)S; (void)P; (void)C; (void)Ctx;
+    F->PrivateCacheMap = F;
 }
 
 BOOLEAN CcUninitializeCacheMap(PFILE_OBJECT F, PLARGE_INTEGER T, PVOID E)
 {
-    (void)F; (void)T; (void)E;
+    (void)T; (void)E;
+    F->PrivateCacheMap = NULL;
     return TRUE;
 }
 
 //
 // Cc keeps the read-ahead granule in each file object's private cache map,
 // which the model does not have, so what the driver last told it is kept
-// here instead, for the first eight file objects a test reads through.
+// here instead, for the first eight file objects a test reads through. The
+// real one writes through PrivateCacheMap without looking, so a call without
+// a cache map is reported.
 //
 #define SHIM_READ_AHEAD_FILES 8
 
@@ -63,6 +67,11 @@ static volatile LONG ShimReadAheadGranularitySetCount = 0;
 VOID CcSetReadAheadGranularity(PFILE_OBJECT F, ULONG G)
 {
     InterlockedIncrement(&ShimReadAheadGranularitySetCount);
+
+    if (!F->PrivateCacheMap)
+    {
+        KmReportViolation(KmViolationLifetime, "CcSetReadAheadGranularity on a file object with no cache map");
+    }
 
     for (ULONG i = 0; i < SHIM_READ_AHEAD_FILES; ++i)
     {

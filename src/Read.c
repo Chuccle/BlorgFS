@@ -658,6 +658,35 @@ static VOID ReadFairGiveBack(ULONG Fetches)
 }
 
 //
+// Tells Cc this handle's read-ahead granule, and returns whether it did. The
+// granule is in the handle's private cache map, which Cc writes without
+// looking for one, and a handle can be cleaned up while a read of it is still
+// finishing. So the map is checked and written under the FCB resource, which
+// cleanup holds to tear it down (CleanupVolume).
+//
+// Cc holds the resource shared while it reads ahead, so another handle's open
+// or cleanup may be queued for it behind the network. Passing those waiters
+// (ExAcquireSharedStarveExclusive) keeps this from waiting there with them.
+//
+static BOOLEAN ReadSetGranularity(PFCB Fcb, PFILE_OBJECT FileObject, ULONG Granularity)
+{
+    NT_ASSERT(KeAreApcsDisabled());
+    ExAcquireSharedStarveExclusive(Fcb->Header.Resource, TRUE);
+
+    const BOOLEAN mapped = (NULL != FileObject->PrivateCacheMap);
+
+    if (mapped)
+    {
+        CcSetReadAheadGranularity(FileObject, Granularity);
+        C_CAST(PCCB, FileObject->FsContext2)->ReadAheadGranularity = Granularity;
+    }
+
+    ExReleaseResourceLite(Fcb->Header.Resource);
+
+    return mapped;
+}
+
+//
 // Re-tunes Cc's read-ahead granularity for this file from what the reader
 // has actually been doing.
 //
@@ -727,10 +756,9 @@ static VOID ReadFairGiveBack(ULONG Fetches)
 // configuration that raised the start above that maximum keeps its own
 // value as the ceiling rather than being quietly clamped down.
 //
-// PASSIVE_LEVEL, on a file object whose cache map is initialised -- the
-// caller is the cached-read path, which has both. CcSetReadAheadGranularity
-// is re-callable on a live file object; that is not documented and was
-// measured before this was built ("Evidence trail" in AGENTS.md).
+// PASSIVE_LEVEL, with kernel APCs disabled. CcSetReadAheadGranularity is
+// re-callable on a live file object; that is not documented and was measured
+// before this was built ("Evidence trail" in AGENTS.md).
 //
 static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
 {
@@ -823,14 +851,10 @@ static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
         ? ((current > PAGE_SIZE) ? (current / 2) : PAGE_SIZE)
         : ((current < ceiling) ? (current * 2) : ceiling);
 
-    if (next == current)
+    if (next == current || !ReadSetGranularity(Fcb, FileObject, next))
     {
         return;
     }
-
-    ccb->ReadAheadGranularity = next;
-
-    CcSetReadAheadGranularity(FileObject, next);
 
     if (next < current)
     {
@@ -934,8 +958,7 @@ static PFCB ReadFileFcb(const FILE_OBJECT* FileObject)
 // synchronous reads of a cached file never become an IRP at all -- so the
 // policy has to count them or its denominator is a small unrepresentative
 // slice and every file looks like pure waste. FsRtlCopyRead returning TRUE
-// means the cache map is initialised and this ran at PASSIVE_LEVEL, which
-// is what CcSetReadAheadGranularity needs.
+// means this ran at PASSIVE_LEVEL, which ReadAdaptGranularity needs.
 //
 BOOLEAN BlorgFastIoRead(
     PFILE_OBJECT FileObject,
@@ -961,7 +984,10 @@ BOOLEAN BlorgFastIoRead(
         if (fcb)
         {
             fcb->ReadAheadConsumedBytes += IoStatus->Information;
+
+            FsRtlEnterFileSystem();
             ReadAdaptGranularity(fcb, FileObject);
+            FsRtlExitFileSystem();
         }
     }
 
@@ -1443,8 +1469,7 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 
 //
 // Counts a cached read whose bytes have been copied, and has the read-ahead
-// policy look at them. PASSIVE_LEVEL, on a file object whose cache map is
-// initialised, which CcSetReadAheadGranularity needs.
+// policy look at them. PASSIVE_LEVEL, with kernel APCs disabled.
 //
 static VOID ReadCachedSucceeded(PIRP Irp, PFCB Fcb, ULONG Length)
 {
@@ -1490,6 +1515,8 @@ static BOOLEAN ReadCachedComplete(PVOID Context)
     PFCB fcb = IoGetCurrentIrpStackLocation(irp)->FileObject->FsContext;
     const NTSTATUS status = irp->IoStatus.Status;
 
+    FsRtlEnterFileSystem();
+
     if (NT_SUCCESS(status))
     {
         BLORGFS_STAT_INC(ReadsCachedAsync);
@@ -1500,6 +1527,8 @@ static BOOLEAN ReadCachedComplete(PVOID Context)
 
     ReadRecordUserLatency(fcb, C_CAST(LONG64, C_CAST(ULONG_PTR, irp->Tail.Overlay.DriverContext[3])));
     BlorgCompleteRequest(irp, status, IO_DISK_INCREMENT);
+
+    FsRtlExitFileSystem();
 
     return TRUE;
 }
@@ -1718,8 +1747,7 @@ static NTSTATUS ReadCachedAsync(PIRP Irp, PFILE_OBJECT FileObject, PLARGE_INTEGE
 // causes. A cached read is the application asking for bytes, which is the
 // denominator the policy compares fetches against. It is counted, and the
 // policy evaluated, on the cached path rather than at the fetch site,
-// because that path runs at PASSIVE_LEVEL with the file object's cache map
-// initialised, which CcSetReadAheadGranularity needs.
+// because that path runs at PASSIVE_LEVEL, which ReadSetGranularity needs.
 //
 NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
@@ -1925,12 +1953,8 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
         CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, fcb);
 
-        if (0 != global.ReadAheadGranularity)
+        if (0 != global.ReadAheadGranularity && ReadSetGranularity(fcb, IrpSp->FileObject, global.ReadAheadGranularity))
         {
-            PCCB ccb = IrpSp->FileObject->FsContext2;
-
-            CcSetReadAheadGranularity(IrpSp->FileObject, global.ReadAheadGranularity);
-            ccb->ReadAheadGranularity = global.ReadAheadGranularity;
             fcb->ReadAheadFetchedBytes = 0;
             fcb->ReadAheadConsumedBytes = 0;
         }

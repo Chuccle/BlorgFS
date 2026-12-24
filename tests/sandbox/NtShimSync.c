@@ -424,12 +424,12 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
     return TRUE;
 }
 
-BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
+static BOOLEAN EresourceAcquireShared(PERESOURCE Resource, BOOLEAN Wait, BOOLEAN PassWaiters, const char* Api)
 {
     KmSchedAtomicYield();
 
-    KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceSharedLite");
-    ShimRequireApcsDisabled("ExAcquireResourceSharedLite");
+    KmRequireIrqlAtMost(APC_LEVEL, Api);
+    ShimRequireApcsDisabled(Api);
 
     if (KmSchedActive())
     {
@@ -437,7 +437,7 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
         // Decided before KmNoteLockAcquire records this hold, or every
         // caller would appear to hold the resource already.
         //
-        const KM_SCHED_PREDICATE sharable = KmHoldsLock(Resource->Id)
+        const KM_SCHED_PREDICATE sharable = (PassWaiters || KmHoldsLock(Resource->Id))
             ? EresourceSharablePredicate
             : EresourceSharableBehindWaitersPredicate;
 
@@ -474,6 +474,20 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
     }
 
     return TRUE;
+}
+
+BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
+{
+    return EresourceAcquireShared(Resource, Wait, FALSE, "ExAcquireResourceSharedLite");
+}
+
+//
+// Goes ahead of an exclusive acquirer that is only waiting, as the kernel's
+// does.
+//
+BOOLEAN ExAcquireSharedStarveExclusive(PERESOURCE Resource, BOOLEAN Wait)
+{
+    return EresourceAcquireShared(Resource, Wait, TRUE, "ExAcquireSharedStarveExclusive");
 }
 
 VOID ExReleaseResourceLite(PERESOURCE Resource)
