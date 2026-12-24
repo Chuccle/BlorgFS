@@ -153,6 +153,9 @@ VOID SandboxDrainAcquires(VOID);
 // Runs deferred (non-inline) completions until none remain, connects included.
 VOID SandboxDrainCompletions(VOID);
 
+// Whether a deferred connect or completion is waiting to be run.
+BOOLEAN SandboxCompletionsPending(VOID);
+
 // Runs deferred connects and then one other completion, if there is one.
 VOID SandboxCompleteOne(VOID);
 

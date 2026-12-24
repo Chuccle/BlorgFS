@@ -427,11 +427,17 @@ VOID KeInitializeTimer(PKTIMER Timer)
 
 BOOLEAN KeSetTimer(PKTIMER Timer, LARGE_INTEGER DueTime, PKDPC Dpc)
 {
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Timer, sizeof(*Timer), 1);
+
     return KmSetTimer((KM_TIMER*)Timer, DueTime.QuadPart, (KM_DPC*)Dpc);
 }
 
 BOOLEAN KeCancelTimer(PKTIMER Timer)
 {
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Timer, sizeof(*Timer), 1);
+
     return KmCancelTimer((KM_TIMER*)Timer);
 }
 
@@ -439,9 +445,13 @@ BOOLEAN KeCancelTimer(PKTIMER Timer)
 // Events
 ///////////////////////////////////////////////////////////////////////////
 
+static SRWLOCK EventLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE EventSignalled = CONDITION_VARIABLE_INIT;
+
 VOID KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State)
 {
-    Event->Handle = CreateEventW(NULL, (NotificationEvent == Type), State, NULL);
+    Event->AutoReset = (SynchronizationEvent == Type);
+    Event->Signalled = State;
 }
 
 LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
@@ -449,58 +459,119 @@ LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
     (void)Increment;
     (void)Wait;
 
-    KmSchedNoteFootprint(Event, sizeof(*Event), 1);
-    SetEvent(Event->Handle);
-    return 0;
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Event, 1, 1);
+
+    AcquireSRWLockExclusive(&EventLock);
+    const LONG previous = Event->Signalled;
+    Event->Signalled = 1;
+    ReleaseSRWLockExclusive(&EventLock);
+    WakeAllConditionVariable(&EventSignalled);
+
+    KmSchedNoteRelease(Event);
+
+    return previous;
 }
 
 VOID KeClearEvent(PKEVENT Event)
 {
-    KmSchedNoteFootprint(Event, sizeof(*Event), 1);
-    ResetEvent(Event->Handle);
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Event, 1, 1);
+
+    AcquireSRWLockExclusive(&EventLock);
+    Event->Signalled = 0;
+    ReleaseSRWLockExclusive(&EventLock);
+}
+
+static int EventSignalledPredicate(void* Context)
+{
+    return 0 != ((PKEVENT)Context)->Signalled;
+}
+
+static void EventClaim(void* Context)
+{
+    PKEVENT event = (PKEVENT)Context;
+
+    KmSchedNoteAcquire(event);
+
+    if (event->AutoReset)
+    {
+        event->Signalled = 0;
+    }
 }
 
 //
-// A real wait, because the drain paths under test are genuinely
-// cross-thread: the completion that satisfies the wait runs on the
-// transport thread. Waiting for real is what makes a quiescence test
-// mean something.
+// Object is an event, or a system thread, which starts with one
+// (DispatchModel.c).
 //
-NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PVOID Timeout)
+// A wait with a timeout polls: it is answered as things stand when it is
+// reached. Under exploration that loses nothing, since the schedules where
+// the signal comes first are explored too, but a body must not leave a loop
+// of such waits with nothing to end it. A wait without one blocks, as a step
+// of the exploration or for real.
+//
+NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
 {
     (void)Reason;
     (void)Mode;
     (void)Alertable;
-    (void)Timeout;
+
+    PKEVENT event = (PKEVENT)Object;
 
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeWaitForSingleObject");
 
     if (KmSchedActive())
     {
-        //
-        // A real wait would park the host thread with every modelled
-        // fiber on it: nothing could ever signal the event. No explored
-        // body waits today; fail loudly rather than hang if one appears.
-        //
-        KmReportViolation(KmViolationLifetime,
-            "KeWaitForSingleObject under systematic exploration");
+        KmSchedAtomicYield();
+        KmSchedNoteFootprint(event, 1, 1);
+
+        if (Timeout && !event->Signalled)
+        {
+            return STATUS_TIMEOUT;
+        }
+
+        KmSchedWaitUntilClaim(EventSignalledPredicate, event, EventClaim, event, "event");
         return STATUS_SUCCESS;
     }
-
-    PKEVENT event = (PKEVENT)Object;
 
     //
     // Bounded rather than INFINITE: a driver bug that never signals
     // should fail the test with a diagnostic, not hang the suite until
     // someone kills it.
     //
-    if (WAIT_OBJECT_0 != WaitForSingleObject(event->Handle, 30000))
+    const ULONGLONG deadline = GetTickCount64() + 30000;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    AcquireSRWLockExclusive(&EventLock);
+
+    while (!event->Signalled)
+    {
+        const ULONGLONG now = GetTickCount64();
+
+        if (Timeout || now >= deadline)
+        {
+            status = STATUS_TIMEOUT;
+            break;
+        }
+
+        SleepConditionVariableSRW(&EventSignalled, &EventLock, (DWORD)(deadline - now), 0);
+    }
+
+    if (STATUS_SUCCESS == status && event->AutoReset)
+    {
+        event->Signalled = 0;
+    }
+
+    ReleaseSRWLockExclusive(&EventLock);
+
+    if (STATUS_SUCCESS != status && !Timeout)
     {
         KmReportViolation(KmViolationLifetime,
             "KeWaitForSingleObject timed out -- a drain never completed");
+        return STATUS_SUCCESS;
     }
 
-    return STATUS_SUCCESS;
+    return status;
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -773,6 +844,9 @@ VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
 //
 BOOLEAN IoCancelIrp(PIRP Irp)
 {
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+
     if (Irp->Freed)
     {
         KmReportViolation(KmViolationLifetime, "IoCancelIrp on a freed IRP -- use after free");

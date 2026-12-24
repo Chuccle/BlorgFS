@@ -228,6 +228,7 @@ void KmRequireIrqlAtMost(unsigned char Max, const char* Api)
 //
 static unsigned char LockOrder[KM_MAX_LOCKS][KM_MAX_LOCKS];
 static const char* LockNames[KM_MAX_LOCKS];
+static const KM_LOCK* SpinLocks[KM_MAX_LOCKS]; // The spin lock that has each id
 static long NextLockId = 0;
 
 //
@@ -365,11 +366,31 @@ void KmResetLockOrder(void)
     LeaveCriticalSection(&OrderCs);
 }
 
+//
+// The id a spin lock had before the driver zeroed the structure it is in and
+// initialised it again, as BlorgDiskCacheIndexInitialize does, or 0. The
+// lock that had it is gone, since this one is where it was.
+//
+static int KmSpinLockIdAt(const KM_LOCK* Lock)
+{
+    const long minted = (NextLockId < KM_MAX_LOCKS) ? NextLockId : KM_MAX_LOCKS - 1;
+
+    for (int id = 1; id <= minted; ++id)
+    {
+        if (Lock == SpinLocks[id])
+        {
+            return id;
+        }
+    }
+
+    return 0;
+}
+
 void KmInitializeLock(KM_LOCK* Lock, const char* Name)
 {
     KmSchedNoteFootprint(Lock, 1, 1);
 
-    const int previousId = Lock->Initialized ? Lock->Id : 0;
+    const int previousId = Lock->Initialized ? Lock->Id : KmSpinLockIdAt(Lock);
 
     memset(Lock, 0, sizeof(*Lock));
     InitializeCriticalSection(&Lock->Cs);
@@ -394,6 +415,7 @@ void KmInitializeLock(KM_LOCK* Lock, const char* Name)
     KmEnsureOrderCs();
     EnterCriticalSection(&OrderCs);
     LockNames[Lock->Id] = Lock->Name;
+    SpinLocks[Lock->Id] = Lock;
     LeaveCriticalSection(&OrderCs);
 }
 
@@ -569,6 +591,7 @@ void KmReleaseLockId(int Id)
     KmClearLockEdges(Id);
 
     LockNames[Id] = NULL;
+    SpinLocks[Id] = NULL;
 
     if (FreeLockIdCount < KM_MAX_LOCKS)
     {
@@ -683,6 +706,8 @@ static void KmSpinLockSharedClaim(void* Context)
 
 unsigned char KmAcquireLock(KM_LOCK* Lock)
 {
+    KmSchedAtomicYield();
+
     KmRequireIrqlAtMost(KM_DISPATCH_LEVEL, "KeAcquireSpinLock");
 
     KM_THREAD_STATE* state = KmThreadState();
@@ -761,6 +786,8 @@ void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql)
 
 void KmAcquireLockShared(KM_LOCK* Lock)
 {
+    KmSchedAtomicYield();
+
     //
     // Push locks are APC_LEVEL-or-below and must be held inside a
     // critical region; the IRQL check is what catches the classic

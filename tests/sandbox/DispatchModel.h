@@ -96,6 +96,8 @@ VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns);
 
 #define OBJ_KERNEL_HANDLE    0x00000200L
 
+typedef VOID KSTART_ROUTINE(PVOID StartContext);
+
 typedef struct _OBJECT_ATTRIBUTES
 {
     ULONG Length;
@@ -122,8 +124,14 @@ typedef struct _OBJECT_ATTRIBUTES
 // thread's handle was asked for as a kernel handle.
 //
 NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG Access, POBJECT_ATTRIBUTES ObjectAttributes,
-    HANDLE ProcessHandle, PVOID ClientId, PVOID StartRoutine, PVOID StartContext);
+    HANDLE ProcessHandle, PVOID ClientId, KSTART_ROUTINE* StartRoutine, PVOID StartContext);
 extern ULONG ShimSystemThreadAttributes;
+
+//
+// Whether anything has taken a reference to the system thread by its handle,
+// as a stop does before it waits for it.
+//
+BOOLEAN ShimSystemThreadReferenced(VOID);
 NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
 
 NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK Access, POBJECT_TYPE Type,

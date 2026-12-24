@@ -316,9 +316,15 @@ VOID CcFlushCache(PVOID S, PLARGE_INTEGER O, ULONG L, PIO_STATUS_BLOCK St)
 // an existing opener did not share, or shares less than an existing
 // opener already holds.
 //
+// The counts are plain fields the caller must serialise, so each routine
+// registers its access: an exploration with race detection on reports two
+// openers whose updates nothing orders.
+//
 VOID IoSetShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 {
     (void)FileObject;
+
+    KmSchedNoteAccess(ShareAccess, 1);
 
     ShareAccess->OpenCount = 1;
     ShareAccess->Readers = (Desired & FILE_READ_DATA) ? 1 : 0;
@@ -336,6 +342,8 @@ NTSTATUS IoCheckShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileO
     const BOOLEAN wantsRead = (BOOLEAN)((Desired & FILE_READ_DATA) != 0);
     const BOOLEAN wantsWrite = (BOOLEAN)((Desired & FILE_WRITE_DATA) != 0);
     const BOOLEAN wantsDelete = (BOOLEAN)((Desired & DELETE) != 0);
+
+    KmSchedNoteAccess(ShareAccess, Update);
 
     if ((wantsRead && ShareAccess->SharedRead < ShareAccess->OpenCount) ||
         (wantsWrite && ShareAccess->SharedWrite < ShareAccess->OpenCount) ||
@@ -364,6 +372,8 @@ NTSTATUS IoCheckShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileO
 VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 {
     (void)FileObject;
+
+    KmSchedNoteAccess(ShareAccess, 1);
 
     if (ShareAccess->OpenCount > 0)
     {
@@ -597,54 +607,97 @@ VOID ExConvertExclusiveToSharedLite(PERESOURCE R)
 VOID ObReferenceObject(PVOID O) { (void)O; }
 VOID ObDereferenceObject(PVOID O) { (void)O; }
 
-NTSTATUS ObReferenceObjectByHandle(HANDLE H, ACCESS_MASK A, POBJECT_TYPE T, KPROCESSOR_MODE M, PVOID* O, PVOID I)
+//
+// The one system thread the driver has at a time, the change feed's. Its
+// handle is its address, and it starts with the event a wait on a thread
+// object waits for. During an exploration's setup it is spawned as one of
+// the explored threads; otherwise it runs nothing and has no handle.
+//
+static struct
 {
-    (void)A; (void)M; (void)I;
+    KEVENT Exited;
+    KSTART_ROUTINE* Routine;
+    PVOID Context;
+    BOOLEAN Referenced;
+} SystemThread;
 
-    //
-    // A file handle is its file object's address (DiskCacheModel.c);
-    // anything else has no object behind it.
-    //
-    if (O)
+static void SystemThreadBody(void* Context)
+{
+    (void)Context;
+
+    const KM_APC_STATE outer = ShimEnterBareThread();
+
+    SystemThread.Routine(SystemThread.Context);
+
+    ShimLeaveBareThread(outer);
+    KeSetEvent(&SystemThread.Exited, 0, FALSE);
+}
+
+ULONG ShimSystemThreadAttributes;
+
+NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG Access, POBJECT_ATTRIBUTES ObjectAttributes,
+    HANDLE ProcessHandle, PVOID ClientId, KSTART_ROUTINE* StartRoutine, PVOID StartContext)
+{
+    (void)Access; (void)ProcessHandle; (void)ClientId;
+
+    ShimSystemThreadAttributes = ObjectAttributes ? ObjectAttributes->Attributes : 0;
+    *ThreadHandle = NULL;
+
+    if (KmSchedActive())
     {
-        *O = (T == *IoFileObjectType) ? (PVOID)H : NULL;
+        KeInitializeEvent(&SystemThread.Exited, NotificationEvent, FALSE);
+        SystemThread.Routine = StartRoutine;
+        SystemThread.Context = StartContext;
+        SystemThread.Referenced = FALSE;
+        *ThreadHandle = (HANDLE)&SystemThread;
+
+        KmSchedSpawn(SystemThreadBody, NULL);
     }
 
-    //
-    // A NULL handle must fail, matching real Windows -- callers (e.g.
-    // ChangeFeed.c's stop, when PsCreateSystemThread's own no-op stub
-    // leaves the thread handle NULL) rely on the failure to
-    // skip a wait on an object that was never created. An unconditional
-    // success here previously produced a NULL PVOID* that
-    // KeWaitForSingleObject then dereferenced.
-    //
-    if (!H)
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus) { return ExitStatus; }
+
+BOOLEAN ShimSystemThreadReferenced(VOID)
+{
+    KmSchedNoteFootprint(&SystemThread.Referenced, 1, 0);
+
+    return SystemThread.Referenced;
+}
+
+//
+// A file handle is its file object's address (DiskCacheModel.c), and a
+// thread handle the thread's. A NULL one fails, as on Windows, which the
+// change feed's stop relies on to skip waiting for a thread that never ran.
+//
+NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK Access, POBJECT_TYPE Type,
+    KPROCESSOR_MODE Mode, PVOID* Object, PVOID HandleInformation)
+{
+    (void)Access; (void)Type; (void)Mode; (void)HandleInformation;
+
+    *Object = (PVOID)Handle;
+
+    if (!Handle)
     {
         return STATUS_INVALID_HANDLE;
     }
 
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS ZwClose(HANDLE H) { (void)H; return STATUS_SUCCESS; }
-
-ULONG ShimSystemThreadAttributes;
-
-NTSTATUS PsCreateSystemThread(PHANDLE T, ULONG A, POBJECT_ATTRIBUTES Ob, HANDLE P, PVOID C, PVOID S, PVOID Ctx)
-{
-    (void)A; (void)P; (void)C; (void)S; (void)Ctx;
-
-    ShimSystemThreadAttributes = Ob ? Ob->Attributes : 0;
-
-    if (T)
+    if ((HANDLE)&SystemThread == Handle)
     {
-        *T = NULL;
+        KmSchedNoteFootprint(&SystemThread.Referenced, 1, 1);
+        SystemThread.Referenced = TRUE;
     }
 
     return STATUS_SUCCESS;
 }
 
-NTSTATUS PsTerminateSystemThread(NTSTATUS S) { return S; }
+NTSTATUS ZwClose(HANDLE Handle)
+{
+    DiskCacheModelClosed(Handle);
+
+    return STATUS_SUCCESS;
+}
 
 //
 // KeQueryPerformanceCounter's backing counter ticks once per call, not

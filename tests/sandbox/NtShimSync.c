@@ -132,6 +132,8 @@ static void PushLockSharedClaim(void* Context)
 
 VOID ExAcquirePushLockExclusive(PEX_PUSH_LOCK Lock)
 {
+    KmSchedAtomicYield();
+
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockExclusive");
     ShimRequireApcsDisabled("ExAcquirePushLockExclusive");
@@ -197,6 +199,8 @@ VOID ExReleasePushLockExclusive(PEX_PUSH_LOCK Lock)
 
 VOID ExAcquirePushLockShared(PEX_PUSH_LOCK Lock)
 {
+    KmSchedAtomicYield();
+
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockShared");
     ShimRequireApcsDisabled("ExAcquirePushLockShared");
@@ -356,6 +360,8 @@ BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource)
 
 BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 {
+    KmSchedAtomicYield();
+
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceExclusiveLite");
     ShimRequireApcsDisabled("ExAcquireResourceExclusiveLite");
 
@@ -420,6 +426,8 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 
 BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
 {
+    KmSchedAtomicYield();
+
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceSharedLite");
     ShimRequireApcsDisabled("ExAcquireResourceSharedLite");
 

@@ -325,6 +325,40 @@ TEST_F(NodeTableTest, ReferencedNodeIsNotReaped)
 }
 
 //
+// A directory can be idle itself, with no handle or pin, while a file
+// beneath it is open. That file's node names it as its parent and is linked
+// into its list of children, so reaping it would leave both dangling. Once
+// the file goes, nothing holds the directory and it is reaped with it.
+//
+TEST_F(NodeTableTest, AnIdleDirectoryWithAChildIsNotReaped)
+{
+    PCOMMON_CONTEXT directory = MakePublishedNode(L"\\a", TRUE);
+    ASSERT_NE(nullptr, directory);
+
+    PCOMMON_CONTEXT child = MakePublishedNode(L"\\a\\b.txt");
+    ASSERT_NE(nullptr, child);
+    ASSERT_EQ(directory, (PCOMMON_CONTEXT)child->ParentDcb);
+
+    InterlockedIncrement64(&child->RefCount);
+
+    BlorgNodeDeferReap(directory);
+    ShimDrainWorkItems();
+
+    UNICODE_STRING name = Path(L"\\a");
+
+    PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&name);
+    ASSERT_EQ(directory, found) << "a directory with an open file beneath it was reaped";
+
+    BlorgNodeUnpin(found);
+    ShimDrainWorkItems();
+
+    BlorgNodeDereference(child);
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&name));
+}
+
+//
 // The deferral claim is a one-shot interlocked gate, so a node cannot be
 // pushed onto the reap list twice -- which would corrupt the singly
 // linked list it is threaded on.

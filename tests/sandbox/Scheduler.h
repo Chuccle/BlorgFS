@@ -346,6 +346,17 @@ void KmSchedWaitUntilClaim(KM_SCHED_PREDICATE Predicate, void* PredicateContext,
 void KmSchedSetAtomicYields(int Enabled);
 
 //
+// The scheduling point before a shared operation, under atomic yields; none
+// otherwise. The interlocked and unlocked-access shims take it themselves.
+// Every lock acquisition, timer and IRP cancellation shim calls it first,
+// so that nothing read without a lock just before is one step with it: a
+// check followed by the acquisition it should have been made under would
+// otherwise never be seen to go stale. A release needs none, since moving
+// it earlier only lets others in sooner.
+//
+void KmSchedAtomicYield(void);
+
+//
 // The ordering each shim below is asked for, as bits: an acquire joins
 // what the write it reads released, a release publishes the writer's
 // clock with its write, and a full fence also orders the access against

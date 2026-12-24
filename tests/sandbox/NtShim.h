@@ -488,9 +488,14 @@ BOOLEAN KeCancelTimer(PKTIMER Timer);
 // Events
 ///////////////////////////////////////////////////////////////////////////
 
+//
+// A flag rather than a Win32 event, so that a wait can also be a step of an
+// exploration.
+//
 typedef struct _KEVENT
 {
-    HANDLE Handle;
+    volatile LONG Signalled;
+    BOOLEAN AutoReset;
 } KEVENT, * PKEVENT;
 
 typedef enum _EVENT_TYPE { NotificationEvent = 0, SynchronizationEvent = 1 } EVENT_TYPE;
@@ -500,7 +505,7 @@ typedef enum _KPROCESSOR_MODE { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 VOID KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State);
 LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait);
 VOID KeClearEvent(PKEVENT Event);
-NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PVOID Timeout);
+NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
 
 //
 // Declared here rather than with the other Rtl/Ke helpers because it
