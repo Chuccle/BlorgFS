@@ -24,6 +24,8 @@ extern "C" {
 }
 
 #include "DeviceKindScope.h"
+#include "SandboxPump.h"
+#include "SchedProof.h"
 
 namespace
 {
@@ -33,106 +35,6 @@ const char kNotFound[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
 const SANDBOX_STEP kNotFoundScript[] =
 {
     { SandboxStepDeliver, (const unsigned char*)kNotFound, sizeof(kNotFound) - 1, STATUS_SUCCESS, FALSE }
-};
-
-//
-// Whether the teardown under proof has returned. One plain variable, so that
-// race detection covers it.
-//
-struct Gone
-{
-    long Marked;
-    long UsedAfter;
-
-    void Mark()
-    {
-        KmSchedNoteAccess(&Marked, 1);
-        Marked = 1;
-    }
-
-    void Use()
-    {
-        KmSchedNoteAccess(&Marked, 0);
-        UsedAfter += Marked;
-    }
-};
-
-//
-// Explores, and holds every proof here to the same standard: exhausted, no
-// deadlock, no race. ASSERT on the deadlock, as an abandoned replay leaves
-// state behind it.
-//
-void Prove(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
-{
-    const int cap = 1000000;
-
-    KmSchedSetAtomicYields(1);
-    KmSchedSetWeakMemory(1);
-    KmSchedSetReduction(1);
-    KmSchedSetRaceDetection(1);
-
-    const KM_SCHED_RESULT result = KmExploreInterleavings(Setup, Teardown, Context, cap);
-    const long races = KmSchedRaceCount();
-
-    KmSchedSetRaceDetection(0);
-    KmSchedSetReduction(0);
-    KmSchedSetWeakMemory(0);
-    KmSchedSetAtomicYields(0);
-
-    ASSERT_EQ(0, result.Deadlocks);
-    EXPECT_EQ(0, result.Truncated) << "a schedule hit the depth cap";
-    EXPECT_LT(result.Schedules, cap) << "hit the schedule cap -- sampled, not exhausted";
-    EXPECT_EQ(0, races);
-
-    printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
-}
-
-//
-// Runs completions and work items as the transport and the system's workers
-// do, and then any I/O to the disk cache's file that was held back, until
-// Finished says no more can come.
-//
-struct Pump
-{
-    int (*Ready)(void* Context);
-    int (*Finished)(void* Context);
-    void (*Serve)(void* Context);
-    void* Context;
-
-    int Pending() const
-    {
-        return (SandboxCompletionsPending() || ShimPendingWorkItems() > 0) && Ready(Context);
-    }
-
-    static int Wake(void* Parameter)
-    {
-        const Pump* pump = (const Pump*)Parameter;
-
-        return pump->Pending() || pump->Finished(pump->Context);
-    }
-
-    static void Claim(void* Parameter)
-    {
-        (void)Parameter;
-    }
-
-    void Run()
-    {
-        for (;;)
-        {
-            KmSchedWaitUntilClaim(Wake, this, Claim, this, "something to complete");
-
-            if (!Pending())
-            {
-                return;
-            }
-
-            Serve(Context);
-            SandboxCompleteOne();
-            ShimDrainWorkItems();
-            DiskCacheModelCompleteHeld();
-        }
-    }
 };
 
 int Always(void* Context)

@@ -43,6 +43,7 @@ extern "C" {
 
 #include "ListingBuilder.h"
 #include "InsertUnderVcb.h"
+#include "SchedProof.h"
 
 namespace
 {
@@ -135,6 +136,11 @@ void PrepareOpener(OpenerState* opener, DispatchProof* proof)
     opener->CloseIrp.StackLocation = &opener->CloseStack;
 }
 
+bool Opened(const OpenerState* opener)
+{
+    return 0 != opener->CreateIrp.CompletionCount && NT_SUCCESS(opener->CreateIrp.IoStatus.Status);
+}
+
 void OpenerThreadA(void* Parameter)
 {
     DispatchProof* proof = (DispatchProof*)Parameter;
@@ -153,10 +159,8 @@ void OpenerThreadB(void* Parameter)
     InterlockedIncrement(&proof->OpenerB.Ran);
 }
 
-void DispatchProofSetup(void* Parameter)
+void DispatchBuild(DispatchProof* proof)
 {
-    DispatchProof* proof = (DispatchProof*)Parameter;
-
     ShimReset();
 
     proof->Volume = StructsModelCreateVolume();
@@ -210,6 +214,13 @@ void DispatchProofSetup(void* Parameter)
 
     PrepareOpener(&proof->OpenerA, proof);
     PrepareOpener(&proof->OpenerB, proof);
+}
+
+void DispatchProofSetup(void* Parameter)
+{
+    DispatchProof* proof = (DispatchProof*)Parameter;
+
+    DispatchBuild(proof);
 
     KmSchedSpawn(OpenerThreadA, proof);
     KmSchedSpawn(OpenerThreadB, proof);
@@ -226,8 +237,8 @@ void DispatchProofTeardown(void* Parameter)
     // actually succeeded" and "what the node's own counters say" can be
     // compared without racing either.
     //
-    const bool succeededA = NT_SUCCESS(proof->OpenerA.CreateIrp.IoStatus.Status);
-    const bool succeededB = NT_SUCCESS(proof->OpenerB.CreateIrp.IoStatus.Status);
+    const bool succeededA = Opened(&proof->OpenerA);
+    const bool succeededB = Opened(&proof->OpenerB);
     const LONG expectedOpens = (succeededA ? 1 : 0) + (succeededB ? 1 : 0);
 
     if (proof->Node)
@@ -337,6 +348,95 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
         << "hit the schedule cap -- sampled, not exhausted";
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
+}
+
+//
+// An open parked by the oplock package, whose holder answers from another
+// thread before the check that parked it has returned. The second pass then
+// runs on a worker while the first still holds the node's resource and pin.
+// The open must be completed once, by the second pass, and the first pass
+// must not touch the IRP again, which the model reports. Nothing holds the
+// node once the first pass lets go of it, so it may be reaped before the
+// second gets to it, which then opens another. The teardown checks the counts
+// of whichever was opened, as it does above.
+//
+struct ParkedOpenProof
+{
+    DispatchProof Dispatch;
+
+    long Unfinished;
+    long AnsweredFirst;
+    long Reaped;
+};
+
+int OpenParked(void* Parameter)
+{
+    (void)Parameter;
+
+    return ShimOplockParked();
+}
+
+void NothingToClaim(void* Parameter)
+{
+    (void)Parameter;
+}
+
+void OplockHolderThread(void* Parameter)
+{
+    ParkedOpenProof* proof = (ParkedOpenProof*)Parameter;
+
+    KmSchedWaitUntilClaim(OpenParked, nullptr, NothingToClaim, nullptr, "an open to be parked");
+
+    ShimAcknowledgeOplockBreak();
+    ShimDrainWorkItems();
+
+    KmSchedNoteFootprint((const void*)&proof->Dispatch.OpenerA.Ran, sizeof(long), 0);
+    proof->AnsweredFirst += (0 == proof->Dispatch.OpenerA.Ran);
+}
+
+void ParkedOpenSetup(void* Parameter)
+{
+    ParkedOpenProof* proof = (ParkedOpenProof*)Parameter;
+
+    DispatchBuild(&proof->Dispatch);
+
+    DIRECTORY_ENTRY_METADATA meta = {};
+    meta.Size = 4096;
+    BlorgPathCacheInsertExists(&proof->Dispatch.Path, &meta, nullptr);
+
+    ShimForceNextOplockCheck(STATUS_PENDING);
+
+    KmSchedSpawn(OpenerThreadA, &proof->Dispatch);
+    KmSchedSpawn(OplockHolderThread, proof);
+}
+
+void ParkedOpenTeardown(void* Parameter)
+{
+    ParkedOpenProof* proof = (ParkedOpenProof*)Parameter;
+    const IRP* irp = &proof->Dispatch.OpenerA.CreateIrp;
+    PCOMMON_CONTEXT opened = C_CAST(PCOMMON_CONTEXT, proof->Dispatch.OpenerA.FileObject.FsContext);
+
+    proof->Reaped += (opened != proof->Dispatch.Node);
+    proof->Dispatch.Node = opened;
+    proof->Unfinished += (1 != irp->CompletionCount || STATUS_SUCCESS != irp->IoStatus.Status);
+
+    DispatchProofTeardown(&proof->Dispatch);
+    BlorgPathCacheCleanup();
+    BlorgPathCacheInit();
+}
+
+TEST_F(DispatchSchedTest, AnOpenParkedByAnOplockIsFinishedOnceHoweverSoonTheHolderAnswers)
+{
+    static ParkedOpenProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(ParkedOpenSetup, ParkedOpenTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Unfinished) << "a parked open was lost, failed or finished twice";
+    EXPECT_EQ(0, proof.Dispatch.Violations) << "the node's counts disagree with the open that succeeded";
+    EXPECT_GT(proof.AnsweredFirst, 0) << "no schedule ran the second pass before the first had returned";
+    EXPECT_GT(proof.Reaped, 0) << "no schedule reaped the node between the passes";
 }
 
 //
