@@ -432,19 +432,9 @@ static void PrintDriverStatistics(const BLORGFS_STATISTICS_RESPONSE& stats)
     printf("\n  reads\n");
     printf("    cached                %12llu\n", t.ReadsCached);
     printf("    paging (inline)       %12llu\n", t.ReadsPagingInline);
-    printf("    posted to FSP         %12llu\n", t.ReadsPosted);
-    //
-    // Clamped, for the reason BlorgStatisticsFetchesActive clamps: the merge
-    // walks processors in order, so a post counted on one and its dispatch
-    // counted on another read later makes dispatches exceed posts globally.
-    // Unsigned subtraction would print that as 2^64.
-    //
-    const unsigned long long queued =
-        (t.FspPosts > t.FspDispatches) ? (t.FspPosts - t.FspDispatches) : 0;
-
-    printf("    FSP posts / dispatch  %12llu / %llu  (%llu still queued, pool %s)\n",
-        t.FspPosts, t.FspDispatches, queued,
-        (t.FspPosts > 0) ? "exercised" : "never queued");
+    printf("    posted, raised irq    %12llu\n", t.ReadsPosted);
+    printf("    all posts to a worker %12llu\n", t.FspPosts);
+    printf("    cached, finished async%12llu\n", t.ReadsCachedAsync);
     printf("    sequential            %12llu  (%.1f%% of paging)\n",
         t.ReadsSequential, SafeRatio(t.ReadsSequential, t.ReadsPagingInline));
     printf("    end-of-file           %12llu\n", t.ReadsEndOfFile);
@@ -890,8 +880,8 @@ static bool CollectStreamFiles(
 // dropping to whatever the link will give it. That is the point: a player
 // that cannot keep up stutters, it does not renegotiate its bitrate.
 //
-// Shared by play, demux and streams so that "paced" means one thing across
-// all three, and so a workload gains a deadline by holding one of these
+// Shared by demux and streams so that "paced" means one thing across
+// both, and so a workload gains a deadline by holding one of these
 // rather than by growing its own copy of the arithmetic.
 //
 struct Pacer
@@ -1070,9 +1060,8 @@ static void PacerReport(const Pacer* pacer, unsigned long kbPerSecond, DWORD blo
 // yielding 0 when there is none.
 //
 // Scanned by name rather than taken as another positional, because both
-// demux and streams already end in name-matched flags at fixed indices and
-// Measure-BlorgReadAhead.ps1 passes --report into one of those slots.
-// Inserting a positional would silently re-map what existing callers mean.
+// demux and streams already end in name-matched flags at fixed indices, and
+// inserting a positional would silently re-map what existing callers mean.
 //
 static unsigned long ParsePaceKbPerSecond(int argc, wchar_t** argv, int from)
 {
@@ -1101,6 +1090,33 @@ static double Percentile(std::vector<double>& sorted, double fraction)
     size_t index = static_cast<size_t>(fraction * static_cast<double>(sorted.size() - 1));
 
     return sorted[index];
+}
+
+//
+// Below this many samples a p99 is one of the ten worst reads of the run,
+// and moves by whatever that one read happened to hit.
+//
+static const size_t kSamplesForTail = 1000;
+
+//
+// The latency lines every concurrent workload prints, one per percentile so
+// that a script can pick one out. Sorts what it is given.
+//
+static void PrintLatencies(std::vector<double>* latencies)
+{
+    std::sort(latencies->begin(), latencies->end());
+
+    printf("    latency p1            %12.3f ms\n", Percentile(*latencies, 0.01));
+    printf("    latency p50           %12.3f ms\n", Percentile(*latencies, 0.50));
+    printf("    latency p90           %12.3f ms\n", Percentile(*latencies, 0.90));
+    printf("    latency p95           %12.3f ms\n", Percentile(*latencies, 0.95));
+    printf("    latency p99           %12.3f ms\n", Percentile(*latencies, 0.99));
+    printf("    latency max           %12.3f ms\n", latencies->empty() ? 0.0 : latencies->back());
+
+    if (latencies->size() < kSamplesForTail)
+    {
+        printf("    [NOTE] %zu samples: too few for the p99 to be repeatable\n", latencies->size());
+    }
 }
 
 //
@@ -1469,8 +1485,6 @@ static bool RunStreams(
         all.insert(all.end(), results[i].LatenciesMs.begin(), results[i].LatenciesMs.end());
     }
 
-    std::sort(all.begin(), all.end());
-
     printf("\n  per-stream (%lu streams)\n", streamCount);
     printf("    aggregate             %12.2f MB/s\n",
         (static_cast<double>(total) / (1024.0 * 1024.0)) / elapsed);
@@ -1509,10 +1523,7 @@ static bool RunStreams(
         printf("    streams that missed   %12lu of %lu\n", starved, streamCount);
     }
     printf("    reads                 %12zu\n", all.size());
-    printf("    latency p50           %12.3f ms\n", Percentile(all, 0.50));
-    printf("    latency p95           %12.3f ms\n", Percentile(all, 0.95));
-    printf("    latency p99           %12.3f ms\n", Percentile(all, 0.99));
-    printf("    latency max           %12.3f ms\n", all.empty() ? 0.0 : all.back());
+    PrintLatencies(&all);
 
     *bytesOut = total;
     *secondsOut = elapsed;
@@ -1929,152 +1940,21 @@ static bool RunDemux(
 }
 
 //
-// A consumer with a deadline, which is the workload this harness did not
-// have. Every other mode here reads flat out, and a reader going flat out
-// is permanently at the read-ahead frontier: it consumes each granule the
-// instant Cc produces it, so it is maximally exposed to fetch latency and
-// the "over one frame" figure reported for it is hypothetical. A player is
-// normally behind the frontier, which is the condition under which the
-// driver was seen issuing 67 ms fetches while the reader saw 0.11 ms.
-//
-// Blocks are read on a fixed schedule rather than as fast as they arrive.
-// Block n is due at start + (n+1) * blockSize / rate, and the metric is how
-// many blocks missed their due time and by how much -- a viewer's hitch,
-// measured against a deadline that exists, rather than a read that happened
-// to take longer than a frame interval on a reader with no deadline.
-//
-// Choose blockSize and rate together so the interval is a frame: 64 KB at
-// 1536 KB/s is 41.67 ms, which is 24 fps at roughly a Blu-ray bitrate.
-//
-// A player that falls behind does not skip forward to catch up, and neither
-// does this: the schedule is absolute from the start, so sustained lateness
-// accumulates and shows up as a growing miss count instead of being hidden
-// by a reader that quietly drops its rate to whatever the link can deliver.
-//
-static bool RunPlayback(
-    const wchar_t* path,
-    unsigned long kbPerSecond,
-    DWORD blockSize,
-    double seconds,
-    unsigned long long* bytesOut,
-    double* secondsOut)
-{
-    HANDLE file = CreateFileW(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-
-    if (INVALID_HANDLE_VALUE == file)
-    {
-        PrintLastError("open workload file");
-        return false;
-    }
-
-    LARGE_INTEGER fileSize;
-
-    if (!GetFileSizeEx(file, &fileSize))
-    {
-        PrintLastError("GetFileSizeEx");
-        CloseHandle(file);
-        return false;
-    }
-
-    unsigned char* buffer = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, blockSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-
-    if (nullptr == buffer)
-    {
-        PrintLastError("VirtualAlloc");
-        CloseHandle(file);
-        return false;
-    }
-
-    Pacer pacer;
-
-    if (!PacerInit(&pacer, blockSize, kbPerSecond, 0.0))
-    {
-        VirtualFree(buffer, 0, MEM_RELEASE);
-        CloseHandle(file);
-        return false;
-    }
-
-    unsigned long long total = 0;
-    long long offset = 0;
-
-    Sampler sampler;
-    SamplerInit(&sampler, 0.25);
-
-    while (PacerElapsed(&pacer) < seconds)
-    {
-        if (offset + static_cast<long long>(blockSize) > fileSize.QuadPart)
-        {
-            offset = 0;
-        }
-
-        const double due = PacerDue(&pacer);
-
-        OVERLAPPED overlapped = {};
-        overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFF);
-        overlapped.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFF);
-
-        DWORD read = 0;
-
-        if (!SamplerRead(&sampler, file, buffer, blockSize, &read, &overlapped))
-        {
-            PrintLastError("ReadFile");
-            break;
-        }
-
-        if (0 == read)
-        {
-            break;
-        }
-
-        offset += read;
-        total += read;
-
-        PacerComplete(&pacer, due);
-        PacerWait(&pacer);
-    }
-
-    const double ran = PacerElapsed(&pacer);
-
-    PacerReport(&pacer, kbPerSecond, blockSize);
-    PacerDestroy(&pacer);
-    VirtualFree(buffer, 0, MEM_RELEASE);
-    CloseHandle(file);
-
-    *bytesOut = total;
-    *secondsOut = ran;
-
-    SamplerReport(&sampler, "playback");
-
-    return true;
-}
-
-//
 // Two handles on ONE file, with patterns that want opposite granules.
 //
-// The read-ahead policy keeps its state on the FCB, which every handle to a
-// file shares, while Cc keeps the granularity itself in each handle's
-// PrivateCacheMap. The reasoning for that split is in Structs.h; what it
-// predicts is a hazard this workload exists to look for. One handle's
-// verdict is applied to whichever file object closed the window, so a copy
-// that grows the shared verdict and a seeking reader that shrinks it are
-// writing to one number and reading it back for different consumers.
+// The read-ahead policy judges a window kept on the FCB, which every handle
+// to a file shares, against a granule kept on each handle's CCB (Structs.h).
+// When both were the file's, a copy that grew the granule and a seeking
+// reader that shrank it were writing one number for each other. This is the
+// workload that shows it.
 //
 // The greedy half is always a sequential reader going flat out -- the copy.
-// The other half is the argument: another copy (same workload, so the two
-// should agree), a bursty demuxer (opposite, and the pattern a large
-// granule punishes), or a paced player (opposite, and the one with a
+// The other half is the argument: another copy, a bursty demuxer (the
+// pattern a large granule punishes), or a paced player (the one with a
 // deadline to miss).
 //
 // Each half reports its own throughput, and the driver's grow and shrink
-// counts say whether the shared verdict moved at all.
+// counts say whether any granule moved at all.
 //
 enum class CompeteMode
 {
@@ -2604,6 +2484,592 @@ static bool RunMetadata(
     return true;
 }
 
+//
+// Depth random buffered reads in flight at once from one thread, each
+// replaced as it completes. This is the only mode in which a read may not
+// wait in its caller. Buffered, so a miss is the cache manager's to finish.
+//
+// The time spent in ReadFile is reported apart from how long the reads
+// take: a driver that waits in the call shows it there, and one that
+// finishes misses on a few threads shows it as latency growing with Depth.
+//
+// Reads that complete in the first warmupSeconds are left out of every
+// result, secondsOut included.
+//
+struct OverlappedResult
+{
+    std::vector<double> LatenciesMs;
+    std::vector<double> CallsMs;
+    unsigned long long Pended;
+    unsigned long long Bytes;
+    double Seconds;
+};
+
+static bool OverlappedReads(
+    const wchar_t* path,
+    DWORD blockSize,
+    unsigned long depth,
+    double warmupSeconds,
+    double runSeconds,
+    OverlappedResult* result)
+{
+    struct Slot
+    {
+        OVERLAPPED Overlapped;
+        LARGE_INTEGER Issued;
+        std::vector<unsigned char> Buffer;
+    };
+
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED, nullptr);
+
+    if (INVALID_HANDLE_VALUE == file)
+    {
+        PrintLastError("open workload file");
+        return false;
+    }
+
+    LARGE_INTEGER fileSize;
+    HANDLE port = CreateIoCompletionPort(file, nullptr, 0, 1);
+
+    if (!port || !GetFileSizeEx(file, &fileSize) || fileSize.QuadPart < static_cast<long long>(blockSize))
+    {
+        PrintLastError("completion port or file size");
+        if (port) { CloseHandle(port); }
+        CloseHandle(file);
+        return false;
+    }
+
+    const unsigned long long blocks = fileSize.QuadPart / blockSize;
+    std::vector<Slot> slots(depth);
+    LARGE_INTEGER start;
+    LARGE_INTEGER now;
+    LARGE_INTEGER frequency;
+
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+
+    const double toMs = 1000.0 / static_cast<double>(frequency.QuadPart);
+    const double warmupMs = warmupSeconds * 1000.0;
+    const double endMs = warmupMs + (runSeconds * 1000.0);
+    unsigned long inFlight = 0;
+    bool ok = true;
+
+    auto issue = [&](Slot* slot)
+    {
+        const unsigned long long random = (static_cast<unsigned long long>(rand()) << 15) | static_cast<unsigned long long>(rand());
+        const unsigned long long offset = (random % blocks) * blockSize;
+
+        slot->Overlapped = {};
+        slot->Overlapped.Offset = static_cast<DWORD>(offset);
+        slot->Overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
+
+        QueryPerformanceCounter(&slot->Issued);
+        const BOOL done = ReadFile(file, slot->Buffer.data(), blockSize, nullptr, &slot->Overlapped);
+        const DWORD error = done ? ERROR_SUCCESS : GetLastError();
+        QueryPerformanceCounter(&now);
+
+        if (!done && ERROR_IO_PENDING != error)
+        {
+            SetLastError(error);
+            PrintLastError("ReadFile (overlapped)");
+            ok = false;
+            return;
+        }
+
+        if (static_cast<double>(now.QuadPart - start.QuadPart) * toMs >= warmupMs)
+        {
+            result->CallsMs.push_back(static_cast<double>(now.QuadPart - slot->Issued.QuadPart) * toMs);
+            result->Pended += done ? 0 : 1;
+        }
+
+        ++inFlight;
+    };
+
+    for (Slot& slot : slots)
+    {
+        slot.Buffer.resize(blockSize);
+        issue(&slot);
+    }
+
+    while (inFlight > 0)
+    {
+        DWORD bytes = 0;
+        ULONG_PTR key = 0;
+        OVERLAPPED* overlapped = nullptr;
+        const BOOL read = GetQueuedCompletionStatus(port, &bytes, &key, &overlapped, INFINITE);
+
+        if (!overlapped)
+        {
+            PrintLastError("GetQueuedCompletionStatus");
+            return false;
+        }
+
+        --inFlight;
+        QueryPerformanceCounter(&now);
+
+        if (!read)
+        {
+            PrintLastError("overlapped read");
+            ok = false;
+        }
+
+        Slot* slot = CONTAINING_RECORD(overlapped, Slot, Overlapped);
+        const double elapsedMs = static_cast<double>(now.QuadPart - start.QuadPart) * toMs;
+
+        if (elapsedMs >= warmupMs)
+        {
+            result->LatenciesMs.push_back(static_cast<double>(now.QuadPart - slot->Issued.QuadPart) * toMs);
+            result->Bytes += bytes;
+        }
+
+        if (ok && elapsedMs < endMs)
+        {
+            issue(slot);
+        }
+    }
+
+    CloseHandle(port);
+    CloseHandle(file);
+
+    result->Seconds = (static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(frequency.QuadPart)) - warmupSeconds;
+
+    return ok;
+}
+
+static void PrintCalls(const char* label, OverlappedResult* result)
+{
+    PrintLatencies(&result->LatenciesMs);
+    std::sort(result->CallsMs.begin(), result->CallsMs.end());
+
+    printf("    %-21s %12.3f / %.3f / %.3f ms\n", label,
+        Percentile(result->CallsMs, 0.50), Percentile(result->CallsMs, 0.99),
+        result->CallsMs.empty() ? 0.0 : result->CallsMs.back());
+}
+
+static bool RunOverlapped(
+    const wchar_t* path,
+    DWORD blockSize,
+    unsigned long depth,
+    double runSeconds,
+    unsigned long long* bytesOut,
+    double* secondsOut)
+{
+    OverlappedResult result = {};
+    const bool ok = OverlappedReads(path, blockSize, depth, 0.0, runSeconds, &result);
+
+    printf("\n  overlapped (%lu in flight)\n", depth);
+    printf("    reads                 %12zu  (%llu pended)\n", result.LatenciesMs.size(), result.Pended);
+    PrintCalls("call p50/p99/max", &result);
+
+    *bytesOut = result.Bytes;
+    *secondsOut = result.Seconds;
+
+    return ok;
+}
+
+//
+// Different kinds of reader at the same time, each with its own
+// percentiles. A copy's reads outnumber a player's fifty to one, so a
+// pooled p99 is the copy's.
+//
+//   player      64 KB sequential on a schedule, with missed deadlines
+//   copy        1 MB sequential, flat out
+//   random      4 KB at random offsets, flat out, one at a time
+//   overlapped  64 KB at random offsets, many in flight from one thread
+//   open        open a file never opened before, read 4 KB, close
+//
+// Opens are issued to a schedule and timed from when each was due. Timed
+// from issue, an open that stalls for a second delays the twenty behind it
+// and counts as one slow open. One thread opens them in turn, so once an
+// open takes longer than its interval that time is mostly the queue; "open
+// alone" is the open itself, from issue.
+//
+// Players and opens run above the others' priority, as a media player's
+// threads do. At equal priority a paced thread wakes on time and then waits
+// out another reader's quantum, long on Windows Server: a player with a p99
+// read of 2.7 ms missed 45% of its 41 ms deadlines. LateWakes counts the
+// blocks where that still happened.
+//
+// The first kBlendWarmupSeconds are dropped: every reader opens its file
+// and Cc finds its pattern in them.
+//
+static const double kBlendWarmupSeconds = 1.0;
+static const unsigned long kBlendPlayerKbPerSecond = 1536;
+
+enum BlendKind
+{
+    BlendPlayer,
+    BlendCopy,
+    BlendRandom,
+    BlendOverlapped,
+    BlendOpen,
+    BlendKinds
+};
+
+static const wchar_t* const kBlendNames[BlendKinds] = { L"player", L"copy", L"random", L"overlapped", L"open" };
+
+struct BlendContext
+{
+    BlendKind Kind;
+    std::wstring Path;                     // unused by BlendOpen
+    const std::vector<std::wstring>* Opens; // BlendOpen's files, each opened once
+    unsigned long Amount;                  // BlendOverlapped: depth; BlendOpen: opens a second
+    double Seconds;
+    double Phase;                          // where in its interval a player's schedule sits
+    OverlappedResult Result;               // CallsMs: BlendOpen, the open from issue; Pended is BlendOverlapped's alone
+    unsigned long long Missed;
+    unsigned long long LateWakes;
+    bool Ok;
+};
+
+//
+// How far past its slot a paced reader may start before the start counts as
+// late: over the timer's own error, under a tenth of a player's interval.
+//
+static const double kBlendLateWakeSeconds = 0.004;
+
+static bool BlendOpenOne(const wchar_t* path, void* buffer)
+{
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    if (INVALID_HANDLE_VALUE == file)
+    {
+        PrintLastError("blend open");
+        return false;
+    }
+
+    DWORD read = 0;
+    const BOOL ok = ReadFile(file, buffer, 4096, &read, nullptr);
+
+    CloseHandle(file);
+    return (0 != ok);
+}
+
+static DWORD WINAPI BlendOpener(BlendContext* ctx)
+{
+    std::vector<unsigned char> buffer(4096);
+    Pacer pacer;
+
+    // One 1 KB block per open makes KB/s the number of opens a second.
+    if (!PacerInit(&pacer, 1024, ctx->Amount, 0.0))
+    {
+        return 0;
+    }
+
+    ctx->Ok = true;
+
+    for (const std::wstring& path : *ctx->Opens)
+    {
+        const double due = static_cast<double>(pacer.Blocks) * pacer.Interval;
+
+        if (due >= kBlendWarmupSeconds + ctx->Seconds)
+        {
+            break;
+        }
+
+        // Late only if this opener was waiting; behind an earlier open is not.
+        const bool waited = PacerElapsed(&pacer) < due;
+        PacerWait(&pacer);
+
+        if (waited && due >= kBlendWarmupSeconds && PacerElapsed(&pacer) - due > kBlendLateWakeSeconds)
+        {
+            ++ctx->LateWakes;
+        }
+
+        const double issued = PacerElapsed(&pacer);
+
+        if (!BlendOpenOne(path.c_str(), buffer.data()))
+        {
+            ctx->Ok = false;
+            break;
+        }
+
+        if (due >= kBlendWarmupSeconds)
+        {
+            const double done = PacerElapsed(&pacer);
+
+            ctx->Result.LatenciesMs.push_back((done - due) * 1000.0);
+            ctx->Result.CallsMs.push_back((done - issued) * 1000.0);
+        }
+
+        ++pacer.Blocks;
+    }
+
+    PacerDestroy(&pacer);
+    return 0;
+}
+
+static DWORD WINAPI BlendWorker(LPVOID parameter)
+{
+    BlendContext* ctx = static_cast<BlendContext*>(parameter);
+
+    if ((BlendOpen == ctx->Kind || BlendPlayer == ctx->Kind) &&
+        !SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
+    {
+        PrintLastError("raise a paced reader's priority");
+        return 0;
+    }
+
+    if (BlendOpen == ctx->Kind)
+    {
+        return BlendOpener(ctx);
+    }
+
+    if (BlendOverlapped == ctx->Kind)
+    {
+        ctx->Ok = OverlappedReads(ctx->Path.c_str(), kWorkloadReadSize, ctx->Amount, kBlendWarmupSeconds, ctx->Seconds, &ctx->Result);
+        return 0;
+    }
+
+    HANDLE file = CreateFileW(ctx->Path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    if (INVALID_HANDLE_VALUE == file)
+    {
+        PrintLastError("open blend file");
+        return 0;
+    }
+
+    const DWORD blockSize =
+        (BlendPlayer == ctx->Kind) ? kWorkloadReadSize : (BlendCopy == ctx->Kind) ? 1024u * 1024u : 4096u;
+
+    std::vector<unsigned char> buffer(blockSize);
+    LARGE_INTEGER fileSize = {};
+    Pacer pacer;
+
+    if (!GetFileSizeEx(file, &fileSize) ||
+        !PacerInit(&pacer, blockSize, (BlendPlayer == ctx->Kind) ? kBlendPlayerKbPerSecond : 0, ctx->Phase))
+    {
+        CloseHandle(file);
+        return 0;
+    }
+
+    const unsigned long long blocks = fileSize.QuadPart / blockSize;
+    unsigned long long random = 2246822519ull;
+    unsigned long long missedInWarmup = 0;
+    double before = PacerElapsed(&pacer);
+
+    ctx->Ok = true;
+
+    while (before < kBlendWarmupSeconds + ctx->Seconds)
+    {
+        OVERLAPPED at = {};
+
+        if (BlendRandom == ctx->Kind)
+        {
+            random = (random * 6364136223846793005ull) + 1442695040888963407ull;
+            const unsigned long long offset = ((random >> 16) % blocks) * blockSize;
+            at.Offset = static_cast<DWORD>(offset);
+            at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        }
+
+        const double due = PacerDue(&pacer);
+        DWORD read = 0;
+
+        if (!ReadFile(file, buffer.data(), blockSize, &read, (BlendRandom == ctx->Kind) ? &at : nullptr) || 0 == read)
+        {
+            fprintf(stderr, "  [FAIL] a %ls ended early: its file is too small for the run\n", kBlendNames[ctx->Kind]);
+            ctx->Ok = false;
+            break;
+        }
+
+        const double after = PacerElapsed(&pacer);
+        PacerComplete(&pacer, due);
+
+        if (after >= kBlendWarmupSeconds)
+        {
+            ctx->Result.LatenciesMs.push_back((after - before) * 1000.0);
+            ctx->Result.Bytes += read;
+        }
+        else
+        {
+            missedInWarmup = pacer.Missed;
+        }
+
+        const double slot = static_cast<double>(pacer.Blocks) * pacer.Interval;
+        const bool waits = (BlendPlayer == ctx->Kind) && PacerElapsed(&pacer) < slot;
+
+        PacerWait(&pacer);
+        before = PacerElapsed(&pacer);
+
+        if (waits && slot >= kBlendWarmupSeconds && before - slot > kBlendLateWakeSeconds)
+        {
+            ++ctx->LateWakes;
+        }
+    }
+
+    ctx->Missed = pacer.Missed - missedInWarmup;
+    ctx->Result.Seconds = before - kBlendWarmupSeconds;
+
+    PacerDestroy(&pacer);
+    CloseHandle(file);
+    return 0;
+}
+
+//
+// Every class starts at once, on files of its own: a class sharing a file
+// with another would share its pages and its read-ahead verdict too.
+//
+static bool RunBlend(
+    const wchar_t* directory,
+    double seconds,
+    const unsigned long* counts,
+    unsigned long long* bytesOut,
+    double* secondsOut)
+{
+    std::vector<std::wstring> files;
+    std::vector<StreamFileCandidate> found;
+    std::vector<std::wstring> opens;
+
+    CollectStreamFiles(directory, 1, &files);
+    CollectStreamFilesInto(directory, 0, &found);
+
+    for (const StreamFileCandidate& candidate : found)
+    {
+        if (candidate.Bytes < 8ull * 1024 * 1024)
+        {
+            opens.push_back(candidate.Path);
+        }
+    }
+
+    std::vector<BlendContext> contexts;
+
+    for (int kind = 0; kind < BlendKinds; ++kind)
+    {
+        const bool one = (BlendOverlapped == kind || BlendOpen == kind);
+        const unsigned long readers = one ? (counts[kind] ? 1 : 0) : counts[kind];
+
+        for (unsigned long i = 0; i < readers; ++i)
+        {
+            BlendContext ctx = {};
+            ctx.Kind = static_cast<BlendKind>(kind);
+            ctx.Amount = counts[kind];
+            ctx.Seconds = seconds;
+            ctx.Phase = static_cast<double>(i) / static_cast<double>(readers);
+            ctx.Opens = &opens;
+
+            if (BlendOpen != kind)
+            {
+                if (files.empty())
+                {
+                    fprintf(stderr, "  [FAIL] each reader needs a large file of its own under %ls\n", directory);
+                    return false;
+                }
+
+                ctx.Path = files.back();
+                files.pop_back();
+            }
+
+            contexts.push_back(ctx);
+        }
+    }
+
+    if (contexts.empty() || contexts.size() > MAXIMUM_WAIT_OBJECTS)
+    {
+        fprintf(stderr, "  [FAIL] blend needs between 1 and %d readers\n", MAXIMUM_WAIT_OBJECTS);
+        return false;
+    }
+
+    if (counts[BlendOpen] && opens.size() < counts[BlendOpen] * (kBlendWarmupSeconds + seconds))
+    {
+        fprintf(stderr, "  [FAIL] %zu small files is fewer than the run opens\n", opens.size());
+        return false;
+    }
+
+    std::vector<HANDLE> threads;
+
+    for (BlendContext& ctx : contexts)
+    {
+        HANDLE thread = CreateThread(nullptr, 0, BlendWorker, &ctx, 0, nullptr);
+
+        if (!thread)
+        {
+            PrintLastError("create blend thread");
+            break;
+        }
+
+        threads.push_back(thread);
+    }
+
+    if (!threads.empty())
+    {
+        WaitForMultipleObjects(static_cast<DWORD>(threads.size()), threads.data(), TRUE, INFINITE);
+    }
+
+    for (HANDLE thread : threads)
+    {
+        CloseHandle(thread);
+    }
+
+    bool ok = (threads.size() == contexts.size());
+
+    for (int kind = 0; kind < BlendKinds; ++kind)
+    {
+        OverlappedResult merged = {};
+        unsigned long long missed = 0;
+        unsigned long long lateWakes = 0;
+        unsigned long readers = 0;
+
+        for (const BlendContext& ctx : contexts)
+        {
+            if (kind != ctx.Kind)
+            {
+                continue;
+            }
+
+            ++readers;
+            ok = ok && ctx.Ok;
+            missed += ctx.Missed;
+            lateWakes += ctx.LateWakes;
+            merged.Bytes += ctx.Result.Bytes;
+            merged.LatenciesMs.insert(merged.LatenciesMs.end(), ctx.Result.LatenciesMs.begin(), ctx.Result.LatenciesMs.end());
+            merged.CallsMs.insert(merged.CallsMs.end(), ctx.Result.CallsMs.begin(), ctx.Result.CallsMs.end());
+        }
+
+        if (0 == readers)
+        {
+            continue;
+        }
+
+        printf("\n  blend class %ls (%lu)\n", kBlendNames[kind], counts[kind]);
+        printf("    samples               %12zu\n", merged.LatenciesMs.size());
+
+        if (BlendOpen != kind)
+        {
+            printf("    class throughput      %12.2f MB/s\n", (merged.Bytes / (1024.0 * 1024.0)) / seconds);
+        }
+
+        if (BlendPlayer == kind)
+        {
+            printf("    missed deadline       %12llu  (%.2f%%)\n", missed, SafeRatio(missed, merged.LatenciesMs.size()));
+        }
+
+        if (BlendPlayer == kind || BlendOpen == kind)
+        {
+            printf("    late wakes            %12llu\n", lateWakes);
+        }
+
+        if (BlendOverlapped == kind)
+        {
+            PrintCalls("call p50/p99/max", &merged);
+        }
+        else if (BlendOpen == kind)
+        {
+            PrintCalls("open alone p50/99/max", &merged);
+        }
+        else
+        {
+            PrintLatencies(&merged.LatenciesMs);
+        }
+
+        *bytesOut += merged.Bytes;
+    }
+
+    *secondsOut = seconds;
+
+    return ok;
+}
+
 static void PrintThroughput(const char* label, unsigned long long bytes, double seconds)
 {
     const double megabytes = static_cast<double>(bytes) / (1024.0 * 1024.0);
@@ -2827,6 +3293,14 @@ static void PrintUsage(void)
     printf("                                 unbuffered unless 'buffered' -- buffered puts Cc in\n");
     printf("                                 front, which is what makes read-ahead granularity\n");
     printf("                                 observable at all\n");
+    printf("  overlapped <file> <blockKB> <depth> <secs>\n");
+    printf("                                 random buffered reads, depth of them in flight from\n");
+    printf("                                 one thread; reports how long ReadFile itself takes\n");
+    printf("                                 apart from how long the reads do\n");
+    printf("  blend <dir> <secs> [player=N] [copy=N] [random=N] [overlapped=DEPTH] [open=PERSEC]\n");
+    printf("                                 those readers at the same time, on files of their own\n");
+    printf("                                 under dir, each class with its own percentiles. Opens\n");
+    printf("                                 take files under 8 MB, each once\n");
     printf("  demux <file> <tracks> <blockKB> <count> [strideKB] [burst] [suppressra]\n");
     printf("                                 N cursors interleaved through one buffered\n");
     printf("                                 handle -- a demuxer reading a container. Each\n");
@@ -2836,14 +3310,6 @@ static void PrintUsage(void)
     printf("                                 dense track and measures read-ahead working;\n");
     printf("                                 raise it to measure what a granule costs when\n");
     printf("                                 most of it is skipped\n");
-    printf("  play <file> <KBps> <blockKB> <secs>\n");
-    printf("                                 a consumer with a deadline: blocks read on a\n");
-    printf("                                 fixed schedule rather than flat out, reporting\n");
-    printf("                                 deadline misses. Every other mode reads as fast\n");
-    printf("                                 as it can, which sits permanently at the\n");
-    printf("                                 read-ahead frontier and makes its 'over one\n");
-    printf("                                 frame' figure hypothetical. 64 KB at 1536 KB/s\n");
-    printf("                                 is a 41.67 ms frame\n");
     printf("  mixed <file> <seqMB> <blockKB> <count> [strideKB] [burst]\n");
     printf("                                 read seqMB sequentially then count random blocks\n");
     printf("                                 on the SAME handle, reporting each phase and what\n");
@@ -2976,36 +3442,6 @@ static int RunWorkloadCommand(int argc, wchar_t** argv, const wchar_t* drive, co
         sprintf_s(label, "random read (%lu KB x %lu, %s)", blockKb, count,
             buffered ? "buffered" : "unbuffered");
     }
-    else if (0 == wcscmp(argv[1], L"play"))
-    {
-        if (argc < 6)
-        {
-            PrintUsage();
-            CloseHandles(&handles);
-            return 1;
-        }
-
-        const int parsedRate = _wtoi(argv[3]);
-        const int parsedBlockKb = _wtoi(argv[4]);
-        const double parsedSeconds = _wtof(argv[5]);
-
-        if (parsedRate <= 0 || parsedBlockKb <= 0 || parsedSeconds <= 0.0)
-        {
-            PrintUsage();
-            CloseHandles(&handles);
-            return 1;
-        }
-
-        ok = RunPlayback(
-            argv[2],
-            static_cast<unsigned long>(parsedRate),
-            static_cast<DWORD>(parsedBlockKb) * 1024,
-            parsedSeconds,
-            &bytes,
-            &seconds);
-
-        sprintf_s(label, "playback (%d KB/s, %d KB blocks)", parsedRate, parsedBlockKb);
-    }
     else if (0 == wcscmp(argv[1], L"compete"))
     {
         if (argc < 5)
@@ -3083,6 +3519,64 @@ static int RunWorkloadCommand(int argc, wchar_t** argv, const wchar_t* drive, co
         sprintf_s(label, "mixed (%d MB sequential, then %d KB x %d %s)",
             parsedSeqMb, parsedBlockKb, parsedCount,
             (parsedBurst > 0) ? "bursty" : "random");
+    }
+    else if (0 == wcscmp(argv[1], L"overlapped"))
+    {
+        const int parsedBlockKb = (argc > 3) ? _wtoi(argv[3]) : 0;
+        const int parsedDepth = (argc > 4) ? _wtoi(argv[4]) : 0;
+        const double runSeconds = (argc > 5) ? _wtof(argv[5]) : 0.0;
+
+        if (parsedBlockKb <= 0 || parsedDepth <= 0 || !(runSeconds > 0.0))
+        {
+            PrintUsage();
+            CloseHandles(&handles);
+            return 1;
+        }
+
+        ok = RunOverlapped(argv[2],
+            static_cast<DWORD>(parsedBlockKb) * 1024,
+            static_cast<unsigned long>(parsedDepth),
+            runSeconds,
+            &bytes, &seconds);
+
+        sprintf_s(label, "overlapped read (%d KB, %d in flight)", parsedBlockKb, parsedDepth);
+    }
+    else if (0 == wcscmp(argv[1], L"blend"))
+    {
+        const double runSeconds = (argc > 3) ? _wtof(argv[3]) : 0.0;
+        unsigned long counts[BlendKinds] = {};
+        bool parsed = (argc > 4) && (runSeconds > 0.0);
+
+        for (int i = 4; i < argc; ++i)
+        {
+            const wchar_t* equals = wcschr(argv[i], L'=');
+            int kind = 0;
+
+            while (kind < BlendKinds &&
+                   !(equals && std::wstring(argv[i], equals - argv[i]) == kBlendNames[kind]))
+            {
+                ++kind;
+            }
+
+            if (BlendKinds == kind || _wtoi(equals + 1) <= 0)
+            {
+                fprintf(stderr, "  [FAIL] '%ls' is not a reader class and a positive count\n", argv[i]);
+                parsed = false;
+                break;
+            }
+
+            counts[kind] = static_cast<unsigned long>(_wtoi(equals + 1));
+        }
+
+        if (!parsed)
+        {
+            PrintUsage();
+            CloseHandles(&handles);
+            return 1;
+        }
+
+        ok = RunBlend(argv[2], runSeconds, counts, &bytes, &seconds);
+        sprintf_s(label, "blend (%.0f s)", runSeconds);
     }
     else if (0 == wcscmp(argv[1], L"demux"))
     {
@@ -3328,8 +3822,8 @@ int wmain(int argc, wchar_t** argv)
 
     if (0 == wcscmp(argv[1], L"seq") || 0 == wcscmp(argv[1], L"rand") ||
         0 == wcscmp(argv[1], L"meta") || 0 == wcscmp(argv[1], L"streams") ||
-        0 == wcscmp(argv[1], L"demux") || 0 == wcscmp(argv[1], L"play") ||
-        0 == wcscmp(argv[1], L"mixed") || 0 == wcscmp(argv[1], L"compete"))
+        0 == wcscmp(argv[1], L"demux") || 0 == wcscmp(argv[1], L"mixed") ||
+        0 == wcscmp(argv[1], L"compete") || 0 == wcscmp(argv[1], L"overlapped") || 0 == wcscmp(argv[1], L"blend"))
     {
         if (argc < 3)
         {
