@@ -156,10 +156,6 @@ typedef PSTRING PANSI_STRING;
 #endif
 #define RtlSecureZeroMemory(d, n) SecureZeroMemory((d), (n))
 
-#define ReadNoFence(p)        (*(volatile LONG*)(p))
-#define ReadNoFence64(p)      (*(volatile LONG64*)(p))
-#define ReadPointerAcquire(p) (*(PVOID volatile*)(p))
-
 ///////////////////////////////////////////////////////////////////////////
 // IRQL, routed through the model so every rule is enforced
 ///////////////////////////////////////////////////////////////////////////
@@ -472,10 +468,6 @@ NTSTATUS RtlHashUnicodeString(const UNICODE_STRING* String, BOOLEAN CaseInSensit
 WCHAR RtlUpcaseUnicodeChar(WCHAR Source);
 BOOLEAN RtlEqualUnicodeString(const UNICODE_STRING* String1, const UNICODE_STRING* String2, BOOLEAN CaseInSensitive);
 VOID RtlFreeUnicodeString(PUNICODE_STRING String);
-
-#define ReadAcquire(p)        (*(volatile LONG*)(p))
-#define WriteRelease(p, v)    (*(volatile LONG*)(p) = (v))
-#define ReadPointerNoFence(p) (*(PVOID volatile*)(p))
 
 ///////////////////////////////////////////////////////////////////////////
 // Timers and DPCs -- the model's, on the virtual clock

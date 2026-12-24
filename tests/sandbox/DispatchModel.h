@@ -91,7 +91,6 @@ VOID IoReleaseVpbSpinLock(KIRQL Irql);
 VOID ObReferenceObject(PVOID Object);
 VOID ObDereferenceObject(PVOID Object);
 
-PVOID KeGetCurrentThread(VOID);
 ULONG64 KeQueryInterruptTime(VOID);
 VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns);
 
