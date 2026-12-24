@@ -117,7 +117,7 @@ void PinningThread(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
 
-    PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&proof->Path);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&proof->Path);
 
     if (!found)
     {
@@ -134,9 +134,9 @@ void PinningThread(void* Parameter)
         return;
     }
 
-    KmSchedNoteFootprint(&found->PinCount, sizeof(found->PinCount), 0);
+    KmSchedNoteFootprint(&found->RefCount, sizeof(found->RefCount), 0);
 
-    if (found->PinCount <= 0)
+    if (found->RefCount <= 0)
     {
         InterlockedIncrement(&proof->Violations);
         InterlockedExchange(&proof->PinHeld, 0);
@@ -154,14 +154,14 @@ void PinningThread(void* Parameter)
 
     InterlockedExchange(&proof->PinHeld, 0);
 
-    BlorgNodeUnpin(found);
+    BlorgNodeDereference(found);
 }
 
 void RetiringThread(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
 
-    BlorgNodeDeferReap(proof->Node);
+    BlorgNodeDereference(proof->Node);
 
     ShimDrainWorkItems();
 
@@ -217,9 +217,8 @@ unsigned __int64 PinOutcome(const PinProof* proof)
 
     if (!proof->Freed)
     {
-        outcome |= ((unsigned __int64)(proof->Node->PinCount & 0xFF) << 8) |
-            ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 16) |
-            ((unsigned __int64)(proof->Node->OnReapList != 0) << 24);
+        outcome |= ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 8) |
+            ((unsigned __int64)(proof->Node->OnReapList != 0) << 16);
     }
 
     return outcome;
@@ -238,21 +237,17 @@ void PinProofTeardown(void* Parameter)
 
     KmSchedNoteOutcome(PinOutcome(proof));
 
-    if (!proof->Freed)
-    {
-        BlorgNodeDeferReap(proof->Node);
-    }
-
     while (ShimDrainWorkItems() > 0)
     {
     }
 
-    PCOMMON_CONTEXT stale = BlorgNodeTableLookupPin(&proof->Path);
+    PCOMMON_CONTEXT stale = BlorgNodeTableLookup(&proof->Path);
 
     if (stale)
     {
-        BlorgNodeUnpin(stale);
         InterlockedIncrement(&proof->LeftBehind);
+        BlorgNodeDereference(stale);
+        ShimDrainWorkItems();
     }
 
     proof->Node = nullptr;
@@ -301,7 +296,7 @@ void DirectoryPinProofSetup(void* Parameter)
         return;
     }
 
-    BlorgNodeTablePublish(node);
+    PublishIdle(node);
 
     proof->Node = node;
 
@@ -416,6 +411,7 @@ struct RevivalProof
     UNICODE_STRING Path;
 
     volatile long HandleHeld;
+    volatile long Queued;
     volatile LONG Freed;
     volatile long Violations;
 
@@ -454,16 +450,14 @@ void RevivingThread(void* Parameter)
         return;
     }
 
-    if (ReadNoFence(&found->OnReapList))
+    if (ReadNoFence(&proof->Queued))
     {
         InterlockedIncrement(&proof->RevivedWhileQueued);
     }
 
-    InterlockedIncrement64(&found->RefCount);
+    BlorgNodeTablePublish(found);
     InterlockedExchange(&proof->HandleHeld, 1);
     InterlockedIncrement(&proof->RevivalsObserved);
-
-    BlorgNodeTablePublish(found);
 
     ExReleaseResourceLite(proof->Vcb->Header.Resource);
     FsRtlExitFileSystem();
@@ -495,7 +489,8 @@ void RevivalRetiringThread(void* Parameter)
 {
     RevivalProof* proof = (RevivalProof*)Parameter;
 
-    BlorgNodeDeferReap(proof->Node);
+    BlorgNodeDereference(proof->Node);
+    InterlockedExchange(&proof->Queued, 1);
 
     ShimDrainWorkItems();
 
@@ -517,6 +512,7 @@ void RevivalProofSetup(void* Parameter)
     ShimReset();
 
     proof->HandleHeld = 0;
+    proof->Queued = 0;
     proof->Freed = 0;
     proof->RevivalsBefore = proof->RevivalsObserved;
     proof->QueuedBefore = proof->RevivedWhileQueued;
@@ -575,9 +571,8 @@ unsigned __int64 RevivalOutcome(const RevivalProof* proof)
 
     if (!proof->Freed)
     {
-        outcome |= ((unsigned __int64)(proof->Node->PinCount & 0xFF) << 16) |
-            ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 24) |
-            ((unsigned __int64)(proof->Node->OnReapList != 0) << 32);
+        outcome |= ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 16) |
+            ((unsigned __int64)(proof->Node->OnReapList != 0) << 24);
     }
 
     return outcome;
@@ -592,11 +587,6 @@ void RevivalProofTeardown(void* Parameter)
     if (proof->Node)
     {
         KmSchedNoteOutcome(RevivalOutcome(proof));
-    }
-
-    if (proof->Node && !proof->Freed)
-    {
-        BlorgNodeDeferReap(proof->Node);
     }
 
     while (ShimDrainWorkItems() > 0)
@@ -794,12 +784,7 @@ struct DropProof
     long Reaped;
 };
 
-void UnpinningThread(void* Parameter)
-{
-    BlorgNodeUnpin(((DropProof*)Parameter)->Node);
-}
-
-void ClosingThread(void* Parameter)
+void DroppingThread(void* Parameter)
 {
     BlorgNodeDereference(((DropProof*)Parameter)->Node);
 }
@@ -824,19 +809,17 @@ void DropProofSetup(void* Parameter)
 
     BlorgNodeTablePublish(node);
 
-    if (node != BlorgNodeTableLookupPin(&proof->Path))
+    if (node != BlorgNodeTableLookup(&proof->Path))
     {
         return;
     }
-
-    InterlockedIncrement64(&node->RefCount);
 
     proof->Node = node;
 
     ShimWatchFree(node, &proof->Freed);
 
-    KmSchedSpawn(UnpinningThread, proof);
-    KmSchedSpawn(ClosingThread, proof);
+    KmSchedSpawn(DroppingThread, proof);
+    KmSchedSpawn(DroppingThread, proof);
 }
 
 void DropProofTeardown(void* Parameter)
@@ -866,7 +849,10 @@ void DropProofTeardown(void* Parameter)
     {
         proof->Stranded++;
 
-        BlorgNodeDeferReap(proof->Node);
+        if (BlorgNodeTableLookup(&proof->Path))
+        {
+            BlorgNodeDereference(proof->Node);
+        }
 
         while (ShimDrainWorkItems() > 0)
         {
@@ -896,8 +882,7 @@ TEST_F(NodeTableSchedTest, NoInterleavingStrandsAnIdleNode)
     KmSchedSetRaceDetection(0);
 
     EXPECT_EQ(0, proof.Stranded)
-        << "an execution left the node idle and unreaped: each dropper read the other's "
-           "count from before its drop";
+        << "an execution left the node idle and unreaped";
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ((long)0, KmSchedRaceCount()) << "the race detector fired on the drop body";

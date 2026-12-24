@@ -14,3 +14,17 @@ inline NTSTATUS InsertUnderVcb(PDCB Parent, const UNICODE_STRING* Path, const DI
 
     return result;
 }
+
+inline void PublishIdle(PCOMMON_CONTEXT Node)
+{
+    PERESOURCE vcb = BlorgGetVolumeDeviceExtension(Node->VolumeDeviceObject)->Vcb->Header.Resource;
+
+    FsRtlEnterFileSystem();
+    ExAcquireResourceExclusiveLite(vcb, TRUE);
+
+    BlorgNodeTablePublish(Node);
+    Node->RefCount = 0;
+
+    ExReleaseResourceLite(vcb);
+    FsRtlExitFileSystem();
+}

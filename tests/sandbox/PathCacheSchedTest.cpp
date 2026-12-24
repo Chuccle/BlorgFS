@@ -48,7 +48,7 @@ void LookupThread(void* Parameter)
     PathCacheProof* proof = (PathCacheProof*)Parameter;
 
     DIRECTORY_ENTRY_METADATA out = {};
-    BlorgPathCacheLookup(&proof->Inserted, &out);
+    BlorgPathCacheLookup(&proof->Inserted, &out, nullptr);
 
     InterlockedIncrement(&proof->LookupRan);
 }
@@ -206,7 +206,7 @@ void TicketProofTeardown(void* Parameter)
 
     BlorgReleaseDirectoryInfo(listing);
 
-    if ((PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr)) && !readerCurrent)
+    if ((PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr, nullptr)) && !readerCurrent)
     {
         proof->Violations++;
     }
@@ -312,7 +312,7 @@ void ListingProvenanceTeardown(void* Parameter)
 {
     ListingProvenanceProof* proof = (ListingProvenanceProof*)Parameter;
 
-    if (PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr))
+    if (PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr, nullptr))
     {
         proof->Violations++;
     }
@@ -445,7 +445,7 @@ void StampLookupThread(void* Parameter)
 
     DIRECTORY_ENTRY_METADATA meta = {};
     BlorgPathCacheTakeTicket(&proof->Ticket);
-    proof->Hit = (PathCacheExists == BlorgPathCacheLookupDated(&proof->Path, &meta, &proof->Ticket));
+    proof->Hit = (PathCacheExists == BlorgPathCacheLookup(&proof->Path, &meta, &proof->Ticket));
 
     if (proof->Hit)
     {
