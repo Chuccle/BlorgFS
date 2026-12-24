@@ -99,56 +99,12 @@ static NTSTATUS SecurityQueryVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
 NTSTATUS BlorgQuerySecurity(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
-    switch (BlorgDeviceKind(DeviceObject))
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject))
     {
-        case BlorgDeviceVolume:
-        {
-            result = SecurityQueryVolume(Irp, irpSp);
-            break;
-        }
-        case BlorgDeviceDisk:
-        {
-            break;
-        }
-        case BlorgDeviceFileSystem:
-        {
-            break;
-        }
+        result = SecurityQueryVolume(Irp, IoGetCurrentIrpStackLocation(Irp));
     }
 
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
-}
-
-NTSTATUS BlorgSetSecurity(PDEVICE_OBJECT DeviceObject, PIRP Irp)
-{
-    UNREFERENCED_PARAMETER(DeviceObject);
-
-    NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
-
-    switch (BlorgDeviceKind(DeviceObject))
-    {
-        case BlorgDeviceVolume:
-        {
-            break;
-        }
-        case BlorgDeviceDisk:
-        {
-            break;
-        }
-        case BlorgDeviceFileSystem:
-        {
-            break;
-        }
-    }
-
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }

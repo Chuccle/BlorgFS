@@ -1,43 +1,5 @@
 ﻿#pragma once
 
-inline
-__drv_allocatesMem(Mem)
-_When_((PoolType& PagedPool) != 0, _IRQL_requires_max_(APC_LEVEL))
-_When_((PoolType& PagedPool) == 0, _IRQL_requires_max_(DISPATCH_LEVEL))
-_When_((PoolType& NonPagedPoolMustSucceed) != 0,
-    __drv_reportError("Must succeed pool allocations are forbidden. "
-        "Allocation failures cause a system crash"))
-    _When_((PoolType& (NonPagedPoolMustSucceed |
-        POOL_RAISE_IF_ALLOCATION_FAILURE)) == 0,
-        _Post_maybenull_ _Must_inspect_result_)
-    _When_((PoolType& (NonPagedPoolMustSucceed |
-        POOL_RAISE_IF_ALLOCATION_FAILURE)) != 0,
-        _Post_notnull_)
-    _Post_writable_byte_size_(NumberOfBytes)
-    PVOID
-    NTAPI
-    BlorgReallocateBufferUninitialized(
-        _In_ PVOID OldBuffer,
-        _In_ SIZE_T OldNumberOfBytes,
-        _In_ __drv_strictTypeMatch(__drv_typeExpr) POOL_TYPE PoolType,
-        _In_ SIZE_T NumberOfBytes,
-        _In_ ULONG Tag
-    )
-{
-    PVOID newBuffer = ExAllocatePoolUninitialized(PoolType, NumberOfBytes, Tag);
-
-    if (!newBuffer)
-    {
-        return OldBuffer;
-    }
-
-    RtlCopyMemory(newBuffer, OldBuffer, OldNumberOfBytes);
-
-    ExFreePool(OldBuffer);
-
-    return newBuffer;
-}
-
 inline NTSTATUS BlorgLockUserBuffer(PIRP Irp, LOCK_OPERATION Operation, ULONG BufferLength)
 {
     if (Irp->MdlAddress || 0 == BufferLength)
@@ -82,24 +44,51 @@ inline VOID BlorgClearIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
     Irp->Tail.Overlay.DriverContext[0] = C_CAST(PVOID, flags);
 }
 
+inline NTSTATUS BlorgAppendReplyName(PVOID Reply, ULONG ReplyBytes, ULONG NameOffset, const WCHAR* Name, ULONG NameBytes, PULONG_PTR BytesWritten)
+{
+    const ULONG available = ReplyBytes - NameOffset;
+    const ULONG copied = (available < NameBytes) ? available : NameBytes;
+
+    RtlCopyMemory(C_CAST(PUCHAR, Reply) + NameOffset, Name, copied);
+    *BytesWritten = C_CAST(ULONG_PTR, NameOffset) + copied;
+
+    return (copied < NameBytes) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
+// Zeroed on error: the I/O manager would copy that many bytes.
 inline VOID BlorgCompleteRequest(
-    _In_opt_ PIRP Irp,
+    PIRP Irp,
     NTSTATUS Status,
     CCHAR PriorityBoost
 )
 {
-    if (Irp)
+    NT_ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+    NT_ASSERT(STATUS_PENDING != Status);
+
+    if (NT_ERROR(Status) &&
+        FlagOn(Irp->Flags, IRP_INPUT_OPERATION))
     {
-        if (NT_ERROR(Status) &&
-            FlagOn(Irp->Flags, IRP_INPUT_OPERATION))
-        {
-            Irp->IoStatus.Information = 0;
-        }
-
-        Irp->IoStatus.Status = Status;
-
-        IoCompleteRequest(Irp, PriorityBoost);
+        Irp->IoStatus.Information = 0;
     }
+
+    Irp->IoStatus.Status = Status;
+
+    IoCompleteRequest(Irp, PriorityBoost);
+}
+
+inline BOOLEAN BlorgIsIrpMarkedPending(PIRP Irp)
+{
+    return BooleanFlagOn(IoGetCurrentIrpStackLocation(Irp)->Control, SL_PENDING_RETURNED);
+}
+
+// An IRP marked pending must be answered STATUS_PENDING.
+inline NTSTATUS BlorgCompleteDispatched(PIRP Irp, NTSTATUS Status, CCHAR PriorityBoost)
+{
+    const BOOLEAN pended = BlorgIsIrpMarkedPending(Irp);
+
+    BlorgCompleteRequest(Irp, Status, PriorityBoost);
+
+    return pended ? STATUS_PENDING : Status;
 }
 
 inline BOOLEAN BlorgIsIrpTopLevel(PIRP Irp)
