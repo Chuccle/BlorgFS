@@ -7,46 +7,6 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
-static void GetFuzzSeedPath(char* outPath, size_t outSize, const char* name)
-{
-    char dir[MAX_PATH];
-    GetModuleFileNameA(NULL, dir, MAX_PATH);
-
-    char* lastSlash = strrchr(dir, '\\');
-    if (lastSlash) *lastSlash = '\0';
-
-    for (int levels = 0; levels < 10; levels++)
-    {
-        char slnPath[MAX_PATH];
-        sprintf_s(slnPath, sizeof(slnPath), "%s\\BlorgFS.sln", dir);
-
-        if (GetFileAttributesA(slnPath) != INVALID_FILE_ATTRIBUTES)
-        {
-            break;
-        }
-
-        char* slash = strrchr(dir, '\\');
-        if (!slash) break;
-        *slash = '\0';
-    }
-
-    sprintf_s(outPath, outSize, "%s\\FuzzSeeds\\%s.bin", dir, name);
-}
-
-static void DumpSeed(const char* name, const void* data, unsigned long len)
-{
-    char path[MAX_PATH];
-    GetFuzzSeedPath(path, sizeof(path), name);
-
-    FILE* f = nullptr;
-    if (0 == fopen_s(&f, path, "wb") && f)
-    {
-        fwrite(data, 1, len, f);
-        fclose(f);
-        printf("  [SEED] wrote %s (%lu bytes)\n", name, len);
-    }
-}
-
 typedef struct _TEST_STATE
 {
     int Failures;
@@ -211,8 +171,6 @@ int main()
     Check("ServerHello msg type == 0x02", 0x02 == payload[0]);
     Check("ServerHello length fits in record", 4 + shBodyLen == payloadLen);
 
-    DumpSeed("server_hello_body", payload + 4, shBodyLen);
-
     unsigned char serverRandom[TLS_HANDSHAKE_RANDOM_LEN];
     unsigned char serverPublic[TLS_ECC_PUBKEY_LEN];
     CheckStatus("BlorgTlsParseServerHello", BlorgTlsParseServerHello(payload + 4, shBodyLen, serverRandom, serverPublic));
@@ -297,15 +255,6 @@ int main()
         CheckStatus("BlorgTlsAeadDecrypt(handshake record)",
             BlorgTlsAeadDecrypt(serverHsKey, serverHsIv, serverSeq, header, 5, payload, ciphertextLen, payload + ciphertextLen, decrypted));
 
-        if (0 == serverSeq)
-        {
-            DumpSeed("aead_key", serverHsKey, TLS_KEY_LEN);
-            DumpSeed("aead_iv", serverHsIv, TLS_IV_LEN);
-            DumpSeed("aead_aad", header, 5);
-            DumpSeed("aead_ciphertext", payload, ciphertextLen);
-            DumpSeed("aead_tag", payload + ciphertextLen, TLS_TAG_LEN);
-        }
-
         serverSeq++;
 
         unsigned char contentType;
@@ -346,20 +295,14 @@ int main()
             }
             else if (0x0B == msgType)
             {
-                DumpSeed("certificate_message_body", msgBody, msgBodyLen);
-
                 const unsigned char* leafCert;
                 unsigned long leafCertLen;
                 CheckStatus("BlorgTlsParseCertificateMessage", BlorgTlsParseCertificateMessage(msgBody, msgBodyLen, &leafCert, &leafCertLen));
-
-                DumpSeed("leaf_cert_der", leafCert, leafCertLen);
 
                 const unsigned char* spki;
                 unsigned long spkiLen;
                 CheckStatus("BlorgTlsExtractSpkiFromCertificate", BlorgTlsExtractSpkiFromCertificate(leafCert, leafCertLen, &spki, &spkiLen));
                 Check("extracted SPKI length == TLS_SPKI_DER_LEN", TLS_SPKI_DER_LEN == spkiLen);
-
-                DumpSeed("spki_der", spki, spkiLen);
 
                 CheckStatus("BlorgTlsDecodeP256SubjectPublicKeyInfo", BlorgTlsDecodeP256SubjectPublicKeyInfo(spki, spkiLen, serverLongTermKey));
 
@@ -369,8 +312,6 @@ int main()
             else if (0x0F == msgType)
             {
                 Check("Certificate seen before CertificateVerify", sawCertificate);
-
-                DumpSeed("certificate_verify_message_body", msgBody, msgBodyLen);
 
                 unsigned char rawSignature[64];
                 CheckStatus("BlorgTlsParseCertificateVerifyMessage", BlorgTlsParseCertificateVerifyMessage(msgBody, msgBodyLen, rawSignature));
