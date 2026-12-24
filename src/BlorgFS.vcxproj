@@ -156,9 +156,7 @@
     <ClCompile Include="PathCache.c" />
     <ClCompile Include="Statistics.c" />
     <ClCompile Include="..\third_party\picohttpparser\picohttpparser.c" />
-    <ClCompile Include="Shutdown.c" />
     <ClCompile Include="Structs.c" />
-    <ClCompile Include="LockCtrl.c" />
     <ClCompile Include="Ea.c" />
     <ClCompile Include="FileInfo.c" />
     <ClCompile Include="Security.c" />
@@ -166,7 +164,6 @@
     <ClCompile Include="Read.c" />
     <ClCompile Include="Registry.c" />
     <ClCompile Include="FspWorkQueue.c" />
-    <ClCompile Include="Write.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="CacheManager.h" />

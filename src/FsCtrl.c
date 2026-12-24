@@ -34,7 +34,7 @@
 //  that check is load-bearing rather than defensive. BlorgFileSystemControl
 //  routes the FSDO down this same IRP_MN_USER_FS_REQUEST arm as the volume,
 //  and a handle on the control device has no node behind it --
-//  CreateFileSystem reports FILE_OPENED and leaves FsContext NULL. The
+//  BlorgCreate reports FILE_OPENED and leaves FsContext NULL. The
 //  oplock FSCTLs are all FILE_ANY_ACCESS, so reaching them needs only the
 //  GENERIC_READ the FSDO's SDDL grants World (BLORGFS_FSDO_DEVICE_SDDL_STRING,
 //  Driver.h); without the check, GET_NODE_TYPE dereferences NULL and any
@@ -45,18 +45,20 @@
 //
 //  FSCTL_FILESYSTEM_GET_STATISTICS(_EX) is handled first and separately: it
 //  is a volume-wide query with no node to validate, so it must not fall
-//  through the FCB/DCB type checks the oplock codes need. Answering it in
-//  the documented FILESYSTEM_STATISTICS shape (Statistics.h) is what makes
-//  `fsutil fsinfo statistics B:` work against this volume rather than
-//  needing a bespoke tool. STATUS_BUFFER_OVERFLOW from the fill is a
-//  success outcome for these FSCTLs, not an error -- callers are expected
-//  to probe with a short buffer and resize -- so the status is returned
-//  as-is alongside the byte count. After FsRtlOplockFsctrl returns, the IRP
-//  belongs to FsRtl (held pending a break, or already completed) and must
-//  not be touched or completed here; the check may have broken conflicting
-//  oplocks, so IsFastIoPossible is refreshed before releasing the lock.
+//  through the FCB/DCB type checks the oplock codes need. Answering it in the
+//  documented FILESYSTEM_STATISTICS shape (Statistics.h) lets a caller that
+//  knows only the standard query read it. STATUS_BUFFER_OVERFLOW from the
+//  fill is a success outcome for these FSCTLs, not an error -- callers are
+//  expected to probe with a short buffer and resize -- so the status is
+//  returned as-is alongside the byte count. FsRtlOplockFsctrl takes the IRP
+//  over, which TakenOver reports: it holds it until a break, or has already
+//  completed it, and the status it returns is the dispatch routine's answer.
+//  Answering STATUS_PENDING for one it refused left the caller waiting for
+//  good on a request that had finished. The call may have broken
+//  conflicting oplocks, so IsFastIoPossible is refreshed before releasing
+//  the lock.
 //
-static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp)
+static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp, PBOOLEAN TakenOver)
 {
     PCOMMON_CONTEXT node = IrpSp->FileObject->FsContext;
     BOOLEAN sharedRequest = FsRtlOplockIsSharedRequest(Irp);
@@ -148,20 +150,22 @@ static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         ? C_CAST(ULONG, isFile && !FsRtlCheckLockForOplockRequest(&C_CAST(PFCB, node)->FileLock, &node->Header.AllocationSize))
         : C_CAST(PFCB, node)->UncleanCount;
 
-    C_CAST(VOID, FsRtlOplockFsctrl(&node->Header.Oplock, Irp, oplockCount));
+    const NTSTATUS result = FsRtlOplockFsctrl(&node->Header.Oplock, Irp, oplockCount);
+    *TakenOver = TRUE;
 
     node->Header.IsFastIoPossible =
         FsRtlOplockIsFastIoPossible(&node->Header.Oplock) ? FastIoIsPossible : FastIoIsNotPossible;
 
     ExReleaseResourceLite(node->Header.Resource);
 
-    return STATUS_PENDING;
+    return result;
 }
 
 //
 // Handles IRP_MN_MOUNT_VOLUME: validates the target device is our DDO,
-// creates the volume device object, wires it into the FSDO extension and
-// the mount IRP's VPB (marking it mounted), and releases the DDO
+// creates the volume device object, publishes it as
+// global.VolumeDeviceObject and in the mount IRP's VPB (marking it mounted),
+// and releases the DDO
 // reference the I/O manager took for the mount attempt.
 //
 // Ownership is settled by pointer identity against global.DiskDeviceObject,
@@ -218,13 +222,13 @@ static NTSTATUS FsCtrlMountVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 // IRP_MJ_FILE_SYSTEM_CONTROL dispatch entry point: for the volume/FSDO
 // devices, routes IRP_MN_USER_FS_REQUEST to FsCtrlUser (oplock
 // requests) and IRP_MN_MOUNT_VOLUME to FsCtrlMountVolume; the disk device
-// has no handling. Leaves the IRP untouched (does not complete it) if the
-// result is STATUS_PENDING, since that means an oplock request now owns it.
+// has no handling. Completes the IRP unless the oplock package took it over.
 //
 NTSTATUS BlorgFileSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
+    BOOLEAN takenOver = FALSE;
 
     FsRtlEnterFileSystem();
 
@@ -237,7 +241,7 @@ NTSTATUS BlorgFileSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             {
                 case IRP_MN_USER_FS_REQUEST:
                 {
-                    result = FsCtrlUser(Irp, irpSp);
+                    result = FsCtrlUser(Irp, irpSp, &takenOver);
                     break;
                 }
                 case IRP_MN_MOUNT_VOLUME:
@@ -264,13 +268,5 @@ NTSTATUS BlorgFileSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     FsRtlExitFileSystem();
 
-    if (STATUS_PENDING == result)
-    {
-        return STATUS_PENDING;
-    }
-
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return takenOver ? result : BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }

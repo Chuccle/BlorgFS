@@ -2,7 +2,7 @@
 // IRP dispatch tests over the real dispatch translation units.
 //
 // The point of this target is coverage of the files nothing else compiles:
-// every IRP_MJ handler, the FSP work queue, the path cache, the statistics
+// every IRP_MJ handler, second passes, the path cache, the statistics
 // counters and the cache-manager callbacks. Getting them to build and link
 // against the kernel model is the prerequisite -- a handler that does not
 // compile here cannot be tested here -- and is worth having on its own,
@@ -15,58 +15,6 @@ extern "C" {
 }
 
 #include "DeviceKindScope.h"
-
-//
-// Proves the three shim hooks actually flip the branch they claim to,
-// rather than existing as decoration. This does not yet drive them
-// through a real IRP_MJ_CREATE/IRP_MJ_READ dispatch -- OpenExistingFcb
-// and the read cache-miss path are static inline, reachable only from
-// inside Create.c/Read.c's own translation units -- so it checks the
-// model surface those dispatch paths call directly. Wiring a full
-// end-to-end dispatch test through BlorgCreate/BlorgRead is follow-on
-// work, not done here.
-//
-TEST(DispatchSandbox, ShimHooksActuallyFlipTheBranchTheyClaimTo)
-{
-    ShimForceNextOplockCheck(STATUS_PENDING);
-    EXPECT_EQ(STATUS_PENDING, FsRtlCheckOplock(nullptr, nullptr, nullptr, nullptr, nullptr))
-        << "the forced status did not come back out -- the oplock-pending "
-           "path is still structurally unreachable";
-    EXPECT_EQ(STATUS_SUCCESS, FsRtlCheckOplock(nullptr, nullptr, nullptr, nullptr, nullptr))
-        << "the force did not reset -- it would corrupt every later call in the same run";
-
-    ShimForceNextCcCopyReadMiss();
-    IO_STATUS_BLOCK ios = {};
-    EXPECT_FALSE(CcCopyReadEx(nullptr, nullptr, 0, TRUE, nullptr, &ios, nullptr))
-        << "the forced miss did not come back out -- the repost-to-worker "
-           "path is still structurally unreachable";
-    EXPECT_TRUE(CcCopyReadEx(nullptr, nullptr, 0, TRUE, nullptr, &ios, nullptr))
-        << "the force did not reset";
-
-    //
-    // KeWaitForMultipleObjects is a real wait on real events (see
-    // FspWorkQueueStressTest.cpp), so proving it distinguishes its two
-    // objects means real KEVENTs, not placeholder nullptrs: index 0 stays
-    // unsignalled, index 1 gets set, and the wait must report index 1.
-    //
-    KEVENT workEvent;
-    KEVENT terminationEvent;
-    KeInitializeEvent(&workEvent, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&terminationEvent, NotificationEvent, FALSE);
-
-    KeSetEvent(&terminationEvent, EVENT_INCREMENT, FALSE);
-
-    PVOID objects[2] = { &workEvent, &terminationEvent };
-    EXPECT_EQ(STATUS_WAIT_1,
-        KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, nullptr, nullptr))
-        << "the termination event's signal did not come back out as index 1";
-
-    KeSetEvent(&workEvent, EVENT_INCREMENT, FALSE);
-    EXPECT_EQ(STATUS_WAIT_0,
-        KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, nullptr, nullptr))
-        << "the work event's signal (index 0) was not reported now that it is set too -- "
-           "WaitAny must return the lowest-indexed signalled object";
-}
 
 //
 // A flush on a read-only volume has nothing to write back, so the honest
@@ -98,19 +46,143 @@ TEST(DispatchSandbox, FlushBuffersSucceedsOnEveryDeviceThisDriverOwns)
     {
         ScopedDeviceKind asOurs(slot, &device);
 
-        IRP irp;
-        memset(&irp, 0, sizeof(irp));
+        IO_STACK_LOCATION stack = {};
+        IRP irp = {};
+        irp.StackLocation = &stack;
 
-        EXPECT_EQ(STATUS_SUCCESS, BlorgFlushBuffers(&device, &irp));
+        EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgFlushBuffers, &device, &irp));
         EXPECT_EQ(STATUS_SUCCESS, irp.IoStatus.Status);
         EXPECT_EQ(1u, irp.CompletionCount) << "a flush must be completed exactly once";
     }
 
-    IRP foreign;
-    memset(&foreign, 0, sizeof(foreign));
+    IO_STACK_LOCATION foreignStack = {};
+    IRP foreign = {};
+    foreign.StackLocation = &foreignStack;
 
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgFlushBuffers(&device, &foreign))
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgFlushBuffers, &device, &foreign))
         << "a flush on a device this driver does not own is a routing error, not a no-op";
+}
+
+//
+// The rules every request is held to, each broken by a routine that is
+// otherwise well behaved. A rule nothing here breaks is one no other test
+// can be trusted to be checking.
+//
+namespace
+{
+
+NTSTATUS Finish(PIRP Irp, NTSTATUS Status, ULONG_PTR Information = 0)
+{
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = Information;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
+}
+
+NTSTATUS PendsWithoutMarking(PDEVICE_OBJECT, PIRP)
+{
+    return STATUS_PENDING;
+}
+
+NTSTATUS MarksAndReturnsAnother(PDEVICE_OBJECT, PIRP Irp)
+{
+    IoMarkIrpPending(Irp);
+    return Finish(Irp, STATUS_UNSUCCESSFUL);
+}
+
+NTSTATUS ReturnsWithoutCompleting(PDEVICE_OBJECT, PIRP)
+{
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ReturnsAnotherStatus(PDEVICE_OBJECT, PIRP Irp)
+{
+    Finish(Irp, STATUS_UNSUCCESSFUL);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS CompletesAsPending(PDEVICE_OBJECT, PIRP Irp)
+{
+    IoMarkIrpPending(Irp);
+    return Finish(Irp, STATUS_PENDING);
+}
+
+NTSTATUS ClaimsMoreThanTheBuffer(PDEVICE_OBJECT, PIRP Irp)
+{
+    return Finish(Irp, STATUS_SUCCESS, 5);
+}
+
+NTSTATUS MarksTooLate(PDEVICE_OBJECT, PIRP Irp)
+{
+    Finish(Irp, STATUS_SUCCESS);
+    IoMarkIrpPending(Irp);
+    return STATUS_PENDING;
+}
+
+NTSTATUS CompletesUnderALock(PDEVICE_OBJECT, PIRP Irp)
+{
+    KSPIN_LOCK lock;
+    KeInitializeSpinLock(&lock);
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&lock, &oldIrql);
+    const NTSTATUS status = Finish(Irp, STATUS_SUCCESS);
+    KeReleaseSpinLock(&lock, oldIrql);
+
+    return status;
+}
+
+}
+
+TEST(IrpContract, EachBrokenRuleIsReported)
+{
+    const struct { const char* Name; PDRIVER_DISPATCH Routine; KM_VIOLATION Expected; } cases[] =
+    {
+        { "pends without marking", PendsWithoutMarking, KmViolationLifetime },
+        { "marks and returns another status", MarksAndReturnsAnother, KmViolationLifetime },
+        { "returns without completing", ReturnsWithoutCompleting, KmViolationLifetime },
+        { "returns another status", ReturnsAnotherStatus, KmViolationLifetime },
+        { "completes with STATUS_PENDING", CompletesAsPending, KmViolationLifetime },
+        { "claims more than the buffer", ClaimsMoreThanTheBuffer, KmViolationLifetime },
+        { "marks after completing", MarksTooLate, KmViolationLifetime },
+        { "completes under a lock", CompletesUnderALock, KmViolationLockOrder }
+    };
+
+    for (const auto& broken : cases)
+    {
+        DEVICE_OBJECT device = {};
+        IO_STACK_LOCATION stack = {};
+        stack.MajorFunction = IRP_MJ_READ;
+        stack.Parameters.Read.Length = 4;
+
+        IRP irp = {};
+        irp.StackLocation = &stack;
+
+        KmExpectViolation(broken.Expected);
+        ShimCallDriver(broken.Routine, &device, &irp);
+
+        EXPECT_EQ(broken.Expected, KmTakeViolation()) << broken.Name;
+    }
+}
+
+//
+// Completing after the dispatch routine has returned is what marking is for,
+// so it is caught there too, whatever the routine returned.
+//
+TEST(IrpContract, ALateCompletionWithoutTheMarkIsReported)
+{
+    DEVICE_OBJECT device = {};
+    IO_STACK_LOCATION stack = {};
+    IRP irp = {};
+    irp.StackLocation = &stack;
+
+    KmExpectViolation(KmViolationLifetime);
+    ShimCallDriver(PendsWithoutMarking, &device, &irp);
+    ASSERT_EQ(KmViolationLifetime, KmTakeViolation());
+
+    KmExpectViolation(KmViolationLifetime);
+    Finish(&irp, STATUS_SUCCESS);
+    EXPECT_EQ(KmViolationLifetime, KmTakeViolation());
 }
 
 //
@@ -120,7 +192,7 @@ TEST(DispatchSandbox, FlushBuffersSucceedsOnEveryDeviceThisDriverOwns)
 //
 // This is the only test that drives BlorgLockUserBuffer into actually
 // allocating. Everything else either pre-sets MdlAddress so it no-ops
-// (FspWorkQueueStressTest) or never posts at all, which is how the shim's
+// (FspTest) or never posts at all, which is how the shim's
 // IoAllocateMdl came to ignore its Irp parameter unnoticed: the real one
 // attaches the MDL to Irp->MdlAddress and BlorgLockUserBuffer relies on
 // that, so with the parameter dropped every posted request in the sandbox

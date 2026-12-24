@@ -126,6 +126,16 @@ protected:
         return req;
     }
 
+    QueryRequest* PrepareSet(FILE_INFORMATION_CLASS infoClass, PVOID buffer, ULONG length)
+    {
+        QueryRequest* req = PrepareFileQuery(Fcb, infoClass, buffer, 0);
+
+        req->Stack.MajorFunction = IRP_MJ_SET_INFORMATION;
+        req->Stack.Parameters.SetFile.FileInformationClass = infoClass;
+        req->Stack.Parameters.SetFile.Length = length;
+        return req;
+    }
+
     QueryRequest* PrepareVolumeQuery(FS_INFORMATION_CLASS infoClass, PVOID buffer, ULONG length)
     {
         Requests.push_back(std::make_unique<QueryRequest>());
@@ -183,7 +193,7 @@ TEST_F(FileInfoTest, PositionInformationReportsCurrentByteOffset)
     QueryRequest* req = PrepareFileQuery(Fcb, FilePositionInformation, &buffer, sizeof(buffer));
     req->FileObject.CurrentByteOffset.QuadPart = 42;
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ(42, buffer.CurrentByteOffset.QuadPart);
     EXPECT_EQ((ULONG_PTR)sizeof(buffer), req->Irp.IoStatus.Information);
 }
@@ -193,7 +203,55 @@ TEST_F(FileInfoTest, PositionInformationTooSmallBufferIsRejected)
     FILE_POSITION_INFORMATION buffer{};
     QueryRequest* req = PrepareFileQuery(Fcb, FilePositionInformation, &buffer, 2);
 
-    EXPECT_EQ(STATUS_BUFFER_TOO_SMALL, BlorgQueryInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_BUFFER_TOO_SMALL, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
+}
+
+//
+// Setting the position of a handle opened for overlapped I/O reaches the
+// driver; a synchronous handle's stops at the I/O manager. Refusing it
+// failed every .NET FileStream opened for asynchronous reads.
+//
+TEST_F(FileInfoTest, SettingThePositionMovesTheHandle)
+{
+    FILE_POSITION_INFORMATION buffer{};
+    buffer.CurrentByteOffset.QuadPart = 0x140000000;
+    QueryRequest* req = PrepareSet(FilePositionInformation, &buffer, sizeof(buffer));
+
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgSetInformation, Volume, &req->Irp));
+    EXPECT_EQ(0x140000000, req->FileObject.CurrentByteOffset.QuadPart);
+    EXPECT_EQ(1u, req->Irp.CompletionCount);
+}
+
+TEST_F(FileInfoTest, APositionTheHandleCannotHaveIsRefused)
+{
+    FILE_POSITION_INFORMATION buffer{};
+    buffer.CurrentByteOffset.QuadPart = -1;
+    QueryRequest* negative = PrepareSet(FilePositionInformation, &buffer, sizeof(buffer));
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgSetInformation, Volume, &negative->Irp));
+
+    const ULONG alignment = Volume->AlignmentRequirement;
+    Volume->AlignmentRequirement = 511;
+    buffer.CurrentByteOffset.QuadPart = 100;
+    QueryRequest* unaligned = PrepareSet(FilePositionInformation, &buffer, sizeof(buffer));
+    unaligned->FileObject.Flags = FO_NO_INTERMEDIATE_BUFFERING;
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgSetInformation, Volume, &unaligned->Irp));
+    EXPECT_EQ(0, unaligned->FileObject.CurrentByteOffset.QuadPart);
+
+    QueryRequest* buffered = PrepareSet(FilePositionInformation, &buffer, sizeof(buffer));
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgSetInformation, Volume, &buffered->Irp));
+    Volume->AlignmentRequirement = alignment;
+
+    QueryRequest* shortened = PrepareSet(FilePositionInformation, &buffer, 4);
+    EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, ShimCallDriver(BlorgSetInformation, Volume, &shortened->Irp));
+}
+
+TEST_F(FileInfoTest, NothingElseCanBeSet)
+{
+    FILE_BASIC_INFORMATION buffer{};
+    QueryRequest* req = PrepareSet(FileBasicInformation, &buffer, sizeof(buffer));
+
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgSetInformation, Volume, &req->Irp));
+    EXPECT_EQ(1u, req->Irp.CompletionCount);
 }
 
 TEST_F(FileInfoTest, NameInformationCopiesTheFullPath)
@@ -202,7 +260,7 @@ TEST_F(FileInfoTest, NameInformationCopiesTheFullPath)
     auto* buffer = reinterpret_cast<PFILE_NAME_INFORMATION>(storage);
     QueryRequest* req = PrepareFileQuery(Fcb, FileNameInformation, buffer, sizeof(storage));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ(Fcb->FullPath.Length, buffer->FileNameLength);
     EXPECT_EQ(0, memcmp(buffer->FileName, Fcb->FullPath.Buffer, Fcb->FullPath.Length));
 }
@@ -215,7 +273,7 @@ TEST_F(FileInfoTest, NameInformationTooSmallForTheNameOverflows)
     ULONG nameRoom = sizeof(storage) - UFIELD_OFFSET(FILE_NAME_INFORMATION, FileName);
     ASSERT_LT(nameRoom, Fcb->FullPath.Length);
 
-    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, BlorgQueryInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ(Fcb->FullPath.Length, buffer->FileNameLength)
         << "the caller sizes its retry from the full name length";
     EXPECT_EQ(0, memcmp(buffer->FileName, Fcb->FullPath.Buffer, nameRoom));
@@ -227,7 +285,7 @@ TEST_F(FileInfoTest, BasicInformationReportsFileAttributesForAFile)
     FILE_BASIC_INFORMATION buffer{};
     QueryRequest* req = PrepareFileQuery(Fcb, FileBasicInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ(100, buffer.CreationTime.QuadPart);
     EXPECT_EQ(200, buffer.LastAccessTime.QuadPart);
     EXPECT_EQ(300, buffer.LastWriteTime.QuadPart);
@@ -239,7 +297,7 @@ TEST_F(FileInfoTest, BasicInformationReportsDirectoryAttributeForADcb)
     FILE_BASIC_INFORMATION buffer{};
     QueryRequest* req = PrepareFileQuery(Dcb, FileBasicInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ((ULONG)FILE_ATTRIBUTE_DIRECTORY, buffer.FileAttributes);
 }
 
@@ -247,13 +305,13 @@ TEST_F(FileInfoTest, StandardInformationReportsSizeAndDirectoryFlag)
 {
     FILE_STANDARD_INFORMATION fileBuffer{};
     QueryRequest* fileReq = PrepareFileQuery(Fcb, FileStandardInformation, &fileBuffer, sizeof(fileBuffer));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &fileReq->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &fileReq->Irp));
     EXPECT_EQ((LONGLONG)kFileSize, fileBuffer.EndOfFile.QuadPart);
     EXPECT_FALSE(fileBuffer.Directory);
 
     FILE_STANDARD_INFORMATION dirBuffer{};
     QueryRequest* dirReq = PrepareFileQuery(Dcb, FileStandardInformation, &dirBuffer, sizeof(dirBuffer));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &dirReq->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &dirReq->Irp));
     EXPECT_TRUE(dirBuffer.Directory);
 }
 
@@ -272,7 +330,7 @@ TEST_F(FileInfoTest, StandardInformationReportsTheRootAsADirectory)
 
     FILE_STANDARD_INFORMATION buffer{};
     QueryRequest* req = PrepareFileQuery(root, FileStandardInformation, &buffer, sizeof(buffer));
-    EXPECT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_TRUE(buffer.Directory);
 
     BlorgFreeFileContext(root, Volume);
@@ -283,7 +341,7 @@ TEST_F(FileInfoTest, EaInformationReportsZeroEaSize)
     FILE_EA_INFORMATION buffer{ 0xFFFFFFFF };
     QueryRequest* req = PrepareFileQuery(Fcb, FileEaInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ(0u, buffer.EaSize);
 }
 
@@ -292,7 +350,7 @@ TEST_F(FileInfoTest, AttributeTagInformationMatchesBasicInformation)
     FILE_ATTRIBUTE_TAG_INFORMATION buffer{};
     QueryRequest* req = PrepareFileQuery(Dcb, FileAttributeTagInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ((ULONG)FILE_ATTRIBUTE_DIRECTORY, buffer.FileAttributes);
 }
 
@@ -301,7 +359,7 @@ TEST_F(FileInfoTest, NetworkOpenInformationReportsTimesAndSize)
     FILE_NETWORK_OPEN_INFORMATION buffer{};
     QueryRequest* req = PrepareFileQuery(Fcb, FileNetworkOpenInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ(100, buffer.CreationTime.QuadPart);
     EXPECT_EQ((LONGLONG)kFileSize, buffer.EndOfFile.QuadPart);
 }
@@ -328,12 +386,12 @@ TEST_F(FileInfoTest, EndOfFileComesFromFileSizeNotAllocationSize)
     FILE_NETWORK_OPEN_INFORMATION networkOpen{};
     QueryRequest* networkReq = PrepareFileQuery(Fcb, FileNetworkOpenInformation, &networkOpen, sizeof(networkOpen));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &networkReq->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &networkReq->Irp));
 
     FILE_STANDARD_INFORMATION standard{};
     QueryRequest* standardReq = PrepareFileQuery(Fcb, FileStandardInformation, &standard, sizeof(standard));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &standardReq->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &standardReq->Irp));
 
     EXPECT_EQ((LONGLONG)kFileSize, networkOpen.EndOfFile.QuadPart)
         << "FileNetworkOpenInformation reported the allocation size as end-of-file";
@@ -352,7 +410,7 @@ TEST_F(FileInfoTest, AllInformationSucceedsWhenTheNameFits)
     auto* buffer = reinterpret_cast<PFILE_ALL_INFORMATION>(storage);
     QueryRequest* req = PrepareFileQuery(Fcb, FileAllInformation, buffer, sizeof(storage));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ((LONGLONG)kFileSize, buffer->StandardInformation.EndOfFile.QuadPart);
     EXPECT_EQ(Fcb->FullPath.Length, buffer->NameInformation.FileNameLength);
     EXPECT_EQ(0, memcmp(buffer->NameInformation.FileName, Fcb->FullPath.Buffer, Fcb->FullPath.Length));
@@ -373,7 +431,7 @@ TEST_F(FileInfoTest, AllInformationOverflowsWhenTheNameDoesNotFitButFillsTheFixe
 
     QueryRequest* req = PrepareFileQuery(Fcb, FileAllInformation, buffer, length);
 
-    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, BlorgQueryInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ((LONGLONG)kFileSize, buffer->StandardInformation.EndOfFile.QuadPart)
         << "the fixed-size sections must still be filled on a name overflow";
     EXPECT_EQ(Fcb->FullPath.Length, buffer->NameInformation.FileNameLength)
@@ -386,7 +444,7 @@ TEST_F(FileInfoTest, StandardLinkInformationReportsOneLink)
     FILE_STANDARD_LINK_INFORMATION buffer{};
     QueryRequest* req = PrepareFileQuery(Dcb, FileStandardLinkInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ(1u, buffer.TotalNumberOfLinks);
     EXPECT_TRUE(buffer.Directory);
 }
@@ -396,7 +454,7 @@ TEST_F(FileInfoTest, CaseSensitiveInformationReportsNoFlags)
     FILE_CASE_SENSITIVE_INFORMATION buffer{ 0xFFFFFFFF };
     QueryRequest* req = PrepareFileQuery(Fcb, FileCaseSensitiveInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ(0u, buffer.Flags);
 }
 
@@ -405,7 +463,7 @@ TEST_F(FileInfoTest, RemoteProtocolInformationIsAlwaysRejected)
     unsigned char buffer[64] = {};
     QueryRequest* req = PrepareFileQuery(Fcb, FileRemoteProtocolInformation, buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgQueryInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
 }
 
 TEST_F(FileInfoTest, UnhandledInformationClassIsRejectedWithNoBytesWritten)
@@ -413,7 +471,7 @@ TEST_F(FileInfoTest, UnhandledInformationClassIsRejectedWithNoBytesWritten)
     unsigned char buffer[256] = {};
     QueryRequest* req = PrepareFileQuery(Fcb, (FILE_INFORMATION_CLASS)999, buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgQueryInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
     EXPECT_EQ(0u, req->Irp.IoStatus.Information);
 }
 
@@ -427,19 +485,9 @@ TEST_F(FileInfoTest, NonVolumeDeviceReturnsInvalidDeviceRequest)
     QueryRequest* req = PrepareFileQuery(Fcb, FilePositionInformation, &buffer, sizeof(buffer));
     req->Stack.DeviceObject = diskDevice;
 
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgQueryInformation(diskDevice, &req->Irp));
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgQueryInformation, diskDevice, &req->Irp));
 
     StructsModelDestroyVolume(diskDevice);
-}
-
-TEST_F(FileInfoTest, SetInformationIsAlwaysUnsupported)
-{
-    IRP irp{};
-    IO_STACK_LOCATION stack{};
-    irp.StackLocation = &stack;
-
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgSetInformation(Volume, &irp))
-        << "the volume is read-only -- SetInformation has no implemented branch";
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -452,7 +500,7 @@ TEST_F(FileInfoTest, FsVolumeInformationReportsLabelAndSerial)
     auto* buffer = reinterpret_cast<PFILE_FS_VOLUME_INFORMATION>(storage);
     QueryRequest* req = PrepareVolumeQuery(FileFsVolumeInformation, buffer, sizeof(storage));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
     EXPECT_EQ(0x12345678u, buffer->VolumeSerialNumber);
 
     //
@@ -472,7 +520,7 @@ TEST_F(FileInfoTest, FsVolumeInformationTooSmallForLabelOverflows)
 
     ULONG labelRoom = sizeof(storage) - FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel);
 
-    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
     EXPECT_EQ(sizeof(L"BLORGDRIVE") - sizeof(WCHAR), buffer->VolumeLabelLength)
         << "the caller sizes its retry from the full label length";
     EXPECT_EQ(0, memcmp(buffer->VolumeLabel, L"BLORGDRIVE", labelRoom));
@@ -485,7 +533,7 @@ TEST_F(FileInfoTest, FsSizeInformationReportsZeroedCapacity)
     memset(&buffer, 0xFF, sizeof(buffer));
     QueryRequest* req = PrepareVolumeQuery(FileFsSizeInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
     EXPECT_EQ(0u, static_cast<ULONG64>(buffer.TotalAllocationUnits.QuadPart)) << "capacity is unknown, not zero-by-accident";
     EXPECT_EQ(0u, static_cast<ULONG64>(buffer.AvailableAllocationUnits.QuadPart));
     EXPECT_EQ(512u, buffer.BytesPerSector);
@@ -497,7 +545,7 @@ TEST_F(FileInfoTest, FsDeviceInformationReflectsTheDiskDeviceObject)
     FILE_FS_DEVICE_INFORMATION buffer{};
     QueryRequest* req = PrepareVolumeQuery(FileFsDeviceInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
     EXPECT_EQ((DEVICE_TYPE)FILE_DEVICE_DISK, buffer.DeviceType);
     EXPECT_EQ(DiskDevice.Characteristics, buffer.Characteristics)
         << "characteristics must be reported from the disk device object, not synthesized";
@@ -509,7 +557,7 @@ TEST_F(FileInfoTest, FsAttributeInformationReportsReadOnlyAndName)
     auto* buffer = reinterpret_cast<PFILE_FS_ATTRIBUTE_INFORMATION>(storage);
     QueryRequest* req = PrepareVolumeQuery(FileFsAttributeInformation, buffer, sizeof(storage));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
     EXPECT_TRUE(BooleanFlagOn(buffer->FileSystemAttributes, FILE_READ_ONLY_VOLUME));
 
     //
@@ -536,7 +584,7 @@ TEST_F(FileInfoTest, FsAttributeInformationDoesNotClaimCaseSensitiveSearch)
     auto* buffer = reinterpret_cast<PFILE_FS_ATTRIBUTE_INFORMATION>(storage);
     QueryRequest* req = PrepareVolumeQuery(FileFsAttributeInformation, buffer, sizeof(storage));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
 
     EXPECT_FALSE(BooleanFlagOn(buffer->FileSystemAttributes, FILE_CASE_SENSITIVE_SEARCH))
         << "the volume advertised case-sensitive search while comparing case-insensitively";
@@ -551,7 +599,7 @@ TEST_F(FileInfoTest, FsAttributeInformationTooSmallForNameOverflows)
     QueryRequest* req = PrepareVolumeQuery(FileFsAttributeInformation, buffer, sizeof(storage));
     ULONG nameRoom = sizeof(storage) - FIELD_OFFSET(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName);
 
-    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
     EXPECT_EQ(sizeof(L"BLORGFS") - sizeof(WCHAR), buffer->FileSystemNameLength)
         << "the caller sizes its retry from the full name length";
     EXPECT_EQ(0, memcmp(buffer->FileSystemName, L"BLORGFS", nameRoom));
@@ -570,7 +618,7 @@ TEST_F(FileInfoTest, FsFullSizeInformationReportsZeroedCapacity)
     memset(&buffer, 0xFF, sizeof(buffer));
     QueryRequest* req = PrepareVolumeQuery(FileFsFullSizeInformation, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
 
     EXPECT_EQ(0u, static_cast<ULONG64>(buffer.TotalAllocationUnits.QuadPart)) << "capacity is unknown, not zero-by-accident";
     EXPECT_EQ(0u, static_cast<ULONG64>(buffer.ActualAvailableAllocationUnits.QuadPart));
@@ -585,7 +633,7 @@ TEST_F(FileInfoTest, FsFullSizeInformationExReportsZeroedCapacity)
     memset(&buffer, 0xFF, sizeof(buffer));
     QueryRequest* req = PrepareVolumeQuery(FileFsFullSizeInformationEx, &buffer, sizeof(buffer));
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
 
     EXPECT_EQ(0, buffer.ActualTotalAllocationUnits) << "capacity is unknown, not zero-by-accident";
     EXPECT_EQ(0, buffer.ActualAvailableAllocationUnits);
@@ -607,7 +655,7 @@ TEST_F(FileInfoTest, UnhandledFsInformationClassIsRejected)
     unsigned char buffer[64] = {};
     QueryRequest* req = PrepareVolumeQuery(FileFsObjectIdInformation, buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
 }
 
 TEST_F(FileInfoTest, VolumeInformationOnNonVolumeDeviceReturnsInvalidDeviceRequest)
@@ -620,19 +668,67 @@ TEST_F(FileInfoTest, VolumeInformationOnNonVolumeDeviceReturnsInvalidDeviceReque
     QueryRequest* req = PrepareVolumeQuery(FileFsSizeInformation, &buffer, sizeof(buffer));
     req->Stack.DeviceObject = diskDevice;
 
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgQueryVolumeInformation(diskDevice, &req->Irp));
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgQueryVolumeInformation, diskDevice, &req->Irp));
 
     StructsModelDestroyVolume(diskDevice);
 }
 
-TEST_F(FileInfoTest, SetVolumeInformationIsAlwaysUnsupported)
-{
-    IRP irp{};
-    IO_STACK_LOCATION stack{};
-    irp.StackLocation = &stack;
+///////////////////////////////////////////////////////////////////////////
+// What a reply may carry out of the pool
+///////////////////////////////////////////////////////////////////////////
 
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgSetVolumeInformation(Volume, &irp))
-        << "the volume is read-only -- FILE_READ_ONLY_VOLUME is reported honestly";
+// The reply buffer is a pool block the I/O manager did not clear, and every
+// byte below IoStatus.Information is copied to the caller. Each class is
+// asked twice over blocks holding different bytes, so a byte the handler
+// left alone, padding included, differs between the answers.
+template <typename Query>
+static void ExpectRepliesIndependentOfTheBuffer(const std::vector<int>& Classes, Query Ask)
+{
+    for (int infoClass : Classes)
+    {
+        alignas(8) UCHAR first[512];
+        alignas(8) UCHAR second[512];
+        memset(first, 0xAA, sizeof(first));
+        memset(second, 0x55, sizeof(second));
+
+        const ULONG_PTR firstBytes = Ask(infoClass, first);
+        const ULONG_PTR secondBytes = Ask(infoClass, second);
+
+        ASSERT_EQ(firstBytes, secondBytes) << "class " << infoClass;
+        ASSERT_GT(firstBytes, 0u) << "class " << infoClass;
+
+        for (ULONG_PTR i = 0; i < firstBytes; ++i)
+        {
+            ASSERT_EQ(first[i], second[i]) << "class " << infoClass << " left byte " << i << " unwritten";
+        }
+    }
+}
+
+TEST_F(FileInfoTest, NoFileClassReturnsAByteItDidNotWrite)
+{
+    ExpectRepliesIndependentOfTheBuffer(
+        { FilePositionInformation, FileNameInformation, FileBasicInformation, FileStandardInformation,
+          FileEaInformation, FileAttributeTagInformation, FileNetworkOpenInformation, FileAllInformation,
+          FileStandardLinkInformation, FileCaseSensitiveInformation },
+        [&](int Class, PUCHAR Buffer)
+        {
+            QueryRequest* req = PrepareFileQuery(Fcb, static_cast<FILE_INFORMATION_CLASS>(Class), Buffer, 512);
+            EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume, &req->Irp));
+            return req->Irp.IoStatus.Information;
+        });
+}
+
+TEST_F(FileInfoTest, NoVolumeClassReturnsAByteItDidNotWrite)
+{
+    ExpectRepliesIndependentOfTheBuffer(
+        { FileFsVolumeInformation, FileFsSizeInformation, FileFsAttributeInformation,
+          FileFsFullSizeInformation, FileFsFullSizeInformationEx },
+        [&](int Class, PUCHAR Buffer)
+        {
+            QueryRequest* req = PrepareVolumeQuery(static_cast<FS_INFORMATION_CLASS>(Class), Buffer, 512);
+            EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
+            return req->Irp.IoStatus.Information;
+        });
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -645,7 +741,7 @@ TEST_F(FileInfoTest, SecurityQueryReturnsTheDescriptorItsBufferHolds)
     ShimSetSecurityDescriptorLength(48);
     QueryRequest* req = PrepareSecurityQuery(buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgQuerySecurity(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQuerySecurity, Volume, &req->Irp));
     EXPECT_EQ((ULONG_PTR)48, req->Irp.IoStatus.Information);
 
     ShimSetSecurityDescriptorLength(0);
@@ -663,7 +759,7 @@ TEST_F(FileInfoTest, SecurityQueryTooSmallBufferReportsTheLengthNeeded)
     ShimSetSecurityDescriptorLength(48);
     QueryRequest* req = PrepareSecurityQuery(buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, BlorgQuerySecurity(Volume, &req->Irp));
+    EXPECT_EQ(STATUS_BUFFER_OVERFLOW, ShimCallDriver(BlorgQuerySecurity, Volume, &req->Irp));
     EXPECT_EQ(STATUS_BUFFER_OVERFLOW, req->Irp.IoStatus.Status);
     EXPECT_EQ((ULONG_PTR)48, req->Irp.IoStatus.Information);
 
@@ -683,17 +779,17 @@ TEST_F(FileInfoTest, EverySizeClassReportsAPageSizedClusterOfDiskSectors)
     FILE_FS_SIZE_INFORMATION size;
     memset(&size, 0, sizeof(size));
     QueryRequest* req = PrepareVolumeQuery(FileFsSizeInformation, &size, sizeof(size));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
 
     FILE_FS_FULL_SIZE_INFORMATION fullSize;
     memset(&fullSize, 0, sizeof(fullSize));
     req = PrepareVolumeQuery(FileFsFullSizeInformation, &fullSize, sizeof(fullSize));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
 
     FILE_FS_FULL_SIZE_INFORMATION_EX fullSizeEx;
     memset(&fullSizeEx, 0, sizeof(fullSizeEx));
     req = PrepareVolumeQuery(FileFsFullSizeInformationEx, &fullSizeEx, sizeof(fullSizeEx));
-    ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryVolumeInformation, Volume, &req->Irp));
 
     EXPECT_EQ(static_cast<ULONG>(BLORGFS_DISK_BYTES_PER_SECTOR), size.BytesPerSector);
     EXPECT_EQ(static_cast<ULONG>(PAGE_SIZE), size.SectorsPerAllocationUnit * size.BytesPerSector);

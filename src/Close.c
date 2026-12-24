@@ -11,39 +11,28 @@
 //  interlocked drops.
 //
 
-static NTSTATUS CloseVolume(PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
+static NTSTATUS CloseVolume(const FILE_OBJECT* FileObject, const DEVICE_OBJECT* VolumeDeviceObject)
 {
-    PFILE_OBJECT fileObject = IrpSp->FileObject;
-    PVCB vcb = BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb;
+    PCOMMON_CONTEXT node = FileObject->FsContext;
 
-    switch (GET_NODE_TYPE(fileObject->FsContext))
+    switch (GET_NODE_TYPE(node))
     {
         case BLORGFS_ROOT_DCB_SIGNATURE:
         {
-            BlorgFreeFileContext(fileObject->FsContext2, VolumeDeviceObject);
-            PDCB dcb = fileObject->FsContext;
-            InterlockedDecrement64(&dcb->RefCount);
+            BlorgFreeFileContext(FileObject->FsContext2, VolumeDeviceObject);
 
             return STATUS_SUCCESS;
         }
         case BLORGFS_DCB_SIGNATURE:
-        {
-            BlorgFreeFileContext(fileObject->FsContext2, VolumeDeviceObject);
-            BlorgNodeDereference(fileObject->FsContext);
-
-            return STATUS_SUCCESS;
-        }
         case BLORGFS_FCB_SIGNATURE:
         {
-            BlorgFreeFileContext(fileObject->FsContext2, VolumeDeviceObject);
-            BlorgNodeDereference(fileObject->FsContext);
+            BlorgFreeFileContext(FileObject->FsContext2, VolumeDeviceObject);
+            BlorgNodeDereference(node);
 
             return STATUS_SUCCESS;
         }
         case BLORGFS_VCB_SIGNATURE:
         {
-            InterlockedDecrement64(&vcb->RefCount);
-
             return STATUS_SUCCESS;
         }
         default:
@@ -55,37 +44,21 @@ static NTSTATUS CloseVolume(PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDevic
 }
 
 //
-//  IRP_MJ_CLOSE dispatch entry: dispatches by device type to the
-//  per-node close handler, then completes the IRP.
+//  IRP_MJ_CLOSE dispatch entry: only the volume device has nodes to drop a
+//  reference on. Always completes the IRP synchronously.
 //
 NTSTATUS BlorgClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-
-    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
     FsRtlEnterFileSystem();
-    switch (BlorgDeviceKind(DeviceObject))
+
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject))
     {
-        case BlorgDeviceVolume:
-        {
-            result = CloseVolume(irpSp, DeviceObject);
-            break;
-        }
-        case BlorgDeviceDisk:
-        {
-            break;
-        }
-        case BlorgDeviceFileSystem:
-        {
-            break;
-        }
+        result = CloseVolume(IoGetCurrentIrpStackLocation(Irp)->FileObject, DeviceObject);
     }
+
     FsRtlExitFileSystem();
 
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }

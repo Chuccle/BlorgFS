@@ -696,22 +696,16 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DriverObject->MajorFunction[IRP_MJ_CREATE] = BlorgCreate;
     DriverObject->MajorFunction[IRP_MJ_CLOSE] = BlorgClose;
     DriverObject->MajorFunction[IRP_MJ_READ] = BlorgRead;
-    DriverObject->MajorFunction[IRP_MJ_WRITE] = BlorgWrite;
     DriverObject->MajorFunction[IRP_MJ_QUERY_INFORMATION] = BlorgQueryInformation;
     DriverObject->MajorFunction[IRP_MJ_SET_INFORMATION] = BlorgSetInformation;
     DriverObject->MajorFunction[IRP_MJ_QUERY_EA] = BlorgQueryEa;
-    DriverObject->MajorFunction[IRP_MJ_SET_EA] = BlorgSetEa;
     DriverObject->MajorFunction[IRP_MJ_FLUSH_BUFFERS] = BlorgFlushBuffers;
     DriverObject->MajorFunction[IRP_MJ_QUERY_VOLUME_INFORMATION] = BlorgQueryVolumeInformation;
-    DriverObject->MajorFunction[IRP_MJ_SET_VOLUME_INFORMATION] = BlorgSetVolumeInformation;
     DriverObject->MajorFunction[IRP_MJ_DIRECTORY_CONTROL] = BlorgDirectoryControl;
     DriverObject->MajorFunction[IRP_MJ_FILE_SYSTEM_CONTROL] = BlorgFileSystemControl;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = BlorgDeviceControl;
-    DriverObject->MajorFunction[IRP_MJ_SHUTDOWN] = BlorgShutdown;
-    DriverObject->MajorFunction[IRP_MJ_LOCK_CONTROL] = BlorgLockControl;
     DriverObject->MajorFunction[IRP_MJ_CLEANUP] = BlorgCleanup;
     DriverObject->MajorFunction[IRP_MJ_QUERY_SECURITY] = BlorgQuerySecurity;
-    DriverObject->MajorFunction[IRP_MJ_SET_SECURITY] = BlorgSetSecurity;
 
     RtlZeroMemory(&BlorgFsFastDispatch, sizeof(FAST_IO_DISPATCH));
 
