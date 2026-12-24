@@ -87,7 +87,7 @@ protected:
 
         if (node)
         {
-            BlorgNodeTablePublish(node);
+            PublishIdle(node);
         }
 
         return node;
@@ -129,24 +129,24 @@ TEST_F(NodeTableTest, UnpublishedNodeIsNotFound)
     ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
     ASSERT_NE(nullptr, node);
 
-    EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&name))
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name))
         << "a node that exists in the tree but was never published must not "
            "be reachable through the lock-free path";
 }
 
-TEST_F(NodeTableTest, PublishedNodeIsFoundAndPinned)
+TEST_F(NodeTableTest, PublishedNodeIsFoundAndReferenced)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
     UNICODE_STRING name = Path(L"\\a\\b.txt");
 
-    PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&name);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
 
     ASSERT_EQ(node, found);
-    EXPECT_EQ(1, found->PinCount) << "lookup must return the node already pinned";
+    EXPECT_EQ(1, found->RefCount) << "lookup must return the node already referenced";
 
-    BlorgNodeUnpin(found);
+    BlorgNodeDereference(found);
 }
 
 TEST_F(NodeTableTest, LookupIsCaseInsensitiveAndHashAgreesWithCompare)
@@ -156,12 +156,12 @@ TEST_F(NodeTableTest, LookupIsCaseInsensitiveAndHashAgreesWithCompare)
 
     UNICODE_STRING lower = Path(L"\\media\\big.mkv");
 
-    PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&lower);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&lower);
 
     ASSERT_EQ(node, found)
         << "case-folded lookup missed -- hash and compare disagree";
 
-    BlorgNodeUnpin(found);
+    BlorgNodeDereference(found);
 }
 
 TEST_F(NodeTableTest, MissReturnsNull)
@@ -170,47 +170,51 @@ TEST_F(NodeTableTest, MissReturnsNull)
 
     UNICODE_STRING other = Path(L"\\a\\c.txt");
 
-    EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&other));
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&other));
 }
 
-TEST_F(NodeTableTest, PinnedNodeSurvivesReap)
+TEST_F(NodeTableTest, NodeReferencedWhileQueuedSurvivesReap)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
     UNICODE_STRING name = Path(L"\\a\\b.txt");
 
-    PCOMMON_CONTEXT pinned = BlorgNodeTableLookupPin(&name);
-    ASSERT_NE(nullptr, pinned);
+    ASSERT_EQ(node, BlorgNodeTableLookup(&name));
+    BlorgNodeDereference(node);
 
-    BlorgNodeDeferReap(pinned);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
+    ASSERT_NE(nullptr, found);
+    EXPECT_TRUE(found->OnReapList);
+
     ShimDrainWorkItems();
 
-    EXPECT_EQ(1, pinned->PinCount);
-    EXPECT_EQ(node, pinned);
+    EXPECT_EQ(1, found->RefCount);
+    EXPECT_FALSE(found->OnReapList);
+    EXPECT_EQ(node, found);
 
-    BlorgNodeUnpin(pinned);
+    BlorgNodeDereference(found);
     ShimDrainWorkItems();
+
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
 }
 
-TEST_F(NodeTableTest, LastUnpinOfAnIdleNodeQueuesTheReap)
+TEST_F(NodeTableTest, LastDereferenceQueuesTheReap)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
     UNICODE_STRING name = Path(L"\\a\\b.txt");
 
-    PCOMMON_CONTEXT pinned = BlorgNodeTableLookupPin(&name);
-    ASSERT_NE(nullptr, pinned);
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
+    ASSERT_NE(nullptr, found);
 
-    EXPECT_EQ(0, pinned->RefCount) << "no handles were opened, so the node is idle but pinned";
-
-    BlorgNodeUnpin(pinned);
+    BlorgNodeDereference(found);
 
     ShimDrainWorkItems();
 
-    EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&name))
-        << "an idle node should have been reaped once its last pin dropped";
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name))
+        << "an idle node should have been reaped once its last reference dropped";
 }
 
 TEST_F(NodeTableTest, ReferencedNodeIsNotReaped)
@@ -218,36 +222,39 @@ TEST_F(NodeTableTest, ReferencedNodeIsNotReaped)
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
-    InterlockedIncrement64(&(node)->RefCount);
-
-    BlorgNodeDeferReap(node);
-    ShimDrainWorkItems();
+    BlorgNodeTablePublish(node);
 
     UNICODE_STRING name = Path(L"\\a\\b.txt");
 
-    PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&name);
+    ASSERT_EQ(node, BlorgNodeTableLookup(&name));
+    BlorgNodeDereference(node);
+    ShimDrainWorkItems();
+
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
     ASSERT_NE(nullptr, found) << "a node with an open handle was reaped";
 
-    BlorgNodeUnpin(found);
+    BlorgNodeDereference(found);
 
     BlorgNodeDereference(node);
     ShimDrainWorkItems();
 }
 
-TEST_F(NodeTableTest, RepeatedDeferralDoesNotDoubleQueue)
+TEST_F(NodeTableTest, RepeatedOpensBeforeTheReapDoNotDoubleQueue)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
+    UNICODE_STRING name = Path(L"\\a\\b.txt");
+
     for (int i = 0; i < 8; ++i)
     {
-        BlorgNodeDeferReap(node);
+        ASSERT_EQ(node, BlorgNodeTableLookup(&name));
+        BlorgNodeDereference(node);
     }
 
     ShimDrainWorkItems();
 
-    UNICODE_STRING name = Path(L"\\a\\b.txt");
-    EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&name));
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
 }
 
 namespace
@@ -291,7 +298,7 @@ namespace
                 continue;
             }
 
-            PCOMMON_CONTEXT node = BlorgNodeTableLookupPin(&name);
+            PCOMMON_CONTEXT node = BlorgNodeTableLookup(&name);
 
             if (!node)
             {
@@ -301,15 +308,15 @@ namespace
 
             KmJitter();
 
-            volatile LONG pins = node->PinCount;
+            volatile LONG references = node->RefCount;
 
-            if (pins <= 0)
+            if (references <= 0)
             {
                 KmReportViolation(KmViolationLifetime,
-                    "pinned node reports PinCount %ld -- freed or reused while pinned", pins);
+                    "referenced node reports RefCount %ld -- freed or reused while referenced", references);
             }
 
-            BlorgNodeUnpin(node);
+            BlorgNodeDereference(node);
 
             InterlockedIncrement(&state->Hits);
         }
@@ -327,11 +334,11 @@ namespace
             FsRtlEnterFileSystem();
             ExAcquireResourceExclusiveLite(state->Vcb->Header.Resource, TRUE);
 
-            PCOMMON_CONTEXT existing = BlorgNodeTableLookupPin(&name);
+            PCOMMON_CONTEXT existing = BlorgNodeTableLookup(&name);
 
             if (existing)
             {
-                BlorgNodeUnpin(existing);
+                BlorgNodeDereference(existing);
             }
             else
             {
@@ -343,6 +350,7 @@ namespace
                 if (NT_SUCCESS(BlorgInsertByPath(state->Root, &name, &meta, state->Volume, &node)) && node)
                 {
                     BlorgNodeTablePublish(node);
+                    BlorgNodeDereference(node);
 
                     InterlockedIncrement(&state->ObservedReaps);
                 }
@@ -369,7 +377,7 @@ namespace
     }
 }
 
-TEST_F(NodeTableTest, ConcurrentLookupPinAndReapNeverUseAfterFree)
+TEST_F(NodeTableTest, ConcurrentLookupAndReapNeverUseAfterFree)
 {
     const wchar_t* path = L"\\media\\contended.bin";
 
@@ -432,7 +440,7 @@ TEST_F(NodeTableTest, ConcurrentLookupPinAndReapNeverUseAfterFree)
     EXPECT_GT(state.Hits, 0) << "no lookup ever hit -- readers exercised nothing";
     EXPECT_GT(state.ObservedReaps, 0)
         << "no node was ever reaped during the run -- readers never raced the "
-           "reap worker, so this test proves nothing about the pin protocol";
+           "reap worker, so this test proves nothing about the reference protocol";
 }
 
 static const int kShardThreads = 4;
@@ -470,15 +478,15 @@ static void ShardThread(void* Parameter)
 
         KmJitter();
 
-        PCOMMON_CONTEXT found = BlorgNodeTableLookupPin(&name);
+        PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
 
         if (found)
         {
             InterlockedIncrement(&ShardFound);
-            BlorgNodeUnpin(found);
+            BlorgNodeDereference(found);
         }
 
-        BlorgNodeDeferReap(node);
+        BlorgNodeDereference(node);
     }
 }
 
@@ -534,8 +542,6 @@ TEST_F(NodeTableTest, TeardownCompletedBeforeALateKickRefusesToQueueTheFreedWork
     ASSERT_NE(nullptr, node);
 
     BlorgNodeTablePublish(node);
-
-    InterlockedIncrement64(&node->RefCount);
 
     BlorgNodeTableTeardown();
 

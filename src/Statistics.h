@@ -56,7 +56,6 @@ typedef struct _BLORGFS_STATISTICS
     ULONG64 ReadsPosted;
 
     ULONG64 FspPosts;
-    ULONG64 FspDispatches;
     ULONG64 ReadsCachedAsync;
     ULONG64 ReadsSequential;
     ULONG64 ReadsEndOfFile;

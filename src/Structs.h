@@ -49,6 +49,8 @@ typedef struct _PATH_CACHE_TICKET
 CHECK_PADDING_BETWEEN(PATH_CACHE_TICKET, Sequence, IssueTime);
 CHECK_PADDING_END(PATH_CACHE_TICKET, IssueTime);
 
+#define PATH_CACHE_SEQUENCE_NEVER (-1LL)
+
 typedef struct _CREATE_NET_RESULT
 {
     PATH_CACHE_TICKET        Ticket;
@@ -291,13 +293,11 @@ typedef struct _COMMON_CONTEXT
 
     SHARE_ACCESS ShareAccess;
 
-    LONG PinCount;
+    LONG RefCount;
 
     ULONG64 CreationTime;
     ULONG64 LastAccessedTime;
     ULONG64 LastModifiedTime;
-
-    LONG64 RefCount;
 
     LONG OnReapList;
 
@@ -313,12 +313,11 @@ CHECK_PADDING_BETWEEN(COMMON_CONTEXT, FullPath, VolumeDeviceObject);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, VolumeDeviceObject, ParentDcb);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ParentDcb, ChildNext);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ChildNext, ShareAccess);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ShareAccess, PinCount);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, PinCount, CreationTime);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ShareAccess, RefCount);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, RefCount, CreationTime);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, CreationTime, LastAccessedTime);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, LastAccessedTime, LastModifiedTime);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, LastModifiedTime, RefCount);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, RefCount, OnReapList);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, LastModifiedTime, OnReapList);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, OnReapList, TableBucketIndex);
 CHECK_PADDING_END(COMMON_CONTEXT, TableBucketIndex);
 
@@ -368,12 +367,11 @@ CHECK_PADDING_BETWEEN(FCB, FullPath, VolumeDeviceObject);
 CHECK_PADDING_BETWEEN(FCB, VolumeDeviceObject, ParentDcb);
 CHECK_PADDING_BETWEEN(FCB, ParentDcb, ChildNext);
 CHECK_PADDING_BETWEEN(FCB, ChildNext, ShareAccess);
-CHECK_PADDING_BETWEEN(FCB, ShareAccess, PinCount);
-CHECK_PADDING_BETWEEN(FCB, PinCount, CreationTime);
+CHECK_PADDING_BETWEEN(FCB, ShareAccess, RefCount);
+CHECK_PADDING_BETWEEN(FCB, RefCount, CreationTime);
 CHECK_PADDING_BETWEEN(FCB, CreationTime, LastAccessedTime);
 CHECK_PADDING_BETWEEN(FCB, LastAccessedTime, LastModifiedTime);
-CHECK_PADDING_BETWEEN(FCB, LastModifiedTime, RefCount);
-CHECK_PADDING_BETWEEN(FCB, RefCount, OnReapList);
+CHECK_PADDING_BETWEEN(FCB, LastModifiedTime, OnReapList);
 CHECK_PADDING_BETWEEN(FCB, OnReapList, TableBucketIndex);
 CHECK_PADDING_BETWEEN(FCB, TableBucketIndex, FileLock);
 CHECK_PADDING_BETWEEN(FCB, FileLock, MetaTicket);
@@ -404,12 +402,11 @@ CHECK_PADDING_BETWEEN(DCB, FullPath, VolumeDeviceObject);
 CHECK_PADDING_BETWEEN(DCB, VolumeDeviceObject, ParentDcb);
 CHECK_PADDING_BETWEEN(DCB, ParentDcb, ChildNext);
 CHECK_PADDING_BETWEEN(DCB, ChildNext, ShareAccess);
-CHECK_PADDING_BETWEEN(DCB, ShareAccess, PinCount);
-CHECK_PADDING_BETWEEN(DCB, PinCount, CreationTime);
+CHECK_PADDING_BETWEEN(DCB, ShareAccess, RefCount);
+CHECK_PADDING_BETWEEN(DCB, RefCount, CreationTime);
 CHECK_PADDING_BETWEEN(DCB, CreationTime, LastAccessedTime);
 CHECK_PADDING_BETWEEN(DCB, LastAccessedTime, LastModifiedTime);
-CHECK_PADDING_BETWEEN(DCB, LastModifiedTime, RefCount);
-CHECK_PADDING_BETWEEN(DCB, RefCount, OnReapList);
+CHECK_PADDING_BETWEEN(DCB, LastModifiedTime, OnReapList);
 CHECK_PADDING_BETWEEN(DCB, OnReapList, TableBucketIndex);
 CHECK_PADDING_BETWEEN(DCB, TableBucketIndex, ChildrenList);
 CHECK_PADDING_END(DCB, ChildrenList);
@@ -481,13 +478,9 @@ VOID BlorgDeleteNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject);
 
 NTSTATUS BlorgNodeTableInit(PDEVICE_OBJECT VolumeDeviceObject);
 VOID BlorgNodeTableTeardown(VOID);
-PCOMMON_CONTEXT BlorgNodeTableLookupPin(const UNICODE_STRING* Path);
+PCOMMON_CONTEXT BlorgNodeTableLookup(const UNICODE_STRING* Path);
 VOID BlorgNodeTablePublish(PCOMMON_CONTEXT Node);
-VOID BlorgNodeUnpin(PCOMMON_CONTEXT Node);
 VOID BlorgNodeDereference(PCOMMON_CONTEXT Node);
-VOID BlorgNodeDeferReap(PCOMMON_CONTEXT Node);
-
-VOID BlorgNodeDeferReapIfIdle(PCOMMON_CONTEXT Node);
 
 typedef enum _PATH_CACHE_RESULT
 {
@@ -500,10 +493,8 @@ VOID BlorgPathCacheInit(VOID);
 VOID BlorgPathCacheCleanup(VOID);
 VOID BlorgPathCacheTakeTicket(PPATH_CACHE_TICKET Ticket);
 BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket);
-PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta);
-PATH_CACHE_RESULT BlorgPathCacheLookupDated(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket);
+PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket);
 VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result);
-PATH_CACHE_RESULT BlorgPathCachePeek(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta);
 VOID BlorgPathCacheInsertExists(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 

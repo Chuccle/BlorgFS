@@ -1222,57 +1222,6 @@ NTSTATUS KeExpandKernelStackAndCalloutEx(
     return STATUS_SUCCESS;
 }
 
-NTSTATUS IoCsqInitialize(
-    PIO_CSQ Csq,
-    IO_CSQ_INSERT_IRP* CsqInsertIrp,
-    IO_CSQ_REMOVE_IRP* CsqRemoveIrp,
-    IO_CSQ_PEEK_NEXT_IRP* CsqPeekNextIrp,
-    IO_CSQ_ACQUIRE_LOCK* CsqAcquireLock,
-    IO_CSQ_RELEASE_LOCK* CsqReleaseLock,
-    IO_CSQ_COMPLETE_CANCELED_IRP* CsqCompleteCanceledIrp)
-{
-    Csq->CsqInsertIrp = CsqInsertIrp;
-    Csq->CsqRemoveIrp = CsqRemoveIrp;
-    Csq->CsqPeekNextIrp = CsqPeekNextIrp;
-    Csq->CsqAcquireLock = CsqAcquireLock;
-    Csq->CsqReleaseLock = CsqReleaseLock;
-    Csq->CsqCompleteCanceledIrp = CsqCompleteCanceledIrp;
-
-    return STATUS_SUCCESS;
-}
-
-VOID IoCsqInsertIrp(PIO_CSQ Csq, PIRP Irp, PIO_CSQ_IRP_CONTEXT Context)
-{
-    KIRQL irql = 0;
-
-    Csq->CsqAcquireLock(Csq, &irql);
-
-    IoMarkIrpPending(Irp);
-    Irp->Tail.Overlay.DriverContext[3] = Context ? (PVOID)Context : (PVOID)Csq;
-    Csq->CsqInsertIrp(Csq, Irp);
-
-    Csq->CsqReleaseLock(Csq, irql);
-}
-
-PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext)
-{
-    KIRQL irql = 0;
-
-    Csq->CsqAcquireLock(Csq, &irql);
-
-    PIRP irp = Csq->CsqPeekNextIrp(Csq, NULL, PeekContext);
-
-    if (irp)
-    {
-        Csq->CsqRemoveIrp(Csq, irp);
-        irp->Tail.Overlay.DriverContext[3] = NULL;
-    }
-
-    Csq->CsqReleaseLock(Csq, irql);
-
-    return irp;
-}
-
 PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP Irp)
 {
     if (Irp->Completed)

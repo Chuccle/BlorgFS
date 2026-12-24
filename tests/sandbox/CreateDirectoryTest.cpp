@@ -9,11 +9,10 @@ extern "C" {
 #include "SandboxSocket.h"
 
 NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject);
-
-VOID BlorgFspDispatch(PVOID StartContext);
 }
 
 #include "ListingBuilder.h"
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -95,7 +94,7 @@ protected:
         UNICODE_STRING name = Path(path);
         PCOMMON_CONTEXT node = nullptr;
 
-        EXPECT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &name, &meta, Volume, &node));
+        EXPECT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
 
         if (node)
         {
@@ -104,7 +103,7 @@ protected:
                 BlorgPathCacheTakeTicket(&C_CAST(PFCB, node)->MetaTicket);
             }
 
-            BlorgNodeTablePublish(node);
+            PublishIdle(node);
         }
 
         return node;
@@ -172,8 +171,8 @@ protected:
 
     void CloseOpener(CreateOpener* opener)
     {
-        BlorgCleanup(Volume, &opener->CleanupIrp);
-        BlorgClose(Volume, &opener->CloseIrp);
+        ShimCallDriver(BlorgCleanup, Volume, &opener->CleanupIrp);
+        ShimCallDriver(BlorgClose, Volume, &opener->CloseIrp);
     }
 
     static const USHORT kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -194,15 +193,48 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbSucceedsWithReadOnlyAccessMask)
     PrepareOpener(&opener, Path(L"\\media"),
         FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE, kShareAll, 0);
 
-    BlorgCreate(Volume, &opener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
 
     EXPECT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(node, opener.FileObject.FsContext);
     EXPECT_NE(nullptr, opener.FileObject.FsContext2)
-        << "CreateOpenExistingDcb must allocate a CCB for the directory handle";
+        << "CreateOpenNode must allocate a CCB for the directory handle";
     EXPECT_EQ((ULONG_PTR)FILE_OPENED, opener.CreateIrp.IoStatus.Information);
 
     CloseOpener(&opener);
+}
+
+TEST_F(CreateDirectoryTest, AColdDirectoryOpenTakesTheTimesTheServerReported)
+{
+    const struct
+    {
+        const wchar_t* Name;
+        ULONGLONG Created;
+    } directories[] = { { L"\\media\\movies", 40 }, { L"\\media", 10 } };
+
+    for (const auto& directory : directories)
+    {
+        DIRECTORY_ENTRY_METADATA meta = {};
+        meta.IsDirectory = TRUE;
+        meta.CreationTime = directory.Created;
+        meta.LastAccessedTime = directory.Created + 1;
+        meta.LastModifiedTime = directory.Created + 2;
+
+        UNICODE_STRING path = Path(directory.Name);
+        BlorgPathCacheInsertExists(&path, &meta, nullptr);
+
+        CreateOpener opener;
+        PrepareOpener(&opener, path, FILE_LIST_DIRECTORY, kShareAll, 0);
+        ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
+        ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
+
+        const COMMON_CONTEXT* node = static_cast<const COMMON_CONTEXT*>(opener.FileObject.FsContext);
+        EXPECT_EQ(meta.CreationTime, (ULONGLONG)node->CreationTime);
+        EXPECT_EQ(meta.LastAccessedTime, (ULONGLONG)node->LastAccessedTime);
+        EXPECT_EQ(meta.LastModifiedTime, (ULONGLONG)node->LastModifiedTime);
+
+        CloseOpener(&opener);
+    }
 }
 
 TEST_F(CreateDirectoryTest, DirectoryReadOnlyMaskAllowsChildMutationBitsThatFileMaskDenies)
@@ -216,20 +248,20 @@ TEST_F(CreateDirectoryTest, DirectoryReadOnlyMaskAllowsChildMutationBitsThatFile
 
     CreateOpener dirOpener;
     PrepareOpener(&dirOpener, Path(L"\\media"), childMutationBits, kShareAll, 0);
-    BlorgCreate(Volume, &dirOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &dirOpener.CreateIrp);
 
     EXPECT_EQ(STATUS_SUCCESS, dirOpener.CreateIrp.IoStatus.Status)
         << "FILE_ADD_SUBDIRECTORY/FILE_ADD_FILE/FILE_DELETE_CHILD are inside "
-           "CreateCheckDirectoryAccess's read-only mask";
+           "the directory mask";
 
     CloseOpener(&dirOpener);
 
     CreateOpener fileOpener;
     PrepareOpener(&fileOpener, Path(L"\\clip.bin"), childMutationBits, kShareAll, 0);
-    BlorgCreate(Volume, &fileOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &fileOpener.CreateIrp);
 
     EXPECT_EQ(STATUS_ACCESS_DENIED, fileOpener.CreateIrp.IoStatus.Status)
-        << "the same bits are outside CreateCheckFileAccess's read-only mask -- a "
+        << "the same bits are outside the file mask -- a "
            "file has no children to add or delete";
     EXPECT_EQ(nullptr, fileOpener.FileObject.FsContext);
 }
@@ -243,7 +275,7 @@ TEST_F(CreateDirectoryTest, MaximumAllowedIsInsideTheReadOnlyMask)
 
     CreateOpener dirOpener;
     PrepareOpener(&dirOpener, Path(L"\\media"), MAXIMUM_ALLOWED, kShareAll, 0);
-    BlorgCreate(Volume, &dirOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &dirOpener.CreateIrp);
 
     EXPECT_EQ(STATUS_SUCCESS, dirOpener.CreateIrp.IoStatus.Status)
         << "a directory opened with MAXIMUM_ALLOWED was refused a read handle";
@@ -252,7 +284,7 @@ TEST_F(CreateDirectoryTest, MaximumAllowedIsInsideTheReadOnlyMask)
 
     CreateOpener fileOpener;
     PrepareOpener(&fileOpener, Path(L"\\clip.bin"), MAXIMUM_ALLOWED, kShareAll, 0);
-    BlorgCreate(Volume, &fileOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &fileOpener.CreateIrp);
 
     EXPECT_EQ(STATUS_SUCCESS, fileOpener.CreateIrp.IoStatus.Status)
         << "a file opened with MAXIMUM_ALLOWED was refused a read handle";
@@ -282,7 +314,7 @@ TEST_F(CreateDirectoryTest, ReadOnlyAccessMaskIsDecidedBitByBit)
 
         CreateOpener fileOpener;
         PrepareOpener(&fileOpener, Path(L"\\clip.bin"), mask, kShareAll, 0);
-        BlorgCreate(Volume, &fileOpener.CreateIrp);
+        ShimCallDriver(BlorgCreate, Volume, &fileOpener.CreateIrp);
 
         const NTSTATUS expectedOnAFile =
             (mask & permittedOnAFile) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
@@ -297,7 +329,7 @@ TEST_F(CreateDirectoryTest, ReadOnlyAccessMaskIsDecidedBitByBit)
 
         CreateOpener dirOpener;
         PrepareOpener(&dirOpener, Path(L"\\media"), mask, kShareAll, 0);
-        BlorgCreate(Volume, &dirOpener.CreateIrp);
+        ShimCallDriver(BlorgCreate, Volume, &dirOpener.CreateIrp);
 
         const NTSTATUS expectedOnADirectory =
             (mask & permittedOnADirectory) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
@@ -313,7 +345,7 @@ TEST_F(CreateDirectoryTest, ReadOnlyAccessMaskIsDecidedBitByBit)
 
     CreateOpener wholeMask;
     PrepareOpener(&wholeMask, Path(L"\\clip.bin"), permittedOnAFile, kShareAll, 0);
-    BlorgCreate(Volume, &wholeMask.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &wholeMask.CreateIrp);
 
     EXPECT_EQ(STATUS_SUCCESS, wholeMask.CreateIrp.IoStatus.Status)
         << "the permitted set must be accepted in full, not only one bit at a time";
@@ -329,13 +361,13 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbDeniesAccessOutsideReadOnlyMask)
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\media"), GENERIC_WRITE, kShareAll, 0);
 
-    BlorgCreate(Volume, &opener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
 
     EXPECT_EQ(STATUS_ACCESS_DENIED, opener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(nullptr, opener.FileObject.FsContext)
         << "a denied open must not wire up the file object";
-    EXPECT_EQ(0, ReadNoFence64(&node->RefCount))
-        << "CreateCheckDirectoryAccess must reject before CreateOpenExistingDcb takes a reference";
+    EXPECT_EQ(0, node->RefCount)
+        << "CreateIsAccessPermitted must reject before CreateOpenNode takes a reference";
 }
 
 TEST_F(CreateDirectoryTest, OpenRootDcbSucceedsWithReadOnlyAccessMask)
@@ -343,12 +375,12 @@ TEST_F(CreateDirectoryTest, OpenRootDcbSucceedsWithReadOnlyAccessMask)
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\"), FILE_LIST_DIRECTORY | SYNCHRONIZE, kShareAll, 0);
 
-    BlorgCreate(Volume, &opener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
 
     EXPECT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(Root, opener.FileObject.FsContext);
     EXPECT_NE(nullptr, opener.FileObject.FsContext2)
-        << "CreateOpenRootDcb must allocate a CCB just like CreateOpenExistingDcb";
+        << "the root's handle needs a CCB like any other directory's";
 
     CloseOpener(&opener);
 }
@@ -358,11 +390,10 @@ TEST_F(CreateDirectoryTest, OpenRootDcbDeniesAccessOutsideReadOnlyMask)
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\"), GENERIC_WRITE, kShareAll, 0);
 
-    BlorgCreate(Volume, &opener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
 
     EXPECT_EQ(STATUS_ACCESS_DENIED, opener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(nullptr, opener.FileObject.FsContext);
-    EXPECT_EQ(0, ReadNoFence64(&Root->RefCount));
 }
 
 TEST_F(CreateDirectoryTest, SharingViolationOnDirectoryOpenTriggersOplockBreakAndPreservesStatus)
@@ -372,22 +403,22 @@ TEST_F(CreateDirectoryTest, SharingViolationOnDirectoryOpenTriggersOplockBreakAn
 
     CreateOpener first;
     PrepareOpener(&first, Path(L"\\media\\locked"), FILE_LIST_DIRECTORY, 0 /* exclusive */, 0);
-    BlorgCreate(Volume, &first.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &first.CreateIrp);
     ASSERT_EQ(STATUS_SUCCESS, first.CreateIrp.IoStatus.Status);
 
     CreateOpener second;
     PrepareOpener(&second, Path(L"\\media\\locked"), FILE_LIST_DIRECTORY, kShareAll, 0);
-    BlorgCreate(Volume, &second.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &second.CreateIrp);
 
     EXPECT_EQ(STATUS_SHARING_VIOLATION, second.CreateIrp.IoStatus.Status);
     EXPECT_EQ(nullptr, second.FileObject.FsContext2)
-        << "a failed directory open must not leak the CCB CreateOpenExistingDcb "
+        << "a failed directory open must not leak the CCB CreateOpenNode "
            "allocated before the share-access check failed";
 
     PDCB dcb = C_CAST(PDCB, node);
     EXPECT_EQ(1u, dcb->ShareAccess.OpenCount)
         << "the second, rejected opener must not have been counted";
-    EXPECT_EQ(1, ReadNoFence64(&node->RefCount));
+    EXPECT_EQ(1, node->RefCount);
 
     CloseOpener(&first);
 }
@@ -399,13 +430,13 @@ TEST_F(CreateDirectoryTest, SharingViolationWithCompleteIfOplockedSkipsTheOplock
 
     CreateOpener first;
     PrepareOpener(&first, Path(L"\\media\\locked"), FILE_LIST_DIRECTORY, 0 /* exclusive */, 0);
-    BlorgCreate(Volume, &first.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &first.CreateIrp);
     ASSERT_EQ(STATUS_SUCCESS, first.CreateIrp.IoStatus.Status);
 
     CreateOpener second;
     PrepareOpener(&second, Path(L"\\media\\locked"), FILE_LIST_DIRECTORY, kShareAll,
         FILE_COMPLETE_IF_OPLOCKED);
-    BlorgCreate(Volume, &second.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &second.CreateIrp);
 
     EXPECT_EQ(STATUS_SHARING_VIOLATION, second.CreateIrp.IoStatus.Status);
 
@@ -421,7 +452,7 @@ TEST_F(CreateDirectoryTest, NewSubdirectoryResolvedThroughCachedParentListingIsO
 
     CreateOpener dirOpener;
     PrepareOpener(&dirOpener, Path(L"\\media\\movies"), FILE_LIST_DIRECTORY, kShareAll, 0);
-    BlorgCreate(Volume, &dirOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &dirOpener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, dirOpener.CreateIrp.IoStatus.Status);
     ASSERT_NE(nullptr, dirOpener.FileObject.FsContext);
@@ -432,7 +463,7 @@ TEST_F(CreateDirectoryTest, NewSubdirectoryResolvedThroughCachedParentListingIsO
 
     CreateOpener fileOpener;
     PrepareOpener(&fileOpener, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
-    BlorgCreate(Volume, &fileOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &fileOpener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, fileOpener.CreateIrp.IoStatus.Status);
     ASSERT_NE(nullptr, fileOpener.FileObject.FsContext);
@@ -450,7 +481,7 @@ TEST_F(CreateDirectoryTest, LeafNotInCachedParentListingReturnsObjectNameNotFoun
 
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\media\\ghost"), FILE_LIST_DIRECTORY, kShareAll, 0);
-    BlorgCreate(Volume, &opener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
 
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, opener.CreateIrp.IoStatus.Status)
         << "a leaf absent from both loops of a resolved listing must fail "
@@ -469,14 +500,14 @@ TEST_F(CreateDirectoryTest, EntrySeededFromACachedListingIsAsOldAsTheListing)
 
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\media\\movies"), FILE_LIST_DIRECTORY, kShareAll, 0);
-    BlorgCreate(Volume, &opener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
     ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
     CloseOpener(&opener);
 
     ShimAdvanceInterruptTime(2 * kSecond);
 
     UNICODE_STRING movies = Path(L"\\media\\movies");
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&movies, nullptr))
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&movies, nullptr, nullptr))
         << "the listing was fetched five seconds ago, past the four the cache trusts";
 }
 
@@ -490,7 +521,7 @@ TEST_F(CreateDirectoryTest, RelativeOpenBuildsJoinedPathWithinItsAllocation)
 
     CreateOpener parentOpener;
     PrepareOpener(&parentOpener, Path(L"\\media"), FILE_LIST_DIRECTORY | FILE_TRAVERSE, kShareAll, 0);
-    BlorgCreate(Volume, &parentOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &parentOpener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, parentOpener.CreateIrp.IoStatus.Status);
 
@@ -498,7 +529,7 @@ TEST_F(CreateDirectoryTest, RelativeOpenBuildsJoinedPathWithinItsAllocation)
     PrepareOpener(&relativeOpener, Path(L"clip.bin"), FILE_READ_DATA, kShareAll, 0);
     relativeOpener.FileObject.RelatedFileObject = &parentOpener.FileObject;
 
-    BlorgCreate(Volume, &relativeOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &relativeOpener.CreateIrp);
 
     EXPECT_EQ(STATUS_SUCCESS, relativeOpener.CreateIrp.IoStatus.Status)
         << "\"clip.bin\" relative to a handle on \\media must resolve to \\media\\clip.bin";
@@ -516,7 +547,7 @@ TEST_F(CreateDirectoryTest, RootRelativeOpenDoesNotDoubleTheSeparator)
 
     CreateOpener rootOpener;
     PrepareOpener(&rootOpener, Path(L"\\"), FILE_LIST_DIRECTORY | FILE_TRAVERSE, kShareAll, 0);
-    BlorgCreate(Volume, &rootOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &rootOpener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, rootOpener.CreateIrp.IoStatus.Status);
 
@@ -524,7 +555,7 @@ TEST_F(CreateDirectoryTest, RootRelativeOpenDoesNotDoubleTheSeparator)
     PrepareOpener(&relativeOpener, Path(L"clip.bin"), FILE_READ_DATA, kShareAll, 0);
     relativeOpener.FileObject.RelatedFileObject = &rootOpener.FileObject;
 
-    BlorgCreate(Volume, &relativeOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &relativeOpener.CreateIrp);
 
     EXPECT_EQ(STATUS_SUCCESS, relativeOpener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(leaf, relativeOpener.FileObject.FsContext)
@@ -548,7 +579,7 @@ TEST_F(CreateDirectoryTest, ColdRelativeOpenWalksFromTheRootNotTheParent)
 
     CreateOpener parentOpener;
     PrepareOpener(&parentOpener, Path(L"\\media"), FILE_LIST_DIRECTORY | FILE_TRAVERSE, kShareAll, 0);
-    BlorgCreate(Volume, &parentOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &parentOpener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, parentOpener.CreateIrp.IoStatus.Status);
 
@@ -556,7 +587,7 @@ TEST_F(CreateDirectoryTest, ColdRelativeOpenWalksFromTheRootNotTheParent)
     PrepareOpener(&relativeOpener, Path(L"clip.bin"), FILE_READ_DATA, kShareAll, 0);
     relativeOpener.FileObject.RelatedFileObject = &parentOpener.FileObject;
 
-    BlorgCreate(Volume, &relativeOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &relativeOpener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, relativeOpener.CreateIrp.IoStatus.Status);
 
@@ -585,21 +616,21 @@ TEST_F(CreateDirectoryTest, RelativeOpenAgainstARelativelyOpenedDirectoryUsesIts
 
     CreateOpener mediaOpener;
     PrepareOpener(&mediaOpener, Path(L"\\media"), FILE_LIST_DIRECTORY | FILE_TRAVERSE, kShareAll, 0);
-    BlorgCreate(Volume, &mediaOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &mediaOpener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, mediaOpener.CreateIrp.IoStatus.Status);
 
     CreateOpener moviesOpener;
     PrepareOpener(&moviesOpener, Path(L"movies"), FILE_LIST_DIRECTORY | FILE_TRAVERSE, kShareAll, 0);
     moviesOpener.FileObject.RelatedFileObject = &mediaOpener.FileObject;
-    BlorgCreate(Volume, &moviesOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &moviesOpener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, moviesOpener.CreateIrp.IoStatus.Status);
 
     CreateOpener leafOpener;
     PrepareOpener(&leafOpener, Path(L"clip.bin"), FILE_READ_DATA, kShareAll, 0);
     leafOpener.FileObject.RelatedFileObject = &moviesOpener.FileObject;
-    BlorgCreate(Volume, &leafOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &leafOpener.CreateIrp);
 
     EXPECT_EQ(STATUS_SUCCESS, leafOpener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(leaf, leafOpener.FileObject.FsContext);
@@ -613,14 +644,14 @@ TEST_F(CreateDirectoryTest, RelativeOpenAgainstARelativelyOpenedDirectoryUsesIts
     CloseOpener(&mediaOpener);
 }
 
-TEST_F(CreateDirectoryTest, RelativeOpenThatRepostsToTheFspFreesItsJoinedPath)
+TEST_F(CreateDirectoryTest, RelativeOpenThatAsksTheServerFreesItsJoinedPath)
 {
     PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, parent);
 
     CreateOpener parentOpener;
     PrepareOpener(&parentOpener, Path(L"\\media"), FILE_LIST_DIRECTORY | FILE_TRAVERSE, kShareAll, 0);
-    BlorgCreate(Volume, &parentOpener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &parentOpener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, parentOpener.CreateIrp.IoStatus.Status);
 
@@ -630,13 +661,14 @@ TEST_F(CreateDirectoryTest, RelativeOpenThatRepostsToTheFspFreesItsJoinedPath)
     PrepareOpener(&missOpener, Path(L"nowhere.bin"), FILE_READ_DATA, kShareAll, 0);
     missOpener.FileObject.RelatedFileObject = &parentOpener.FileObject;
 
-    BlorgCreate(Volume, &missOpener.CreateIrp);
+    ShimFailNextWorkItem();
+    ShimCallDriver(BlorgCreate, Volume, &missOpener.CreateIrp);
 
-    ASSERT_EQ(STATUS_DEVICE_REMOVED, missOpener.CreateIrp.IoStatus.Status)
-        << "this test needs the create to reach BlorgFsdPostRequest and be refused there";
+    ASSERT_EQ(STATUS_INSUFFICIENT_RESOURCES, missOpener.CreateIrp.IoStatus.Status)
+        << "this test needs the create to reach the lookup and be refused there";
 
     EXPECT_EQ(before, ShimPoolOutstanding())
-        << "the joined path built for the first pass was not freed before reposting";
+        << "the joined path was not freed";
 
     CloseOpener(&parentOpener);
 }
@@ -656,7 +688,7 @@ TEST_F(CreateDirectoryTest, InsertByPathRejectsAFileStandingInForADirectory)
     UNICODE_STRING throughTheFile = Path(L"\\media\\clip.bin\\inner.bin");
     PCOMMON_CONTEXT inserted = reinterpret_cast<PCOMMON_CONTEXT>(~0ull);
 
-    NTSTATUS status = BlorgInsertByPath(Root, &throughTheFile, &meta, Volume, &inserted);
+    NTSTATUS status = InsertUnderVcb(Root, &throughTheFile, &meta, Volume, &inserted);
 
     EXPECT_EQ(STATUS_OBJECT_PATH_NOT_FOUND, status)
         << "a file cannot be an intermediate path component";
@@ -683,7 +715,7 @@ TEST_F(CreateDirectoryTest, InsertByPathTreatsAnExistingFileLeafAsAlreadyPresent
     UNICODE_STRING samePath = Path(L"\\media\\clip.bin");
     PCOMMON_CONTEXT inserted = reinterpret_cast<PCOMMON_CONTEXT>(~0ull);
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &samePath, &meta, Volume, &inserted));
+    EXPECT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &samePath, &meta, Volume, &inserted));
     EXPECT_EQ(nullptr, inserted) << "nothing new is created for a path that already resolves";
 }
 
@@ -695,7 +727,7 @@ TEST_F(CreateDirectoryTest, FailedColdOpenDefersItsInsertedNodeForReap)
     UNICODE_STRING clipPath = Path(L"\\clip.bin");
 
     PCOMMON_CONTEXT node = nullptr;
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &clipPath, &meta, Volume, &node));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &clipPath, &meta, Volume, &node));
     ASSERT_NE(nullptr, node);
 
     PublishListing(L"\\", L"clip.bin", L"movies");
@@ -704,7 +736,7 @@ TEST_F(CreateDirectoryTest, FailedColdOpenDefersItsInsertedNodeForReap)
     PrepareOpener(&opener, clipPath,
         FILE_READ_DATA | FILE_WRITE_DATA, kShareAll, 0);
 
-    BlorgCreate(Volume, &opener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
 
     ASSERT_EQ(STATUS_ACCESS_DENIED, opener.CreateIrp.IoStatus.Status)
         << "the open must fail after resolving the node for this path to be exercised";
@@ -742,7 +774,7 @@ protected:
     NTSTATUS Open(CreateOpener* opener)
     {
         PrepareOpener(opener, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
-        BlorgCreate(Volume, &opener->CreateIrp);
+        ShimCallDriver(BlorgCreate, Volume, &opener->CreateIrp);
         return opener->CreateIrp.IoStatus.Status;
     }
 
@@ -759,39 +791,17 @@ protected:
 
     NTSTATUS Redrive(CreateOpener* opener, const wchar_t* path, const PATH_CACHE_TICKET& ticket, BOOLEAN noStore)
     {
-        PCREATE_NET_RESULT stash = C_CAST(PCREATE_NET_RESULT,
-            ExAllocatePoolZero(NonPagedPoolNx, sizeof(CREATE_NET_RESULT), 'CRET'));
-        EXPECT_NE(nullptr, stash);
-        stash->Ticket = ticket;
-        stash->Meta.Size = 4096;
-        stash->Meta.NoStore = noStore;
+        CREATE_NET_RESULT answer = {};
+        answer.Ticket = ticket;
+        answer.Meta.Size = 4096;
+        answer.Meta.NoStore = noStore;
 
         PrepareOpener(opener, Path(path), FILE_READ_DATA, kShareAll, 0);
         opener->CreateIrp.Tail.Overlay.DriverContext[0] =
             C_CAST(PVOID, C_CAST(ULONG_PTR, IRP_CONTEXT_FLAG_WAIT | IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_NET_DONE));
-        opener->CreateIrp.Tail.Overlay.DriverContext[1] = stash;
+        opener->CreateIrp.Tail.Overlay.DriverContext[1] = &answer;
 
         return BlorgVolumeCreate(&opener->CreateIrp, &opener->CreateStack, Volume);
-    }
-
-    static void RunFspWorkerUntilCompleted(std::initializer_list<CreateOpener*> openers)
-    {
-        HANDLE worker = CreateThread(NULL, 0, [](LPVOID) -> DWORD { BlorgFspDispatch(NULL); return 0; }, NULL, 0, NULL);
-        ASSERT_NE((HANDLE)NULL, worker);
-
-        const DWORD start = GetTickCount();
-
-        for (CreateOpener* opener : openers)
-        {
-            while (0 == ReadNoFence(&opener->CreateIrp.CompletionCount) && GetTickCount() - start < 30000)
-            {
-                SwitchToThread();
-            }
-        }
-
-        BlorgDestroyWorkQueue();
-        EXPECT_EQ(WAIT_OBJECT_0, WaitForSingleObject(worker, 30000));
-        CloseHandle(worker);
     }
 
     PFCB File = nullptr;
@@ -802,7 +812,7 @@ TEST_F(FcbReopenTest, ReopenAfterTheServerChangedTheFileTakesTheNewSize)
 {
     CreateOpener first;
     ASSERT_EQ(STATUS_SUCCESS, Open(&first));
-    BlorgCleanup(Volume, &first.CleanupIrp);
+    ShimCallDriver(BlorgCleanup, Volume, &first.CleanupIrp);
 
     ServerChanged(5096, 7);
 
@@ -821,7 +831,7 @@ TEST_F(FcbReopenTest, ReopenAfterTheServerChangedTheFileTakesTheNewSize)
     EXPECT_EQ(refreshesBefore + 1, Stats->FcbRefreshes);
 
     CloseOpener(&second);
-    BlorgClose(Volume, &first.CloseIrp);
+    ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
 }
 
 TEST_F(FcbReopenTest, RefreshFromTheCacheIsStampedWithTheEntrysAge)
@@ -830,7 +840,7 @@ TEST_F(FcbReopenTest, RefreshFromTheCacheIsStampedWithTheEntrysAge)
 
     CreateOpener first;
     ASSERT_EQ(STATUS_SUCCESS, Open(&first));
-    BlorgCleanup(Volume, &first.CleanupIrp);
+    ShimCallDriver(BlorgCleanup, Volume, &first.CleanupIrp);
 
     ServerChanged(5096, 7);
     ShimAdvanceInterruptTime(3 * kSecond);
@@ -846,7 +856,7 @@ TEST_F(FcbReopenTest, RefreshFromTheCacheIsStampedWithTheEntrysAge)
         << "the size came from a read five seconds old, past the four the cache trusts";
 
     CloseOpener(&second);
-    BlorgClose(Volume, &first.CloseIrp);
+    ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
 }
 
 TEST_F(FcbReopenTest, FileResolvedFromTheNetworkIsStampedWithItsRead)
@@ -882,7 +892,7 @@ TEST_F(FcbReopenTest, FileResolvedFromACachedListingIsStampedWithTheListingsAge)
 
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\media\\fresh.bin"), FILE_READ_DATA, kShareAll, 0);
-    BlorgCreate(Volume, &opener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
     ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
 
     PFCB fresh = C_CAST(PFCB, opener.FileObject.FsContext);
@@ -912,6 +922,35 @@ TEST_F(FcbReopenTest, FileResolvedFromANoStoreAnswerIsNotStamped)
     CloseOpener(&opener);
 }
 
+TEST_F(FcbReopenTest, AFileReplacedByADirectoryIsNotRefreshedFromTheDirectory)
+{
+    CreateOpener first;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&first));
+    ShimCallDriver(BlorgCleanup, Volume, &first.CleanupIrp);
+
+    UNICODE_STRING path = Path(L"\\media\\clip.bin");
+    BlorgPathCacheInvalidate(&path);
+
+    DIRECTORY_ENTRY_METADATA meta = {};
+    meta.IsDirectory = TRUE;
+    meta.LastModifiedTime = 7;
+    BlorgPathCacheInsertExists(&path, &meta, nullptr);
+
+    const LONG purgesBefore = ShimCachePurges();
+
+    CreateOpener second;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&second));
+
+    EXPECT_EQ(File, second.FileObject.FsContext);
+    EXPECT_EQ(4096, File->Header.FileSize.QuadPart);
+    EXPECT_EQ(purgesBefore, ShimCachePurges());
+    EXPECT_FALSE(BlorgPathCacheTicketCurrent(&File->MetaTicket))
+        << "metadata that does not describe the file must not vouch for it";
+
+    CloseOpener(&second);
+    ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
+}
+
 TEST_F(FcbReopenTest, ReopenWhileAHandleIsOpenSharesTheCopyThatHandleHas)
 {
     CreateOpener first;
@@ -937,7 +976,7 @@ TEST_F(FcbReopenTest, ReopenOfAFileRemovedOnTheServerIsNotFound)
 {
     CreateOpener first;
     ASSERT_EQ(STATUS_SUCCESS, Open(&first));
-    BlorgCleanup(Volume, &first.CleanupIrp);
+    ShimCallDriver(BlorgCleanup, Volume, &first.CleanupIrp);
 
     UNICODE_STRING path = Path(L"\\media\\clip.bin");
     BlorgPathCacheInvalidate(&path);
@@ -947,14 +986,14 @@ TEST_F(FcbReopenTest, ReopenOfAFileRemovedOnTheServerIsNotFound)
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, Open(&second))
         << "a resident FCB must not answer for a file the server no longer has";
 
-    BlorgClose(Volume, &first.CloseIrp);
+    ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
 }
 
 TEST_F(FcbReopenTest, ReopenOfAnUnchangedFileIsAnsweredWarm)
 {
     CreateOpener first;
     ASSERT_EQ(STATUS_SUCCESS, Open(&first));
-    BlorgCleanup(Volume, &first.CleanupIrp);
+    ShimCallDriver(BlorgCleanup, Volume, &first.CleanupIrp);
 
     ServerChanged(4096, 0);
 
@@ -971,14 +1010,14 @@ TEST_F(FcbReopenTest, ReopenOfAnUnchangedFileIsAnsweredWarm)
     EXPECT_EQ(lookupsBefore, Stats->MetaDataReads) << "a warm reopen resolves nothing, so it counts no lookup";
 
     CloseOpener(&second);
-    BlorgClose(Volume, &first.CloseIrp);
+    ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
 }
 
 TEST_F(FcbReopenTest, PurgeRefusedKeepsTheOldCopyUntilTheNextOpen)
 {
     CreateOpener first;
     ASSERT_EQ(STATUS_SUCCESS, Open(&first));
-    BlorgCleanup(Volume, &first.CleanupIrp);
+    ShimCallDriver(BlorgCleanup, Volume, &first.CleanupIrp);
 
     ServerChanged(5096, 7);
 
@@ -1008,14 +1047,14 @@ TEST_F(FcbReopenTest, PurgeRefusedKeepsTheOldCopyUntilTheNextOpen)
     EXPECT_EQ(5096, File->Header.FileSize.QuadPart);
     CloseOpener(&fourth);
 
-    BlorgClose(Volume, &first.CloseIrp);
+    ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
 }
 
 TEST_F(FcbReopenTest, EachFileHandleHasACcbOfItsOwn)
 {
     CreateOpener first;
     PrepareOpener(&first, Path(L"\\media\\clip.bin"), FILE_READ_DATA, FILE_SHARE_READ, 0);
-    BlorgCreate(Volume, &first.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &first.CreateIrp);
     ASSERT_EQ(STATUS_SUCCESS, first.CreateIrp.IoStatus.Status);
 
     CreateOpener second;
@@ -1032,7 +1071,7 @@ TEST_F(FcbReopenTest, EachFileHandleHasACcbOfItsOwn)
 
     CreateOpener refused;
     PrepareOpener(&refused, Path(L"\\media\\clip.bin"), FILE_READ_DATA, 0, 0);
-    BlorgCreate(Volume, &refused.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &refused.CreateIrp);
 
     EXPECT_EQ(STATUS_SHARING_VIOLATION, refused.CreateIrp.IoStatus.Status);
     EXPECT_EQ(nullptr, refused.FileObject.FsContext2);
@@ -1061,62 +1100,140 @@ TEST_F(FcbReopenTest, AnExclusiveOplockCountsHandlesNotYetCleanedUp)
     request.StackLocation = &stack;
 
     ShimForceNextOplockRequestExclusive();
-    EXPECT_EQ(STATUS_PENDING, BlorgFileSystemControl(Volume, &request));
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgFileSystemControl, Volume, &request));
     EXPECT_EQ(2u, ShimLastOplockOpenCount()) << "two handles are open";
 
-    BlorgCleanup(Volume, &first.CleanupIrp);
+    ShimCallDriver(BlorgCleanup, Volume, &first.CleanupIrp);
 
     IRP retry = {};
     retry.StackLocation = &stack;
 
     ShimForceNextOplockRequestExclusive();
-    EXPECT_EQ(STATUS_PENDING, BlorgFileSystemControl(Volume, &retry));
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgFileSystemControl, Volume, &retry));
     EXPECT_EQ(1u, ShimLastOplockOpenCount())
         << "a file object cleaned up but not yet closed was counted as an open handle";
 
     CloseOpener(&second);
-    BlorgClose(Volume, &first.CloseIrp);
+    ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
 }
 
-TEST_F(FcbReopenTest, ACreatePostedToTheFspIsCountedOnceByThePassThatFinishesIt)
+TEST_F(FcbReopenTest, AnOpenWaitsForAnOplockBreakAndThenRuns)
 {
-    ASSERT_EQ(STATUS_SUCCESS, BlorgCreateWorkQueue());
+    ServerChanged(4096, 0);
 
+    CreateOpener opener;
+    PrepareOpener(&opener, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
+
+    ShimForceNextOplockCheck(STATUS_PENDING);
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+    EXPECT_EQ(nullptr, opener.FileObject.FsContext);
+
+    ShimAcknowledgeOplockBreak();
+    EXPECT_EQ(0u, opener.CreateIrp.CompletionCount) << "the open ran on the thread that acknowledged the break";
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
+    ASSERT_NE(nullptr, opener.FileObject.FsContext);
+
+    CloseOpener(&opener);
+}
+
+TEST_F(FcbReopenTest, AnOpenRefusedByACachedHandleWaitsForItToClose)
+{
+    ServerChanged(4096, 0);
+
+    CreateOpener holder;
+    PrepareOpener(&holder, Path(L"\\media\\clip.bin"), FILE_READ_DATA, 0, 0);
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &holder.CreateIrp));
+
+    CreateOpener opener;
+    PrepareOpener(&opener, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
+
+    ShimForceNextOplockHandleBreak(STATUS_PENDING);
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+
+    CloseOpener(&holder);
+    ShimAcknowledgeOplockBreak();
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
+
+    CloseOpener(&opener);
+}
+
+TEST_F(FcbReopenTest, AnOpenThatWillNotWaitForABreakIsStillOpened)
+{
+    DIRECTORY_ENTRY_METADATA meta = {};
+    meta.Size = 4096;
+    UNICODE_STRING unopened = Path(L"\\media\\unopened.bin");
+    BlorgPathCacheInsertExists(&unopened, &meta, nullptr);
+
+    for (const wchar_t* path : { L"\\media\\clip.bin", L"\\media\\unopened.bin" })
+    {
+        CreateOpener opener;
+        PrepareOpener(&opener, Path(path), FILE_READ_DATA, kShareAll, FILE_COMPLETE_IF_OPLOCKED);
+
+        ShimForceNextOplockCheck(STATUS_OPLOCK_BREAK_IN_PROGRESS);
+        EXPECT_EQ(STATUS_OPLOCK_BREAK_IN_PROGRESS, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+
+        ASSERT_NE(nullptr, opener.FileObject.FsContext);
+        EXPECT_NE(nullptr, opener.FileObject.FsContext2);
+
+        CloseOpener(&opener);
+    }
+}
+
+TEST_F(FcbReopenTest, ARefusedOplockRequestIsNotLeftPending)
+{
+    CreateOpener opener;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&opener));
+
+    IO_STACK_LOCATION stack = {};
+    stack.MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
+    stack.MinorFunction = IRP_MN_USER_FS_REQUEST;
+    stack.DeviceObject = Volume;
+    stack.FileObject = &opener.FileObject;
+    stack.Parameters.FileSystemControl.FsControlCode = FSCTL_REQUEST_BATCH_OPLOCK;
+
+    IRP request = {};
+    request.StackLocation = &stack;
+
+    ShimRefuseNextOplockRequest();
+    EXPECT_EQ(STATUS_OPLOCK_NOT_GRANTED, ShimCallDriver(BlorgFileSystemControl, Volume, &request));
+    EXPECT_EQ(1u, request.CompletionCount);
+
+    CloseOpener(&opener);
+}
+
+TEST_F(FcbReopenTest, ACreateAnsweredByItsParentsListingIsCountedOnce)
+{
     const ULONG64 successesBefore = Stats->SuccessfulCreates;
     const ULONG64 failuresBefore = Stats->FailedCreates;
     const ULONG64 lookupsBefore = Stats->MetaDataReads;
     const ULONG64 missesBefore = Stats->PathCacheMisses;
     const ULONG64 hitsBefore = Stats->PathCacheHits;
 
+    PublishListing(L"\\media", L"movie.bin", L"movies");
+
     CreateOpener found;
     PrepareOpener(&found, Path(L"\\media\\movie.bin"), FILE_READ_DATA, kShareAll, 0);
-    ASSERT_EQ(STATUS_PENDING, BlorgCreate(Volume, &found.CreateIrp));
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &found.CreateIrp));
 
     CreateOpener ghost;
     PrepareOpener(&ghost, Path(L"\\media\\ghost.bin"), FILE_READ_DATA, kShareAll, 0);
-    ASSERT_EQ(STATUS_PENDING, BlorgCreate(Volume, &ghost.CreateIrp));
+    EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, ShimCallDriver(BlorgCreate, Volume, &ghost.CreateIrp));
 
-    EXPECT_EQ(lookupsBefore, Stats->MetaDataReads) << "the FSD pass counted a lookup it only posted";
-    EXPECT_EQ(missesBefore, Stats->PathCacheMisses);
-
-    PublishListing(L"\\media", L"movie.bin", L"movies");
-
-    RunFspWorkerUntilCompleted({ &found, &ghost });
-
-    ASSERT_EQ(1u, found.CreateIrp.CompletionCount);
-    ASSERT_EQ(1u, ghost.CreateIrp.CompletionCount);
-    EXPECT_EQ(STATUS_SUCCESS, found.CreateIrp.IoStatus.Status);
-    EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, ghost.CreateIrp.IoStatus.Status);
-
-    EXPECT_EQ(successesBefore + 1, Stats->SuccessfulCreates) << "a create the worker finished was not counted";
+    EXPECT_EQ(successesBefore + 1, Stats->SuccessfulCreates);
     EXPECT_EQ(failuresBefore + 1, Stats->FailedCreates);
-    EXPECT_EQ(lookupsBefore + 2, Stats->MetaDataReads) << "a posted miss was counted on both passes";
+    EXPECT_EQ(lookupsBefore + 2, Stats->MetaDataReads);
     EXPECT_EQ(missesBefore + 2, Stats->PathCacheMisses);
     EXPECT_EQ(hitsBefore, Stats->PathCacheHits);
 
     CreateOpener again;
     PrepareOpener(&again, Path(L"\\media\\ghost.bin"), FILE_READ_DATA, kShareAll, 0);
-    BlorgCreate(Volume, &again.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &again.CreateIrp);
 
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, again.CreateIrp.IoStatus.Status);
     EXPECT_EQ(failuresBefore + 2, Stats->FailedCreates);
@@ -1139,7 +1256,7 @@ TEST_F(CreateDirectoryTest, AnOpenThroughAListingTakesTheFirstEntryOfItsNameFile
 
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
-    BlorgCreate(Volume, &opener.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
     ASSERT_NE(nullptr, opener.FileObject.FsContext);
@@ -1162,7 +1279,7 @@ TEST_F(CreateDirectoryTest, AnOpenInALargeListingFindsItsOwnEntry)
 
     CreateOpener file;
     PrepareOpener(&file, Path(L"\\media\\FILE4321.BIN"), FILE_READ_DATA, kShareAll, 0);
-    BlorgCreate(Volume, &file.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &file.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, file.CreateIrp.IoStatus.Status);
     ASSERT_NE(nullptr, file.FileObject.FsContext);
@@ -1172,7 +1289,7 @@ TEST_F(CreateDirectoryTest, AnOpenInALargeListingFindsItsOwnEntry)
 
     CreateOpener dir;
     PrepareOpener(&dir, Path(L"\\media\\dir0"), FILE_LIST_DIRECTORY, kShareAll, 0);
-    BlorgCreate(Volume, &dir.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &dir.CreateIrp);
 
     ASSERT_EQ(STATUS_SUCCESS, dir.CreateIrp.IoStatus.Status);
     ASSERT_NE(nullptr, dir.FileObject.FsContext);
@@ -1181,7 +1298,7 @@ TEST_F(CreateDirectoryTest, AnOpenInALargeListingFindsItsOwnEntry)
 
     CreateOpener missing;
     PrepareOpener(&missing, Path(L"\\media\\file5000.bin"), FILE_READ_DATA, kShareAll, 0);
-    BlorgCreate(Volume, &missing.CreateIrp);
+    ShimCallDriver(BlorgCreate, Volume, &missing.CreateIrp);
 
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, missing.CreateIrp.IoStatus.Status);
 }
@@ -1205,12 +1322,6 @@ protected:
     {
         Drain();
 
-        if (QueueRunning)
-        {
-            BlorgDestroyWorkQueue();
-            QueueRunning = FALSE;
-        }
-
         BlorgCleanupWskClient();
 
         FcbReopenTest::TearDown();
@@ -1232,12 +1343,6 @@ protected:
         SandboxSetPeerScript(Script, count);
     }
 
-    void StartQueue()
-    {
-        ASSERT_EQ(STATUS_SUCCESS, BlorgCreateWorkQueue());
-        QueueRunning = TRUE;
-    }
-
     void Drain()
     {
         do
@@ -1249,37 +1354,18 @@ protected:
     NTSTATUS SendToTheNetwork(CreateOpener* opener, const wchar_t* path)
     {
         PrepareOpener(opener, Path(path), FILE_READ_DATA, kShareAll, 0);
-        opener->CreateIrp.Tail.Overlay.DriverContext[0] =
-            C_CAST(PVOID, C_CAST(ULONG_PTR, IRP_CONTEXT_FLAG_WAIT | IRP_CONTEXT_FLAG_IN_FSP));
 
-        return BlorgVolumeCreate(&opener->CreateIrp, &opener->CreateStack, Volume);
-    }
-
-    void RunRequeuedPass(CreateOpener* opener)
-    {
-        RunFspWorkerUntilCompleted({ opener });
-        QueueRunning = FALSE;
-    }
-
-    static PCREATE_NET_RESULT Stash(CreateOpener* opener)
-    {
-        return C_CAST(PCREATE_NET_RESULT, opener->CreateIrp.Tail.Overlay.DriverContext[1]);
-    }
-
-    static BOOLEAN NetDone(CreateOpener* opener)
-    {
-        return BooleanFlagOn(C_CAST(ULONG_PTR, opener->CreateIrp.Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_NET_DONE);
+        return ShimCallDriver(BlorgCreate, Volume, &opener->CreateIrp);
     }
 
     static PATH_CACHE_RESULT Cached(const wchar_t* path, DIRECTORY_ENTRY_METADATA* meta)
     {
         UNICODE_STRING name = Path(path);
-        return BlorgPathCacheLookup(&name, meta);
+        return BlorgPathCacheLookup(&name, meta, nullptr);
     }
 
     std::string Response;
     SANDBOX_STEP Script[2] = {};
-    BOOLEAN QueueRunning = FALSE;
 };
 
 TEST_F(CreateNetworkTest, ACreateTheNetworkLookupFailsIsCountedOnce)
@@ -1302,61 +1388,36 @@ TEST_F(CreateNetworkTest, ACreateTheNetworkLookupFailsIsCountedOnce)
     EXPECT_EQ(missesBefore + 1, Stats->PathCacheMisses);
 }
 
-TEST_F(CreateNetworkTest, ACreateWhoseRequeueIsRefusedIsCountedOnce)
+TEST_F(CreateNetworkTest, FoundOnTheServerOpensFromTheAnswer)
 {
     Respond("HTTP/1.1 200 OK\r\n", kCreateFileInfo, sizeof(kCreateFileInfo) - 1);
-
-    const ULONG64 successesBefore = Stats->SuccessfulCreates;
-    const ULONG64 failuresBefore = Stats->FailedCreates;
-
-    CreateOpener opener;
-    ASSERT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\fresh.bin"));
-
-    Drain();
-
-    ASSERT_EQ(1u, opener.CreateIrp.CompletionCount);
-    EXPECT_EQ(STATUS_DEVICE_REMOVED, opener.CreateIrp.IoStatus.Status);
-    EXPECT_EQ(failuresBefore + 1, Stats->FailedCreates) << "a create whose re-queue was refused was not counted";
-    EXPECT_EQ(successesBefore, Stats->SuccessfulCreates);
-}
-
-TEST_F(CreateNetworkTest, FoundOnTheServerOpensFromTheStashedAnswer)
-{
-    Respond("HTTP/1.1 200 OK\r\n", kCreateFileInfo, sizeof(kCreateFileInfo) - 1);
-    StartQueue();
 
     const ULONG64 lookupsBefore = Stats->FileInfoRequests;
+    const ULONG64 postsBefore = Stats->FspPosts;
+    const ULONG64 successesBefore = Stats->SuccessfulCreates;
+    const ULONG64 missesBefore = Stats->PathCacheMisses;
 
     CreateOpener opener;
     ASSERT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\net.bin"));
 
     Drain();
 
-    EXPECT_EQ(lookupsBefore + 1, Stats->FileInfoRequests);
-    ASSERT_EQ(0u, opener.CreateIrp.CompletionCount)
-        << "a found file goes back to the FSP queue for its open, not to the caller";
-    EXPECT_TRUE(NetDone(&opener));
-    ASSERT_NE(nullptr, Stash(&opener));
-    EXPECT_EQ(4096u, Stash(&opener)->Meta.Size);
-    EXPECT_FALSE(Stash(&opener)->Meta.IsDirectory);
-
     DIRECTORY_ENTRY_METADATA cached = {};
     EXPECT_EQ(PathCacheExists, Cached(L"\\media\\net.bin", &cached));
     EXPECT_EQ(4096u, cached.Size);
 
-    RunRequeuedPass(&opener);
-
     ASSERT_EQ(1u, opener.CreateIrp.CompletionCount);
     ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
-    EXPECT_FALSE(NetDone(&opener));
-    EXPECT_EQ(nullptr, Stash(&opener));
+    EXPECT_EQ(successesBefore + 1, Stats->SuccessfulCreates);
+    EXPECT_EQ(missesBefore + 1, Stats->PathCacheMisses) << "the second pass counted the lookup again";
+    EXPECT_EQ(postsBefore, Stats->FspPosts) << "a cold open cost a hop to another thread";
 
     PFCB fcb = C_CAST(PFCB, opener.FileObject.FsContext);
     ASSERT_NE(nullptr, fcb);
     EXPECT_EQ(4096, fcb->Header.FileSize.QuadPart);
     EXPECT_TRUE(BlorgPathCacheTicketCurrent(&fcb->MetaTicket));
     EXPECT_EQ(lookupsBefore + 1, Stats->FileInfoRequests)
-        << "the second pass must open from the stash, not look the file up again";
+        << "the second pass must open from the answer, not look the file up again";
 
     CloseOpener(&opener);
 }
@@ -1373,7 +1434,6 @@ TEST_F(CreateNetworkTest, NotFoundOnTheServerFailsTheOpenAndIsRemembered)
     ASSERT_EQ(1u, opener.CreateIrp.CompletionCount);
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, opener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(nullptr, opener.FileObject.FsContext);
-    EXPECT_EQ(nullptr, Stash(&opener));
 
     DIRECTORY_ENTRY_METADATA cached = {};
     EXPECT_EQ(PathCacheNotFound, Cached(L"\\media\\gone.bin", &cached));
@@ -1432,22 +1492,15 @@ TEST_F(CreateNetworkTest, ServerErrorFailsTheOpenAndIsNotRemembered)
 TEST_F(CreateNetworkTest, NoStoreAnswerOpensTheFileButVouchesForNothing)
 {
     Respond("HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n", kCreateFileInfo, sizeof(kCreateFileInfo) - 1);
-    StartQueue();
 
     CreateOpener opener;
     ASSERT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\aliased.bin"));
 
     Drain();
 
-    ASSERT_EQ(0u, opener.CreateIrp.CompletionCount);
-    ASSERT_NE(nullptr, Stash(&opener));
-    EXPECT_TRUE(Stash(&opener)->Meta.NoStore);
-
     DIRECTORY_ENTRY_METADATA cached = {};
     EXPECT_EQ(PathCacheMiss, Cached(L"\\media\\aliased.bin", &cached))
         << "an answer the server marked no-store was kept in the path cache";
-
-    RunRequeuedPass(&opener);
 
     ASSERT_EQ(1u, opener.CreateIrp.CompletionCount);
     ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
@@ -1460,7 +1513,7 @@ TEST_F(CreateNetworkTest, NoStoreAnswerOpensTheFileButVouchesForNothing)
     CloseOpener(&opener);
 }
 
-TEST_F(CreateNetworkTest, LookupThatFailsToIssueReturnsItsStatusAndFreesItsContext)
+TEST_F(CreateNetworkTest, LookupThatFailsToIssueFailsTheCreateAndFreesItsContext)
 {
     const SIZE_T poolBefore = ShimPoolOutstanding();
     const ULONG socketsBefore = SandboxSocketsCreated();
@@ -1468,11 +1521,13 @@ TEST_F(CreateNetworkTest, LookupThatFailsToIssueReturnsItsStatusAndFreesItsConte
     ShimFailNextWorkItem();
 
     CreateOpener opener;
-    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, SendToTheNetwork(&opener, L"\\media\\never.bin"));
+    EXPECT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\never.bin"));
+    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, opener.CreateIrp.IoStatus.Status);
 
     Drain();
 
-    EXPECT_EQ(0u, opener.CreateIrp.CompletionCount);
+    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
     EXPECT_EQ(socketsBefore, SandboxSocketsCreated());
     EXPECT_EQ(poolBefore, ShimPoolOutstanding())
         << "the lookup's context leaked when the lookup was never issued";

@@ -6,6 +6,7 @@ extern "C" {
 }
 
 #include "DeviceKindScope.h"
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -83,14 +84,14 @@ DWORD WINAPI StressOpenCloseThread(LPVOID Param)
         StressOpener opener;
         PrepareStressOpener(&opener, state);
 
-        BlorgCreate(state->Volume, &opener.CreateIrp);
+        ShimCallDriver(BlorgCreate, state->Volume, &opener.CreateIrp);
 
         if (NT_SUCCESS(opener.CreateIrp.IoStatus.Status))
         {
             SwitchToThread();
 
-            BlorgCleanup(state->Volume, &opener.CleanupIrp);
-            BlorgClose(state->Volume, &opener.CloseIrp);
+            ShimCallDriver(BlorgCleanup, state->Volume, &opener.CleanupIrp);
+            ShimCallDriver(BlorgClose, state->Volume, &opener.CloseIrp);
         }
     }
 
@@ -142,9 +143,9 @@ TEST_F(DispatchStressTest, ManyThreadsOpenAndCloseWithoutLosingCounts)
     meta.Size = 4096;
 
     PCOMMON_CONTEXT node = nullptr;
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInsertByPath(root, &path, &meta, volume, &node));
+    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(root, &path, &meta, volume, &node));
     BlorgPathCacheTakeTicket(&((PFCB)node)->MetaTicket);
-    BlorgNodeTablePublish(node);
+    PublishIdle(node);
 
     StressState state = {};
     state.Volume = volume;
@@ -190,7 +191,7 @@ TEST_F(DispatchStressTest, ManyThreadsOpenAndCloseWithoutLosingCounts)
         << kThreads << " real threads -- a lost update in the open or "
            "close path";
 
-    EXPECT_EQ(0, ReadNoFence64(&node->RefCount))
+    EXPECT_EQ(0, node->RefCount)
         << "RefCount did not return to zero -- same class of lost update";
 
     BlorgNodeTableTeardown();

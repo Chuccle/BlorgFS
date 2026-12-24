@@ -4,10 +4,10 @@ extern "C" {
 #include "..\..\src\Driver.h"
 #include "Scheduler.h"
 
-NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 }
 
 #include "ListingBuilder.h"
+#include "InsertUnderVcb.h"
 
 namespace
 {
@@ -80,7 +80,7 @@ void OpenerThreadA(void* Parameter)
 {
     DispatchProof* proof = (DispatchProof*)Parameter;
 
-    BlorgCreate(proof->Volume, &proof->OpenerA.CreateIrp);
+    ShimCallDriver(BlorgCreate, proof->Volume, &proof->OpenerA.CreateIrp);
 
     InterlockedIncrement(&proof->OpenerA.Ran);
 }
@@ -89,7 +89,7 @@ void OpenerThreadB(void* Parameter)
 {
     DispatchProof* proof = (DispatchProof*)Parameter;
 
-    BlorgCreate(proof->Volume, &proof->OpenerB.CreateIrp);
+    ShimCallDriver(BlorgCreate, proof->Volume, &proof->OpenerB.CreateIrp);
 
     InterlockedIncrement(&proof->OpenerB.Ran);
 }
@@ -131,9 +131,9 @@ void DispatchProofSetup(void* Parameter)
     meta.Size = 4096;
 
     PCOMMON_CONTEXT node = nullptr;
-    BlorgInsertByPath(proof->Root, &proof->Path, &meta, proof->Volume, &node);
+    InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node);
     BlorgPathCacheTakeTicket(&((PFCB)node)->MetaTicket);
-    BlorgNodeTablePublish(node);
+    PublishIdle(node);
     proof->Node = node;
 
     PrepareOpener(&proof->OpenerA, proof);
@@ -160,21 +160,21 @@ void DispatchProofTeardown(void* Parameter)
             InterlockedIncrement(&proof->Violations);
         }
 
-        if (ReadNoFence64(&proof->Node->RefCount) != expectedOpens)
+        if (proof->Node->RefCount != expectedOpens)
         {
             InterlockedIncrement(&proof->Violations);
         }
 
         if (succeededA)
         {
-            BlorgCleanup(proof->Volume, &proof->OpenerA.CleanupIrp);
-            BlorgClose(proof->Volume, &proof->OpenerA.CloseIrp);
+            ShimCallDriver(BlorgCleanup, proof->Volume, &proof->OpenerA.CleanupIrp);
+            ShimCallDriver(BlorgClose, proof->Volume, &proof->OpenerA.CloseIrp);
         }
 
         if (succeededB)
         {
-            BlorgCleanup(proof->Volume, &proof->OpenerB.CleanupIrp);
-            BlorgClose(proof->Volume, &proof->OpenerB.CloseIrp);
+            ShimCallDriver(BlorgCleanup, proof->Volume, &proof->OpenerB.CleanupIrp);
+            ShimCallDriver(BlorgClose, proof->Volume, &proof->OpenerB.CloseIrp);
         }
 
         ShimDrainWorkItems();
@@ -276,22 +276,21 @@ void PrepareQuery(QueryState* query, DirCtrlProof* proof, UCHAR slFlags)
     query->Irp.StackLocation = &query->Stack;
     query->Irp.UserBuffer = query->Buffer;
     query->Irp.RequestorMode = KernelMode;
-    query->Irp.Tail.Overlay.DriverContext[0] =
-        (PVOID)(ULONG_PTR)(IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_WAIT);
+    query->Irp.Flags = IRP_SYNCHRONOUS_API;
 }
 
 void FirstQueryThread(void* Parameter)
 {
     DirCtrlProof* proof = (DirCtrlProof*)Parameter;
 
-    proof->First.Status = BlorgVolumeDirectoryControl(&proof->First.Irp, &proof->First.Stack);
+    proof->First.Status = ShimCallDriver(BlorgDirectoryControl, proof->Volume, &proof->First.Irp);
 }
 
 void RestartScanThread(void* Parameter)
 {
     DirCtrlProof* proof = (DirCtrlProof*)Parameter;
 
-    proof->Restart.Status = BlorgVolumeDirectoryControl(&proof->Restart.Irp, &proof->Restart.Stack);
+    proof->Restart.Status = ShimCallDriver(BlorgDirectoryControl, proof->Volume, &proof->Restart.Irp);
 }
 
 void DirCtrlProofSetup(void* Parameter)

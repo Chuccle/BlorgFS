@@ -125,7 +125,7 @@ protected:
     static PATH_CACHE_RESULT Lookup(const std::wstring& Text)
     {
         UNICODE_STRING path = Path(Text);
-        return BlorgPathCacheLookup(&path, nullptr);
+        return BlorgPathCacheLookup(&path, nullptr, nullptr);
     }
 
     static void PublishListing(const std::wstring& Dir)
@@ -447,15 +447,9 @@ TEST_F(ChangeFeedPollTest, APollThatCannotBeIssuedFailsWithoutWaiting)
 {
     GoLive();
 
-    char host[BLORGFS_REMOTE_HOST_ANSI_MAX_BYTES];
-    memset(host, 'h', sizeof(host));
-
-    PSTR savedHost = global.RemoteHostAnsi;
-    global.RemoteHostAnsi = host;
+    ShimFailNextWorkItem();
 
     ULONG backoff = BlorgChangeFeedPoll();
-
-    global.RemoteHostAnsi = savedHost;
 
     EXPECT_EQ(1000u, backoff);
     EXPECT_EQ(0, global.ChangeFeedLive);
