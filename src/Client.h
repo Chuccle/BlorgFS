@@ -23,15 +23,6 @@ NTSTATUS BlorgHttpGetDirectoryInfo(
     PVOID CallerContext
 );
 
-VOID BlorgReferenceDirectoryInfo(PDIRECTORY_INFO DirInfo);
-VOID BlorgReleaseDirectoryInfo(PDIRECTORY_INFO DirInfo);
-
-PDIRECTORY_INFO BlorgAllocateDirectoryInfo(SIZE_T FileCount, SIZE_T SubDirCount, SIZE_T NameBytes);
-VOID BlorgIndexDirectoryInfo(PDIRECTORY_INFO DirInfo);
-BOOLEAN BlorgFindDirectoryEntry(PDIRECTORY_INFO DirInfo, const UNICODE_STRING* Name, PSIZE_T Entry);
-PDIRECTORY_DESCENDANT BlorgTakeDescendants(PDIRECTORY_INFO DirInfo, PSIZE_T Count);
-VOID BlorgReleaseDescendants(PDIRECTORY_DESCENDANT Descendants, SIZE_T Count);
-
 NTSTATUS BlorgHttpGetFileInformation(
     const UNICODE_STRING* Path,
     PBLORG_FILEINFO_COMPLETION CompletionRoutine,

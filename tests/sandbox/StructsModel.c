@@ -88,8 +88,6 @@ NTSTATUS FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING FirstName, PUNICO
     return STATUS_SUCCESS;
 }
 
-struct GLOBAL global;
-
 typedef struct _MODEL_DEVICE_OBJECT
 {
     DEVICE_OBJECT Object;

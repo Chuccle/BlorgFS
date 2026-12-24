@@ -112,8 +112,6 @@ BOOLEAN KmSetTimer(KM_TIMER* Timer, long long DueTime, KM_DPC* Dpc);
 
 BOOLEAN KmCancelTimer(KM_TIMER* Timer);
 
-long long KmNow(void);
-
 int KmAdvanceTime(long long Milliseconds);
 
 void KmResetClock(void);

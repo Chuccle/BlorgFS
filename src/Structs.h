@@ -134,6 +134,16 @@ CHECK_PADDING_BETWEEN(DIRECTORY_DESCENDANT, Listing, Parent);
 CHECK_PADDING_BETWEEN(DIRECTORY_DESCENDANT, Parent, SubDir);
 CHECK_PADDING_END(DIRECTORY_DESCENDANT, SubDir);
 
+VOID BlorgReferenceDirectoryInfo(PDIRECTORY_INFO DirInfo);
+VOID BlorgReleaseDirectoryInfo(PDIRECTORY_INFO DirInfo);
+
+PDIRECTORY_INFO BlorgAllocateDirectoryInfo(SIZE_T FileCount, SIZE_T SubDirCount, SIZE_T NameBytes);
+VOID BlorgIndexDirectoryInfo(PDIRECTORY_INFO DirInfo);
+VOID BlorgGetDirectoryEntryName(PDIRECTORY_INFO DirInfo, SIZE_T Entry, PUNICODE_STRING Name);
+BOOLEAN BlorgFindDirectoryEntry(PDIRECTORY_INFO DirInfo, const UNICODE_STRING* Name, PSIZE_T Entry);
+PDIRECTORY_DESCENDANT BlorgTakeDescendants(PDIRECTORY_INFO DirInfo, PSIZE_T Count);
+VOID BlorgReleaseDescendants(PDIRECTORY_DESCENDANT Descendants, SIZE_T Count);
+
 inline PDIRECTORY_SUBDIR_METADATA BlorgGetSubDirEntry(PDIRECTORY_INFO DirInfo, SIZE_T Index)
 {
     if (Index >= DirInfo->SubDirCount)

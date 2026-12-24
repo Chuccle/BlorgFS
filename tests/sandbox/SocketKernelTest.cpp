@@ -14,8 +14,9 @@ VOID SandboxResetHandshakes(VOID);
 ULONG SandboxHandshakesStarted(VOID);
 ULONG SandboxHandshakesAbovePassive(VOID);
 
-extern BLORGFS_STATISTICS ShimStatistics;
 }
+
+#include "StatisticsEnvironment.h"
 
 namespace
 {
@@ -826,13 +827,13 @@ TEST_F(SocketKernelTest, ConnectThatNeverCompletesTimesOut)
 
 TEST_F(SocketKernelTest, ReleaseIntoAFullPoolClosesTheSocket)
 {
-    const ULONG64 turnedAwayBefore = ShimStatistics.ConnectionsClosedPoolFull;
-    const ULONG64 pooledBefore = ShimStatistics.ConnectionsReleasedToPool;
+    const ULONG64 turnedAwayBefore = BlorgStatisticsForCurrentProcessor()->ConnectionsClosedPoolFull;
+    const ULONG64 pooledBefore = BlorgStatisticsForCurrentProcessor()->ConnectionsReleasedToPool;
 
     ULONG released = 0;
     ULONG closesBeforeLast = 0;
 
-    while (turnedAwayBefore == ShimStatistics.ConnectionsClosedPoolFull)
+    while (turnedAwayBefore == BlorgStatisticsForCurrentProcessor()->ConnectionsClosedPoolFull)
     {
         ASSERT_LT(released, 1024u) << "the pool took every socket released into it";
 
@@ -846,7 +847,7 @@ TEST_F(SocketKernelTest, ReleaseIntoAFullPoolClosesTheSocket)
 
     EXPECT_EQ(closesBeforeLast + 1, WskModelCloses())
         << "a socket the pool had no room for was not closed";
-    EXPECT_EQ(released - 1, ShimStatistics.ConnectionsReleasedToPool - pooledBefore);
+    EXPECT_EQ(released - 1, BlorgStatisticsForCurrentProcessor()->ConnectionsReleasedToPool - pooledBefore);
     EXPECT_EQ(C_CAST(long, released - 1), KmObjectsLive(KmObjectSocket));
 }
 
