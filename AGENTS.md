@@ -344,19 +344,12 @@ correct drift when you find it.
 powershell -File tools/Invoke-BlorgChecks.ps1 -Tier Fast
 ```
 
-Tiers, cheapest first:
-
-| Tier | What it does | Needs |
-|---|---|---|
-| `Build` | Compile + link everything with PREfast | nothing |
-| `Fast` (default) | Build, plus RFC 8448 crypto vectors and the fuzz corpus | nothing |
-| `Perf` | Fast, plus PerfHarness workloads compared to a stored baseline | driver loaded, backend reachable |
-| `All` | every tier | as above |
-
-Exit code is 0 only if everything in the tier passed, so it gates cleanly.
-
-Run `-Tier Fast` before calling any change done — the crypto tests are what
-catch a `Tls.c` regression, and cheaper tiers do not run them.
+[README.md](README.md#building-and-testing) has the table of tiers and what
+each needs. `Fast` leaves out the exhaustive interleaving explorations
+(`*SchedTest.*`, `*StressTest.*`) and most of the fuzz corpus, which take
+minutes; `-Tier Proof` runs exactly those, so run it too before landing
+anything that touches node lifetime, dispatch, the path cache, the socket
+watchdog or the HTTP parser.
 
 (In Claude Code specifically, a `Stop` hook in a local `.claude/settings.json`
 — a personal, gitignored setup, not something checked into this repo — may

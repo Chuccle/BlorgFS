@@ -208,6 +208,18 @@ void KmSchedSpawn(KM_SCHED_BODY Routine, void* Context);
 void KmSchedYield(void);
 
 //
+// A sleep between two looks at something another thread will change. As
+// KmSchedYield, except that a thread nothing has happened to since it last
+// looked waits until another runs a step touching what it looks at (its
+// footprint): looking again would see the same, and an exploration could
+// otherwise poll for ever. A poll nothing is left to satisfy is therefore
+// reported as a deadlock. Once a deadlocked run is being unwound a poll no
+// longer waits, and one that goes on is reported, so spawn the thread that
+// polls last, after those it waits for.
+//
+void KmSchedDelay(void);
+
+//
 // True while an exploration is running. The lock primitives consult this
 // to decide between OS blocking and cooperative blocking -- an OS-blocking
 // acquire would deadlock instantly here, because the thread holding the
@@ -303,9 +315,9 @@ void KmSchedWaitUntilClaim(KM_SCHED_PREDICATE Predicate, void* PredicateContext,
 //
 // It was the lock models. Both ERESOURCE and push locks claimed the lock
 // on the strength of their wait having returned, without re-testing
-// the predicate. RefreshRunnable promotes a waiter the moment its
-// predicate holds -- not when it is next scheduled -- and discards the
-// predicate as it does, so anything runnable in between could re-acquire
+// the predicate. A waiter was promoted the moment its predicate held --
+// not when it was next scheduled -- and the predicate discarded with it,
+// so anything runnable in between could re-acquire
 // and leave two threads believing they held the same lock. That makes the
 // runnable set stop being a function of the schedule prefix, which is
 // precisely what the divergence check reports.
@@ -344,6 +356,17 @@ void KmSchedWaitUntilClaim(KM_SCHED_PREDICATE Predicate, void* PredicateContext,
 // NodeTableRevivalSchedTest.NoAtomicInterleavingFreesARevivedNode.
 //
 void KmSchedSetAtomicYields(int Enabled);
+
+//
+// The scheduling point before a shared operation, under atomic yields; none
+// otherwise. The interlocked and unlocked-access shims take it themselves.
+// Every lock acquisition, timer and IRP cancellation shim calls it first,
+// so that nothing read without a lock just before is one step with it: a
+// check followed by the acquisition it should have been made under would
+// otherwise never be seen to go stale. A release needs none, since moving
+// it earlier only lets others in sooner.
+//
+void KmSchedAtomicYield(void);
 
 //
 // The ordering each shim below is asked for, as bits: an acquire joins

@@ -24,20 +24,50 @@ extern "C" {
 // real prototypes: without them MSVC assumes "extern int", and a function
 // returning a pointer or a 64-bit value silently truncates.
 //
-VOID KdBreakPoint(VOID);
+
+typedef BOOLEAN ASYNC_READ_COMPLETION_CALLBACK(PVOID Context);
+typedef ASYNC_READ_COMPLETION_CALLBACK* PASYNC_READ_COMPLETION_CALLBACK;
+
+typedef struct _CC_ASYNC_READ_CONTEXT
+{
+    PASYNC_READ_COMPLETION_CALLBACK CompletionRoutine;
+    PVOID Context;
+    PMDL Mdl;
+    KPROCESSOR_MODE RequestorMode;
+    ULONG NestingLevel;
+} CC_ASYNC_READ_CONTEXT, * PCC_ASYNC_READ_CONTEXT;
+
+BOOLEAN CcAsyncCopyRead(PFILE_OBJECT FileObject, PLARGE_INTEGER FileOffset, ULONG Length, BOOLEAN Wait,
+    PVOID Buffer, PIO_STATUS_BLOCK IoStatus, PETHREAD IoIssuerThread, PCC_ASYNC_READ_CONTEXT AsyncReadContext);
+
+//
+// What the next CcAsyncCopyRead does. Pended, the default, is a miss: the
+// callback runs from ShimDrainWorkItems, as from one of Cc's own threads.
+//
+typedef enum _SHIM_CC_ASYNC
+{
+    ShimCcAsyncPends,
+    ShimCcAsyncRefuses,
+    ShimCcAsyncRaises
+} SHIM_CC_ASYNC;
 
 //
 // Controls for the two branches DispatchModel.c's default stubs made
 // structurally unreachable: the oplock-pending path (Create.c x3, Read.c)
-// and the cache-miss repost path (Read.c / FspWorkQueue.c). See
-// DispatchModel.c for why each mattered. The FSP worker's shutdown wait
-// used to need a third of these (ShimSignalWaitObject1) before
-// KeWaitForMultipleObjects became a real wait on real events -- see
-// FspWorkQueueStressTest.cpp.
+// and the cached read that misses (Read.c). See DispatchModel.c for why each
+// mattered.
 //
 VOID ShimForceNextOplockCheck(NTSTATUS Status);
+VOID ShimForceNextOplockHandleBreak(NTSTATUS Status);
+BOOLEAN ShimOplockParked(VOID);
+VOID ShimAcknowledgeOplockBreak(VOID);
 VOID ShimForceNextOplockRequestExclusive(VOID);
+VOID ShimRefuseNextOplockRequest(VOID);
 VOID ShimForceNextCcCopyReadMiss(VOID);
+VOID ShimForceNextCcAsyncCopyRead(SHIM_CC_ASYNC How, NTSTATUS Status);
+
+// Takes back a miss or an asynchronous outcome that no read used up.
+VOID ShimClearCcMisses(VOID);
 VOID ShimSetNextCcCopyReadInformation(ULONG Information);
 VOID ShimSetCcCopyReadTicks(LONG64 Ticks);
 
@@ -60,7 +90,6 @@ ULONG ShimReadAheadGranularity(PFILE_OBJECT F);
 VOID ShimReadAheadGranularityReset(VOID);
 LONG ShimReadAheadGranularitySets(VOID);
 
-BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource);
 VOID ExConvertExclusiveToSharedLite(PERESOURCE Resource);
 
 VOID IoAcquireVpbSpinLock(PKIRQL Irql);
@@ -69,19 +98,12 @@ VOID IoReleaseVpbSpinLock(KIRQL Irql);
 VOID ObReferenceObject(PVOID Object);
 VOID ObDereferenceObject(PVOID Object);
 
-PVOID KeGetCurrentThread(VOID);
-LONG KeSetBasePriorityThread(PVOID Thread, LONG Priority);
-ULONG KeGetCurrentProcessorIndex(VOID);
-ULONG KeQueryActiveProcessorCountEx(USHORT Group);
-ULONG KeQueryMaximumProcessorCountEx(USHORT Group);
 ULONG64 KeQueryInterruptTime(VOID);
 VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns);
 
-NTSTATUS KeWaitForMultipleObjects(
-    ULONG Count, PVOID Object[], WAIT_TYPE WaitType, KWAIT_REASON WaitReason,
-    KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlockArray);
-
 #define OBJ_KERNEL_HANDLE    0x00000200L
+
+typedef VOID KSTART_ROUTINE(PVOID StartContext);
 
 typedef struct _OBJECT_ATTRIBUTES
 {
@@ -109,15 +131,19 @@ typedef struct _OBJECT_ATTRIBUTES
 // thread's handle was asked for as a kernel handle.
 //
 NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG Access, POBJECT_ATTRIBUTES ObjectAttributes,
-    HANDLE ProcessHandle, PVOID ClientId, PVOID StartRoutine, PVOID StartContext);
+    HANDLE ProcessHandle, PVOID ClientId, KSTART_ROUTINE* StartRoutine, PVOID StartContext);
 extern ULONG ShimSystemThreadAttributes;
+
+//
+// Whether anything has taken a reference to the system thread by its handle,
+// as a stop does before it waits for it.
+//
+BOOLEAN ShimSystemThreadReferenced(VOID);
 NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
 
 NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK Access, POBJECT_TYPE Type,
     KPROCESSOR_MODE Mode, PVOID* Object, PVOID HandleInformation);
 NTSTATUS ZwClose(HANDLE Handle);
-
-NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT* VolumeDeviceObject);
 
 NTSTATUS RtlCreateSecurityDescriptor(PVOID Descriptor, ULONG Revision);
 NTSTATUS RtlSetDaclSecurityDescriptor(PVOID Descriptor, BOOLEAN DaclPresent, PVOID Dacl, BOOLEAN Defaulted);
@@ -131,10 +157,13 @@ VOID RtlInitUnicodeString(PUNICODE_STRING Destination, PCWSTR Source);
 BOOLEAN RtlPrefixUnicodeString(PCUNICODE_STRING Prefix, PCUNICODE_STRING String, BOOLEAN IgnoreCase);
 NTSTATUS RtlUpcaseUnicodeString(PUNICODE_STRING Destination, PCUNICODE_STRING Source, BOOLEAN Allocate);
 
-NTSTATUS FsRtlCheckOplock(POPLOCK Oplock, PIRP Irp, PVOID Context, PVOID Waiter, PVOID Prepost);
+typedef VOID (*POPLOCK_WAIT_COMPLETE_ROUTINE)(PVOID Context, PIRP Irp);
+typedef VOID (*POPLOCK_FS_PREPOST_IRP)(PVOID Context, PIRP Irp);
+
+NTSTATUS FsRtlCheckOplock(POPLOCK Oplock, PIRP Irp, PVOID Context, POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine, POPLOCK_FS_PREPOST_IRP PostIrpRoutine);
 BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK Oplock);
 BOOLEAN FsRtlOplockIsSharedRequest(PIRP Irp);
-NTSTATUS FsRtlOplockBreakH(POPLOCK Oplock, PIRP Irp, ULONG Flags, PVOID Context, PVOID Callback, PVOID Prepost);
+NTSTATUS FsRtlOplockBreakH(POPLOCK Oplock, PIRP Irp, ULONG Flags, PVOID Context, POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine, POPLOCK_FS_PREPOST_IRP PostIrpRoutine);
 BOOLEAN FsRtlFastUnlockAll(PFILE_LOCK FileLock, PFILE_OBJECT FileObject, PEPROCESS Process, PVOID Context);
 BOOLEAN FsRtlCheckLockForReadAccess(PFILE_LOCK FileLock, PIRP Irp);
 VOID FsRtlNotifyCleanup(PNOTIFY_SYNC Sync, PLIST_ENTRY List, PVOID Context);
@@ -165,6 +194,7 @@ typedef struct _SHIM_NOTIFY_REPORT
 ULONG ShimNotifyReportCount(VOID);
 const SHIM_NOTIFY_REPORT* ShimNotifyReport(ULONG Index);
 VOID ShimNotifyReportsReset(VOID);
+BOOLEAN FsRtlDoesNameContainWildCards(PUNICODE_STRING Name);
 BOOLEAN FsRtlAreNamesEqual(PCUNICODE_STRING A, PCUNICODE_STRING B, BOOLEAN IgnoreCase, PCWCH Upcase);
 
 VOID CcInitializeCacheMap(PFILE_OBJECT F, PCC_FILE_SIZES Sizes, BOOLEAN PinAccess, PCACHE_MANAGER_CALLBACKS Callbacks, PVOID Context);
@@ -174,7 +204,6 @@ BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS Sections, PLARGE_INTEGER Of
 VOID CcSetFileSizes(PFILE_OBJECT F, PCC_FILE_SIZES Sizes);
 BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS Sections, MMFLUSH_TYPE FlushType);
 
-VOID CcSetAdditionalCacheAttributes(PFILE_OBJECT F, BOOLEAN DisableReadAhead, BOOLEAN DisableWriteBehind);
 BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER Offset, ULONG Length, BOOLEAN Wait, PVOID Buffer, PIO_STATUS_BLOCK Status, PETHREAD Thread);
 BOOLEAN FsRtlCopyRead(PFILE_OBJECT F, PLARGE_INTEGER Offset, ULONG Length, BOOLEAN Wait, ULONG LockKey, PVOID Buffer, PIO_STATUS_BLOCK Status, PDEVICE_OBJECT Device);
 VOID CcMdlRead(PFILE_OBJECT F, PLARGE_INTEGER Offset, ULONG Length, PMDL* Mdl, PIO_STATUS_BLOCK Status);

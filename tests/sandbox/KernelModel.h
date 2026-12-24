@@ -155,6 +155,14 @@ typedef struct _KM_LOCK
 
 void KmInitializeLock(KM_LOCK* Lock, const char* Name);
 unsigned char KmAcquireLock(KM_LOCK* Lock);
+
+//
+// Says the calling thread has just waited for the last of the driver's work,
+// as unload does. Another modelled thread that takes a spin lock from here to
+// the next KmReset is work it did not wait for.
+//
+void KmRetireLocks(void);
+
 void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql);
 
 //
@@ -237,7 +245,6 @@ struct _KM_DPC
 
 void KmInitializeDpc(KM_DPC* Dpc, PKM_DPC_ROUTINE Routine, void* Context);
 BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2);
-BOOLEAN KmRemoveQueueDpc(KM_DPC* Dpc);
 
 //
 // Runs every queued DPC at DISPATCH_LEVEL, including ones queued by the
@@ -328,6 +335,18 @@ void KmJoinThread(KM_THREAD* Thread);
 //
 void* KmGetThreadScratch(int Slot);
 void KmSetThreadScratch(int Slot, void* Value);
+
+//
+// The calling modelled thread's critical regions, and whether it is one on
+// which only the driver can have entered any; see NtShim.c.
+//
+typedef struct _KM_APC_STATE
+{
+    long Disabled;
+    int OnBareThread;
+} KM_APC_STATE;
+
+KM_APC_STATE* KmApcState(void);
 
 //
 // Zeroes every modelled thread's executor-side state. Called by the

@@ -58,13 +58,8 @@ VOID ExInitializePushLock(PEX_PUSH_LOCK Lock)
 }
 
 //
-// Push locks are APC_LEVEL-or-below. The IRQL half of that contract is
-// checked on every acquire; the critical-region half is NOT tracked --
-// KeEnterCriticalRegion records nothing, so a push lock taken outside
-// FsRtlEnterFileSystem is invisible here. That is a stated boundary: the
-// dispatch paths all enter the file system first, and tracking the
-// region would flag every sandbox body that calls into the table
-// directly rather than through a dispatch entry.
+// Push locks are APC_LEVEL-or-below, with kernel APCs disabled. The first is
+// checked on every acquire, the second where ShimRequireApcsDisabled can.
 //
 //
 // Under systematic exploration a push lock is a counter rather than an
@@ -137,8 +132,11 @@ static void PushLockSharedClaim(void* Context)
 
 VOID ExAcquirePushLockExclusive(PEX_PUSH_LOCK Lock)
 {
+    KmSchedAtomicYield();
+
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockExclusive");
+    ShimRequireApcsDisabled("ExAcquirePushLockExclusive");
 
     if (Lock->ExclusiveOwner == KmSchedThreadId())
     {
@@ -201,8 +199,11 @@ VOID ExReleasePushLockExclusive(PEX_PUSH_LOCK Lock)
 
 VOID ExAcquirePushLockShared(PEX_PUSH_LOCK Lock)
 {
+    KmSchedAtomicYield();
+
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockShared");
+    ShimRequireApcsDisabled("ExAcquirePushLockShared");
 
     KmNoteLockAcquire(Lock->Id, "push-lock");
 
@@ -352,9 +353,17 @@ NTSTATUS ExDeleteResourceLite(PERESOURCE Resource)
     return STATUS_SUCCESS;
 }
 
+BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource)
+{
+    return (BOOLEAN)(Resource->ExclusiveOwner == KmSchedThreadId());
+}
+
 BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 {
+    KmSchedAtomicYield();
+
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceExclusiveLite");
+    ShimRequireApcsDisabled("ExAcquireResourceExclusiveLite");
 
     if (Resource->ExclusiveOwner == KmSchedThreadId())
     {
@@ -417,7 +426,10 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 
 BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
 {
+    KmSchedAtomicYield();
+
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceSharedLite");
+    ShimRequireApcsDisabled("ExAcquireResourceSharedLite");
 
     if (KmSchedActive())
     {
@@ -505,6 +517,85 @@ VOID ExReleaseResourceLite(PERESOURCE Resource)
     }
 
     KmNoteLockRelease(Resource->Id);
+}
+
+VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    KmSchedNoteFootprint(RunRef, sizeof(*RunRef), 1);
+
+    RunRef->Count = 0;
+}
+
+BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    KmSchedYield();
+
+    KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireRundownProtection");
+    KmSchedNoteFootprint(RunRef, sizeof(*RunRef), 1);
+
+    for (;;)
+    {
+        const LONG64 count = RunRef->Count;
+
+        if (0 != (count & 1))
+        {
+            return FALSE;
+        }
+
+        if (count == InterlockedCompareExchange64(&RunRef->Count, count + 2, count))
+        {
+            return TRUE;
+        }
+    }
+}
+
+VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    KmRequireIrqlAtMost(APC_LEVEL, "ExReleaseRundownProtection");
+    KmSchedNoteFootprint(RunRef, sizeof(*RunRef), 1);
+
+    if (RunRef->Count < 2)
+    {
+        KmReportViolation(KmViolationLockOwner, "rundown protection released without a hold");
+        return;
+    }
+
+    InterlockedAdd64(&RunRef->Count, -2);
+
+    KmSchedNoteRelease(RunRef);
+    KmSchedYield();
+}
+
+static int RundownReleasedPredicate(void* Context)
+{
+    return 1 == ((PEX_RUNDOWN_REF)Context)->Count;
+}
+
+static void RundownReleasedClaim(void* Context)
+{
+    KmSchedNoteAcquire(Context);
+}
+
+VOID ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF RunRef)
+{
+    KmSchedYield();
+
+    KmRequireIrqlAtMost(APC_LEVEL, "ExWaitForRundownProtectionRelease");
+    KmSchedNoteFootprint(RunRef, sizeof(*RunRef), 1);
+
+    InterlockedOr64(&RunRef->Count, 1);
+
+    if (KmSchedActive())
+    {
+        KmSchedWaitUntilClaim(RundownReleasedPredicate, RunRef,
+            RundownReleasedClaim, RunRef, "rundown protection");
+        return;
+    }
+
+    while (!RundownReleasedPredicate(RunRef))
+    {
+        Sleep(0);
+    }
 }
 
 VOID ExInitializeFastMutex(PFAST_MUTEX Mutex)
@@ -690,23 +781,23 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLA
 
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeDelayExecutionThread");
 
-    ShimDrainWorkItems();
-
-    LONGLONG hundredNs = Interval ? -Interval->QuadPart : 0;
-    DWORD milliseconds = (DWORD)(hundredNs / 10000);
-
-    if (KmSchedActive())
+    if (0 <= KmSchedSelfIndex())
     {
         //
         // A delay is precisely when the kernel may run anyone, so under
         // the executor it is a scheduling point: hand another modelled
-        // thread the baton. Virtual time makes the duration irrelevant,
-        // and the drain above already ran whatever the waiter needed.
+        // thread the baton. Virtual time makes the duration irrelevant. A
+        // proof that polls runs a worker thread of its own, which is where
+        // the work items above go.
         //
-        (void)milliseconds;
-        KmSchedYield();
+        KmSchedDelay();
         return STATUS_SUCCESS;
     }
+
+    ShimDrainWorkItems();
+
+    LONGLONG hundredNs = Interval ? -Interval->QuadPart : 0;
+    DWORD milliseconds = (DWORD)(hundredNs / 10000);
 
     Sleep(milliseconds ? milliseconds : 1);
 
