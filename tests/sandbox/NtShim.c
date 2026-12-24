@@ -16,9 +16,51 @@ BOOLEAN ShimTraceEnabled = FALSE;
 VOID KeEnterCriticalRegion(VOID)
 {
     KmRequireIrqlAtMost(APC_LEVEL, "KeEnterCriticalRegion");
+    KmApcState()->Disabled++;
 }
 
-VOID KeLeaveCriticalRegion(VOID) {}
+VOID KeLeaveCriticalRegion(VOID)
+{
+    KmApcState()->Disabled--;
+}
+
+BOOLEAN KeAreApcsDisabled(VOID)
+{
+    const KM_APC_STATE* apc = KmApcState();
+
+    return !apc->OnBareThread || apc->Disabled > 0;
+}
+
+VOID ShimRequireApcsDisabled(const char* Api)
+{
+    if (!KeAreApcsDisabled())
+    {
+        KmReportViolation(KmViolationIrql, "%s called with kernel APCs enabled", Api);
+    }
+}
+
+KM_APC_STATE ShimEnterBareThread(VOID)
+{
+    KM_APC_STATE* apc = KmApcState();
+    const KM_APC_STATE outer = *apc;
+
+    apc->Disabled = 0;
+    apc->OnBareThread = TRUE;
+
+    return outer;
+}
+
+VOID ShimLeaveBareThread(KM_APC_STATE Outer)
+{
+    KM_APC_STATE* apc = KmApcState();
+
+    if (0 != apc->Disabled)
+    {
+        KmReportViolation(KmViolationIrql, "a routine returned %ld critical regions off balance", apc->Disabled);
+    }
+
+    *apc = Outer;
+}
 
 #define SHIM_POOL_GUARD 0xA5A5A5A5A5A5A5A5ULL
 
@@ -288,17 +330,27 @@ VOID KeInitializeTimer(PKTIMER Timer)
 
 BOOLEAN KeSetTimer(PKTIMER Timer, LARGE_INTEGER DueTime, PKDPC Dpc)
 {
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Timer, sizeof(*Timer), 1);
+
     return KmSetTimer((KM_TIMER*)Timer, DueTime.QuadPart, (KM_DPC*)Dpc);
 }
 
 BOOLEAN KeCancelTimer(PKTIMER Timer)
 {
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Timer, sizeof(*Timer), 1);
+
     return KmCancelTimer((KM_TIMER*)Timer);
 }
 
+static SRWLOCK EventLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE EventSignalled = CONDITION_VARIABLE_INIT;
+
 VOID KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State)
 {
-    Event->Handle = CreateEventW(NULL, (NotificationEvent == Type), State, NULL);
+    Event->AutoReset = (SynchronizationEvent == Type);
+    Event->Signalled = State;
 }
 
 LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
@@ -306,42 +358,104 @@ LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
     (void)Increment;
     (void)Wait;
 
-    KmSchedNoteFootprint(Event, sizeof(*Event), 1);
-    SetEvent(Event->Handle);
-    return 0;
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Event, 1, 1);
+
+    AcquireSRWLockExclusive(&EventLock);
+    const LONG previous = Event->Signalled;
+    Event->Signalled = 1;
+    ReleaseSRWLockExclusive(&EventLock);
+    WakeAllConditionVariable(&EventSignalled);
+
+    KmSchedNoteRelease(Event);
+
+    return previous;
 }
 
 VOID KeClearEvent(PKEVENT Event)
 {
-    KmSchedNoteFootprint(Event, sizeof(*Event), 1);
-    ResetEvent(Event->Handle);
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Event, 1, 1);
+
+    AcquireSRWLockExclusive(&EventLock);
+    Event->Signalled = 0;
+    ReleaseSRWLockExclusive(&EventLock);
 }
 
-NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PVOID Timeout)
+static int EventSignalledPredicate(void* Context)
+{
+    return 0 != ((PKEVENT)Context)->Signalled;
+}
+
+static void EventClaim(void* Context)
+{
+    PKEVENT event = (PKEVENT)Context;
+
+    KmSchedNoteAcquire(event);
+
+    if (event->AutoReset)
+    {
+        event->Signalled = 0;
+    }
+}
+
+NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
 {
     (void)Reason;
     (void)Mode;
     (void)Alertable;
-    (void)Timeout;
+
+    PKEVENT event = (PKEVENT)Object;
 
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeWaitForSingleObject");
 
     if (KmSchedActive())
     {
-        KmReportViolation(KmViolationLifetime,
-            "KeWaitForSingleObject under systematic exploration");
+        KmSchedAtomicYield();
+        KmSchedNoteFootprint(event, 1, 1);
+
+        if (Timeout && !event->Signalled)
+        {
+            return STATUS_TIMEOUT;
+        }
+
+        KmSchedWaitUntilClaim(EventSignalledPredicate, event, EventClaim, event, "event");
         return STATUS_SUCCESS;
     }
 
-    PKEVENT event = (PKEVENT)Object;
+    const ULONGLONG deadline = GetTickCount64() + 30000;
+    NTSTATUS status = STATUS_SUCCESS;
 
-    if (WAIT_OBJECT_0 != WaitForSingleObject(event->Handle, 30000))
+    AcquireSRWLockExclusive(&EventLock);
+
+    while (!event->Signalled)
+    {
+        const ULONGLONG now = GetTickCount64();
+
+        if (Timeout || now >= deadline)
+        {
+            status = STATUS_TIMEOUT;
+            break;
+        }
+
+        SleepConditionVariableSRW(&EventSignalled, &EventLock, (DWORD)(deadline - now), 0);
+    }
+
+    if (STATUS_SUCCESS == status && event->AutoReset)
+    {
+        event->Signalled = 0;
+    }
+
+    ReleaseSRWLockExclusive(&EventLock);
+
+    if (STATUS_SUCCESS != status && !Timeout)
     {
         KmReportViolation(KmViolationLifetime,
             "KeWaitForSingleObject timed out -- a drain never completed");
+        return STATUS_SUCCESS;
     }
 
-    return STATUS_SUCCESS;
+    return status;
 }
 
 static volatile LONG MdlMappingFailPending = 0;
@@ -458,7 +572,7 @@ VOID IoFreeMdl(PMDL Mdl)
     free(Mdl);
 }
 
-VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE AccessMode, ULONG Operation)
+VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE AccessMode, LOCK_OPERATION Operation)
 {
     (void)AccessMode;
     (void)Operation;
@@ -555,9 +669,55 @@ VOID IoSetCompletionRoutine(PIRP Irp, PIO_COMPLETION_ROUTINE Routine, PVOID Cont
     Irp->CompletionContext = Context;
 }
 
+#define DISPATCHING_SLOT 1
+
+static ULONG ReplyRoom(const IO_STACK_LOCATION* IrpSp)
+{
+    switch (IrpSp->MajorFunction)
+    {
+        case IRP_MJ_READ:                     return IrpSp->Parameters.Read.Length;
+        case IRP_MJ_QUERY_INFORMATION:        return IrpSp->Parameters.QueryFile.Length;
+        case IRP_MJ_QUERY_VOLUME_INFORMATION: return IrpSp->Parameters.QueryVolume.Length;
+        case IRP_MJ_DIRECTORY_CONTROL:        return IrpSp->Parameters.QueryDirectory.Length;
+        case IRP_MJ_DEVICE_CONTROL:           return IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
+        case IRP_MJ_FILE_SYSTEM_CONTROL:      return IrpSp->Parameters.FileSystemControl.OutputBufferLength;
+        default:                              return MAXULONG;
+    }
+}
+
+static void RequireCompletable(PIRP Irp)
+{
+    if (KmLocksHeld() > 0)
+    {
+        KmReportViolation(KmViolationLockOrder, "IoCompleteRequest with a lock held");
+    }
+
+    if (STATUS_PENDING == Irp->IoStatus.Status)
+    {
+        KmReportViolation(KmViolationLifetime, "IoCompleteRequest with STATUS_PENDING in the IRP");
+    }
+
+    if (!Irp->Dispatched)
+    {
+        return;
+    }
+
+    if (KmGetThreadScratch(DISPATCHING_SLOT) != Irp && !BooleanFlagOn(Irp->StackLocation->Control, SL_PENDING_RETURNED))
+    {
+        KmReportViolation(KmViolationLifetime, "an IRP completed after its dispatch routine without being marked pending");
+    }
+
+    if (!NT_ERROR(Irp->IoStatus.Status) && Irp->IoStatus.Information > ReplyRoom(Irp->StackLocation))
+    {
+        KmReportViolation(KmViolationLifetime, "an IRP completed with more bytes than its buffer holds");
+    }
+}
+
 VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
 {
     (void)PriorityBoost;
+
+    KmRequireIrqlAtMost(DISPATCH_LEVEL, "IoCompleteRequest");
 
     Irp->CompletionCount++;
 
@@ -567,17 +727,64 @@ VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
         return;
     }
 
+    RequireCompletable(Irp);
+
+    if (Irp->Dispatched)
+    {
+        KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+
+        memset(&Irp->StackLocation->FileObject, 0xDD, sizeof(Irp->StackLocation->FileObject));
+        memset(&Irp->StackLocation->DeviceObject, 0xDD, sizeof(Irp->StackLocation->DeviceObject));
+        memset(&Irp->StackLocation->Parameters, 0xDD, sizeof(Irp->StackLocation->Parameters));
+    }
+
     Irp->Completed = TRUE;
     Irp->Outstanding = FALSE;
 
-    if (Irp->CompletionRoutine)
+    if (Irp->CompletionRoutine && STATUS_MORE_PROCESSING_REQUIRED != Irp->CompletionRoutine(NULL, Irp, Irp->CompletionContext))
     {
-        Irp->CompletionRoutine(NULL, Irp, Irp->CompletionContext);
+        KmReportViolation(KmViolationLifetime,
+            "the completion routine of an IRP the driver allocated let the I/O manager complete it");
     }
+}
+
+#define SHIM_STALE_STATUS ((NTSTATUS)0xC0DE57A1L)
+
+NTSTATUS ShimCallDriver(PDRIVER_DISPATCH Dispatch, PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    void* const outer = KmGetThreadScratch(DISPATCHING_SLOT);
+
+    Irp->Dispatched = TRUE;
+    Irp->IoStatus.Status = SHIM_STALE_STATUS;
+    KmSetThreadScratch(DISPATCHING_SLOT, Irp);
+
+    const NTSTATUS status = Dispatch(DeviceObject, Irp);
+
+    KmSetThreadScratch(DISPATCHING_SLOT, outer);
+
+    const BOOLEAN marked = BooleanFlagOn(Irp->StackLocation->Control, SL_PENDING_RETURNED);
+
+    if ((STATUS_PENDING == status) != marked)
+    {
+        KmReportViolation(KmViolationLifetime, marked ?
+            "a dispatch routine marked its IRP pending and returned another status" :
+            "a dispatch routine returned STATUS_PENDING for an IRP it did not mark");
+    }
+
+    if (STATUS_PENDING != status && (!Irp->Completed || status != Irp->IoStatus.Status))
+    {
+        KmReportViolation(KmViolationLifetime,
+            "a dispatch routine returned a status its IRP was not completed with");
+    }
+
+    return status;
 }
 
 BOOLEAN IoCancelIrp(PIRP Irp)
 {
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+
     if (Irp->Freed)
     {
         KmReportViolation(KmViolationLifetime, "IoCancelIrp on a freed IRP -- use after free");
@@ -591,7 +798,7 @@ BOOLEAN IoCancelIrp(PIRP Irp)
 
 VOID IoMarkIrpPending(PIRP Irp)
 {
-    Irp->PendingReturned = TRUE;
+    IoGetCurrentIrpStackLocation(Irp)->Control |= SL_PENDING_RETURNED;
 }
 
 BOOLEAN RtlEqualString(const STRING* String1, const STRING* String2, BOOLEAN CaseInSensitive)
@@ -800,8 +1007,30 @@ NTSTATUS RtlStringCbPrintfA(char* Destination, SIZE_T DestinationBytes, const ch
     return STATUS_SUCCESS;
 }
 
+NTSTATUS RtlStringCbPrintfExA(char* Destination, SIZE_T DestinationBytes, char** End, SIZE_T* Remaining, ULONG Flags, const char* Format, ...)
+{
+    KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlStringCbPrintfExA");
+
+    va_list args;
+    va_start(args, Format);
+
+    const HRESULT result = StringCbVPrintfExA(Destination, DestinationBytes, End, Remaining, Flags, Format, args);
+
+    va_end(args);
+
+    return SUCCEEDED(result) ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
+}
+
+#define SHIM_DEFAULT_REMAINING_STACK (16 * 1024)
+
+static SIZE_T RemainingStack = SHIM_DEFAULT_REMAINING_STACK;
+static BOOLEAN StackExpansionFailPending = FALSE;
+
 VOID ShimReset(VOID)
 {
+    RemainingStack = SHIM_DEFAULT_REMAINING_STACK;
+    StackExpansionFailPending = FALSE;
+
     ShimSuppressCrashDialogs();
 
     KmReset();
@@ -987,8 +1216,11 @@ ULONG ShimDrainWorkItems(VOID)
         unsigned char saved = KmGetIrql();
         KmSetIrql(PASSIVE_LEVEL);
 
+        const KM_APC_STATE outer = ShimEnterBareThread();
+
         item->Routine(item->DeviceObject, item->Context);
 
+        ShimLeaveBareThread(outer);
         KmSetIrql(saved);
         ran++;
     }
@@ -1070,9 +1302,6 @@ VOID WriteULongToMode(volatile ULONG* Destination, ULONG Value, KPROCESSOR_MODE 
     ShimUserAccess(Mode);
     *Destination = Value;
 }
-
-static SIZE_T RemainingStack = 16 * 1024;
-static BOOLEAN StackExpansionFailPending = FALSE;
 
 SIZE_T IoGetRemainingStackSize(VOID)
 {
@@ -1168,6 +1397,11 @@ PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext)
 
 PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP Irp)
 {
+    if (Irp->Completed)
+    {
+        KmReportViolation(KmViolationLifetime, "an IRP was used after it was completed");
+    }
+
     return Irp->StackLocation;
 }
 
@@ -1176,6 +1410,9 @@ POBJECT_TYPE* PsThreadType = &PsThreadTypeObject;
 
 static OBJECT_TYPE* IoFileObjectTypeObject = (OBJECT_TYPE*)&IoFileObjectTypeObject;
 POBJECT_TYPE* IoFileObjectType = &IoFileObjectTypeObject;
+
+ULONG KeGetCurrentProcessorIndex(VOID) { return 0; }
+ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return 1; }
 
 static volatile LONG64 PerformanceTicks = 0;
 
@@ -1217,15 +1454,6 @@ VOID IoSetTopLevelIrp(PIRP Irp)
 }
 
 BOOLEAN FsRtlFastCheckLockForRead(
-    PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
-    ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId)
-{
-    (void)FileLock; (void)FileOffset; (void)Length;
-    (void)Key; (void)FileObject; (void)ProcessId;
-    return TRUE;
-}
-
-BOOLEAN FsRtlFastCheckLockForWrite(
     PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
     ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId)
 {

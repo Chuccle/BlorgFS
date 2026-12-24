@@ -5,13 +5,27 @@
 
 VOID CcInitializeCacheMap(PFILE_OBJECT F, PCC_FILE_SIZES S, BOOLEAN P, PCACHE_MANAGER_CALLBACKS C, PVOID Ctx)
 {
-    (void)F; (void)S; (void)P; (void)C; (void)Ctx;
+    (void)S; (void)P; (void)C; (void)Ctx;
+    KmSchedNoteAccess(&F->PrivateCacheMap, 1);
+    F->PrivateCacheMap = F;
 }
 
 BOOLEAN CcUninitializeCacheMap(PFILE_OBJECT F, PLARGE_INTEGER T, PVOID E)
 {
-    (void)F; (void)T; (void)E;
+    (void)T; (void)E;
+    KmSchedNoteAccess(&F->PrivateCacheMap, 1);
+    F->PrivateCacheMap = NULL;
     return TRUE;
+}
+
+static VOID CcUseCacheMap(PFILE_OBJECT F, const char* Api)
+{
+    KmSchedNoteAccess(&F->PrivateCacheMap, 0);
+
+    if (!F->PrivateCacheMap)
+    {
+        KmReportViolation(KmViolationLifetime, "%s on a file object with no cache map", Api);
+    }
 }
 
 #define SHIM_READ_AHEAD_FILES 8
@@ -27,6 +41,8 @@ static volatile LONG ShimReadAheadGranularitySetCount = 0;
 VOID CcSetReadAheadGranularity(PFILE_OBJECT F, ULONG G)
 {
     InterlockedIncrement(&ShimReadAheadGranularitySetCount);
+
+    CcUseCacheMap(F, "CcSetReadAheadGranularity");
 
     for (ULONG i = 0; i < SHIM_READ_AHEAD_FILES; ++i)
     {
@@ -89,7 +105,6 @@ BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS Sections, MMFLUSH_TYPE Flus
     (void)Sections; (void)FlushType;
     return TRUE;
 }
-VOID CcSetAdditionalCacheAttributes(PFILE_OBJECT F, BOOLEAN NoRa, BOOLEAN NoWb) { (void)F; (void)NoRa; (void)NoWb; }
 
 static volatile LONG CcCopyReadForceMiss = 0;
 
@@ -112,11 +127,9 @@ VOID ShimSetNextCcCopyReadInformation(ULONG Information)
     InterlockedExchange(&CcCopyReadInformation, (LONG)Information);
 }
 
-BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T)
+static BOOLEAN CcCopy(BOOLEAN W, PIO_STATUS_BLOCK S)
 {
-    (void)F; (void)O; (void)L; (void)B; (void)T;
-
-    if (W && InterlockedCompareExchange(&CcCopyReadForceMiss, 0, 1))
+    if (!W && InterlockedCompareExchange(&CcCopyReadForceMiss, 0, 1))
     {
         return FALSE;
     }
@@ -128,6 +141,99 @@ BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID
     }
 
     ShimAdvancePerformanceCounter(InterlockedCompareExchange64(&CcCopyReadTicks, 0, 0));
+
+    return TRUE;
+}
+
+BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T)
+{
+    (void)O; (void)L; (void)B; (void)T;
+
+    CcUseCacheMap(F, "CcCopyReadEx");
+
+    return CcCopy(W, S);
+}
+
+static SHIM_CC_ASYNC CcAsyncNext = ShimCcAsyncPends;
+static NTSTATUS CcAsyncStatus = STATUS_SUCCESS;
+
+typedef struct _CC_ASYNC_PENDED
+{
+    PIO_WORKITEM WorkItem;
+    PFILE_OBJECT FileObject;
+    PCC_ASYNC_READ_CONTEXT Async;
+    PIO_STATUS_BLOCK IoStatus;
+    NTSTATUS Status;
+    ULONG Length;
+} CC_ASYNC_PENDED;
+
+VOID ShimForceNextCcAsyncCopyRead(SHIM_CC_ASYNC How, NTSTATUS Status)
+{
+    CcAsyncNext = How;
+    CcAsyncStatus = Status;
+}
+
+VOID ShimClearCcMisses(VOID)
+{
+    InterlockedExchange(&CcCopyReadForceMiss, 0);
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncPends, STATUS_SUCCESS);
+}
+
+static VOID CcAsyncWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
+{
+    (void)DeviceObject;
+
+    const CC_ASYNC_PENDED pended = *(CC_ASYNC_PENDED*)Context;
+
+    IoFreeWorkItem(pended.WorkItem);
+    free(Context);
+
+    CcUseCacheMap(pended.FileObject, "the cache manager finishing a CcAsyncCopyRead");
+
+    // Measured: the kernel writes no status for a read that succeeds.
+    if (!NT_SUCCESS(pended.Status))
+    {
+        pended.IoStatus->Status = pended.Status;
+    }
+
+    pended.IoStatus->Information = NT_SUCCESS(pended.Status) ? pended.Length : 0;
+    pended.Async->CompletionRoutine(pended.Async->Context);
+}
+
+BOOLEAN CcAsyncCopyRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID B, PIO_STATUS_BLOCK S, PETHREAD T, PCC_ASYNC_READ_CONTEXT C)
+{
+    (void)O; (void)W; (void)B; (void)T;
+
+    CcUseCacheMap(F, "CcAsyncCopyRead");
+
+    const SHIM_CC_ASYNC how = CcAsyncNext;
+    const NTSTATUS status = CcAsyncStatus;
+
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncPends, STATUS_SUCCESS);
+
+    if (ShimCcAsyncRaises == how)
+    {
+        RaiseException((DWORD)status, 0, 0, NULL);
+    }
+
+    if (ShimCcAsyncRefuses == how)
+    {
+        return FALSE;
+    }
+
+    CC_ASYNC_PENDED* pended = malloc(sizeof(*pended));
+
+    pended->WorkItem = IoAllocateWorkItem(F->DeviceObject);
+    pended->FileObject = F;
+    pended->Async = C;
+    pended->IoStatus = S;
+    pended->Status = status;
+    pended->Length = L;
+
+    IoQueueWorkItem(pended->WorkItem, CcAsyncWorker, DelayedWorkQueue, pended);
+
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(S, sizeof(*S), 0);
 
     return TRUE;
 }
@@ -173,19 +279,6 @@ VOID CcFlushCache(PVOID S, PLARGE_INTEGER O, ULONG L, PIO_STATUS_BLOCK St)
     }
 }
 
-VOID IoSetShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
-{
-    (void)FileObject;
-
-    ShareAccess->OpenCount = 1;
-    ShareAccess->Readers = (Desired & FILE_READ_DATA) ? 1 : 0;
-    ShareAccess->Writers = (Desired & FILE_WRITE_DATA) ? 1 : 0;
-    ShareAccess->Deleters = (Desired & DELETE) ? 1 : 0;
-    ShareAccess->SharedRead = (Share & FILE_SHARE_READ) ? 1 : 0;
-    ShareAccess->SharedWrite = (Share & FILE_SHARE_WRITE) ? 1 : 0;
-    ShareAccess->SharedDelete = (Share & FILE_SHARE_DELETE) ? 1 : 0;
-}
-
 NTSTATUS IoCheckShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess, BOOLEAN Update)
 {
     (void)FileObject;
@@ -193,6 +286,8 @@ NTSTATUS IoCheckShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileO
     const BOOLEAN wantsRead = (BOOLEAN)((Desired & FILE_READ_DATA) != 0);
     const BOOLEAN wantsWrite = (BOOLEAN)((Desired & FILE_WRITE_DATA) != 0);
     const BOOLEAN wantsDelete = (BOOLEAN)((Desired & DELETE) != 0);
+
+    KmSchedNoteAccess(ShareAccess, Update);
 
     if ((wantsRead && ShareAccess->SharedRead < ShareAccess->OpenCount) ||
         (wantsWrite && ShareAccess->SharedWrite < ShareAccess->OpenCount) ||
@@ -222,6 +317,8 @@ VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 {
     (void)FileObject;
 
+    KmSchedNoteAccess(ShareAccess, 1);
+
     if (ShareAccess->OpenCount > 0)
     {
         ShareAccess->OpenCount--;
@@ -229,16 +326,68 @@ VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 }
 
 static volatile LONG OplockForcedStatus = STATUS_SUCCESS;
+static volatile LONG OplockForcedHandleBreak = STATUS_SUCCESS;
+
+static struct
+{
+    PIRP Irp;
+    PVOID Context;
+    POPLOCK_WAIT_COMPLETE_ROUTINE Complete;
+} OplockParked;
 
 VOID ShimForceNextOplockCheck(NTSTATUS Status)
 {
     InterlockedExchange(&OplockForcedStatus, Status);
 }
 
-NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, PVOID W, PVOID P)
+VOID ShimForceNextOplockHandleBreak(NTSTATUS Status)
 {
-    (void)O; (void)I; (void)C; (void)W; (void)P;
-    return InterlockedExchange(&OplockForcedStatus, STATUS_SUCCESS);
+    InterlockedExchange(&OplockForcedHandleBreak, Status);
+}
+
+BOOLEAN ShimOplockParked(VOID)
+{
+    KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 0);
+
+    return NULL != OplockParked.Irp;
+}
+
+VOID ShimAcknowledgeOplockBreak(VOID)
+{
+    KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
+
+    PIRP irp = OplockParked.Irp;
+
+    OplockParked.Irp = NULL;
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    OplockParked.Complete(OplockParked.Context, irp);
+}
+
+static NTSTATUS OplockAnswer(NTSTATUS Status, PIRP Irp, PVOID Context,
+    POPLOCK_WAIT_COMPLETE_ROUTINE Complete, POPLOCK_FS_PREPOST_IRP PostIrp)
+{
+    if (STATUS_PENDING == Status)
+    {
+        PostIrp(Context, Irp);
+
+        KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
+        OplockParked.Irp = Irp;
+        OplockParked.Context = Context;
+        OplockParked.Complete = Complete;
+
+        KmSchedYield();
+    }
+
+    return Status;
+}
+
+NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, POPLOCK_WAIT_COMPLETE_ROUTINE W, POPLOCK_FS_PREPOST_IRP P)
+{
+    const NTSTATUS result = OplockAnswer(InterlockedExchange(&OplockForcedStatus, STATUS_SUCCESS), I, C, W, P);
+
+    KmSchedNoteFootprint(O, 1, 0);
+
+    return result;
 }
 
 BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK O) { (void)O; return TRUE; }
@@ -255,10 +404,10 @@ BOOLEAN FsRtlOplockIsSharedRequest(PIRP I)
     return (BOOLEAN)(0 == InterlockedExchange(&OplockNextExclusive, 0));
 }
 
-NTSTATUS FsRtlOplockBreakH(POPLOCK O, PIRP I, ULONG F, PVOID C, PVOID Cb, PVOID P)
+NTSTATUS FsRtlOplockBreakH(POPLOCK O, PIRP I, ULONG F, PVOID C, POPLOCK_WAIT_COMPLETE_ROUTINE W, POPLOCK_FS_PREPOST_IRP P)
 {
-    (void)O; (void)I; (void)F; (void)C; (void)Cb; (void)P;
-    return STATUS_SUCCESS;
+    (void)O; (void)F;
+    return OplockAnswer(InterlockedExchange(&OplockForcedHandleBreak, STATUS_SUCCESS), I, C, W, P);
 }
 
 BOOLEAN FsRtlFastUnlockAll(PFILE_LOCK L, PFILE_OBJECT F, PEPROCESS P, PVOID C)
@@ -276,7 +425,9 @@ VOID FsRtlNotifyFullChangeDirectory(
     ULONG Filter, PIRP Irp, PVOID Cb, PVOID Sub)
 {
     (void)S; (void)L; (void)C; (void)F; (void)W; (void)I;
-    (void)Filter; (void)Irp; (void)Cb; (void)Sub;
+    (void)Filter; (void)Cb; (void)Sub;
+
+    IoMarkIrpPending(Irp);
 }
 
 #define SHIM_NOTIFY_REPORTS_KEPT 64u
@@ -366,6 +517,21 @@ BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name
     return (BOOLEAN)(e == expLen);
 }
 
+BOOLEAN FsRtlDoesNameContainWildCards(PUNICODE_STRING Name)
+{
+    for (USHORT i = 0; i < Name->Length / sizeof(WCHAR); ++i)
+    {
+        const WCHAR ch = Name->Buffer[i];
+
+        if (ch == L'*' || ch == L'?' || ch == DOS_DOT || ch == DOS_QM || ch == DOS_STAR)
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
 BOOLEAN FsRtlAreNamesEqual(PCUNICODE_STRING A, PCUNICODE_STRING B, BOOLEAN IgnoreCase, PCWCH Upcase)
 {
     (void)Upcase;
@@ -381,20 +547,6 @@ PEPROCESS IoGetRequestorProcess(PIRP Irp) { (void)Irp; return PsGetCurrentProces
 
 VOID IoAcquireVpbSpinLock(PKIRQL Irql) { if (Irql) { *Irql = 0; } }
 VOID IoReleaseVpbSpinLock(KIRQL Irql) { (void)Irql; }
-
-NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT D, PDEVICE_OBJECT* V)
-{
-    (void)D;
-
-    if (V)
-    {
-        *V = NULL;
-    }
-
-    return STATUS_NOT_IMPLEMENTED;
-}
-
-BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE R) { return (BOOLEAN)(R->ExclusiveOwner == KmSchedThreadId()); }
 
 VOID ExConvertExclusiveToSharedLite(PERESOURCE R)
 {
@@ -412,49 +564,86 @@ VOID ExConvertExclusiveToSharedLite(PERESOURCE R)
 VOID ObReferenceObject(PVOID O) { (void)O; }
 VOID ObDereferenceObject(PVOID O) { (void)O; }
 
-NTSTATUS ObReferenceObjectByHandle(HANDLE H, ACCESS_MASK A, POBJECT_TYPE T, KPROCESSOR_MODE M, PVOID* O, PVOID I)
+static struct
 {
-    (void)A; (void)M; (void)I;
+    KEVENT Exited;
+    KSTART_ROUTINE* Routine;
+    PVOID Context;
+    BOOLEAN Referenced;
+} SystemThread;
 
-    if (O)
+static void SystemThreadBody(void* Context)
+{
+    (void)Context;
+
+    const KM_APC_STATE outer = ShimEnterBareThread();
+
+    SystemThread.Routine(SystemThread.Context);
+
+    ShimLeaveBareThread(outer);
+    KeSetEvent(&SystemThread.Exited, 0, FALSE);
+}
+
+ULONG ShimSystemThreadAttributes;
+
+NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG Access, POBJECT_ATTRIBUTES ObjectAttributes,
+    HANDLE ProcessHandle, PVOID ClientId, KSTART_ROUTINE* StartRoutine, PVOID StartContext)
+{
+    (void)Access; (void)ProcessHandle; (void)ClientId;
+
+    ShimSystemThreadAttributes = ObjectAttributes ? ObjectAttributes->Attributes : 0;
+    *ThreadHandle = NULL;
+
+    if (KmSchedActive())
     {
-        *O = (T == *IoFileObjectType) ? (PVOID)H : NULL;
+        KeInitializeEvent(&SystemThread.Exited, NotificationEvent, FALSE);
+        SystemThread.Routine = StartRoutine;
+        SystemThread.Context = StartContext;
+        SystemThread.Referenced = FALSE;
+        *ThreadHandle = (HANDLE)&SystemThread;
+
+        KmSchedSpawn(SystemThreadBody, NULL);
     }
 
-    if (!H)
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus) { return ExitStatus; }
+
+BOOLEAN ShimSystemThreadReferenced(VOID)
+{
+    KmSchedNoteFootprint(&SystemThread.Referenced, 1, 0);
+
+    return SystemThread.Referenced;
+}
+
+NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK Access, POBJECT_TYPE Type,
+    KPROCESSOR_MODE Mode, PVOID* Object, PVOID HandleInformation)
+{
+    (void)Access; (void)Type; (void)Mode; (void)HandleInformation;
+
+    *Object = (PVOID)Handle;
+
+    if (!Handle)
     {
         return STATUS_INVALID_HANDLE;
     }
 
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS ZwClose(HANDLE H) { (void)H; return STATUS_SUCCESS; }
-
-ULONG ShimSystemThreadAttributes;
-
-NTSTATUS PsCreateSystemThread(PHANDLE T, ULONG A, POBJECT_ATTRIBUTES Ob, HANDLE P, PVOID C, PVOID S, PVOID Ctx)
-{
-    (void)A; (void)P; (void)C; (void)S; (void)Ctx;
-
-    ShimSystemThreadAttributes = Ob ? Ob->Attributes : 0;
-
-    if (T)
+    if ((HANDLE)&SystemThread == Handle)
     {
-        *T = NULL;
+        KmSchedNoteFootprint(&SystemThread.Referenced, 1, 1);
+        SystemThread.Referenced = TRUE;
     }
 
     return STATUS_SUCCESS;
 }
 
-NTSTATUS PsTerminateSystemThread(NTSTATUS S) { return S; }
+NTSTATUS ZwClose(HANDLE Handle)
+{
+    DiskCacheModelClosed(Handle);
 
-PVOID KeGetCurrentThread(VOID) { return PsGetCurrentThread(); }
-LONG KeSetBasePriorityThread(PVOID T, LONG P) { (void)T; (void)P; return 0; }
-
-ULONG KeGetCurrentProcessorIndex(VOID) { return 0; }
-ULONG KeQueryActiveProcessorCountEx(USHORT G) { (void)G; return 1; }
-ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return 1; }
+    return STATUS_SUCCESS;
+}
 
 static volatile LONG64 InterruptTimeOffset = 0;
 
@@ -467,44 +656,6 @@ VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns)
 {
     InterlockedExchangeAdd64(&InterruptTimeOffset, (LONG64)Ticks100ns);
 }
-
-NTSTATUS KeWaitForMultipleObjects(
-    ULONG Count, PVOID Object[], WAIT_TYPE Type, KWAIT_REASON Reason,
-    KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlock)
-{
-    (void)Reason; (void)Mode; (void)Alertable; (void)Timeout; (void)WaitBlock;
-
-    KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeWaitForMultipleObjects");
-
-    if (KmSchedActive())
-    {
-        KmReportViolation(KmViolationLifetime,
-            "KeWaitForMultipleObjects under systematic exploration");
-        return STATUS_TIMEOUT;
-    }
-
-    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
-
-    for (ULONG i = 0; i < Count; ++i)
-    {
-        PKEVENT event = (PKEVENT)Object[i];
-        handles[i] = event->Handle;
-    }
-
-    DWORD result = WaitForMultipleObjects(Count, handles, (WaitAll == Type), 30000);
-
-    if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + Count)
-    {
-        return STATUS_WAIT_0 + (result - WAIT_OBJECT_0);
-    }
-
-    KmReportViolation(KmViolationLifetime,
-        "KeWaitForMultipleObjects timed out -- a signal never arrived");
-
-    return STATUS_TIMEOUT;
-}
-
-VOID KdBreakPoint(VOID) { }
 
 VOID RtlInitUnicodeString(PUNICODE_STRING Destination, PCWSTR Source)
 {
@@ -611,15 +762,22 @@ NTSTATUS RtlSetDaclSecurityDescriptor(PVOID D, BOOLEAN P, PVOID A, BOOLEAN Def) 
 NTSTATUS RtlSetOwnerSecurityDescriptor(PVOID D, PSID O, BOOLEAN Def) { (void)D; (void)O; (void)Def; return STATUS_SUCCESS; }
 NTSTATUS RtlSetGroupSecurityDescriptor(PVOID D, PSID G, BOOLEAN Def) { (void)D; (void)G; (void)Def; return STATUS_SUCCESS; }
 
+#define SHIM_SELF_RELATIVE_LENGTH 64
+
 NTSTATUS RtlAbsoluteToSelfRelativeSD(PVOID A, PVOID S, PULONG L)
 {
-    (void)A; (void)S;
+    (void)A;
 
-    if (L)
+    const ULONG available = *L;
+
+    *L = SHIM_SELF_RELATIVE_LENGTH;
+
+    if (!S || available < SHIM_SELF_RELATIVE_LENGTH)
     {
-        *L = 0;
+        return STATUS_BUFFER_TOO_SMALL;
     }
 
+    memset(S, 0, SHIM_SELF_RELATIVE_LENGTH);
     return STATUS_SUCCESS;
 }
 

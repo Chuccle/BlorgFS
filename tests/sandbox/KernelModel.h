@@ -54,6 +54,9 @@ typedef struct _KM_LOCK
 
 void KmInitializeLock(KM_LOCK* Lock, const char* Name);
 unsigned char KmAcquireLock(KM_LOCK* Lock);
+
+void KmRetireLocks(void);
+
 void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql);
 
 void KmAcquireLockShared(KM_LOCK* Lock);
@@ -70,7 +73,7 @@ int KmAllocateLockId(void);
 
 void KmReleaseLockId(int Id);
 
-int KmRenewLockId(int Id);
+int KmRenewLockId(const void* Lock, int Id);
 
 void KmSetLockIdRecycling(int Enabled);
 
@@ -90,7 +93,6 @@ struct _KM_DPC
 
 void KmInitializeDpc(KM_DPC* Dpc, PKM_DPC_ROUTINE Routine, void* Context);
 BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2);
-BOOLEAN KmRemoveQueueDpc(KM_DPC* Dpc);
 
 int KmDrainDpcs(void);
 
@@ -143,6 +145,14 @@ void KmJoinThread(KM_THREAD* Thread);
 
 void* KmGetThreadScratch(int Slot);
 void KmSetThreadScratch(int Slot, void* Value);
+
+typedef struct _KM_APC_STATE
+{
+    long Disabled;
+    int OnBareThread;
+} KM_APC_STATE;
+
+KM_APC_STATE* KmApcState(void);
 
 void KmResetPerThreadModelState(void);
 

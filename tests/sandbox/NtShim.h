@@ -20,8 +20,6 @@ typedef long NTSTATUS;
 #define NT_SUCCESS(Status) (C_CAST(NTSTATUS, Status) >= 0)
 #define NT_ERROR(Status)   ((C_CAST(ULONG, Status) >> 30) == 3)
 
-#define ARGUMENT_PRESENT(p) ((p) != NULL)
-
 #define RTL_CONSTANT_STRING(s)     { sizeof(s) - sizeof((s)[0]), sizeof(s), (PWSTR)(s) }
 
 #define FlagOn(F, SF)        ((F) & (SF))
@@ -58,7 +56,7 @@ typedef long NTSTATUS;
 #define STATUS_REVISION_MISMATCH         C_CAST(NTSTATUS, 0xC0000059L)
 #define STATUS_CONNECTION_REFUSED        C_CAST(NTSTATUS, 0xC0000236L)
 #define STATUS_INVALID_NETWORK_RESPONSE  C_CAST(NTSTATUS, 0xC00000C3L)
-#define STATUS_NOT_SUPPORTED             C_CAST(NTSTATUS, 0xC00000BBL)
+#define STATUS_RETRY                     C_CAST(NTSTATUS, 0xC000022DL)
 #define STATUS_TRUST_FAILURE             C_CAST(NTSTATUS, 0xC0000190L)
 
 typedef unsigned char  UCHAR;
@@ -134,16 +132,17 @@ typedef PSTRING PANSI_STRING;
 #endif
 #define RtlSecureZeroMemory(d, n) SecureZeroMemory((d), (n))
 
-#define ReadNoFence(p)        (*(volatile LONG*)(p))
-#define ReadNoFence64(p)      (*(volatile LONG64*)(p))
-#define ReadPointerAcquire(p) (*(PVOID volatile*)(p))
-
 #define KeGetCurrentIrql()   KmGetIrql()
 #define KeRaiseIrql(n, old)  (*(old) = KmRaiseIrql(n))
 #define KeLowerIrql(old)     KmLowerIrql(old)
 
 VOID KeEnterCriticalRegion(VOID);
 VOID KeLeaveCriticalRegion(VOID);
+BOOLEAN KeAreApcsDisabled(VOID);
+
+VOID ShimRequireApcsDisabled(const char* Api);
+KM_APC_STATE ShimEnterBareThread(VOID);
+VOID ShimLeaveBareThread(KM_APC_STATE Outer);
 
 typedef enum _POOL_TYPE
 {
@@ -233,7 +232,6 @@ static __inline PLIST_ENTRY RemoveHeadList(PLIST_ENTRY Head)
 }
 
 #define KSPIN_LOCK  KM_LOCK
-#define PKSPIN_LOCK KM_LOCK*
 
 #define KeInitializeSpinLock(lock)          KmInitializeLock((lock), #lock)
 #define KeAcquireSpinLock(lock, oldIrql)    (*(oldIrql) = KmAcquireLock(lock))
@@ -275,6 +273,7 @@ NTSTATUS ExDeleteResourceLite(PERESOURCE Resource);
 BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait);
 BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait);
 VOID ExReleaseResourceLite(PERESOURCE Resource);
+BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource);
 
 typedef struct _FAST_MUTEX { SRWLOCK Lock; } FAST_MUTEX, * PFAST_MUTEX;
 
@@ -295,18 +294,6 @@ static __inline void PushEntryList(PSINGLE_LIST_ENTRY Head, PSINGLE_LIST_ENTRY E
 {
     Entry->Next = Head->Next;
     Head->Next = Entry;
-}
-
-static __inline PSINGLE_LIST_ENTRY PopEntryList(PSINGLE_LIST_ENTRY Head)
-{
-    PSINGLE_LIST_ENTRY first = Head->Next;
-
-    if (first)
-    {
-        Head->Next = first->Next;
-    }
-
-    return first;
 }
 
 static __inline void InsertTailList(PLIST_ENTRY Head, PLIST_ENTRY Entry)
@@ -350,10 +337,6 @@ WCHAR RtlUpcaseUnicodeChar(WCHAR Source);
 BOOLEAN RtlEqualUnicodeString(const UNICODE_STRING* String1, const UNICODE_STRING* String2, BOOLEAN CaseInSensitive);
 VOID RtlFreeUnicodeString(PUNICODE_STRING String);
 
-#define ReadAcquire(p)        (*(volatile LONG*)(p))
-#define WriteRelease(p, v)    (*(volatile LONG*)(p) = (v))
-#define ReadPointerNoFence(p) (*(PVOID volatile*)(p))
-
 typedef KM_DPC KDPC, * PKDPC;
 typedef KM_TIMER KTIMER, * PKTIMER;
 
@@ -367,7 +350,8 @@ BOOLEAN KeCancelTimer(PKTIMER Timer);
 
 typedef struct _KEVENT
 {
-    HANDLE Handle;
+    volatile LONG Signalled;
+    BOOLEAN AutoReset;
 } KEVENT, * PKEVENT;
 
 typedef enum _EVENT_TYPE { NotificationEvent = 0, SynchronizationEvent = 1 } EVENT_TYPE;
@@ -377,9 +361,12 @@ typedef enum _KPROCESSOR_MODE { KernelMode = 0, UserMode = 1 } KPROCESSOR_MODE;
 VOID KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State);
 LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait);
 VOID KeClearEvent(PKEVENT Event);
-NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PVOID Timeout);
+NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
 
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
+
+ULONG KeGetCurrentProcessorIndex(VOID);
+ULONG KeQueryMaximumProcessorCountEx(USHORT Group);
 
 #define IO_NO_INCREMENT   0
 #define EVENT_INCREMENT   1
@@ -464,6 +451,7 @@ struct _DEVICE_OBJECT
     ULONG Characteristics;
     struct _VPB* Vpb;
     CCHAR StackSize;
+    ULONG AlignmentRequirement;
 };
 
 #define MAXIMUM_VOLUME_LABEL_LENGTH (32 * sizeof(WCHAR))
@@ -546,29 +534,28 @@ PIRP IoCsqRemoveNextIrp(PIO_CSQ Csq, PVOID PeekContext);
 
 #define FSRTL_FSP_TOP_LEVEL_IRP      C_CAST(PIRP, 0x01)
 #define FSRTL_CACHE_TOP_LEVEL_IRP    C_CAST(PIRP, 0x02)
-#define FSRTL_MOD_WRITE_TOP_LEVEL_IRP C_CAST(PIRP, 0x03)
-#define FSRTL_FAST_IO_TOP_LEVEL_IRP  C_CAST(PIRP, 0x04)
-#define FSRTL_MAX_TOP_LEVEL_IRP_FLAG C_CAST(PIRP, 0x05)
 
 typedef NTSTATUS DRIVER_DISPATCH(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 typedef DRIVER_DISPATCH* PDRIVER_DISPATCH;
 
+struct _DRIVER_OBJECT;
 typedef VOID DRIVER_UNLOAD(struct _DRIVER_OBJECT* DriverObject);
 typedef DRIVER_UNLOAD* PDRIVER_UNLOAD;
+
+typedef NTSTATUS DRIVER_INITIALIZE(struct _DRIVER_OBJECT* DriverObject, PUNICODE_STRING RegistryPath);
 
 #define IRP_MJ_MAXIMUM_FUNCTION 0x1b
 
 typedef struct _DRIVER_OBJECT
 {
     PDRIVER_UNLOAD DriverUnload;
-    PVOID FastIoDispatch;
+    struct _FAST_IO_DISPATCH* FastIoDispatch;
     PDRIVER_DISPATCH MajorFunction[IRP_MJ_MAXIMUM_FUNCTION + 1];
 } DRIVER_OBJECT, * PDRIVER_OBJECT;
 
 #define IRP_NOCACHE          0x00000001
 #define IRP_PAGING_IO        0x00000002
 #define IRP_SYNCHRONOUS_API  0x00000004
-#define IRP_BUFFERED_IO      0x00000010
 #define IRP_INPUT_OPERATION  0x00000040
 #define IRP_WRITE_OPERATION  0x00000400
 #define IRP_READ_OPERATION   0x00000800
@@ -597,7 +584,7 @@ struct _IRP
     ULONG CompletionCount;
     BOOLEAN Freed;
 
-    BOOLEAN PendingReturned;
+    BOOLEAN Dispatched;
 
     BOOLEAN Outstanding;
 
@@ -618,6 +605,7 @@ struct _IRP
     {
         struct
         {
+            // Not a union: in the IRP these do not overlap.
             PVOID DriverContext[4];
             LIST_ENTRY ListEntry;
 
@@ -634,6 +622,8 @@ VOID IoSetCompletionRoutine(PIRP Irp, PIO_COMPLETION_ROUTINE Routine, PVOID Cont
 VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost);
 BOOLEAN IoCancelIrp(PIRP Irp);
 VOID IoMarkIrpPending(PIRP Irp);
+
+NTSTATUS ShimCallDriver(PDRIVER_DISPATCH Dispatch, PDEVICE_OBJECT DeviceObject, PIRP Irp);
 
 VOID ShimReleaseIrpMdl(PIRP Irp);
 
@@ -665,12 +655,12 @@ VOID RtlFreeUTF8String(PUTF8_STRING Utf8String);
 NTSTATUS RtlUTF8ToUnicodeN(PWSTR Destination, ULONG MaxBytes, PULONG ActualBytes, const CHAR* Source, ULONG SourceBytes);
 NTSTATUS RtlStringCbLengthA(const char* Source, SIZE_T MaxLength, SIZE_T* Length);
 NTSTATUS RtlStringCbPrintfA(char* Destination, SIZE_T DestinationBytes, const char* Format, ...);
+NTSTATUS RtlStringCbPrintfExA(char* Destination, SIZE_T DestinationBytes, char** End, SIZE_T* Remaining, ULONG Flags, const char* Format, ...);
 
 extern BOOLEAN ShimTraceEnabled;
 
 #define DPFLTR_DEFAULT_ID 0
 #define DPFLTR_INFO_LEVEL 3
-#define DPFLTR_ERROR_LEVEL 0
 
 ULONG DbgPrintEx(ULONG ComponentId, ULONG Level, const char* Format, ...);
 
