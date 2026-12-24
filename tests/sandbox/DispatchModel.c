@@ -200,8 +200,10 @@ BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID
 //
 // Cc's asynchronous copy, as measured on the kernel: TRUE means taken, and
 // the callback runs later at PASSIVE_LEVEL on another thread, with the MDL
-// still locked. The work item stands in for that thread; the IoStatus is written before the callback, as Cc writes it, so a
-// completion that ignores a failure is caught.
+// still locked. The work item stands in for that thread; the IoStatus is
+// written before the callback, as Cc writes it, so a completion that ignores a
+// failure is caught. The callback can also finish before the call returns, so
+// the return is a step of its own that depends on the IRP S is in.
 //
 static SHIM_CC_ASYNC CcAsyncNext = ShimCcAsyncPends;
 static NTSTATUS CcAsyncStatus = STATUS_SUCCESS;
@@ -263,6 +265,10 @@ BOOLEAN CcAsyncCopyRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PV
     pended->Length = L;
 
     IoQueueWorkItem(pended->WorkItem, CcAsyncWorker, DelayedWorkQueue, pended);
+
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(S, sizeof(*S), 0);
+
     return TRUE;
 }
 
