@@ -118,80 +118,16 @@ jobs:
     # model and are where most of this project's coverage actually lives --
     # IRQL and lock-order rules, the node-table pin protocol and its
     # interleavings, dispatch and IOCTL routing, client scenarios and
-    # fuzzing. CI built them and then never ran them, so a
-    # green tick meant only that they compiled.
+    # fuzzing.
     #
-    # Run the binaries directly rather than tools\Invoke-BlorgChecks.ps1
-    # -Tier Fast: the tier would rebuild everything the msbuild step above
-    # just produced. Keep this list AND the filter below in step with that
-    # script's Fast tier.
-    #
-    # The filter is the same one Fast applies locally. *SchedTest.* is the
-    # systematic interleaving explorations and *StressTest.* the threaded
-    # sampling runs; together they were 546 of the 608 seconds this step
-    # used to take, and a single exhaustive proof was 518 of those. They are
-    # verification runs rather than regression tests, so they belong in
-    # verify.yml's nightly Proof job, which runs exactly what this excludes.
-    # Dropping them from here without adding them there would have quietly
-    # stopped running them.
-    - name: Run sandbox test suites
+    # The Fast tier itself, on the binaries the msbuild step above built, so
+    # there is one list of suites and arguments. A second list here ran the
+    # client fuzzer with the test filter as its iteration count, which is 0.
+    - name: Run the Fast tier
       shell: pwsh
       run: |
-        $ErrorActionPreference = 'Stop'
-
-        # Located by search, not by a fixed path. A solution build drops these
-        # in the repo-root $(Platform)\$(Configuration), while building the
-        # projects individually (which is what tools\Invoke-BlorgChecks.ps1
-        # does locally) puts them under tests\sandbox\. Hardcoding either one
-        # works in exactly one of those two places.
-        $searchRoots = @(
-          "${{ matrix.platform }}\${{ matrix.config }}",
-          "tests\sandbox\${{ matrix.platform }}\${{ matrix.config }}"
-        )
-
-        $suites = @(
-          'ClientSandbox.exe',
-          'ClientFuzz.exe',
-          'SocketSandbox.exe',
-          'NodeTableSandbox.exe',
-          'DispatchSandbox.exe',
-          'TlsHandshakeSandbox.exe'
-        )
-
-        $failed = @()
-
-        foreach ($suite in $suites) {
-          $path = $searchRoots |
-                  ForEach-Object { Join-Path $_ $suite } |
-                  Where-Object { Test-Path $_ } |
-                  Select-Object -First 1
-
-          if (-not $path) {
-            throw "$suite was not built -- looked in: $($searchRoots -join ', ')"
-          }
-
-          Write-Host "--- $suite ($path) ---"
-          & $path '--gtest_filter=-*SchedTest.*:*StressTest.*'
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::$suite failed with exit code $LASTEXITCODE"
-            $failed += $suite
-          }
-        }
-
-        if ($failed.Count -gt 0) { throw "sandbox suites failed: $($failed -join ', ')" }
-
-    - name: Run TLS unit tests
-      shell: pwsh
-      run: |
-        $exeDir = "${{ matrix.platform }}\${{ matrix.config }}"
-
-        Write-Host "--- TlsTest ---"
-        & "$exeDir\TlsTest.exe"
-        if ($LASTEXITCODE -ne 0) { throw "TlsTest failed with exit code $LASTEXITCODE" }
-
-        Write-Host "--- TlsFuzzTest ---"
-        & "$exeDir\TlsFuzzTest.exe"
-        if ($LASTEXITCODE -ne 0) { throw "TlsFuzzTest failed with exit code $LASTEXITCODE" }
+        & tools\Invoke-BlorgChecks.ps1 -Tier Fast -SkipBuild -Configuration ${{ matrix.config }}
+        if ($LASTEXITCODE -ne 0) { throw "the Fast tier failed" }
 
     - name: Collect Debug line coverage
       if: inputs.coverage && matrix.config == 'Debug'
