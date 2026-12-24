@@ -997,10 +997,6 @@ void KmResetClock(void)
     LeaveCriticalSection(&DpcCs);
 }
 
-long long KmNow(void)
-{
-    return VirtualNow;
-}
 
 void KmInitializeTimer(KM_TIMER* Timer)
 {

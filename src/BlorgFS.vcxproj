@@ -142,6 +142,7 @@
     <ClCompile Include="Create.c" />
     <ClCompile Include="DevIoCtrl.c" />
     <ClCompile Include="DirCtrl.c" />
+    <ClCompile Include="DirInfo.c" />
     <ClCompile Include="DiskCache.c" />
     <ClCompile Include="DiskCacheIndex.c" />
     <ClCompile Include="Driver.c" />

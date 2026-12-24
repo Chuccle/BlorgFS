@@ -111,14 +111,6 @@ NTSTATUS FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING FirstName, PUNICO
     return STATUS_SUCCESS;
 }
 
-//
-// Driver.h declares the driver-wide global as extern; Driver.c defines it,
-// and Driver.c is not one of the translation units under test. One
-// definition here serves every sandbox target, and it is the driver's own
-// struct rather than a stand-in, so a field added to it appears here too.
-//
-struct GLOBAL global;
-
 ///////////////////////////////////////////////////////////////////////////
 // Volume scaffolding
 ///////////////////////////////////////////////////////////////////////////

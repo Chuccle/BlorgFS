@@ -172,6 +172,7 @@
     <ClCompile Include="..\..\src\Structs.c" />
     <ClCompile Include="..\..\src\Client.c" />
     <ClCompile Include="..\..\src\Tls.c" />
+    <ClCompile Include="..\..\src\DirInfo.c" />
     <ClCompile Include="..\..\third_party\picohttpparser\picohttpparser.c" />
     <ClCompile Include="..\..\third_party\flatcc\src\runtime\verifier.c" />
     <ClCompile Include="..\..\third_party\googletest\googletest\src\gtest-all.cc" />

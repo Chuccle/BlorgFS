@@ -134,7 +134,7 @@ CHECK_PADDING_END(DIRECTORY_SUBDIR_METADATA, Name);
 // Header for a variable-length block holding a directory's listing: the
 // file entries, then the subdirectory entries, then the name index, then
 // the names the entries point at, laid out by BlorgAllocateDirectoryInfo
-// (Client.c). The index is IndexMask + 1 chain heads and one link per
+// (DirInfo.c). The index is IndexMask + 1 chain heads and one link per
 // entry, each the position of the next entry in the chain plus one, zero
 // ending it; files come first in those positions, subdirectories after.
 //
@@ -196,6 +196,27 @@ typedef struct _DIRECTORY_DESCENDANT
 CHECK_PADDING_BETWEEN(DIRECTORY_DESCENDANT, Listing, Parent);
 CHECK_PADDING_BETWEEN(DIRECTORY_DESCENDANT, Parent, SubDir);
 CHECK_PADDING_END(DIRECTORY_DESCENDANT, SubDir);
+
+VOID BlorgReferenceDirectoryInfo(PDIRECTORY_INFO DirInfo);
+VOID BlorgReleaseDirectoryInfo(PDIRECTORY_INFO DirInfo);
+
+//
+// Builds a listing (DIRECTORY_INFO). Allocate sizes one zeroed PagedPool
+// block for FileCount files, SubDirCount subdirectories and NameBytes of
+// names, terminators included, holding one reference, or returns NULL. The
+// caller fills every entry, pointing its Name into the block from
+// NamesOffset on, then Index chains each into the name index, through
+// which Find looks a name up: the first entry, files before
+// subdirectories, whose name equals Name case-insensitively, as *Entry
+// counting files first. GetEntryName gives the name of an entry so counted,
+// aliasing the listing. PASSIVE_LEVEL.
+//
+PDIRECTORY_INFO BlorgAllocateDirectoryInfo(SIZE_T FileCount, SIZE_T SubDirCount, SIZE_T NameBytes);
+VOID BlorgIndexDirectoryInfo(PDIRECTORY_INFO DirInfo);
+VOID BlorgGetDirectoryEntryName(PDIRECTORY_INFO DirInfo, SIZE_T Entry, PUNICODE_STRING Name);
+BOOLEAN BlorgFindDirectoryEntry(PDIRECTORY_INFO DirInfo, const UNICODE_STRING* Name, PSIZE_T Entry);
+PDIRECTORY_DESCENDANT BlorgTakeDescendants(PDIRECTORY_INFO DirInfo, PSIZE_T Count);
+VOID BlorgReleaseDescendants(PDIRECTORY_DESCENDANT Descendants, SIZE_T Count);
 
 //
 // Returns a pointer to the Index'th subdirectory entry packed after this

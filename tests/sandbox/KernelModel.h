@@ -279,8 +279,6 @@ BOOLEAN KmSetTimer(KM_TIMER* Timer, long long DueTime, KM_DPC* Dpc);
 // Returns TRUE if the timer was still armed (so its DPC will not run).
 BOOLEAN KmCancelTimer(KM_TIMER* Timer);
 
-long long KmNow(void);
-
 //
 // Advances the virtual clock and fires every timer that came due, then
 // drains the resulting DPCs. Returns the number of timers that fired.
