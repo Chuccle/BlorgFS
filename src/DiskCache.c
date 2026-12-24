@@ -89,36 +89,6 @@ static IO_WORKITEM_ROUTINE DiskCacheFillWorker;
 static IO_COMPLETION_ROUTINE DiskCacheReadDone;
 static IO_COMPLETION_ROUTINE DiskCacheFillDone;
 
-static BOOLEAN DiskCacheEnter(VOID)
-{
-    if (!ReadNoFence(&DiskCache.Live))
-    {
-        return FALSE;
-    }
-
-    InterlockedIncrement(&DiskCache.Busy);
-
-    if (!ReadNoFence(&DiskCache.Live))
-    {
-        if (0 == InterlockedDecrement(&DiskCache.Busy))
-        {
-            KeSetEvent(&DiskCache.Idle, IO_NO_INCREMENT, FALSE);
-        }
-
-        return FALSE;
-    }
-
-    return TRUE;
-}
-
-static VOID DiskCacheLeave(VOID)
-{
-    if (0 == InterlockedDecrement(&DiskCache.Busy))
-    {
-        KeSetEvent(&DiskCache.Idle, IO_NO_INCREMENT, FALSE);
-    }
-}
-
 static VOID DiskCacheLost(VOID)
 {
     BlorgDiskCacheIndexSetLive(&DiskCache.Index, FALSE);
@@ -512,20 +482,12 @@ static NTSTATUS DiskCacheOpen(const UNICODE_STRING* Path, ACCESS_MASK Access, UL
 
 static NTSTATUS DiskCacheCreateParent(const UNICODE_STRING* Path)
 {
-    UNICODE_STRING parent = *Path;
+    UNICODE_STRING parent;
 
-    while (parent.Length > 0 && L'\\' != parent.Buffer[(parent.Length / sizeof(WCHAR)) - 1])
-    {
-        parent.Length -= sizeof(WCHAR);
-    }
-
-    if (parent.Length <= sizeof(WCHAR))
+    if (!BlorgSplitPath(Path, &parent, NULL))
     {
         return STATUS_OBJECT_PATH_INVALID;
     }
-
-    parent.Length -= sizeof(WCHAR);
-    parent.MaximumLength = parent.Length;
 
     HANDLE directory;
     NTSTATUS status = DiskCacheOpen(&parent, FILE_LIST_DIRECTORY, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, &directory);
