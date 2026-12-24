@@ -49,6 +49,7 @@ protected:
         BlorgPathCacheInit();
         SandboxInitialize();
         BlorgReadInit();
+        global.ReadFairFetches = READ_FAIR_FETCHES;
         DiskCacheModelReset();
 
         Volume = StructsModelCreateVolume();
@@ -178,7 +179,7 @@ protected:
             IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
         }
 
-        EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+        EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &req->Irp));
         IoSetTopLevelIrp(nullptr);
 
         *Buffer = buffer;
@@ -251,7 +252,7 @@ protected:
         if (!Other)
         {
             UNICODE_STRING name = Path(L"\\media\\other.bin");
-            const ULONG64 size = 2ull * READ_FAIR_MAX_FETCHES * kBlock;
+            const ULONG64 size = 2ull * READ_FAIR_FETCHES * kBlock;
 
             ASSERT_EQ(STATUS_SUCCESS,
                 BlorgCreateFCB(&Other, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, size));
@@ -560,11 +561,11 @@ TEST_F(DiskCacheTest, AReadIsLookedUpUnderItsOwnVersion)
     irp.MdlAddress = IoAllocateMdl(PageAlignedBuffer(kBlock), kBlock, FALSE, FALSE, nullptr);
 
     ULONG fetches = 0;
-    EXPECT_FALSE(BlorgDiskCacheRead(&irp, &reopened, &name, 0, kBlock, kBlock, &fetches, DirectComplete))
+    EXPECT_FALSE(BlorgDiskCacheRead(&irp, &reopened, Fcb->NonPaged->FileRequest, 0, kBlock, kBlock, &fetches, DirectComplete))
         << "a read of the new version was served the old version's block";
 
     DirectStatus = STATUS_PENDING;
-    ASSERT_TRUE(BlorgDiskCacheRead(&irp, &earlier, &name, 0, kBlock, kBlock, &fetches, DirectComplete));
+    ASSERT_TRUE(BlorgDiskCacheRead(&irp, &earlier, Fcb->NonPaged->FileRequest, 0, kBlock, kBlock, &fetches, DirectComplete));
     Settle();
 
     EXPECT_EQ(STATUS_SUCCESS, DirectStatus);
@@ -769,7 +770,7 @@ TEST_F(DiskCacheTest, APartlyHeldReadWithOneFetchSlotLeftFetchesOneRun)
     Warm(0, kBlock);
     Warm(2 * kBlock, kBlock);
 
-    OccupyFetches(READ_FAIR_MAX_FETCHES - 1);
+    OccupyFetches(READ_FAIR_FETCHES - 1);
 
     const ULONG64 issued = Totals().FetchesIssued;
 
@@ -799,9 +800,9 @@ TEST_F(DiskCacheTest, APartlyHeldReadWithOneFetchSlotLeftFetchesOneRun)
 
     const ULONG64 settled = Totals().FetchesIssued;
 
-    OccupyFetches(READ_FAIR_MAX_FETCHES);
+    OccupyFetches(READ_FAIR_FETCHES);
 
-    EXPECT_EQ(settled + READ_FAIR_MAX_FETCHES, Totals().FetchesIssued)
+    EXPECT_EQ(settled + READ_FAIR_FETCHES, Totals().FetchesIssued)
         << "a fetch slot the partly held read took was never given back";
 
     SandboxResumeStalled();
@@ -814,7 +815,10 @@ TEST_F(DiskCacheTest, AWholeHitTheCacheFailsWaitsForTheFetchLimit)
 
     Warm(0, kBlock);
 
-    OccupyFetches(READ_FAIR_MAX_FETCHES);
+    OccupyFetches(READ_FAIR_FETCHES - 1);
+
+    unsigned char* busy = nullptr;
+    Start(3 * kBlock, kBlock, &busy);
 
     const ULONG64 issued = Totals().FetchesIssued;
 
@@ -943,12 +947,12 @@ TEST_F(DiskCacheTest, ValidBytesCannotExtendBeyondTheImmutableKey)
     irp.MdlAddress = IoAllocateMdl(PageAlignedBuffer(kBlock), kBlock, FALSE, FALSE, nullptr);
     ULONG fetches = 0;
     const ULONG reads = DiskCacheModelIrps(IRP_MJ_READ);
-    EXPECT_FALSE(BlorgDiskCacheRead(&irp, &key, &Fcb->FullPath, 0, kBlock, kBlock,
+    EXPECT_FALSE(BlorgDiskCacheRead(&irp, &key, Fcb->NonPaged->FileRequest, 0, kBlock, kBlock,
         &fetches, DirectComplete));
     EXPECT_EQ(reads, DiskCacheModelIrps(IRP_MJ_READ));
     EXPECT_EQ(0u, fetches);
     ShimPoolFailAt(0);
-    EXPECT_FALSE(BlorgDiskCacheRead(&irp, &key, &Fcb->FullPath, key.Size + 1, kBlock, 1,
+    EXPECT_FALSE(BlorgDiskCacheRead(&irp, &key, Fcb->NonPaged->FileRequest, key.Size + 1, kBlock, 1,
         &fetches, DirectComplete));
     PVOID probe = ExAllocatePoolZero(NonPagedPoolNx, 1, 'tseT');
     EXPECT_EQ(nullptr, probe) << "an offset past immutable EOF must reject before allocation";
@@ -960,7 +964,7 @@ TEST_F(DiskCacheTest, ValidBytesCannotExtendBeyondTheImmutableKey)
     EXPECT_EQ(0u, fetches);
     EXPECT_EQ(reads, DiskCacheModelIrps(IRP_MJ_READ));
     DirectStatus = STATUS_PENDING;
-    ASSERT_TRUE(BlorgDiskCacheRead(&irp, &key, &Fcb->FullPath, 0, kBlock, kBlock - 1,
+    ASSERT_TRUE(BlorgDiskCacheRead(&irp, &key, Fcb->NonPaged->FileRequest, 0, kBlock, kBlock - 1,
         &fetches, DirectComplete));
     Settle();
     EXPECT_EQ(STATUS_SUCCESS, DirectStatus);

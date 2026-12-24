@@ -25,8 +25,10 @@ NTSTATUS BlorgHttpGetFileInformation(
     PVOID CallerContext
 );
 
+NTSTATUS BlorgHttpBuildFileRequest(const UNICODE_STRING* Path, PCHAR* FileRequest);
+
 NTSTATUS BlorgHttpGetFile(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PBLORG_FILEREAD_COMPLETION CompletionRoutine,
@@ -35,7 +37,7 @@ NTSTATUS BlorgHttpGetFile(
 
 // TargetMdl must stay locked until CompletionRoutine has run.
 NTSTATUS BlorgHttpGetFileMdl(
-    const UNICODE_STRING* Path,
+    PCSTR FileRequest,
     SIZE_T StartOffset,
     SIZE_T Length,
     PMDL TargetMdl,

@@ -16,6 +16,7 @@ static struct
     UCHAR FailMajor;
     NTSTATUS FailStatus;
     BOOLEAN Hold;
+    BOOLEAN Closed;
     ULONG HeldCount;
     PIRP Held[DISK_CACHE_MODEL_HELD_MAX];
     ULONG Reads;
@@ -55,6 +56,34 @@ VOID DiskCacheModelHold(BOOLEAN Hold)
     Model.Hold = Hold;
 }
 
+static VOID DiskCacheModelNoteClosed(int IsWrite)
+{
+    if (KmSchedSelfIndex() >= 0)
+    {
+        KmSchedNoteAccess(&Model.Closed, IsWrite);
+    }
+}
+
+VOID DiskCacheModelClosed(HANDLE Handle)
+{
+    if ((HANDLE)&Model.File == Handle)
+    {
+        DiskCacheModelNoteClosed(1);
+        Model.Closed = TRUE;
+    }
+}
+
+static VOID DiskCacheModelRequireOpen(VOID)
+{
+    DiskCacheModelNoteClosed(0);
+    KmSchedNoteFootprint(&Model.Store, sizeof(Model.Store), 1);
+
+    if (Model.Closed)
+    {
+        KmReportViolation(KmViolationLifetime, "the disk cache's file was used after it was closed");
+    }
+}
+
 ULONG DiskCacheModelIrps(UCHAR MajorFunction)
 {
     return (IRP_MJ_READ == MajorFunction) ? Model.Reads : Model.Writes;
@@ -84,6 +113,7 @@ NTSTATUS ZwCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, POBJECT_ATT
 
     IoStatusBlock->Status = STATUS_SUCCESS;
     IoStatusBlock->Information = 0;
+    Model.Closed = FALSE;
 
     *FileHandle = BooleanFlagOn(CreateOptions, FILE_DIRECTORY_FILE) ? (HANDLE)&Model.Directory : (HANDLE)&Model.File;
 
@@ -193,6 +223,8 @@ PIO_STACK_LOCATION IoGetNextIrpStackLocation(PIRP Irp)
 
 static VOID DiskCacheModelComplete(PIRP Irp)
 {
+    DiskCacheModelRequireOpen();
+
     PIO_STACK_LOCATION irpSp = Irp->StackLocation;
     const BOOLEAN read = (IRP_MJ_READ == irpSp->MajorFunction);
     const ULONG length = read ? irpSp->Parameters.Read.Length : irpSp->Parameters.Write.Length;
@@ -227,18 +259,20 @@ static VOID DiskCacheModelComplete(PIRP Irp)
     KIRQL oldIrql;
     KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
 
-    if (STATUS_MORE_PROCESSING_REQUIRED != Irp->CompletionRoutine(&Model.Device, Irp, Irp->CompletionContext))
-    {
-        KmReportViolation(KmViolationLifetime,
-            "the completion routine of an IRP the driver allocated let the I/O manager complete it");
-    }
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
 
     KeLowerIrql(oldIrql);
 }
 
 NTSTATUS IoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
+    if (DriverModelOwnsDevice(DeviceObject))
+    {
+        return DriverModelCallMountManager(Irp);
+    }
+
     KmRequireIrqlAtMost(APC_LEVEL, "IoCallDriver to a file system");
+    DiskCacheModelRequireOpen();
 
     PIO_STACK_LOCATION irpSp = Irp->StackLocation;
     const BOOLEAN read = (IRP_MJ_READ == irpSp->MajorFunction);

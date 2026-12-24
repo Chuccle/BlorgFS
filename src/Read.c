@@ -1,18 +1,6 @@
 ﻿#include "Driver.h"
 
-static BOOLEAN ReadIsSequential(const FCB* Fcb, ULONG64 Offset)
-{
-    BOOLEAN sequential = FALSE;
-
-    for (ULONG i = 0; i < READ_STREAM_TRACKER_COUNT; ++i)
-    {
-        sequential |= (Offset == Fcb->Streams[i].End);
-    }
-
-    return sequential;
-}
-
-static ULONG ReadClaimStream(FCB* Fcb, ULONG64 Offset)
+static ULONG ReadClaimStream(const FCB* Fcb, ULONG64 Offset)
 {
     ULONG match = READ_STREAM_TRACKER_COUNT;
     ULONG coldest = 0;
@@ -26,15 +14,19 @@ static ULONG ReadClaimStream(FCB* Fcb, ULONG64 Offset)
     return (READ_STREAM_TRACKER_COUNT != match) ? match : coldest;
 }
 
-static VOID ReadTrackStream(FCB* Fcb, ULONG64 Offset, ULONG Length)
+// Unlocked: a lost update costs only detection accuracy.
+static BOOLEAN ReadTrackStream(FCB* Fcb, ULONG64 Offset, ULONG Length)
 {
     const ULONG index = ReadClaimStream(Fcb, Offset);
     READ_STREAM_TRACKER* stream = &Fcb->Streams[index];
+    const BOOLEAN sequential = (Offset == stream->End);
 
-    stream->Streak = (Offset == stream->End) ? stream->Streak + 1 : 1;
+    stream->Streak = sequential ? stream->Streak + 1 : 1;
     stream->End = Offset + Length;
 
     Fcb->ReadLastStreamIndex = index;
+
+    return sequential;
 }
 
 static ULONG64 ReadCurrentStreak(const FCB* Fcb)
@@ -58,6 +50,8 @@ static ULONG64 ReadCurrentStreak(const FCB* Fcb)
 
 #define READ_AHEAD_ADAPT_QUIET_DEPTH 6
 
+// Not grown because the link is busy: that starves readers with deadlines.
+
 static BOOLEAN ReadIsGreedy(const FCB* Fcb)
 {
     const ULONG64 total = Fcb->ReadIdleTicks + Fcb->ReadBusyTicks;
@@ -70,6 +64,7 @@ static BOOLEAN ReadIsGreedy(const FCB* Fcb)
     return (Fcb->ReadIdleTicks * 100) < (total * READ_AHEAD_ADAPT_GREEDY_IDLE_PERCENT);
 }
 
+// Start-time fair queueing by bytes; see AGENTS.md.
 static struct
 {
     KSPIN_LOCK Lock;
@@ -104,6 +99,7 @@ ULONG BlorgReadFetchesInFlight(VOID)
 
 static IO_WORKITEM_ROUTINE ReadFairWorker;
 static IO_WORKITEM_ROUTINE ReadRefetchWorker;
+static VOID ReadFairSend(PIRP Irp, ULONG Length);
 
 static PNON_PAGED_NODE ReadFairNode(PIRP Irp)
 {
@@ -113,14 +109,32 @@ static PNON_PAGED_NODE ReadFairNode(PIRP Irp)
 
 static BOOLEAN ReadFairMustHold(PNON_PAGED_NODE Node, BOOLEAN MayHold)
 {
-    const ULONG64 budget = global.ReadFairBudget;
-    const BOOLEAN overBudget = MayHold && (0 != budget) && (ReadFair.InFlightBytes >= budget) && (0 != Node->ReadFetchesInFlight);
+    if (ReadFair.InFlightFetches >= READ_FAIR_MAX_FETCHES)
+    {
+        return TRUE;
+    }
 
-    return overBudget || ReadFair.InFlightFetches >= READ_FAIR_MAX_FETCHES;
+    const ULONG64 budget = global.ReadFairBudget;
+    const BOOLEAN overBudget = MayHold && (0 != budget) && (ReadFair.InFlightBytes >= budget);
+
+    return (0 != Node->ReadFetchesInFlight) && (overBudget || ReadFair.InFlightFetches >= global.ReadFairFetches);
 }
 
-static NTSTATUS ReadFairAdmit(PIRP Irp, BOOLEAN MayHold)
+static VOID ReadFairCharge(PIRP Irp, PNON_PAGED_NODE Node)
 {
+    BlorgSetIrpContextFlag(Irp, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
+
+    ReadFair.InFlightBytes += IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length;
+    ReadFair.InFlightFetches++;
+    Node->ReadFetchesInFlight++;
+}
+
+// DriverContext[1], [2] and IoStatus.Information hold its tag, work item and
+// length until it is released.
+static NTSTATUS ReadFairAdmit(PIRP Irp, ULONG Valid, BOOLEAN MayHold)
+{
+    NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql());
+
     PNON_PAGED_NODE node = ReadFairNode(Irp);
     const ULONG length = IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length;
 
@@ -154,15 +168,19 @@ static NTSTATUS ReadFairAdmit(PIRP Irp, BOOLEAN MayHold)
     {
         Irp->Tail.Overlay.DriverContext[1] = C_CAST(PVOID, C_CAST(ULONG_PTR, start));
         Irp->Tail.Overlay.DriverContext[2] = workItem;
-        InsertTailList(MayHold ? &ReadFair.Held : &ReadFair.Waiting, &Irp->Tail.Overlay.ListEntry);
+        Irp->IoStatus.Information = Valid;
+
+        if (!MayHold && IsListEmpty(&node->ReadWaiting))
+        {
+            InsertTailList(&ReadFair.Waiting, &node->ReadWaitingLink);
+        }
+
+        InsertTailList(MayHold ? &ReadFair.Held : &node->ReadWaiting, &Irp->Tail.Overlay.ListEntry);
     }
     else
     {
         ReadFair.VirtualTime = start;
-        ReadFair.InFlightBytes += length;
-        ReadFair.InFlightFetches++;
-        node->ReadFetchesInFlight++;
-        BlorgSetIrpContextFlag(Irp, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
+        ReadFairCharge(Irp, node);
     }
 
     KeReleaseSpinLock(&ReadFair.Lock, oldIrql);
@@ -187,30 +205,36 @@ static NTSTATUS ReadFairAdmit(PIRP Irp, BOOLEAN MayHold)
 
 static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
 {
-    while (ReadFair.InFlightFetches < READ_FAIR_MAX_FETCHES)
+    for (;;)
     {
         PIRP next = NULL;
+        PNON_PAGED_NODE nextWaiting = NULL;
         ULONG64 nextStart = MAXULONG64;
 
-        if (!IsListEmpty(&ReadFair.Waiting))
+        for (PLIST_ENTRY entry = ReadFair.Waiting.Flink; entry != &ReadFair.Waiting; entry = entry->Flink)
         {
-            next = CONTAINING_RECORD(ReadFair.Waiting.Flink, IRP, Tail.Overlay.ListEntry);
-            nextStart = C_CAST(ULONG64, C_CAST(ULONG_PTR, next->Tail.Overlay.DriverContext[1]));
-        }
-        else
-        {
-            const BOOLEAN room = ReadFair.InFlightBytes < global.ReadFairBudget;
+            PNON_PAGED_NODE node = CONTAINING_RECORD(entry, NON_PAGED_NODE, ReadWaitingLink);
+            PIRP waiting = CONTAINING_RECORD(node->ReadWaiting.Flink, IRP, Tail.Overlay.ListEntry);
+            const ULONG64 start = C_CAST(ULONG64, C_CAST(ULONG_PTR, waiting->Tail.Overlay.DriverContext[1]));
 
-            for (PLIST_ENTRY entry = ReadFair.Held.Flink; entry != &ReadFair.Held; entry = entry->Flink)
+            if (start < nextStart && !ReadFairMustHold(node, FALSE))
             {
-                PIRP held = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
-                const ULONG64 start = C_CAST(ULONG64, C_CAST(ULONG_PTR, held->Tail.Overlay.DriverContext[1]));
+                next = waiting;
+                nextWaiting = node;
+                nextStart = start;
+            }
+        }
 
-                if (start < nextStart && (room || 0 == ReadFairNode(held)->ReadFetchesInFlight))
-                {
-                    next = held;
-                    nextStart = start;
-                }
+        for (PLIST_ENTRY entry = ReadFair.Held.Flink; entry != &ReadFair.Held; entry = entry->Flink)
+        {
+            PIRP held = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+            const ULONG64 start = C_CAST(ULONG64, C_CAST(ULONG_PTR, held->Tail.Overlay.DriverContext[1]));
+
+            if (start < nextStart && !ReadFairMustHold(ReadFairNode(held), TRUE))
+            {
+                next = held;
+                nextWaiting = NULL;
+                nextStart = start;
             }
         }
 
@@ -221,49 +245,60 @@ static VOID ReadFairAdmitHeld(PLIST_ENTRY Released)
 
         RemoveEntryList(&next->Tail.Overlay.ListEntry);
 
+        if (nextWaiting && IsListEmpty(&nextWaiting->ReadWaiting))
+        {
+            RemoveEntryList(&nextWaiting->ReadWaitingLink);
+        }
+
         if (nextStart > ReadFair.VirtualTime)
         {
             ReadFair.VirtualTime = nextStart;
         }
-        ReadFair.InFlightBytes += IoGetCurrentIrpStackLocation(next)->Parameters.Read.Length;
-        ReadFair.InFlightFetches++;
-        ReadFairNode(next)->ReadFetchesInFlight++;
-        BlorgSetIrpContextFlag(next, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
+        ReadFairCharge(next, ReadFairNode(next));
 
         InsertTailList(Released, &next->Tail.Overlay.ListEntry);
     }
 }
+
+// A send that fails at once comes back here, once for every read held.
+#define READ_FAIR_SEND_STACK (PAGE_SIZE * 3)
 
 static VOID ReadFairIssueHeld(PLIST_ENTRY Released)
 {
     while (!IsListEmpty(Released))
     {
         PIRP held = CONTAINING_RECORD(RemoveHeadList(Released), IRP, Tail.Overlay.ListEntry);
+        PIO_WORKITEM workItem = C_CAST(PIO_WORKITEM, held->Tail.Overlay.DriverContext[2]);
 
-        IoQueueWorkItem(C_CAST(PIO_WORKITEM, held->Tail.Overlay.DriverContext[2]), ReadFairWorker, DelayedWorkQueue, held);
+        if (BlorgDiskCacheLive() || IoGetRemainingStackSize() < READ_FAIR_SEND_STACK)
+        {
+            IoQueueWorkItem(workItem, ReadFairWorker, DelayedWorkQueue, held);
+            continue;
+        }
+
+        const ULONG valid = C_CAST(ULONG, held->IoStatus.Information);
+
+        IoFreeWorkItem(workItem);
+        held->IoStatus.Information = 0;
+        ReadFairSend(held, valid);
     }
 }
 
-static VOID ReadFairSettle(PIRP Irp)
+static VOID ReadFairRelease(PNON_PAGED_NODE Node, ULONG Fetches, ULONG Bytes)
 {
-    if (!BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_FETCH_ADMITTED))
-    {
-        return;
-    }
-
-    BlorgClearIrpContextFlag(Irp, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
-
     LIST_ENTRY released;
     InitializeListHead(&released);
 
     KIRQL oldIrql;
     KeAcquireSpinLock(&ReadFair.Lock, &oldIrql);
 
-    PNON_PAGED_NODE node = ReadFairNode(Irp);
+    ReadFair.InFlightBytes -= Bytes;
+    ReadFair.InFlightFetches -= Fetches;
 
-    ReadFair.InFlightBytes -= IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length;
-    ReadFair.InFlightFetches--;
-    node->ReadFetchesInFlight--;
+    if (Node)
+    {
+        Node->ReadFetchesInFlight -= Fetches;
+    }
 
     ReadFairAdmitHeld(&released);
 
@@ -272,12 +307,21 @@ static VOID ReadFairSettle(PIRP Irp)
     ReadFairIssueHeld(&released);
 }
 
+static VOID ReadFairSettle(PIRP Irp)
+{
+    if (BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_FETCH_ADMITTED))
+    {
+        BlorgClearIrpContextFlag(Irp, IRP_CONTEXT_FLAG_FETCH_ADMITTED);
+        ReadFairRelease(ReadFairNode(Irp), 1, IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length);
+    }
+}
+
 static ULONG ReadFairReserve(ULONG Fetches)
 {
     KIRQL oldIrql;
     KeAcquireSpinLock(&ReadFair.Lock, &oldIrql);
 
-    const ULONG room = (ReadFair.InFlightFetches < READ_FAIR_MAX_FETCHES) ? READ_FAIR_MAX_FETCHES - ReadFair.InFlightFetches : 0;
+    const ULONG room = (ReadFair.InFlightFetches < global.ReadFairFetches) ? global.ReadFairFetches - ReadFair.InFlightFetches : 0;
     const ULONG reserved = min(Fetches, room);
 
     ReadFair.InFlightFetches += reserved;
@@ -289,26 +333,88 @@ static ULONG ReadFairReserve(ULONG Fetches)
 
 static VOID ReadFairGiveBack(ULONG Fetches)
 {
-    if (0 == Fetches)
+    if (0 != Fetches)
     {
-        return;
+        ReadFairRelease(NULL, Fetches, 0);
     }
-
-    LIST_ENTRY released;
-    InitializeListHead(&released);
-
-    KIRQL oldIrql;
-    KeAcquireSpinLock(&ReadFair.Lock, &oldIrql);
-
-    ReadFair.InFlightFetches -= Fetches;
-
-    ReadFairAdmitHeld(&released);
-
-    KeReleaseSpinLock(&ReadFair.Lock, oldIrql);
-
-    ReadFairIssueHeld(&released);
 }
 
+// Cc goes on using the map of a closed handle's read, so the last user tears it
+// down.
+static BOOLEAN ReadAcquireCacheMap(PFILE_OBJECT FileObject)
+{
+    PCCB ccb = FileObject->FsContext2;
+
+    ExAcquirePushLockExclusive(&ccb->CacheMapLock);
+
+    const BOOLEAN acquired = !ccb->CleanedUp;
+
+    if (acquired)
+    {
+        ccb->CacheMapUses++;
+    }
+
+    ExReleasePushLockExclusive(&ccb->CacheMapLock);
+
+    return acquired;
+}
+
+static VOID ReadUninitializeCacheMap(PFILE_OBJECT FileObject)
+{
+    if (FileObject->PrivateCacheMap)
+    {
+        CcUninitializeCacheMap(FileObject, NULL, NULL);
+    }
+}
+
+static VOID ReadReleaseCacheMap(PFILE_OBJECT FileObject)
+{
+    PCCB ccb = FileObject->FsContext2;
+
+    ExAcquirePushLockExclusive(&ccb->CacheMapLock);
+
+    ccb->CacheMapUses--;
+    const BOOLEAN last = ccb->CleanedUp && 0 == ccb->CacheMapUses;
+
+    ExReleasePushLockExclusive(&ccb->CacheMapLock);
+
+    if (last)
+    {
+        ReadUninitializeCacheMap(FileObject);
+    }
+}
+
+VOID BlorgReadCloseCacheMap(PFILE_OBJECT FileObject)
+{
+    PCCB ccb = FileObject->FsContext2;
+
+    ExAcquirePushLockExclusive(&ccb->CacheMapLock);
+
+    ccb->CleanedUp = TRUE;
+    const BOOLEAN unused = (0 == ccb->CacheMapUses);
+
+    ExReleasePushLockExclusive(&ccb->CacheMapLock);
+
+    if (unused)
+    {
+        ReadUninitializeCacheMap(FileObject);
+    }
+}
+
+static BOOLEAN ReadSetGranularity(PFILE_OBJECT FileObject, ULONG Granularity)
+{
+    if (!FileObject->PrivateCacheMap)
+    {
+        return FALSE;
+    }
+
+    CcSetReadAheadGranularity(FileObject, Granularity);
+    C_CAST(PCCB, FileObject->FsContext2)->ReadAheadGranularity = Granularity;
+
+    return TRUE;
+}
+
+// Waste is tested first, or a bursty reader keeps a grown granule.
 static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
 {
     PCCB ccb = FileObject->FsContext2;
@@ -400,14 +506,10 @@ static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
         ? ((current > PAGE_SIZE) ? (current / 2) : PAGE_SIZE)
         : ((current < ceiling) ? (current * 2) : ceiling);
 
-    if (next == current)
+    if (next == current || !ReadSetGranularity(FileObject, next))
     {
         return;
     }
-
-    ccb->ReadAheadGranularity = next;
-
-    CcSetReadAheadGranularity(FileObject, next);
 
     if (next < current)
     {
@@ -465,6 +567,13 @@ static VOID ReadRecordUserLatency(FCB* Fcb, LONG64 ArrivedQpc)
     }
 }
 
+static PFCB ReadFileFcb(const FILE_OBJECT* FileObject)
+{
+    PFCB fcb = FileObject ? FileObject->FsContext : NULL;
+
+    return (fcb && BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(fcb)) ? fcb : NULL;
+}
+
 BOOLEAN BlorgFastIoRead(
     PFILE_OBJECT FileObject,
     PLARGE_INTEGER FileOffset,
@@ -476,47 +585,58 @@ BOOLEAN BlorgFastIoRead(
     PDEVICE_OBJECT DeviceObject)
 {
     const LONG64 arrivedQpc = BlorgStatisticsNow();
+    PFCB fcb = ReadFileFcb(FileObject);
+    BOOLEAN handled = FALSE;
 
-    const BOOLEAN handled = FsRtlCopyRead(
-        FileObject, FileOffset, Length, Wait, LockKey, Buffer, IoStatus, DeviceObject);
-
-    if (handled)
+    if (!fcb)
     {
-        PFCB fcb = FileObject->FsContext;
+        return FALSE;
+    }
 
-        if (fcb && BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(fcb))
+    FsRtlEnterFileSystem();
+
+    if (ReadAcquireCacheMap(FileObject))
+    {
+        handled = FsRtlCopyRead(
+            FileObject, FileOffset, Length, Wait, LockKey, Buffer, IoStatus, DeviceObject);
+
+        if (handled)
         {
-            fcb = NULL;
-        }
-
-        ReadRecordUserLatency(fcb, arrivedQpc);
-
-        if (fcb)
-        {
+            ReadRecordUserLatency(fcb, arrivedQpc);
             fcb->ReadAheadConsumedBytes += IoStatus->Information;
             ReadAdaptGranularity(fcb, FileObject);
         }
+
+        ReadReleaseCacheMap(FileObject);
     }
 
+    FsRtlExitFileSystem();
+
     return handled;
+}
+
+static VOID ReadNoteUserRead(PIRP Irp)
+{
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT fileObject = irpSp->FileObject;
+
+    BLORGFS_STAT_INC(UserFileReads);
+    BLORGFS_STAT_ADD(UserFileReadBytes, Irp->IoStatus.Information);
+
+    if (BooleanFlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO))
+    {
+        fileObject->CurrentByteOffset.QuadPart =
+            irpSp->Parameters.Read.ByteOffset.QuadPart + Irp->IoStatus.Information;
+    }
+
+    SetFlag(fileObject->Flags, FO_FILE_FAST_IO_READ);
 }
 
 static VOID ReadSucceeded(PIRP Irp, LONG64 ArrivedQpc)
 {
     if (!BooleanFlagOn(Irp->Flags, IRP_PAGING_IO))
     {
-        BLORGFS_STAT_INC(UserFileReads);
-        BLORGFS_STAT_ADD(UserFileReadBytes, Irp->IoStatus.Information);
-
-        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
-
-        if (BooleanFlagOn(irpSp->FileObject->Flags, FO_SYNCHRONOUS_IO))
-        {
-            irpSp->FileObject->CurrentByteOffset.QuadPart =
-                irpSp->Parameters.Read.ByteOffset.QuadPart + Irp->IoStatus.Information;
-        }
-
-        SetFlag(irpSp->FileObject->Flags, FO_FILE_FAST_IO_READ);
+        ReadNoteUserRead(Irp);
     }
 
     ReadRecordUserLatency(NULL, ArrivedQpc);
@@ -632,6 +752,7 @@ static VOID ReadDiskComplete(PIRP Irp, NTSTATUS Status, ULONG Valid, ULONG Fetch
     IoQueueWorkItem(workItem, ReadRefetchWorker, DelayedWorkQueue, Irp);
 }
 
+// Read together: two fields read apart could name two versions.
 typedef struct _READ_FILE_VERSION
 {
     LARGE_INTEGER Size;
@@ -645,19 +766,19 @@ static READ_FILE_VERSION ReadSnapshotFile(PFCB Fcb)
 {
     READ_FILE_VERSION version;
 
-    KeEnterCriticalRegion();
+    NT_ASSERT(KeAreApcsDisabled());
     ExAcquireResourceSharedLite(Fcb->Header.PagingIoResource, TRUE);
     version.Size = Fcb->Header.FileSize;
     version.ModifiedTime = Fcb->LastModifiedTime;
     ExReleaseResourceLite(Fcb->Header.PagingIoResource);
-    KeLeaveCriticalRegion();
 
     return version;
 }
 
 static NTSTATUS ReadTrimToFileSize(LARGE_INTEGER FileSize, LARGE_INTEGER StartingByte, ULONG BytesLength, PIRP Irp, PULONG RealLengthOut)
 {
-    if (StartingByte.QuadPart >= FileSize.QuadPart)
+    if (StartingByte.QuadPart >= FileSize.QuadPart ||
+        StartingByte.QuadPart > MAXLONGLONG - C_CAST(LONGLONG, BytesLength))
     {
         BLORGFS_PRINT("Read beyond file size - file size = %llu, requested starting byte = %llu, requested length = %lu\n",
             FileSize.QuadPart,
@@ -669,34 +790,29 @@ static NTSTATUS ReadTrimToFileSize(LARGE_INTEGER FileSize, LARGE_INTEGER Startin
         return STATUS_END_OF_FILE;
     }
 
-    if (StartingByte.QuadPart > MAXLONGLONG - C_CAST(LONGLONG, BytesLength))
-    {
-        BLORGFS_PRINT("Read end unrepresentable - file size = %llu, requested starting byte = %llu, requested length = %lu\n",
-            FileSize.QuadPart,
-            StartingByte.QuadPart,
-            BytesLength);
-
-        Irp->IoStatus.Information = 0;
-        BLORGFS_STAT_INC(ReadsEndOfFile);
-        return STATUS_END_OF_FILE;
-    }
-
-    if (StartingByte.QuadPart + BytesLength > FileSize.QuadPart)
-    {
-        BLORGFS_PRINT("Read beyond file size - file size = %llu, requested starting byte = %llu, requested length = %lu\n",
-            FileSize.QuadPart,
-            StartingByte.QuadPart,
-            BytesLength);
-
-        ULONG trimLength = C_CAST(ULONG, (StartingByte.QuadPart + BytesLength) - FileSize.QuadPart);
-        *RealLengthOut = BytesLength - trimLength;
-    }
-    else
-    {
-        *RealLengthOut = BytesLength;
-    }
+    *RealLengthOut = C_CAST(ULONG, min(C_CAST(LONGLONG, BytesLength), FileSize.QuadPart - StartingByte.QuadPart));
 
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS ReadPrepareFile(PFCB Fcb)
+{
+    PVOID volatile* published = C_CAST(PVOID volatile*, &Fcb->NonPaged->FileRequest);
+
+    if (ReadPointerAcquire(published))
+    {
+        return STATUS_SUCCESS;
+    }
+
+    PCHAR request;
+    const NTSTATUS result = BlorgHttpBuildFileRequest(&Fcb->FullPath, &request);
+
+    if (NT_SUCCESS(result) && InterlockedCompareExchangePointer(published, request, NULL))
+    {
+        ExFreePool(request);
+    }
+
+    return result;
 }
 
 static DISK_CACHE_KEY ReadDiskCacheKey(const FCB* Fcb, const READ_FILE_VERSION* Version)
@@ -711,8 +827,13 @@ static DISK_CACHE_KEY ReadDiskCacheKey(const FCB* Fcb, const READ_FILE_VERSION* 
     return key;
 }
 
-static NTSTATUS ReadIssueFetch(PIRP Irp, PFCB Fcb, LONGLONG StartingByte, ULONG Length)
+static NTSTATUS ReadIssueFetch(PIRP Irp, ULONG Length)
 {
+    PCSTR fileRequest = ReadFairNode(Irp)->FileRequest;
+    const LONGLONG startingByte = IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.ByteOffset.QuadPart;
+
+    NT_ASSERT(BlorgIsIrpMarkedPending(Irp));
+
     Irp->Tail.Overlay.DriverContext[2] =
         C_CAST(PVOID, C_CAST(ULONG_PTR, BlorgStatisticsNow()));
 
@@ -722,14 +843,14 @@ static NTSTATUS ReadIssueFetch(PIRP Irp, PFCB Fcb, LONGLONG StartingByte, ULONG 
 
     NTSTATUS fetchStatus = ((Length <= READ_BUFFERED_FETCH_MAX) && BlorgDiskCacheLive()) ?
         BlorgHttpGetFile(
-            &Fcb->FullPath,
-            StartingByte,
+            fileRequest,
+            startingByte,
             Length,
             ReadComplete,
             Irp) :
         BlorgHttpGetFileMdl(
-            &Fcb->FullPath,
-            StartingByte,
+            fileRequest,
+            startingByte,
             Length,
             Irp->MdlAddress,
             ReadComplete,
@@ -748,7 +869,7 @@ static BOOLEAN ReadFromDiskCache(PIRP Irp, PFCB Fcb, const DISK_CACHE_KEY* Key, 
     const ULONG reserved = ReadFairReserve(Runs - 1);
     ULONG fetches = 1 + reserved;
 
-    const BOOLEAN started = BlorgDiskCacheRead(Irp, Key, &Fcb->FullPath, Offset, Length, Valid, &fetches, ReadDiskComplete);
+    const BOOLEAN started = BlorgDiskCacheRead(Irp, Key, Fcb->NonPaged->FileRequest, Offset, Length, Valid, &fetches, ReadDiskComplete);
 
     if (started && (0 != fetches))
     {
@@ -768,19 +889,35 @@ static BOOLEAN ReadFromDiskCacheReleased(PIRP Irp, PFCB Fcb, const READ_FILE_VER
     const DISK_CACHE_KEY key = ReadDiskCacheKey(Fcb, Version);
     ULONG runs = 0;
 
-    return BlorgDiskCacheRead(Irp, &key, &Fcb->FullPath, offset, irpSp->Parameters.Read.Length, Valid, &runs, ReadDiskComplete) ||
+    return BlorgDiskCacheRead(Irp, &key, Fcb->NonPaged->FileRequest, offset, irpSp->Parameters.Read.Length, Valid, &runs, ReadDiskComplete) ||
         ((0 != runs) && ReadFromDiskCache(Irp, Fcb, &key, offset, irpSp->Parameters.Read.Length, Valid, runs));
 }
 
+static VOID ReadFairSend(PIRP Irp, ULONG Length)
+{
+    const NTSTATUS status = ReadIssueFetch(Irp, Length);
+
+    if (STATUS_PENDING != status)
+    {
+        ReadFairSettle(Irp);
+        BlorgCompleteRequest(Irp, status, IO_DISK_INCREMENT);
+    }
+}
+
+// Trimmed again: a refresh may have moved the FCB to a new version.
 static VOID ReadIssueReleased(PIRP Irp, BOOLEAN FromDiskCache)
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     PFCB fcb = irpSp->FileObject->FsContext;
 
     IoFreeWorkItem(C_CAST(PIO_WORKITEM, Irp->Tail.Overlay.DriverContext[2]));
+    Irp->IoStatus.Information = 0;
 
     ULONG realLength = 0;
+
+    FsRtlEnterFileSystem();
     const READ_FILE_VERSION version = ReadSnapshotFile(fcb);
+    FsRtlExitFileSystem();
 
     NTSTATUS status = ReadTrimToFileSize(
         version.Size, irpSp->Parameters.Read.ByteOffset, irpSp->Parameters.Read.Length, Irp, &realLength);
@@ -788,7 +925,7 @@ static VOID ReadIssueReleased(PIRP Irp, BOOLEAN FromDiskCache)
     if (NT_SUCCESS(status) &&
         !BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_FETCH_ADMITTED))
     {
-        status = ReadFairAdmit(Irp, FALSE);
+        status = ReadFairAdmit(Irp, realLength, FALSE);
 
         if (STATUS_PENDING == status)
         {
@@ -803,14 +940,12 @@ static VOID ReadIssueReleased(PIRP Irp, BOOLEAN FromDiskCache)
             return;
         }
 
-        status = ReadIssueFetch(Irp, fcb, irpSp->Parameters.Read.ByteOffset.QuadPart, realLength);
+        ReadFairSend(Irp, realLength);
+        return;
     }
 
-    if (STATUS_PENDING != status)
-    {
-        ReadFairSettle(Irp);
-        BlorgCompleteRequest(Irp, status, IO_DISK_INCREMENT);
-    }
+    ReadFairSettle(Irp);
+    BlorgCompleteRequest(Irp, status, IO_DISK_INCREMENT);
 }
 
 static VOID ReadFairWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
@@ -829,6 +964,214 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
     ReadIssueReleased(Context, FALSE);
 }
 
+static NTSTATUS ReadUncached(PIRP Irp, PFCB Fcb, const READ_FILE_VERSION* Version, ULONG Valid, BOOLEAN Speculative)
+{
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    const ULONG64 offset = C_CAST(ULONG64, irpSp->Parameters.Read.ByteOffset.QuadPart);
+    const ULONG length = irpSp->Parameters.Read.Length;
+
+    const NTSTATUS requestStatus = ReadPrepareFile(Fcb);
+
+    if (!NT_SUCCESS(requestStatus))
+    {
+        return requestStatus;
+    }
+
+    const DISK_CACHE_KEY cacheKey = ReadDiskCacheKey(Fcb, Version);
+
+    IoMarkIrpPending(Irp);
+
+    ULONG runs = 0;
+
+    if (BlorgDiskCacheRead(Irp, &cacheKey, Fcb->NonPaged->FileRequest, offset, length, Valid, &runs, ReadDiskComplete))
+    {
+        return STATUS_PENDING;
+    }
+
+    const NTSTATUS admitStatus = ReadFairAdmit(Irp, Valid, Speculative);
+
+    if (STATUS_SUCCESS != admitStatus)
+    {
+        return admitStatus;
+    }
+
+    if (0 != runs && ReadFromDiskCache(Irp, Fcb, &cacheKey, offset, length, Valid, runs))
+    {
+        return STATUS_PENDING;
+    }
+
+    const NTSTATUS fetchStatus = ReadIssueFetch(Irp, Valid);
+
+    if (STATUS_PENDING != fetchStatus)
+    {
+        ReadFairSettle(Irp);
+    }
+
+    return fetchStatus;
+}
+
+static VOID ReadCachedSucceeded(PIRP Irp, PFCB Fcb, ULONG Length)
+{
+    BLORGFS_STAT_INC(ReadsCached);
+
+    Fcb->ReadAheadConsumedBytes += Length;
+    ReadAdaptGranularity(Fcb, IoGetCurrentIrpStackLocation(Irp)->FileObject);
+
+    if (!BooleanFlagOn(Irp->Flags, IRP_PAGING_IO))
+    {
+        ReadNoteUserRead(Irp);
+    }
+}
+
+#define READ_ASYNC_TAG 'sArB'
+
+typedef struct _READ_ASYNC
+{
+    CC_ASYNC_READ_CONTEXT Cc;
+    PIRP Irp;
+    ULONG Length;
+    ULONG Reserved;
+} READ_ASYNC, * PREAD_ASYNC;
+
+CHECK_PADDING_BETWEEN(READ_ASYNC, Cc, Irp);
+CHECK_PADDING_BETWEEN(READ_ASYNC, Irp, Length);
+CHECK_PADDING_END(READ_ASYNC, Reserved);
+
+static BOOLEAN ReadCachedComplete(PVOID Context)
+{
+    PREAD_ASYNC async = Context;
+    PIRP irp = async->Irp;
+    PFILE_OBJECT fileObject = IoGetCurrentIrpStackLocation(irp)->FileObject;
+    PFCB fcb = fileObject->FsContext;
+    const NTSTATUS status = irp->IoStatus.Status;
+
+    FsRtlEnterFileSystem();
+
+    if (NT_SUCCESS(status))
+    {
+        BLORGFS_STAT_INC(ReadsCachedAsync);
+        ReadCachedSucceeded(irp, fcb, async->Length);
+    }
+
+    ExFreePool(async);
+    ReadReleaseCacheMap(fileObject);
+
+    ReadRecordUserLatency(fcb, C_CAST(LONG64, C_CAST(ULONG_PTR, irp->Tail.Overlay.DriverContext[3])));
+    BlorgCompleteRequest(irp, status, IO_DISK_INCREMENT);
+
+    FsRtlExitFileSystem();
+
+    return TRUE;
+}
+
+// Cc leaves the MDL locked, and writes no status when it succeeds (both
+// measured).
+static NTSTATUS ReadCachedAsync(PIRP Irp, PFILE_OBJECT FileObject, PLARGE_INTEGER Offset, ULONG Length)
+{
+    NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql());
+
+    const NTSTATUS lockStatus = BlorgLockUserBuffer(Irp, IoWriteAccess, IoGetCurrentIrpStackLocation(Irp)->Parameters.Read.Length);
+
+    if (!NT_SUCCESS(lockStatus))
+    {
+        return lockStatus;
+    }
+
+    PVOID buffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+    PREAD_ASYNC async = buffer ? ExAllocatePoolZero(NonPagedPoolNx, sizeof(READ_ASYNC), READ_ASYNC_TAG) : NULL;
+
+    if (!async)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    async->Cc.CompletionRoutine = ReadCachedComplete;
+    async->Cc.Context = async;
+    async->Cc.Mdl = Irp->MdlAddress;
+    async->Cc.RequestorMode = Irp->RequestorMode;
+    async->Irp = Irp;
+    async->Length = Length;
+
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    IoMarkIrpPending(Irp);
+
+    BOOLEAN taken = FALSE;
+    NTSTATUS result = STATUS_CANT_WAIT;
+
+    __try
+    {
+        taken = CcAsyncCopyRead(FileObject, Offset, Length, FALSE, buffer, &Irp->IoStatus, Irp->Tail.Overlay.Thread, &async->Cc);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        result = GetExceptionCode();
+    }
+
+    if (taken)
+    {
+        return STATUS_PENDING;
+    }
+
+    ExFreePool(async);
+
+    return result;
+}
+
+static NTSTATUS ReadCached(PIRP Irp, PIO_STACK_LOCATION IrpSp, PFCB Fcb, ULONG Length)
+{
+    LARGE_INTEGER startingByte = IrpSp->Parameters.Read.ByteOffset;
+
+    if (!IrpSp->FileObject->PrivateCacheMap)
+    {
+        BLORGFS_PRINT("Initialize cache mapping.\n");
+
+        CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &Fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, Fcb);
+
+        if (0 != global.ReadAheadGranularity && ReadSetGranularity(IrpSp->FileObject, global.ReadAheadGranularity))
+        {
+            Fcb->ReadAheadFetchedBytes = 0;
+            Fcb->ReadAheadConsumedBytes = 0;
+        }
+    }
+
+    BLORGFS_PRINT("Cached read.\n");
+
+    const ULONG_PTR context = C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]);
+    const BOOLEAN mayWait = BooleanFlagOn(context, IRP_CONTEXT_FLAG_WAIT) && !BooleanFlagOn(context, IRP_CONTEXT_FLAG_IN_FSP);
+    PVOID systemBuffer = (!Irp->MdlAddress) ? Irp->UserBuffer : MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+
+    if (!systemBuffer)
+    {
+       return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    __try
+    {
+        if (!CcCopyReadEx(IrpSp->FileObject,
+            &startingByte,
+            Length,
+            mayWait,
+            systemBuffer,
+            &Irp->IoStatus,
+            Irp->Tail.Overlay.Thread))
+        {
+            return ReadCachedAsync(Irp, IrpSp->FileObject, &startingByte, Length);
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
+        return GetExceptionCode();
+    }
+
+    const NTSTATUS result = Irp->IoStatus.Status;
+    NT_ASSERT(NT_SUCCESS(result));
+
+    ReadCachedSucceeded(Irp, Fcb, Length);
+
+    return result;
+}
+
 NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
@@ -841,6 +1184,11 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     ULONG bytesLength = IrpSp->Parameters.Read.Length;
     ULONG realLength = bytesLength;
     LARGE_INTEGER startingByte = IrpSp->Parameters.Read.ByteOffset;
+
+    if (FlagOn(IrpSp->MinorFunction, ~IRP_MN_DPC))
+    {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
 
     if (0 == bytesLength)
     {
@@ -920,9 +1268,9 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         const READ_FILE_VERSION version = ReadSnapshotFile(fcb);
         NTSTATUS trimStatus = ReadTrimToFileSize(version.Size, startingByte, bytesLength, Irp, &realLength);
 
-        if (STATUS_END_OF_FILE == trimStatus)
+        if (!NT_SUCCESS(trimStatus))
         {
-            return STATUS_END_OF_FILE;
+            return trimStatus;
         }
 
         BOOLEAN alreadyInFsp =
@@ -958,12 +1306,10 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
                 BLORGFS_STAT_INC(ReadsDemand);
             }
 
-            if (ReadIsSequential(fcb, C_CAST(ULONG64, startingByte.QuadPart)))
+            if (ReadTrackStream(fcb, C_CAST(ULONG64, startingByte.QuadPart), realLength))
             {
                 BLORGFS_STAT_INC(ReadsSequential);
             }
-
-            ReadTrackStream(fcb, C_CAST(ULONG64, startingByte.QuadPart), realLength);
 
             fcb->ReadAheadFetchedBytes += realLength;
 
@@ -982,157 +1328,38 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             }
         }
 
-        const DISK_CACHE_KEY cacheKey = ReadDiskCacheKey(fcb, &version);
-
-        IoMarkIrpPending(Irp);
-
-        ULONG runs = 0;
-
-        if (BlorgDiskCacheRead(Irp, &cacheKey, &fcb->FullPath, C_CAST(ULONG64, startingByte.QuadPart), bytesLength, realLength, &runs, ReadDiskComplete))
-        {
-            return STATUS_PENDING;
-        }
-
-        NTSTATUS admitStatus = ReadFairAdmit(Irp, speculative);
-
-        if (STATUS_SUCCESS != admitStatus)
-        {
-            return admitStatus;
-        }
-
-        if (0 != runs && ReadFromDiskCache(Irp, fcb, &cacheKey, C_CAST(ULONG64, startingByte.QuadPart), bytesLength, realLength, runs))
-        {
-            return STATUS_PENDING;
-        }
-
-        NTSTATUS fetchStatus = ReadIssueFetch(Irp, fcb, startingByte.QuadPart, realLength);
-
-        if (STATUS_PENDING != fetchStatus)
-        {
-            ReadFairSettle(Irp);
-        }
-
-        return fetchStatus;
+        return ReadUncached(Irp, fcb, &version, realLength, speculative);
     }
 
-    else
+    NTSTATUS trimStatus = ReadTrimToFileSize(fcb->Header.FileSize, startingByte, bytesLength, Irp, &realLength);
+
+    if (!NT_SUCCESS(trimStatus))
     {
-        if (!IrpSp->FileObject->PrivateCacheMap)
-        {
-            BLORGFS_PRINT("Initialize cache mapping.\n");
-
-            CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, fcb);
-
-            if (0 != global.ReadAheadGranularity)
-            {
-                PCCB ccb = IrpSp->FileObject->FsContext2;
-
-                CcSetReadAheadGranularity(IrpSp->FileObject, global.ReadAheadGranularity);
-                ccb->ReadAheadGranularity = global.ReadAheadGranularity;
-                fcb->ReadAheadFetchedBytes = 0;
-                fcb->ReadAheadConsumedBytes = 0;
-            }
-        }
-
-        NTSTATUS trimStatus = ReadTrimToFileSize(fcb->Header.FileSize, startingByte, bytesLength, Irp, &realLength);
-
-        if (STATUS_END_OF_FILE == trimStatus)
-        {
-            return STATUS_END_OF_FILE;
-        }
-
-        BLORGFS_PRINT("Cached read.\n");
-
-        if (!FlagOn(IrpSp->MinorFunction, IRP_MN_MDL))
-        {
-            PVOID systemBuffer = (!Irp->MdlAddress) ? Irp->UserBuffer : MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
-
-            if (!systemBuffer)
-            {
-               return STATUS_INSUFFICIENT_RESOURCES;
-            }
-
-            __try
-            {
-                if (!CcCopyReadEx(IrpSp->FileObject,
-                    &startingByte,
-                    realLength,
-                    BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_WAIT),
-                    systemBuffer,
-                    &Irp->IoStatus,
-                    Irp->Tail.Overlay.Thread))
-                {
-                    BLORGFS_PRINT("Cached Read could not wait\n");
-                    return BlorgFsdPostRequest(Irp, IrpSp);
-                }
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
-                return GetExceptionCode();
-            }
-
-            result = Irp->IoStatus.Status;
-
-            NT_ASSERT(NT_SUCCESS(result));
-        }
-        else
-        {
-            BLORGFS_PRINT("MDL read.\n");
-
-            __try
-            {
-                CcMdlRead(IrpSp->FileObject,
-                    &startingByte,
-                    realLength,
-                    &Irp->MdlAddress,
-                    &Irp->IoStatus);
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
-                return GetExceptionCode();
-            }
-
-            result = Irp->IoStatus.Status;
-            NT_ASSERT(NT_SUCCESS(result));
-        }
-
-        BLORGFS_STAT_INC(ReadsCached);
-
-        fcb->ReadAheadConsumedBytes += realLength;
-        ReadAdaptGranularity(fcb, IrpSp->FileObject);
+        return trimStatus;
     }
 
-    if (!BooleanFlagOn(Irp->Flags, IRP_PAGING_IO))
+    if (!ReadAcquireCacheMap(IrpSp->FileObject))
     {
-        BLORGFS_STAT_INC(UserFileReads);
-        BLORGFS_STAT_ADD(UserFileReadBytes, Irp->IoStatus.Information);
+        return STATUS_FILE_CLOSED;
+    }
 
-        if (BooleanFlagOn(IrpSp->FileObject->Flags, FO_SYNCHRONOUS_IO))
-        {
-            IrpSp->FileObject->CurrentByteOffset.QuadPart = startingByte.QuadPart + Irp->IoStatus.Information;
-        }
+    result = ReadCached(Irp, IrpSp, fcb, realLength);
 
-        if (NT_SUCCESS(result))
-        {
-            SetFlag(IrpSp->FileObject->Flags, FO_FILE_FAST_IO_READ);
-        }
+    if (STATUS_PENDING == result)
+    {
+        return result;
+    }
+
+    ReadReleaseCacheMap(IrpSp->FileObject);
+
+    if (STATUS_CANT_WAIT == result)
+    {
+        const READ_FILE_VERSION version = ReadSnapshotFile(fcb);
+
+        return ReadUncached(Irp, fcb, &version, realLength, FALSE);
     }
 
     return result;
-}
-
-static PFCB ReadFileFcb(PIO_STACK_LOCATION IrpSp)
-{
-    PFCB fcb = IrpSp->FileObject ? IrpSp->FileObject->FsContext : NULL;
-
-    if (fcb && BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(fcb))
-    {
-        fcb = NULL;
-    }
-
-    return fcb;
 }
 
 NTSTATUS BlorgFspRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
@@ -1143,12 +1370,13 @@ NTSTATUS BlorgFspRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
     if (STATUS_PENDING != result)
     {
-        ReadRecordUserLatency(ReadFileFcb(IrpSp), arrivedQpc);
+        ReadRecordUserLatency(ReadFileFcb(IrpSp->FileObject), arrivedQpc);
     }
 
     return result;
 }
 
+// DriverContext[3] holds the arrival time, [2] the fetch's.
 NTSTATUS BlorgRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
@@ -1185,8 +1413,8 @@ NTSTATUS BlorgRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
             if (STATUS_PENDING != result)
             {
-                ReadRecordUserLatency(ReadFileFcb(irpSp), arrivedQpc);
-                BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+                ReadRecordUserLatency(ReadFileFcb(irpSp->FileObject), arrivedQpc);
+                result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             }
 
             break;
@@ -1196,7 +1424,7 @@ NTSTATUS BlorgRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         case BlorgDeviceFileSystem:
         default:
         {
-            BlorgCompleteRequest(Irp, result, IO_DISK_INCREMENT);
+            result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
             break;
         }
     }

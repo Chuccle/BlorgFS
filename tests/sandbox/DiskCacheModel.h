@@ -52,6 +52,8 @@ ULONG DiskCacheModelHeld(VOID);
 BOOLEAN DiskCacheModelCompleteOne(VOID);
 ULONG DiskCacheModelCompleteHeld(VOID);
 
+VOID DiskCacheModelClosed(HANDLE Handle);
+
 ULONG DiskCacheModelIrps(UCHAR MajorFunction);
 
 #ifdef __cplusplus

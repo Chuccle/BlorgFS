@@ -121,7 +121,7 @@ VOID BlorgDiskCacheCleanup(VOID);
 typedef VOID DISK_CACHE_READ_COMPLETION(PIRP Irp, NTSTATUS Status, ULONG Valid, ULONG Fetches, BOOLEAN Refetch);
 typedef DISK_CACHE_READ_COMPLETION* PDISK_CACHE_READ_COMPLETION;
 
-BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_STRING* Path, ULONG64 Offset, ULONG Length, ULONG Valid, PULONG Fetches, PDISK_CACHE_READ_COMPLETION Completion);
+BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, PCSTR FileRequest, ULONG64 Offset, ULONG Length, ULONG Valid, PULONG Fetches, PDISK_CACHE_READ_COMPLETION Completion);
 
 // Not straight into the reader's pages: Mm's dummy page or the caller can
 // change them under the cache's copy.

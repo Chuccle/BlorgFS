@@ -11,17 +11,14 @@ static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT
     switch (GET_NODE_TYPE(node))
     {
         case BLORGFS_FCB_SIGNATURE:
-        {
-            if (fileObject->PrivateCacheMap)
-            {
-                CcUninitializeCacheMap(fileObject, NULL, NULL);
-            }
-
-            __fallthrough;
-        }
         case BLORGFS_DCB_SIGNATURE:
         case BLORGFS_ROOT_DCB_SIGNATURE:
         {
+            if (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node))
+            {
+                BlorgReadCloseCacheMap(fileObject);
+            }
+
             ExAcquireResourceExclusiveLite(node->Header.Resource, TRUE);
             IoRemoveShareAccess(fileObject, &node->ShareAccess);
 

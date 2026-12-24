@@ -1,5 +1,6 @@
 ﻿#include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cwchar>
 #include <memory>
 #include <vector>
@@ -11,7 +12,6 @@ VOID ShimForceNextCcCopyReadMiss(VOID);
 
 NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 
-VOID BlorgFspDispatch(PVOID StartContext);
 }
 
 #include "DeviceKindScope.h"
@@ -37,6 +37,7 @@ protected:
     {
         SandboxInitialize();
         BlorgReadInit();
+        global.ReadFairFetches = READ_FAIR_FETCHES;
 
         Volume = StructsModelCreateVolume();
         ASSERT_NE(nullptr, Volume);
@@ -109,6 +110,7 @@ protected:
 
         req->Ccb.NodeTypeCode = BLORGFS_CCB_SIGNATURE;
         req->Ccb.NodeByteSize = sizeof(CCB);
+        ExInitializePushLock(&req->Ccb.CacheMapLock);
 
         req->FileObject.FsContext = fcb;
         req->FileObject.FsContext2 = &req->Ccb;
@@ -153,7 +155,7 @@ TEST_F(ReadTest, ZeroLengthReadSucceedsImmediatelyWithNoFetch)
 {
     ReadRequest* req = PrepareRead(Fcb, 0, 0, IRP_PAGING_IO, 0, NewBuffer(1));
 
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgRead, Volume, &req->Irp);
 
     EXPECT_EQ(STATUS_SUCCESS, status);
     EXPECT_EQ(0u, req->Irp.IoStatus.Information);
@@ -165,7 +167,7 @@ TEST_F(ReadTest, WrongNodeTypeReturnsInvalidParameter)
     ReadRequest* req = PrepareRead(VcbNode, 0, 4096, IRP_PAGING_IO | IRP_NOCACHE,
         0, NewBuffer(4096));
 
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgRead, Volume, &req->Irp);
 
     EXPECT_EQ(STATUS_INVALID_PARAMETER, status);
 }
@@ -181,7 +183,7 @@ TEST_F(ReadTest, NonVolumeDeviceObjectReturnsInvalidDeviceRequest)
     req->Stack.DeviceObject = &diskDevice;
     req->FileObject.DeviceObject = &diskDevice;
 
-    NTSTATUS status = BlorgRead(&diskDevice, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgRead, &diskDevice, &req->Irp);
 
     EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, status);
 }
@@ -195,7 +197,7 @@ TEST_F(ReadTest, NegativeByteOffsetIsRejectedBeforeAnyFetch)
         ReadRequest* req = PrepareRead(Fcb, (ULONG64)offset, 4096,
             IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4096));
 
-        NTSTATUS status = BlorgRead(Volume, &req->Irp);
+        NTSTATUS status = ShimCallDriver(BlorgRead, Volume, &req->Irp);
 
         EXPECT_EQ(STATUS_INVALID_PARAMETER, status) << "offset " << offset;
         EXPECT_EQ(0u, req->Irp.IoStatus.Information) << "offset " << offset;
@@ -208,7 +210,7 @@ TEST_F(ReadTest, PagingReadStartingAtEndOfFileReturnsEndOfFile)
     ReadRequest* req = PrepareRead(Fcb, kFileSize, 4096, IRP_PAGING_IO | IRP_NOCACHE,
         0, NewBuffer(4096));
 
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgRead, Volume, &req->Irp);
 
     EXPECT_EQ(STATUS_END_OF_FILE, status);
     EXPECT_EQ(0u, req->Irp.IoStatus.Information);
@@ -231,7 +233,7 @@ TEST_F(ReadTest, PagingReadStraddlingEndOfFileIsTrimmedBeforeTheFetch)
     unsigned char* buffer = NewBuffer(length);
     ReadRequest* req = PrepareRead(Fcb, offset, length, IRP_PAGING_IO | IRP_NOCACHE, 0, buffer);
 
-    ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &req->Irp));
     Drain();
 
     EXPECT_EQ(STATUS_SUCCESS, req->Irp.IoStatus.Status);
@@ -254,7 +256,7 @@ TEST_F(ReadTest, UnrepresentableReadEndIsRefusedRatherThanWrapped)
     ReadRequest* req = PrepareRead(huge, offset, length, IRP_PAGING_IO | IRP_NOCACHE,
         0, NewBuffer(length));
 
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgRead, Volume, &req->Irp);
 
     EXPECT_EQ(STATUS_END_OF_FILE, status);
     EXPECT_EQ(0u, req->Irp.IoStatus.Information);
@@ -279,7 +281,7 @@ TEST_F(ReadTest, UnknownDeviceObjectStillCompletesTheIrp)
     ReadRequest* req = PrepareRead(Fcb, 0, 4096, IRP_PAGING_IO | IRP_NOCACHE,
         0, NewBuffer(4096));
 
-    NTSTATUS status = BlorgRead(&foreignDevice, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgRead, &foreignDevice, &req->Irp);
 
     global.VolumeDeviceObject = savedVolume;
     global.DiskDeviceObject = savedDisk;
@@ -302,7 +304,7 @@ TEST_F(ReadTest, PagingReadIssuesADirectFetchInline)
     unsigned char* buffer = NewBuffer(length);
     ReadRequest* req = PrepareRead(Fcb, 0, length, IRP_PAGING_IO | IRP_NOCACHE, 0, buffer);
 
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgRead, Volume, &req->Irp);
 
     ASSERT_EQ(STATUS_PENDING, status);
 
@@ -329,7 +331,7 @@ TEST_F(ReadTest, FailedDirectFetchCompletesTheIrpWithAFailureStatus)
     const ULONG length = 16;
     ReadRequest* req = PrepareRead(Fcb, 0, length, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(length));
 
-    ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &req->Irp));
     Drain();
 
     EXPECT_FALSE(NT_SUCCESS(req->Irp.IoStatus.Status))
@@ -364,7 +366,7 @@ TEST_F(ReadTest, CachedReadSucceedsThroughCcCopyReadEx)
     const ULONG length = 4096;
     ReadRequest* req = PrepareRead(Fcb, 0, length, 0, 0, NewBuffer(length));
 
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgRead, Volume, &req->Irp);
 
     EXPECT_EQ(STATUS_SUCCESS, status);
     EXPECT_EQ(0u, SandboxSocketsCreated())
@@ -375,77 +377,141 @@ TEST_F(ReadTest, CachedReadPastEndOfFileReturnsEndOfFile)
 {
     ReadRequest* req = PrepareRead(Fcb, kFileSize, 4096, 0, 0, NewBuffer(4096));
 
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
+    NTSTATUS status = ShimCallDriver(BlorgRead, Volume, &req->Irp);
 
     EXPECT_EQ(STATUS_END_OF_FILE, status);
     EXPECT_EQ(0u, req->Irp.IoStatus.Information);
 }
 
-TEST_F(ReadTest, CachedMdlReadUsesCcMdlRead)
+TEST_F(ReadTest, OnlyAReadThatFillsABufferIsServed)
 {
-    ReadRequest* req = PrepareRead(Fcb, 0, 4096, 0, IRP_MN_MDL, nullptr);
-
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
-
-    EXPECT_EQ(STATUS_SUCCESS, status);
-}
-
-TEST_F(ReadTest, CachedReadMissWithWaitReachesFsdPostRequest)
-{
-    ShimForceNextCcCopyReadMiss();
-
-    ReadRequest* req = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
-    req->FileObject.Flags = FO_SYNCHRONOUS_IO;
-    req->Irp.Flags |= IRP_SYNCHRONOUS_API;
-
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
-
-    EXPECT_EQ(STATUS_DEVICE_REMOVED, status)
-        << "reached BlorgFsdPostRequest, which refused because the FSP queue isn't running here";
-    EXPECT_EQ(0u, SandboxSocketsCreated())
-        << "a cache-miss repost must not have gone anywhere near the network";
-
-    ShimDrainWorkItems();
-}
-
-TEST_F(ReadTest, APostedCachedReadIsCountedOnceAndTimedByTheWorker)
-{
-    ASSERT_EQ(STATUS_SUCCESS, BlorgCreateWorkQueue());
-
-    HANDLE worker = CreateThread(NULL, 0, [](LPVOID) -> DWORD { BlorgFspDispatch(NULL); return 0; }, NULL, 0, NULL);
-    ASSERT_NE((HANDLE)NULL, worker);
-
-    const ULONG length = 4096;
-    const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
-    const ULONG64 samples = BlorgStatisticsForCurrentProcessor()->UserReadSamples;
-
-    ShimForceNextCcCopyReadMiss();
-    ShimSetNextCcCopyReadInformation(length);
-
-    ReadRequest* req = PrepareRead(Fcb, 0, length, 0, 0, NewBuffer(length));
-    req->FileObject.Flags = FO_SYNCHRONOUS_IO;
-    req->Irp.Flags |= IRP_SYNCHRONOUS_API;
-
-    EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
-
-    const DWORD start = GetTickCount();
-
-    while (0 == ReadNoFence(&req->Irp.CompletionCount) && GetTickCount() - start < 30000)
+    for (int minor = 0; minor <= 0xFF; minor++)
     {
-        SwitchToThread();
+        const bool served = 0 == (minor & ~IRP_MN_DPC);
+        ReadRequest* cached = PrepareRead(Fcb, 0, 4096, 0, static_cast<UCHAR>(minor), NewBuffer(4096));
+
+        EXPECT_EQ(served ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgRead, Volume, &cached->Irp)) << minor;
+
+        if (!served)
+        {
+            ReadRequest* uncached = PrepareRead(Fcb, 0, 4096, IRP_NOCACHE, static_cast<UCHAR>(minor), NewBuffer(4096));
+
+            EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgRead, Volume, &uncached->Irp)) << minor;
+        }
     }
 
-    BlorgDestroyWorkQueue();
-    EXPECT_EQ(WAIT_OBJECT_0, WaitForSingleObject(worker, 30000));
-    CloseHandle(worker);
+    EXPECT_EQ(0u, SandboxSocketsCreated());
+}
+
+TEST_F(ReadTest, ACachedReadThatMissesIsFinishedByTheCacheManager)
+{
+    PBLORGFS_STATISTICS stats = BlorgStatisticsForCurrentProcessor();
+    const ULONG length = 4096;
+    const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
+    const ULONG64 samples = stats->UserReadSamples;
+    const ULONG64 posts = stats->FspPosts;
+    const ULONG64 async = stats->ReadsCachedAsync;
+    const ULONG64 cached = stats->ReadsCached;
+
+    ShimForceNextCcCopyReadMiss();
+
+    ReadRequest* req = PrepareRead(Fcb, 0, length, 0, 0, NewBuffer(length));
+
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &req->Irp));
+    EXPECT_EQ(0u, req->Irp.CompletionCount);
+    EXPECT_EQ(posts, stats->FspPosts);
+    EXPECT_EQ(0u, SandboxSocketsCreated());
+
+    ShimDrainWorkItems();
 
     ASSERT_EQ(1u, req->Irp.CompletionCount);
     EXPECT_EQ(STATUS_SUCCESS, req->Irp.IoStatus.Status);
-    EXPECT_EQ(consumed + length, Fcb->ReadAheadConsumedBytes)
-        << "a posted read counted toward the read-ahead window once per pass";
-    EXPECT_EQ(samples + 1, BlorgStatisticsForCurrentProcessor()->UserReadSamples)
-        << "the worker's completion recorded no latency: the arrival stamp did not survive the queue";
+    EXPECT_EQ(length, req->Irp.IoStatus.Information);
+    EXPECT_EQ(consumed + length, Fcb->ReadAheadConsumedBytes);
+    EXPECT_EQ(samples + 1, stats->UserReadSamples);
+    EXPECT_EQ(async + 1, stats->ReadsCachedAsync);
+    EXPECT_EQ(cached + 1, stats->ReadsCached);
     EXPECT_NE(0, Fcb->ReadIdleLastEndQpc);
+}
+
+TEST_F(ReadTest, APendedCachedReadThatFailsReportsTheFailure)
+{
+    ShimForceNextCcCopyReadMiss();
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncPends, STATUS_IO_TIMEOUT);
+
+    const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
+    ReadRequest* req = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &req->Irp));
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, req->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_IO_TIMEOUT, req->Irp.IoStatus.Status);
+    EXPECT_EQ(consumed, Fcb->ReadAheadConsumedBytes);
+}
+
+TEST_F(ReadTest, ACachedReadTheCacheManagerRefusesIsFetchedRatherThanWaitedFor)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    PBLORGFS_STATISTICS stats = BlorgStatisticsForCurrentProcessor();
+    const ULONG64 reads = stats->UserFileReads;
+    const ULONG64 cached = stats->ReadsCached;
+    unsigned char* buffer = NewBuffer(4);
+
+    ShimForceNextCcCopyReadMiss();
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncRefuses, STATUS_SUCCESS);
+    ReadRequest* refused = PrepareRead(Fcb, 0, 4, 0, 0, buffer);
+    ASSERT_EQ(STATUS_PENDING, BlorgFsdPostRequest(&refused->Irp));
+    ShimDrainWorkItems();
+    EXPECT_EQ(0u, refused->Irp.CompletionCount) << "the worker finished the read itself, by waiting for it";
+
+    Drain();
+
+    EXPECT_EQ(1u, refused->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, refused->Irp.IoStatus.Status);
+    EXPECT_EQ(4u, refused->Irp.IoStatus.Information);
+    EXPECT_EQ(0, memcmp(buffer, "WXYZ", 4));
+    EXPECT_EQ(reads + 1, stats->UserFileReads);
+    EXPECT_EQ(cached, stats->ReadsCached);
+}
+
+TEST_F(ReadTest, ACachedReadTheCacheManagerRaisesOnIsCompletedInline)
+{
+    ShimForceNextCcCopyReadMiss();
+    ShimForceNextCcAsyncCopyRead(ShimCcAsyncRaises, STATUS_ACCESS_VIOLATION);
+    ReadRequest* raised = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &raised->Irp));
+    EXPECT_EQ(1u, raised->Irp.CompletionCount);
+    EXPECT_EQ(C_CAST(NTSTATUS, STATUS_ACCESS_VIOLATION), raised->Irp.IoStatus.Status);
+
+    EXPECT_EQ(0u, ShimDrainWorkItems());
+}
+
+TEST_F(ReadTest, ASynchronousCachedReadWaitsOnlyOnItsCallersThread)
+{
+    PBLORGFS_STATISTICS stats = BlorgStatisticsForCurrentProcessor();
+    const ULONG64 async = stats->ReadsCachedAsync;
+
+    ShimForceNextCcCopyReadMiss();
+
+    ReadRequest* own = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    own->Irp.Flags |= IRP_SYNCHRONOUS_API;
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgRead, Volume, &own->Irp));
+    EXPECT_EQ(async, stats->ReadsCachedAsync);
+
+    ReadRequest* posted = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    posted->Irp.Flags |= IRP_SYNCHRONOUS_API;
+    posted->Irp.Tail.Overlay.DriverContext[0] = C_CAST(PVOID, C_CAST(ULONG_PTR, IRP_CONTEXT_FLAG_WAIT));
+    ASSERT_EQ(STATUS_PENDING, BlorgFsdPostRequest(&posted->Irp));
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, posted->Irp.CompletionCount);
+    EXPECT_EQ(async + 1, stats->ReadsCachedAsync) << "the miss was still armed, and the worker waited it out";
 }
 
 TEST_F(ReadTest, DirectFetchThatFailsToIssueSettlesItsOwnAccounting)
@@ -457,9 +523,9 @@ TEST_F(ReadTest, DirectFetchThatFailsToIssueSettlesItsOwnAccounting)
     ASSERT_EQ(nullptr, req->Irp.MdlAddress)
         << "this test needs the issue to fail synchronously, which a null MDL guarantees";
 
-    NTSTATUS status = BlorgRead(Volume, &req->Irp);
-
-    ASSERT_NE(STATUS_PENDING, status)
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &req->Irp));
+    ASSERT_EQ(1u, req->Irp.CompletionCount);
+    ASSERT_FALSE(NT_SUCCESS(req->Irp.IoStatus.Status))
         << "a null target MDL must be refused by the client, not issued";
 
     Drain();
@@ -504,7 +570,7 @@ protected:
         ReadRequest* req = PrepareRead(fcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, buffer);
 
         IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
-        EXPECT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+        EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &req->Irp));
         IoSetTopLevelIrp(nullptr);
 
         return req;
@@ -523,6 +589,28 @@ protected:
         BLORGFS_STATISTICS_RESPONSE response;
         BlorgStatisticsQuery(&response);
         return response.Totals.ReadsHeld;
+    }
+
+    ULONG OnTheLink()
+    {
+        BLORGFS_STATISTICS_RESPONSE response;
+        BlorgStatisticsQuery(&response);
+        return C_CAST(ULONG, response.FetchesActive);
+    }
+
+    VOID Fault(ULONG Count)
+    {
+        static const SANDBOX_STEP script[] =
+        {
+            DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+        };
+        SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+        for (ULONG i = 0; i < Count; i++)
+        {
+            ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+            EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &fault->Irp));
+        }
     }
 
     PFCB CopyFcb = nullptr;
@@ -591,6 +679,92 @@ TEST_F(ReadFairTest, AResetCountsWhatIsOnTheLinkInTheWindowItStarts)
     EXPECT_EQ(3u, response.Totals.FetchesCompleted + response.Totals.FetchesFailed);
 }
 
+TEST_F(ReadFairTest, AHeldReadIsSentByTheCompletionThatReleasesIt)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ"),
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    ReadRequest* first = ReadAhead(CopyFcb, NewBuffer(4));
+    ReadRequest* held = PrepareRead(CopyFcb, kFileSize - 4, 8, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(8));
+
+    IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &held->Irp));
+    IoSetTopLevelIrp(nullptr);
+    ASSERT_EQ(1ull, Held());
+
+    SandboxDrainCompletions();
+    SandboxDrainCompletions();
+
+    EXPECT_EQ(0u, ShimPendingWorkItems());
+    EXPECT_EQ(1, first->Irp.CompletionCount);
+    EXPECT_EQ(1, held->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, held->Irp.IoStatus.Status);
+    EXPECT_EQ(4u, held->Irp.IoStatus.Information);
+    EXPECT_EQ(1u, SandboxSocketsCreated()) << "the finished fetch's connection was not reused";
+}
+
+TEST_F(ReadFairTest, AHeldReadReleasedWithNoConnectionPooledStillGoesOut)
+{
+    static const SANDBOX_STEP failing[] =
+    {
+        { SandboxStepFail, nullptr, 0, STATUS_CONNECTION_RESET, FALSE }
+    };
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+
+    SandboxSetPeerScript(failing, RTL_NUMBER_OF(failing));
+    ReadRequest* first = ReadAhead(CopyFcb, NewBuffer(4));
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+    ReadRequest* held = ReadAhead(CopyFcb, NewBuffer(4));
+    ASSERT_EQ(1ull, Held());
+
+    SandboxDrainCompletions();
+
+    EXPECT_EQ(1, first->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_CONNECTION_RESET, first->Irp.IoStatus.Status);
+    EXPECT_EQ(1u, ShimPendingWorkItems());
+
+    Settle();
+
+    EXPECT_EQ(1, held->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, held->Irp.IoStatus.Status);
+    EXPECT_EQ(2u, SandboxSocketsCreated());
+}
+
+TEST_F(ReadFairTest, AHeldReadReleasedOnAShortStackGoesThroughAWorker)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ"),
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    ReadRequest* first = ReadAhead(CopyFcb, NewBuffer(4));
+    ReadRequest* held = ReadAhead(CopyFcb, NewBuffer(4));
+    ASSERT_EQ(1ull, Held());
+
+    ShimSetRemainingStack((PAGE_SIZE * 3) - 1);
+    SandboxDrainCompletions();
+    SandboxDrainCompletions();
+    ShimSetRemainingStack(PAGE_SIZE * 6);
+
+    EXPECT_EQ(1, first->Irp.CompletionCount);
+    EXPECT_EQ(0, held->Irp.CompletionCount);
+    EXPECT_EQ(1u, ShimPendingWorkItems());
+
+    Settle();
+
+    EXPECT_EQ(1, held->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, held->Irp.IoStatus.Status);
+}
+
 TEST_F(ReadFairTest, ReadAheadThatFailsToIssueGivesItsBytesBack)
 {
     static const SANDBOX_STEP script[] =
@@ -604,8 +778,9 @@ TEST_F(ReadFairTest, ReadAheadThatFailsToIssueGivesItsBytesBack)
     ReadRequest* failed = PrepareRead(CopyFcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE);
 
     IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
-    EXPECT_NE(STATUS_PENDING, BlorgRead(Volume, &failed->Irp));
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &failed->Irp));
     IoSetTopLevelIrp(nullptr);
+    ASSERT_EQ(1u, failed->Irp.CompletionCount) << "this read was to fail to issue";
 
     ReadRequest* first = ReadAhead(Fcb, NewBuffer(4));
     ReadRequest* second = ReadAhead(Fcb, NewBuffer(4));
@@ -743,7 +918,7 @@ TEST_F(ReadFairTest, DemandFaultIsNeverHeld)
     ReadRequest* readAhead = ReadAhead(CopyFcb, NewBuffer(4));
 
     ReadRequest* fault = PrepareRead(CopyFcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
-    ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &fault->Irp));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &fault->Irp));
 
     EXPECT_EQ(2u, SandboxSocketsCreated())
         << "a fault with an application blocked on it was held behind read-ahead";
@@ -778,7 +953,7 @@ TEST_F(ReadFairTest, AFileWhoseLastFetchSettlesGetsItsHeldReadPastTheBudget)
     SandboxSetPeerScript(stalled, RTL_NUMBER_OF(stalled));
 
     ReadRequest* fault = PrepareRead(Fcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
-    ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &fault->Irp));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &fault->Irp));
 
     SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
 
@@ -810,14 +985,14 @@ TEST_F(ReadFairTest, DemandPastTheFetchLimitWaitsForAFetchToSettle)
 
     std::vector<ReadRequest*> faults;
 
-    for (ULONG i = 0; i <= READ_FAIR_MAX_FETCHES; i++)
+    for (ULONG i = 0; i <= READ_FAIR_FETCHES; i++)
     {
         ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
-        ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &fault->Irp));
+        ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &fault->Irp));
         faults.push_back(fault);
     }
 
-    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_MAX_FETCHES), SandboxSocketsCreated())
+    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), SandboxSocketsCreated())
         << "a fault past the fetch limit went to the network";
     EXPECT_EQ(0ull, Held())
         << "a fault waiting for the fetch limit was counted as held read-ahead";
@@ -842,20 +1017,21 @@ TEST_F(ReadFairTest, DemandPastTheFetchLimitWithoutAWorkItemFailsRatherThanGoing
 
     std::vector<ReadRequest*> faults;
 
-    for (ULONG i = 0; i < READ_FAIR_MAX_FETCHES; i++)
+    for (ULONG i = 0; i < READ_FAIR_FETCHES; i++)
     {
         ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
-        ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &fault->Irp));
+        ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &fault->Irp));
         faults.push_back(fault);
     }
 
     ShimFailNextWorkItem();
 
-    ReadRequest* over = PrepareRead(Fcb, READ_FAIR_MAX_FETCHES * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+    ReadRequest* over = PrepareRead(Fcb, READ_FAIR_FETCHES * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
 
-    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgRead(Volume, &over->Irp));
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &over->Irp));
     EXPECT_EQ(1, over->Irp.CompletionCount);
-    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_MAX_FETCHES), SandboxSocketsCreated())
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, over->Irp.IoStatus.Status);
+    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), SandboxSocketsCreated())
         << "a fault with nothing to wait on went to the network past the fetch limit";
 
     Settle();
@@ -867,7 +1043,29 @@ TEST_F(ReadFairTest, DemandPastTheFetchLimitWithoutAWorkItemFailsRatherThanGoing
     }
 }
 
-TEST_F(ReadFairTest, WaitingDemandGoesAheadOfHeldReadAhead)
+TEST_F(ReadFairTest, OneFileAtTheFetchLimitDoesNotHoldAnother)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    Fault(READ_FAIR_FETCHES + 1);
+    ASSERT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), SandboxSocketsCreated());
+
+    ReadRequest* player = ReadAhead(CopyFcb, NewBuffer(4));
+
+    EXPECT_EQ(READ_FAIR_FETCHES + 1u, SandboxSocketsCreated())
+        << "the player's only read waited behind another file's";
+
+    Settle();
+
+    EXPECT_EQ(1, player->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, player->Irp.IoStatus.Status);
+}
+
+TEST_F(ReadFairTest, WaitingFetchesTakeFairTurnsAtTheLimit)
 {
     static const SANDBOX_STEP script[] =
     {
@@ -878,44 +1076,144 @@ TEST_F(ReadFairTest, WaitingDemandGoesAheadOfHeldReadAhead)
         { SandboxStepStall, nullptr, 0, STATUS_SUCCESS, FALSE },
         DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
     };
-    SandboxSetPeerScript(stalled, RTL_NUMBER_OF(stalled));
 
-    for (ULONG i = 0; i + 1 < READ_FAIR_MAX_FETCHES; i++)
+    global.ReadFairBudget = 1024;
+
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+    ReadRequest* quick = ReadAhead(CopyFcb, NewBuffer(4));
+
+    SandboxSetPeerScript(stalled, RTL_NUMBER_OF(stalled));
+    ReadAhead(CopyFcb, NewBuffer(4));
+
+    for (ULONG i = 0; i < READ_FAIR_FETCHES - 2; i++)
     {
         ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
-        ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &fault->Irp));
+        ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &fault->Irp));
     }
 
     SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+    ASSERT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), OnTheLink());
 
-    ReadRequest* last = PrepareRead(Fcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
-    ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &last->Irp));
+    ReadRequest* waiting = PrepareRead(Fcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &waiting->Irp));
 
     ReadRequest* readAhead = ReadAhead(CopyFcb, NewBuffer(4));
-
-    unsigned char* waitingBuffer = NewBuffer(4);
-    ReadRequest* waiting = PrepareRead(Fcb, 4, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, waitingBuffer);
-    ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &waiting->Irp));
-
-    ASSERT_EQ(C_CAST(ULONG, READ_FAIR_MAX_FETCHES), SandboxSocketsCreated());
+    ASSERT_EQ(C_CAST(ULONG, READ_FAIR_FETCHES), OnTheLink());
 
     SandboxDrainCompletions();
-    ASSERT_EQ(1, last->Irp.CompletionCount);
+    ASSERT_EQ(1, quick->Irp.CompletionCount);
+    ASSERT_EQ(0, waiting->Irp.CompletionCount);
     ShimDrainWorkItems();
-    SandboxDrainCompletions();
+    SandboxDrainAcquires();
+    SandboxCompleteOne();
 
-    EXPECT_EQ(1, waiting->Irp.CompletionCount)
-        << "the slot a settled fetch freed did not go to the waiting fault";
-    EXPECT_EQ(STATUS_SUCCESS, waiting->Irp.IoStatus.Status);
-    EXPECT_EQ(0, memcmp(waitingBuffer, "WXYZ", 4));
-    EXPECT_EQ(0, readAhead->Irp.CompletionCount)
-        << "read-ahead took the freed slot ahead of a fault an application is blocked on";
+    EXPECT_EQ(1, readAhead->Irp.CompletionCount);
+    EXPECT_EQ(0, waiting->Irp.CompletionCount)
+        << "the busy file's fault went ahead of a file that had fetched less";
 
     SandboxResumeStalled();
     Settle();
 
-    EXPECT_EQ(1, readAhead->Irp.CompletionCount);
-    EXPECT_EQ(STATUS_SUCCESS, readAhead->Irp.IoStatus.Status);
+    EXPECT_EQ(1, waiting->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, waiting->Irp.IoStatus.Status);
+}
+
+TEST_F(ReadFairTest, DemandDoesNotQueueBehindAnotherFilesFaults)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    static const SANDBOX_STEP stalled[] =
+    {
+        { SandboxStepStall, nullptr, 0, STATUS_SUCCESS, FALSE },
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+
+    std::vector<ReadRequest*> faults;
+
+    SandboxSetPeerScript(stalled, RTL_NUMBER_OF(stalled));
+
+    for (ULONG i = 0; i < READ_FAIR_FETCHES + 2; i++)
+    {
+        ReadRequest* fault = PrepareRead(Fcb, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+        ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &fault->Irp));
+        faults.push_back(fault);
+    }
+
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    ReadRequest* first = PrepareRead(CopyFcb, 0, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+    ReadRequest* second = PrepareRead(CopyFcb, 4, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &first->Irp));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &second->Irp));
+    ASSERT_EQ(READ_FAIR_FETCHES + 1u, OnTheLink());
+
+    SandboxDrainCompletions();
+    ASSERT_EQ(1, first->Irp.CompletionCount);
+    ShimDrainWorkItems();
+    SandboxDrainCompletions();
+
+    EXPECT_EQ(1, second->Irp.CompletionCount)
+        << "a file with nothing in flight waited behind another file's faults";
+    EXPECT_EQ(STATUS_SUCCESS, second->Irp.IoStatus.Status);
+
+    SandboxResumeStalled();
+    Settle();
+
+    for (ReadRequest* fault : faults)
+    {
+        EXPECT_EQ(1, fault->Irp.CompletionCount);
+        EXPECT_EQ(STATUS_SUCCESS, fault->Irp.IoStatus.Status);
+    }
+}
+
+TEST_F(ReadFairTest, FirstFetchesStopAtTheMost)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    PFCB files[READ_FAIR_MAX_FETCHES + 1] = {};
+    std::vector<ReadRequest*> reads;
+
+    for (PFCB& file : files)
+    {
+        UNICODE_STRING name = Path(L"\\media\\small.bin");
+        ASSERT_EQ(STATUS_SUCCESS,
+            BlorgCreateFCB(&file, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, kFileSize));
+        InitializeListHead(&file->Links);
+        reads.push_back(ReadAhead(file, NewBuffer(4)));
+    }
+
+    EXPECT_EQ(C_CAST(ULONG, READ_FAIR_MAX_FETCHES), OnTheLink());
+
+    Settle();
+
+    for (ReadRequest* read : reads)
+    {
+        EXPECT_EQ(1, read->Irp.CompletionCount);
+    }
+
+    for (PFCB file : files)
+    {
+        BlorgFreeFileContext(file, Volume);
+    }
+}
+
+TEST_F(ReadFairTest, TheFetchLimitIsTheOneConfigured)
+{
+    for (ULONG limit : { 1ul, C_CAST(ULONG, READ_FAIR_MAX_FETCHES) })
+    {
+        global.ReadFairFetches = limit;
+        Fault(limit + 1);
+
+        EXPECT_EQ(limit, OnTheLink());
+
+        Settle();
+    }
 }
 
 TEST_F(ReadTest, FastIoGateAllowsOnlyFileReads)
@@ -952,12 +1250,12 @@ TEST_F(ReadTest, CacheManagerCallbacksBalanceResourcesAndTopLevelIrp)
 
 TEST_F(ReadTest, FastIoReadCountsOnlyHandledReads)
 {
-    FILE_OBJECT file = {};
+    FILE_OBJECT& file = PrepareRead(Fcb, 0, 0, 0)->FileObject;
     LARGE_INTEGER offset = {};
     IO_STATUS_BLOCK status = {};
     unsigned char buffer[64] = {};
 
-    file.FsContext = Fcb;
+    file.PrivateCacheMap = &file;
 
     const ULONG64 samples = BlorgStatisticsForCurrentProcessor()->UserReadSamples;
     const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
@@ -973,7 +1271,7 @@ TEST_F(ReadTest, FastIoReadCountsOnlyHandledReads)
     EXPECT_NE(0, completed);
 
     ShimForceNextCcCopyReadMiss();
-    EXPECT_FALSE(BlorgFastIoRead(&file, &offset, sizeof(buffer), TRUE, 0, buffer, &status, Volume));
+    EXPECT_FALSE(BlorgFastIoRead(&file, &offset, sizeof(buffer), FALSE, 0, buffer, &status, Volume));
     EXPECT_EQ(samples + 1, BlorgStatisticsForCurrentProcessor()->UserReadSamples);
     EXPECT_EQ(consumed + sizeof(buffer), Fcb->ReadAheadConsumedBytes);
     EXPECT_EQ(completed, Fcb->ReadIdleLastEndQpc);
@@ -993,7 +1291,7 @@ TEST_F(ReadTest, ANonPagingUncachedReadLocksItsBufferAndIssuesInline)
     req->Irp.UserBuffer = buffer;
     req->FileObject.Flags = FO_SYNCHRONOUS_IO;
 
-    ASSERT_EQ(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &req->Irp));
 
     Drain();
 
@@ -1044,9 +1342,7 @@ protected:
     {
         ReadRequest* req = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
 
-        EXPECT_EQ(STATUS_SUCCESS, BlorgRead(Volume, &req->Irp));
-
-        req->FileObject.PrivateCacheMap = &req->Ccb;
+        EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgRead, Volume, &req->Irp));
 
         return req;
     }
@@ -1138,6 +1434,50 @@ TEST_F(ReadAheadHandleTest, AShrinkVotedOnOneHandleHalvesThatHandlesOwnGranule)
     EXPECT_EQ(READ_AHEAD_MAX_GRANULARITY, ShimReadAheadGranularity(&copy->FileObject));
 }
 
+TEST_F(ReadAheadHandleTest, ACloseLeavesTheCacheMapToAReadStillUsingIt)
+{
+    ReadRequest* handle = OpenHandle();
+    Fcb->UncleanCount = 1;
+
+    ShimForceNextCcCopyReadMiss();
+    ReadRequest* late = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    late->Stack.FileObject = &handle->FileObject;
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &late->Irp));
+
+    ReadRequest* cleanup = PrepareRead(Fcb, 0, 0, 0);
+    cleanup->Stack.MajorFunction = IRP_MJ_CLEANUP;
+    cleanup->Stack.FileObject = &handle->FileObject;
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCleanup, Volume, &cleanup->Irp));
+    EXPECT_NE(nullptr, handle->FileObject.PrivateCacheMap);
+
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, late->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, late->Irp.IoStatus.Status);
+    EXPECT_EQ(nullptr, handle->FileObject.PrivateCacheMap);
+}
+
+TEST_F(ReadAheadHandleTest, AReadReleasedAfterCleanupIsRefusedACacheMap)
+{
+    Fcb->UncleanCount = 1;
+
+    ShimForceNextOplockCheck(STATUS_PENDING);
+    ReadRequest* parked = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &parked->Irp));
+
+    ReadRequest* cleanup = PrepareRead(Fcb, 0, 0, 0);
+    cleanup->Stack.MajorFunction = IRP_MJ_CLEANUP;
+    cleanup->Stack.FileObject = &parked->FileObject;
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCleanup, Volume, &cleanup->Irp));
+
+    ShimAcknowledgeOplockBreak();
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, parked->Irp.CompletionCount);
+    EXPECT_EQ(STATUS_FILE_CLOSED, parked->Irp.IoStatus.Status);
+    EXPECT_EQ(nullptr, parked->FileObject.PrivateCacheMap);
+}
+
 class ReadAdaptTest : public ReadAheadHandleTest
 {
 protected:
@@ -1170,10 +1510,8 @@ protected:
         ReadRequest* req = PrepareRead(Fcb, 0, PAGE_SIZE, 0, 0, NewBuffer(PAGE_SIZE));
         req->Stack.FileObject = &Handle;
 
-        ASSERT_EQ(STATUS_SUCCESS, BlorgRead(Volume, &req->Irp));
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgRead, Volume, &req->Irp));
         ASSERT_EQ(kGranule, ShimReadAheadGranularity(&Handle));
-
-        Handle.PrivateCacheMap = &Handle;
     }
 
     void ReadAhead(ULONG count, ULONG length, ULONG64 gap)
@@ -1185,7 +1523,8 @@ protected:
             ReadRequest* req = PrepareRead(Fcb, NextOffset, length, IRP_PAGING_IO | IRP_NOCACHE);
             req->Stack.FileObject = &Handle;
 
-            EXPECT_NE(STATUS_PENDING, BlorgRead(Volume, &req->Irp));
+            ShimCallDriver(BlorgRead, Volume, &req->Irp);
+            EXPECT_EQ(1u, req->Irp.CompletionCount);
 
             NextOffset += length;
         }

@@ -153,6 +153,8 @@ TEST_F(DispatchStressTest, ManyThreadsOpenAndCloseWithoutLosingCounts)
     const int kThreads = 64;
     const int kIterationsPerThread = 2000;
 
+    KmSetLockIdRecycling(1);
+
     ThreadArg args[kThreads];
     HANDLE handles[kThreads];
 
@@ -177,6 +179,8 @@ TEST_F(DispatchStressTest, ManyThreadsOpenAndCloseWithoutLosingCounts)
     {
         CloseHandle(handles[i]);
     }
+
+    KmSetLockIdRecycling(0);
 
     PFCB fcb = (PFCB)node;
 
