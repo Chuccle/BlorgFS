@@ -14,6 +14,7 @@
 #include "IoShim.h"
 #include "FileInfoShim.h"
 #include "DispatchModel.h"
+#include "DriverModel.h"
 #include "DiskCacheModel.h"
 #include "RegistryModel.h"
 #include "WskModel.h"

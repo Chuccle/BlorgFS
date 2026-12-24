@@ -34,7 +34,7 @@
 .PARAMETER RemoteHost
     If passed, overrides Parameters\RemoteHost (REG_SZ) -- the backend hostname/IP the
     driver's HTTP client connects to and sends as the Host header. BlorgFS.inf already
-    seeds this with its compiled-in default (blorgfs.blorg.lan); only pass this to point
+    seeds this with its compiled-in default (10.0.50.17); only pass this to point
     at something else (e.g. a different dev backend).
 
 .PARAMETER TlsEnabled
