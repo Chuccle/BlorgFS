@@ -59,6 +59,7 @@ typedef enum _SHIM_CC_ASYNC
 //
 VOID ShimForceNextOplockCheck(NTSTATUS Status);
 VOID ShimForceNextOplockHandleBreak(NTSTATUS Status);
+BOOLEAN ShimOplockParked(VOID);
 VOID ShimAcknowledgeOplockBreak(VOID);
 VOID ShimForceNextOplockRequestExclusive(VOID);
 VOID ShimRefuseNextOplockRequest(VOID);

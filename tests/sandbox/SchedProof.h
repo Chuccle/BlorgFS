@@ -9,7 +9,9 @@ extern "C" {
 
 //
 // Whether the teardown under proof has returned. One plain variable, so that
-// race detection covers it.
+// race detection covers it. Marking it also has the model report any thread
+// that takes a spin lock afterwards: a loop the teardown should have waited
+// for touches nothing else on its way out.
 //
 struct Gone
 {
@@ -20,6 +22,7 @@ struct Gone
     {
         KmSchedNoteAccess(&Marked, 1);
         Marked = 1;
+        KmRetireLocks();
     }
 
     void Use()
@@ -35,11 +38,15 @@ struct Gone
 // and race detection. It must exhaust, with no deadlock and no race. ASSERT
 // on the deadlock, as an abandoned replay leaves state behind it.
 //
-inline void Prove(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
+// LocksOnly drops the steps for single accesses. It is for a proof that is
+// past exhausting with them, of a protocol whose every access is under one
+// lock.
+//
+inline void Prove(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context, bool LocksOnly = false)
 {
-    const int cap = 1000000;
+    const int cap = 2000000;
 
-    KmSchedSetAtomicYields(1);
+    KmSchedSetAtomicYields(LocksOnly ? 0 : 1);
     KmSchedSetWeakMemory(1);
     KmSchedSetReduction(1);
     KmSchedSetRaceDetection(1);

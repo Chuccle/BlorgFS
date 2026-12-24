@@ -704,8 +704,22 @@ static void KmSpinLockSharedClaim(void* Context)
     ((KM_LOCK*)Context)->SchedState++;
 }
 
+static int LocksRetired = 0;
+static int LocksRetiredBy = -1;
+
+void KmRetireLocks(void)
+{
+    LocksRetired = 1;
+    LocksRetiredBy = KmSchedSelfIndex();
+}
+
 unsigned char KmAcquireLock(KM_LOCK* Lock)
 {
+    if (LocksRetired && KmSchedSelfIndex() >= 0 && KmSchedSelfIndex() != LocksRetiredBy)
+    {
+        KmReportViolation(KmViolationLifetime, "%s taken after the teardown that waits for its last user returned", Lock->Name);
+    }
+
     KmSchedAtomicYield();
 
     KmRequireIrqlAtMost(KM_DISPATCH_LEVEL, "KeAcquireSpinLock");
@@ -1280,6 +1294,7 @@ void KmReset(void)
     KmResetClock();
     KmResetObjects();
     KmResetLockOrder();
+    LocksRetired = 0;
 
     ExpectedViolation = KmViolationNone;
     RecordedViolation = KmViolationNone;

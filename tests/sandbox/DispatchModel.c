@@ -390,7 +390,7 @@ VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 // answer. STATUS_PENDING means it took the IRP: it calls the driver's
 // PostIrp routine, parks the IRP and hands it back through the completion
 // routine once the holder acknowledges the break
-// (ShimAcknowledgeOplockBreak).
+// (ShimAcknowledgeOplockBreak), which it may do before the check returns.
 //
 static volatile LONG OplockForcedStatus = STATUS_SUCCESS;
 static volatile LONG OplockForcedHandleBreak = STATUS_SUCCESS;
@@ -412,8 +412,17 @@ VOID ShimForceNextOplockHandleBreak(NTSTATUS Status)
     InterlockedExchange(&OplockForcedHandleBreak, Status);
 }
 
+BOOLEAN ShimOplockParked(VOID)
+{
+    KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 0);
+
+    return NULL != OplockParked.Irp;
+}
+
 VOID ShimAcknowledgeOplockBreak(VOID)
 {
+    KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
+
     PIRP irp = OplockParked.Irp;
 
     OplockParked.Irp = NULL;
@@ -427,9 +436,13 @@ static NTSTATUS OplockAnswer(NTSTATUS Status, PIRP Irp, PVOID Context,
     if (STATUS_PENDING == Status)
     {
         PostIrp(Context, Irp);
+
+        KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
         OplockParked.Irp = Irp;
         OplockParked.Context = Context;
         OplockParked.Complete = Complete;
+
+        KmSchedYield();
     }
 
     return Status;

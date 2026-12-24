@@ -88,6 +88,12 @@
 #define KM_SCHED_MAX_DEPTH   4096
 
 //
+// How often a thread may poll once its run has deadlocked, before the poll is
+// reported instead of kept waiting on.
+//
+#define KM_SCHED_ABANDONED_POLLS 64
+
+//
 // Distinct from -1 ("nothing can run") so a spawned-but-not-yet-run
 // thread keeps waiting instead of exiting.
 //
@@ -115,6 +121,10 @@ typedef struct __declspec(align(64)) _KM_SCHED_THREAD
     KM_SCHED_PREDICATE Predicate;
     void* PredicateContext;
     const char* Waiting;
+    int Ready;   // Blocked, and the condition holds at this choice
+
+    int Polls;   // Not 0: has slept between looks in this run (KmSchedDelay)
+    int Changed; // Another thread has since run a step that may show in the next look
 } KM_SCHED_THREAD;
 
 static KM_SCHED_THREAD Threads[KM_SCHED_MAX_THREADS];
@@ -583,6 +593,12 @@ static int Pruned = 0;
 //
 static int SleeperCheck = 0;
 static KM_FOOTPRINT SleeperFootprint;
+
+//
+// What each thread that polls has touched since it last slept: what it
+// looks at (KmSchedDelay).
+//
+static KM_FOOTPRINT Looked[KM_SCHED_MAX_THREADS];
 
 //
 // One footprint report per exploration: once one is known to be wrong,
@@ -1542,14 +1558,8 @@ static void RefreshRunnable(void)
 
     for (int i = 0; i < ThreadCount; ++i)
     {
-        if (Threads[i].State == KmSchedBlocked && Threads[i].Predicate &&
-            Threads[i].Predicate(Threads[i].PredicateContext))
-        {
-            Threads[i].State = KmSchedRunnable;
-            Threads[i].Predicate = NULL;
-            Threads[i].Waiting = NULL;
-            BlockedCount--;
-        }
+        Threads[i].Ready = Threads[i].State == KmSchedBlocked && Threads[i].Predicate &&
+            Threads[i].Predicate(Threads[i].PredicateContext);
     }
 
     Current = stepping;
@@ -1811,12 +1821,14 @@ static int ChooseNext(void)
 
     for (int i = 0; i < ThreadCount; ++i)
     {
-        if (Threads[i].State == KmSchedRunnable)
+        const int ready = Threads[i].State == KmSchedBlocked && Threads[i].Ready;
+
+        if (Threads[i].State == KmSchedRunnable || ready)
         {
             runnable[count++] = i;
         }
 
-        snapshot |= (unsigned short)((unsigned)Threads[i].State << (2 * i));
+        snapshot |= (unsigned short)((ready ? 3u : (unsigned)Threads[i].State) << (2 * i));
     }
 
     if (RandomMode && !Abandoned && count > 0)
@@ -2026,6 +2038,50 @@ static int ChooseNext(void)
 }
 
 //
+// Shows the step that just ended to every thread that polls. Without the
+// reduction there are no footprints to compare, so every step counts.
+//
+static void NoteStepForPollers(void)
+{
+    for (int t = 0; t < ThreadCount; ++t)
+    {
+        if (!Threads[t].Polls)
+        {
+            continue;
+        }
+
+        if (t == Current)
+        {
+            FootprintMerge(&Looked[t], &Step);
+        }
+        else if (!Reduction || FootprintsConflict(&Looked[t], &Step))
+        {
+            Threads[t].Changed = 1;
+        }
+    }
+}
+
+static int TakeStep(void)
+{
+    if (Current >= 0)
+    {
+        NoteStepForPollers();
+    }
+
+    const int next = ChooseNext();
+
+    if (next >= 0 && Threads[next].State == KmSchedBlocked)
+    {
+        Threads[next].State = KmSchedRunnable;
+        Threads[next].Predicate = NULL;
+        Threads[next].Waiting = NULL;
+        BlockedCount--;
+    }
+
+    return next;
+}
+
+//
 // Hands the baton on. The caller is the current runner; on return either
 // the baton is back (Current == Me, possibly immediately) or nothing can
 // run (Current == -1). One SwitchToFiber per actual handoff -- tens of
@@ -2052,7 +2108,7 @@ static void HandOff(int Blocking, KM_SCHED_PREDICATE Predicate, void* PredicateC
         BlockedCount++;
     }
 
-    Current = ChooseNext();
+    Current = TakeStep();
 
     if (Current != me && Current >= 0)
     {
@@ -2068,6 +2124,43 @@ void KmSchedYield(void)
     }
 
     HandOff(0, NULL, NULL, NULL);
+}
+
+static int HasChanged(void* Context)
+{
+    return ((const KM_SCHED_THREAD*)Context)->Changed;
+}
+
+void KmSchedDelay(void)
+{
+    const int me = KmSchedSelfIndex();
+
+    if (me < 0 || !Active)
+    {
+        return;
+    }
+
+    if (Abandoned && ++Threads[me].Polls > KM_SCHED_ABANDONED_POLLS)
+    {
+        KmReportViolation(KmViolationLifetime, "a poll that nothing left can satisfy");
+    }
+
+    if (!Threads[me].Polls || Threads[me].Changed || Abandoned)
+    {
+        HandOff(0, NULL, NULL, NULL);
+    }
+    else
+    {
+        HandOff(1, HasChanged, &Threads[me], "something it polls to change");
+    }
+
+    if (!Threads[me].Polls)
+    {
+        Threads[me].Polls = 1;
+    }
+
+    Threads[me].Changed = 0;
+    memset(&Looked[me], 0, sizeof(Looked[me]));
 }
 
 void KmSchedWaitUntilClaim(KM_SCHED_PREDICATE Predicate, void* PredicateContext,
@@ -2168,7 +2261,7 @@ void CALLBACK FiberTrampoline(PVOID Parameter)
         Threads[me].Routine(Threads[me].Context);
 
         Threads[me].State = KmSchedDone;
-        Current = ChooseNext();
+        Current = TakeStep();
 
         if (Current >= 0)
         {
@@ -2206,6 +2299,9 @@ void KmSchedSpawn(KM_SCHED_BODY Routine, void* Context)
     Threads[index].State = KmSchedRunnable;
     Threads[index].Predicate = NULL;
     Threads[index].Waiting = NULL;
+    Threads[index].Polls = 0;
+    Threads[index].Changed = 0;
+    Threads[index].Ready = 0;
 }
 
 //
@@ -2263,7 +2359,7 @@ static void RunOnce(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
 
     Setup(Context);
 
-    Current = ChooseNext();
+    Current = TakeStep();
 
     if (Current >= 0)
     {

@@ -702,23 +702,23 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLA
 
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeDelayExecutionThread");
 
-    ShimDrainWorkItems();
-
-    LONGLONG hundredNs = Interval ? -Interval->QuadPart : 0;
-    DWORD milliseconds = (DWORD)(hundredNs / 10000);
-
-    if (KmSchedActive())
+    if (0 <= KmSchedSelfIndex())
     {
         //
         // A delay is precisely when the kernel may run anyone, so under
         // the executor it is a scheduling point: hand another modelled
-        // thread the baton. Virtual time makes the duration irrelevant,
-        // and the drain above already ran whatever the waiter needed.
+        // thread the baton. Virtual time makes the duration irrelevant. A
+        // proof that polls runs a worker thread of its own, which is where
+        // the work items above go.
         //
-        (void)milliseconds;
-        KmSchedYield();
+        KmSchedDelay();
         return STATUS_SUCCESS;
     }
+
+    ShimDrainWorkItems();
+
+    LONGLONG hundredNs = Interval ? -Interval->QuadPart : 0;
+    DWORD milliseconds = (DWORD)(hundredNs / 10000);
 
     Sleep(milliseconds ? milliseconds : 1);
 

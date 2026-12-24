@@ -155,6 +155,14 @@ typedef struct _KM_LOCK
 
 void KmInitializeLock(KM_LOCK* Lock, const char* Name);
 unsigned char KmAcquireLock(KM_LOCK* Lock);
+
+//
+// Says the calling thread has just waited for the last of the driver's work,
+// as unload does. Another modelled thread that takes a spin lock from here to
+// the next KmReset is work it did not wait for.
+//
+void KmRetireLocks(void);
+
 void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql);
 
 //

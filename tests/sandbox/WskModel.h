@@ -160,6 +160,7 @@ typedef struct _WSK_MODEL_BEHAVIOUR
 VOID WskModelSetSendBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour);
 VOID WskModelSetReceiveBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour);
 VOID WskModelSetConnectBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour);
+VOID WskModelSetCompletionIrql(KIRQL Irql);
 
 //
 // Snapshot of the bytes most recently handed to WskSend, captured at issue
