@@ -33,6 +33,16 @@ PBLORGFS_STATISTICS BlorgStatisticsForCurrentProcessor(VOID)
 }
 
 //
+// Any size of machine.
+//
+MM_SYSTEMSIZE MmQuerySystemSize(VOID)
+{
+    MM_SYSTEMSIZE size;
+
+    return size;
+}
+
+//
 // The receive the accumulator was offered for. It may write anywhere in what
 // it was given.
 //

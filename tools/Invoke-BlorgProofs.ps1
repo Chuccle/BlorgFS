@@ -168,7 +168,7 @@ function Test-Proof {
 
     if (-not ($output -match 'VERIFICATION SUCCESSFUL')) {
         'not verified'
-        $output | Where-Object { $_ -match 'FAILURE|error' } | Select-Object -First 10
+        $output | Where-Object { $_ -cmatch 'FAILURE|ERROR|error' } | Select-Object -First 10
         return
     }
 
