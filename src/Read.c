@@ -1468,6 +1468,60 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 }
 
 //
+// Gets a read's bytes from the disk cache or the server into its locked
+// buffer, waiting for neither. Valid is its length trimmed by Version. Marks
+// the IRP pending, so STATUS_PENDING means a completion owns it, and any other
+// status that none will and the caller completes it. PASSIVE_LEVEL.
+//
+static NTSTATUS ReadUncached(PIRP Irp, PFCB Fcb, const READ_FILE_VERSION* Version, ULONG Valid, BOOLEAN Speculative)
+{
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    const ULONG64 offset = C_CAST(ULONG64, irpSp->Parameters.Read.ByteOffset.QuadPart);
+    const ULONG length = irpSp->Parameters.Read.Length;
+
+    const NTSTATUS requestStatus = ReadPrepareFile(Fcb);
+
+    if (!NT_SUCCESS(requestStatus))
+    {
+        return requestStatus;
+    }
+
+    DISK_CACHE_KEY cacheKey;
+
+    BlorgDiskCacheNoteFile(Fcb->NonPaged, &Fcb->FullPath, C_CAST(ULONG64, Version->Size.QuadPart), Version->ModifiedTime, &cacheKey);
+
+    IoMarkIrpPending(Irp);
+
+    ULONG runs = 0;
+
+    if (BlorgDiskCacheRead(Irp, &cacheKey, Fcb->NonPaged->FileRequest, offset, length, Valid, &runs, ReadDiskComplete))
+    {
+        return STATUS_PENDING;
+    }
+
+    const NTSTATUS admitStatus = ReadFairAdmit(Irp, Valid, Speculative);
+
+    if (STATUS_SUCCESS != admitStatus)
+    {
+        return admitStatus;
+    }
+
+    if (0 != runs && ReadFromDiskCache(Irp, Fcb, &cacheKey, offset, length, Valid, runs))
+    {
+        return STATUS_PENDING;
+    }
+
+    const NTSTATUS fetchStatus = ReadIssueFetch(Irp, Valid);
+
+    if (STATUS_PENDING != fetchStatus)
+    {
+        ReadFairSettle(Irp);
+    }
+
+    return fetchStatus;
+}
+
+//
 // Counts a cached read whose bytes have been copied, and has the read-ahead
 // policy look at them. PASSIVE_LEVEL, with kernel APCs disabled.
 //
@@ -1535,17 +1589,18 @@ static BOOLEAN ReadCachedComplete(PVOID Context)
 
 //
 // Has the cache manager finish a cached read that missed, so no thread
-// waits for the pages. STATUS_PENDING means ReadCachedComplete owns the
-// IRP; anything else, that it never will, and the caller finishes the read.
+// waits for the pages. STATUS_PENDING means a completion owns the IRP;
+// anything else, that none ever will, and the caller completes it.
 //
 // TRUE from CcAsyncCopyRead means it has taken the read, and the completion
 // runs on another thread, possibly before the call returns. FALSE means it
-// has not, and the read is copied here, waiting. It accepts a locked MDL
+// has not, and the read is fetched into its own buffer as an uncached one is,
+// since a copy here would wait for the network. It accepts a locked MDL
 // and leaves it locked (measured, not documented), so the buffer is locked
 // here, in the requester's context, and unlocked with the IRP. It copies to
 // the locked pages' system address.
 //
-static NTSTATUS ReadCachedAsync(PIRP Irp, PFILE_OBJECT FileObject, PLARGE_INTEGER Offset, ULONG Length)
+static NTSTATUS ReadCachedAsync(PIRP Irp, PFCB Fcb, PFILE_OBJECT FileObject, PLARGE_INTEGER Offset, ULONG Length)
 {
     NT_ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql());
 
@@ -1573,27 +1628,33 @@ static NTSTATUS ReadCachedAsync(PIRP Irp, PFILE_OBJECT FileObject, PLARGE_INTEGE
 
     IoMarkIrpPending(Irp);
 
-    NTSTATUS result = STATUS_PENDING;
+    BOOLEAN taken = FALSE;
+    NTSTATUS result = STATUS_SUCCESS;
 
     __try
     {
-        if (!CcAsyncCopyRead(FileObject, Offset, Length, FALSE, buffer, &Irp->IoStatus, Irp->Tail.Overlay.Thread, &async->Cc))
-        {
-            CcCopyReadEx(FileObject, Offset, Length, TRUE, buffer, &Irp->IoStatus, Irp->Tail.Overlay.Thread);
-            result = Irp->IoStatus.Status;
-        }
+        taken = CcAsyncCopyRead(FileObject, Offset, Length, FALSE, buffer, &Irp->IoStatus, Irp->Tail.Overlay.Thread, &async->Cc);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
         result = GetExceptionCode();
     }
 
-    if (STATUS_PENDING != result)
+    if (taken)
     {
-        ExFreePool(async);
+        return STATUS_PENDING;
     }
 
-    return result;
+    ExFreePool(async);
+
+    if (!NT_SUCCESS(result))
+    {
+        return result;
+    }
+
+    const READ_FILE_VERSION version = ReadSnapshotFile(Fcb);
+
+    return ReadUncached(Irp, Fcb, &version, Length, FALSE);
 }
 
 //
@@ -1647,7 +1708,9 @@ static NTSTATUS ReadCachedAsync(PIRP Irp, PFILE_OBJECT FileObject, PLARGE_INTEGE
 // misses blocks in CcCopyReadEx on the caller's own thread. Any other, and
 // one on a system worker whoever asked, is finished by the cache manager when
 // its pages arrive (ReadCachedAsync), so no thread of anyone's is held for a
-// network round trip.
+// network round trip. An MDL read is the exception: CcMdlRead has no form that
+// does not wait, so it waits wherever it runs, and one an oplock break parked
+// runs on a system worker.
 //
 // Paging reads advance this reader's stream tracker and then go straight
 // to a direct fetch. Lookahead is Cc's alone: it reads ahead of the
@@ -1900,51 +1963,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             }
         }
 
-        const NTSTATUS requestStatus = ReadPrepareFile(fcb);
-
-        if (!NT_SUCCESS(requestStatus))
-        {
-            return requestStatus;
-        }
-
-        DISK_CACHE_KEY cacheKey;
-
-        BlorgDiskCacheNoteFile(
-            fcb->NonPaged,
-            &fcb->FullPath,
-            C_CAST(ULONG64, version.Size.QuadPart),
-            version.ModifiedTime,
-            &cacheKey);
-
-        IoMarkIrpPending(Irp);
-
-        ULONG runs = 0;
-
-        if (BlorgDiskCacheRead(Irp, &cacheKey, fcb->NonPaged->FileRequest, C_CAST(ULONG64, startingByte.QuadPart), bytesLength, realLength, &runs, ReadDiskComplete))
-        {
-            return STATUS_PENDING;
-        }
-
-        NTSTATUS admitStatus = ReadFairAdmit(Irp, realLength, speculative);
-
-        if (STATUS_SUCCESS != admitStatus)
-        {
-            return admitStatus;
-        }
-
-        if (0 != runs && ReadFromDiskCache(Irp, fcb, &cacheKey, C_CAST(ULONG64, startingByte.QuadPart), bytesLength, realLength, runs))
-        {
-            return STATUS_PENDING;
-        }
-
-        NTSTATUS fetchStatus = ReadIssueFetch(Irp, realLength);
-
-        if (STATUS_PENDING != fetchStatus)
-        {
-            ReadFairSettle(Irp);
-        }
-
-        return fetchStatus;
+        return ReadUncached(Irp, fcb, &version, realLength, speculative);
     }
 
     if (!IrpSp->FileObject->PrivateCacheMap)
@@ -1990,12 +2009,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
                 &Irp->IoStatus,
                 Irp->Tail.Overlay.Thread))
             {
-                result = ReadCachedAsync(Irp, IrpSp->FileObject, &startingByte, realLength);
-
-                if (STATUS_SUCCESS != result)
-                {
-                    return result;
-                }
+                return ReadCachedAsync(Irp, fcb, IrpSp->FileObject, &startingByte, realLength);
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)

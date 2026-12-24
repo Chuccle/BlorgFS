@@ -384,8 +384,11 @@ correct drift when you find it.
   detail — it occupies a worker for the whole duration.
 - **The driver has no request threads of its own, and no worker waits for the
   network.** A cached read that misses is finished by the cache manager
-  (`ReadCachedAsync`); every other fetch completes from its own completion.
-  Only a synchronous caller waits, on its own thread. `Fsp.c` posts to the
+  (`ReadCachedAsync`), or fetched into the caller's buffer if the cache manager
+  will not take it; every other fetch completes from its own completion.
+  Only a synchronous caller waits, on its own thread. The one exception is an
+  MDL read, because `CcMdlRead` always waits: one that an oplock break parked
+  waits on a worker. `Fsp.c` posts to the
   system's workers what cannot run where it is: a create or query whose lock
   is held, a request whose oplock break has finished, a read that arrived at
   raised IRQL. `Read.c` posts a held read only when its completion

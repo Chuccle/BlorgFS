@@ -584,23 +584,47 @@ TEST_F(ReadTest, APendedCachedReadThatFailsReportsTheFailure)
 }
 
 //
-// The two ways the cache manager does not take the read: it refuses, and the
-// copy is made waiting, or it raises. The IRP is completed by the dispatch
-// routine, once, and the callback never runs. Both were marked pending before
-// the call, so STATUS_PENDING is still what is returned.
+// The cache manager may refuse a read it is asked to finish. Copying it then
+// would wait for the network, here on the system worker an oplock break put it
+// on, so it is fetched into the caller's buffer instead.
 //
-TEST_F(ReadTest, ACachedReadTheCacheManagerDoesNotTakeIsCompletedInline)
+TEST_F(ReadTest, ACachedReadTheCacheManagerRefusesIsFetchedRatherThanWaitedFor)
 {
-    const ULONG64 consumed = Fcb->ReadAheadConsumedBytes;
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    PBLORGFS_STATISTICS stats = BlorgStatisticsForCurrentProcessor();
+    const ULONG64 reads = stats->UserFileReads;
+    const ULONG64 cached = stats->ReadsCached;
+    unsigned char* buffer = NewBuffer(4);
 
     ShimForceNextCcCopyReadMiss();
     ShimForceNextCcAsyncCopyRead(ShimCcAsyncRefuses, STATUS_SUCCESS);
-    ReadRequest* refused = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
-    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &refused->Irp));
+    ReadRequest* refused = PrepareRead(Fcb, 0, 4, 0, 0, buffer);
+    ASSERT_EQ(STATUS_PENDING, BlorgFsdPostRequest(&refused->Irp));
+    ShimDrainWorkItems();
+    EXPECT_EQ(0u, refused->Irp.CompletionCount) << "the worker finished the read itself, by waiting for it";
+
+    Drain();
+
     EXPECT_EQ(1u, refused->Irp.CompletionCount);
     EXPECT_EQ(STATUS_SUCCESS, refused->Irp.IoStatus.Status);
-    EXPECT_EQ(consumed + 4096, Fcb->ReadAheadConsumedBytes);
+    EXPECT_EQ(4u, refused->Irp.IoStatus.Information);
+    EXPECT_EQ(0, memcmp(buffer, "WXYZ", 4));
+    EXPECT_EQ(reads + 1, stats->UserFileReads);
+    EXPECT_EQ(cached, stats->ReadsCached);
+}
 
+//
+// The cache manager raises instead of taking the read. The IRP is completed by
+// the dispatch routine, once, and the callback never runs. It was marked
+// pending before the call, so STATUS_PENDING is still what is returned.
+//
+TEST_F(ReadTest, ACachedReadTheCacheManagerRaisesOnIsCompletedInline)
+{
     ShimForceNextCcCopyReadMiss();
     ShimForceNextCcAsyncCopyRead(ShimCcAsyncRaises, STATUS_ACCESS_VIOLATION);
     ReadRequest* raised = PrepareRead(Fcb, 0, 4096, 0, 0, NewBuffer(4096));
