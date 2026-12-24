@@ -427,6 +427,18 @@ watchdog or the HTTP parser.
 run the `Build` tier automatically after each turn as a non-blocking
 backstop. It is not a substitute for running `Fast` yourself.)
 
+**Everything under `tests/` and `tools/` is run by something:** a tier, a
+workflow, `tools/blorg`, or a command this file documents. Delete what is not;
+git keeps it. The suites and their arguments are listed once, in
+`Invoke-BlorgChecks.ps1`; `build.yml` runs the same tier on its own build with
+`-SkipBuild`. It used to keep a list of its own, which passed `ClientFuzz.exe`
+the gtest filter as its iteration count, so the gate fuzzed 0 times and
+passed. `ClientFuzz` now refuses that.
+
+Two things run outside the tiers: `TlsHandshakeTest` needs a live
+`openssl s_server`, which `build.yml` starts, and `Test-BlorgCorrectness.ps1`
+needs a mounted volume, which the guest run has.
+
 ### Where builds land, and why it matters
 
 **Build output lands in two different places, and it matters.** A *solution*
@@ -439,8 +451,8 @@ different ages.
 Assume the one you want is the stale one until you have checked. This split
 has caused three separate failures: a test running against a binary with no
 ASan runtime beside it, `Invoke-TestExe` picking a stale exe by glob, and a
-32-minute-old `PerfHarness` deployed to the VM measuring nothing. CI works
-around it by searching both roots (`build.yml`).
+32-minute-old `PerfHarness` deployed to the VM measuring nothing. The check
+script runs the newest binary it finds under either root.
 
 The sandbox projects put their own directory on the include path so
 `src/Driver.h` can pull in `SandboxPrelude.h` without the driver naming a

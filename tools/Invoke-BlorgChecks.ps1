@@ -43,6 +43,10 @@
 .PARAMETER Tier
     Build, Fast (default), Proof, Perf, or All.
 
+.PARAMETER SkipBuild
+    Run the tier's tests against the binaries already built. For CI, whose
+    solution build has just produced them.
+
 .PARAMETER CoverageOnly
     Run the Fast test set under OpenCppCoverage against the Debug x64
     binaries already built, together with the socket and dispatch
@@ -92,6 +96,7 @@ param(
     [string]$PerfFile,
     [string]$BaselineDirectory,
     [switch]$UpdateBaseline,
+    [switch]$SkipBuild,
     [switch]$CoverageOnly,
     [string]$CoverageDirectory
 )
@@ -195,7 +200,7 @@ function Invoke-TestExe {
     # Newest hit across BOTH build roots, not the first enumeration hit:
     # a solution build writes to the repo root while a project-by-project
     # build writes under tests\<project>, both roots persist, and they can
-    # hold binaries of different ages (README, "Build output lands in two
+    # hold binaries of different ages (AGENTS.md, "Build output lands in two
     # different places"). Enumeration order is directory order, so taking
     # the first hit has already run one stale exe past this gate.
     #
@@ -257,6 +262,7 @@ function Invoke-TestExe {
 
     if ($proc.ExitCode -ne 0) {
         $tail = ($output -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' | '
+        Write-Host "--- $Label failed; its output:`n$output`n$errorOutput"
         $errorTail = ($errorOutput -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' | '
         if ($errorTail) { $tail = "$tail | $errorTail" }
         Add-Result $Label 'FAIL' "exit $($proc.ExitCode): $tail"
@@ -294,7 +300,7 @@ $runsProofs = -not $CoverageOnly -and $Tier -in @('Proof', 'All')
 #
 $FastFilter = '--gtest_filter=-*SchedTest.*:*StressTest.*'
 
-if ($runsBuild) {
+if ($runsBuild -and -not $SkipBuild) {
     Write-Host "==> Build tier ($Configuration)" -ForegroundColor Cyan
 
     $ok = (Invoke-Build 'src\BlorgFS.vcxproj' 'build:driver') -and $ok
@@ -309,11 +315,12 @@ if ($runsBuild) {
         @('tests\sandbox\SocketSandbox.vcxproj', 'build:SocketSandbox'),
         @('tests\sandbox\NodeTableSandbox.vcxproj', 'build:NodeTableSandbox'),
         @('tests\sandbox\DispatchSandbox.vcxproj', 'build:DispatchSandbox'),
-        @('tests\sandbox\TlsHandshakeSandbox.vcxproj', 'build:TlsHandshakeSandbox'),
-        @('tests\VolumeTester\VolumeTester.vcxproj', 'build:VolumeTester'))) {
+        @('tests\sandbox\TlsHandshakeSandbox.vcxproj', 'build:TlsHandshakeSandbox'))) {
         $ok = (Invoke-Build $p[0] $p[1]) -and $ok
     }
+}
 
+if ($runsTests) {
     #
     # TlsTest checks the key schedule and AEAD against the RFC 8448
     # vectors, so it is the direct regression test for anything touching
@@ -321,74 +328,61 @@ if ($runsBuild) {
     # deliberately NOT run here: it drives a real handshake against a live
     # openssl s_server, which makes it an integration test, not a gate.
     #
-    if ($runsTests) {
-        $ok = (Invoke-TestExe 'TlsTest.exe' 'test:rfc8448' 300 '' 'build:TlsTest') -and $ok
-        $ok = (Invoke-TestExe 'TlsFuzzTest.exe' 'test:tlsfuzz' 300 '' 'build:TlsFuzzTest') -and $ok
+    $ok = (Invoke-TestExe 'TlsTest.exe' 'test:rfc8448' 300 '' 'build:TlsTest') -and $ok
+    $ok = (Invoke-TestExe 'TlsFuzzTest.exe' 'test:tlsfuzz' 300 '' 'build:TlsFuzzTest') -and $ok
 
-        #
-        # The HTTP client compiled into usermode (sandbox\SandboxDriver.h).
-        # The scenario suite covers the shapes a well-behaved server never
-        # produces; the fuzzer covers the ones nobody thought of. Both
-        # report through the sandbox's own guards -- a pool overrun, a
-        # leak, or a completion callback firing twice is a failure even if
-        # the client returned a plausible status.
-        #
-        $ok = (Invoke-TestExe 'ClientSandbox.exe' 'test:client-scenarios' 300 '' 'build:ClientSandbox') -and $ok
-        $ok = (Invoke-TestExe 'ClientFuzz.exe' 'test:client-fuzz' 60 "200 $FastFilter" 'build:ClientFuzz') -and $ok
+    #
+    # The HTTP client compiled into usermode (sandbox\SandboxPrelude.h).
+    # The scenario suite covers the shapes a well-behaved server never
+    # produces; the fuzzer covers the ones nobody thought of. Both
+    # report through the sandbox's own guards -- a pool overrun, a
+    # leak, or a completion callback firing twice is a failure even if
+    # the client returned a plausible status.
+    #
+    $ok = (Invoke-TestExe 'ClientSandbox.exe' 'test:client-scenarios' 300 '' 'build:ClientSandbox') -and $ok
+    $ok = (Invoke-TestExe 'ClientFuzz.exe' 'test:client-fuzz' 60 '200' 'build:ClientFuzz') -and $ok
 
-        #
-        # The real Socket.c against the kernel rule model (gtest). Covers
-        # what only an executable model can: a watchdog firing on a peer
-        # that never answers, a timeout DPC racing a real completion for
-        # the same context, inline completions nesting at DISPATCH, the
-        # pool under concurrent acquire/release, and -- in the same binary
-        # -- the negative controls proving each of those rules is actually
-        # enforced rather than merely documented.
-        #
-        $ok = (Invoke-TestExe 'SocketSandbox.exe' 'test:kernel-socket' 120 $FastFilter 'build:SocketSandbox') -and $ok
+    #
+    # The real Socket.c against the kernel rule model (gtest). Covers
+    # what only an executable model can: a watchdog firing on a peer
+    # that never answers, a timeout DPC racing a real completion for
+    # the same context, inline completions nesting at DISPATCH, the
+    # pool under concurrent acquire/release, and -- in the same binary
+    # -- the negative controls proving each of those rules is actually
+    # enforced rather than merely documented.
+    #
+    $ok = (Invoke-TestExe 'SocketSandbox.exe' 'test:kernel-socket' 120 $FastFilter 'build:SocketSandbox') -and $ok
 
-        #
+    #
+    # FCB/DCB lifetime: the claim that a node handed back by
+    # BlorgNodeTableLookup is never freed while referenced. Driven with
+    # real threads looking up and dereferencing while the reap worker runs
+    # underneath, so a premature free lands on the guarded pool rather
+    # than on a corrupted list days later.
+    #
+    $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'test:kernel-nodetable' 120 $FastFilter 'build:NodeTableSandbox') -and $ok
 
-        #
-        # FCB/DCB lifetime: the claim that a node handed back by
-        # BlorgNodeTableLookupPin is never freed while pinned. Driven with
-        # real threads pinning and unpinning while the reap worker runs
-        # underneath, so a premature free lands on the guarded pool rather
-        # than on a corrupted list days later.
-        #
-        # The budget is generous because the revival proof inside is a
-        # full exhaustive exploration (~150k replays, several minutes):
-        # its schedule space grew when lock claims moved under the baton
-        # and contenders started genuinely blocking. A timeout here means
-        # the machine slowed or the space exploded, not a test failure.
-        #
-        $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'test:kernel-nodetable' 120 $FastFilter 'build:NodeTableSandbox') -and $ok
+    #
+    # The whole driver but Socket.c, compiled and linked against the
+    # kernel model: load and unload, IRP dispatch, both caches, the
+    # change feed, the statistics counters.
+    #
+    $ok = (Invoke-TestExe 'DispatchSandbox.exe' 'test:kernel-dispatch' 120 $FastFilter 'build:DispatchSandbox') -and $ok
 
-        #
-        # Every remaining driver translation unit -- all of IRP dispatch,
-        # the FSP work queue, the path cache, the statistics counters --
-        # compiled and linked against the kernel model. Building it is
-        # itself the check today: a dispatch handler that stops compiling
-        # here has drifted from the shim, and a test cannot be written for
-        # a file that does not build.
-        #
-        $ok = (Invoke-TestExe 'DispatchSandbox.exe' 'test:kernel-dispatch' 120 $FastFilter 'build:DispatchSandbox') -and $ok
-
-        #
-        # The real TlsHandshake.c against the same model, with a fake TLS
-        # 1.3 server (TlsHandshakeKernelTest.cpp) standing in for
-        # openssl s_server: it reads the driver's actual ClientHello back
-        # off the wire (WskModelLastSendBytes) and answers with a
-        # self-consistent ServerHello and encrypted flight built from the
-        # same crypto primitives Tls.c uses, so this needs no live peer
-        # and no network. Covers the handshake state machine end to end,
-        # prioritising BlorgTlsCheckPin -- the actual security boundary against
-        # a MITM'd certificate -- plus several malformed-flight shapes
-        # TlsHandshakeTest.cpp's live-server integration test can't easily
-        # produce on demand.
-        #
-        $ok = (Invoke-TestExe 'TlsHandshakeSandbox.exe' 'test:kernel-tlshandshake' 300 '' 'build:TlsHandshakeSandbox') -and $ok
-    }
+    #
+    # The real TlsHandshake.c against the same model, with a fake TLS
+    # 1.3 server (TlsHandshakeKernelTest.cpp) standing in for
+    # openssl s_server: it reads the driver's actual ClientHello back
+    # off the wire (WskModelLastSendBytes) and answers with a
+    # self-consistent ServerHello and encrypted flight built from the
+    # same crypto primitives Tls.c uses, so this needs no live peer
+    # and no network. Covers the handshake state machine end to end,
+    # prioritising BlorgTlsCheckPin -- the actual security boundary against
+    # a MITM'd certificate -- plus several malformed-flight shapes
+    # TlsHandshakeTest.cpp's live-server integration test can't easily
+    # produce on demand.
+    #
+    $ok = (Invoke-TestExe 'TlsHandshakeSandbox.exe' 'test:kernel-tlshandshake' 300 '' 'build:TlsHandshakeSandbox') -and $ok
 }
 
 # ------------------------------------------------------------------ Proof
@@ -421,22 +415,22 @@ if ($runsProofs) {
     $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'proof:nodetable' 1800 $proofFilter 'build:NodeTableSandbox') -and $ok
 
     #
-    # The full corpus rather than the 500-iteration smoke Fast runs.
+    # The full corpus rather than the 200-iteration smoke Fast runs.
     #
     $ok = (Invoke-TestExe 'ClientFuzz.exe' 'proof:client-fuzz' 900 '50000' 'build:ClientFuzz') -and $ok
 }
 
 #
 # Coverage runs the scheduling suites in processes of their own, as the
-# Fast and Proof tiers do. Driver.c is linked into none of these binaries,
-# and the node-table explorations are left to the Proof tier.
+# Fast and Proof tiers do. The node-table explorations are left to the
+# Proof tier.
 #
 if ($CoverageOnly) {
     foreach ($test in @(
         @('TlsTest.exe', 'coverage:tls', 300, ''),
         @('TlsFuzzTest.exe', 'coverage:tls-fuzz', 300, ''),
         @('ClientSandbox.exe', 'coverage:client', 600, $FastFilter),
-        @('ClientFuzz.exe', 'coverage:client-fuzz', 600, "2000 $FastFilter"),
+        @('ClientFuzz.exe', 'coverage:client-fuzz', 600, '2000'),
         @('SocketSandbox.exe', 'coverage:socket', 900, $FastFilter),
         @('NodeTableSandbox.exe', 'coverage:nodes', 600, $FastFilter),
         @('DispatchSandbox.exe', 'coverage:dispatch', 900, $FastFilter),
@@ -459,7 +453,7 @@ if ($CoverageOnly) {
             Head = (& git -C $repoRoot rev-parse HEAD)
             Configuration = $Configuration
             CoverageToolVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($coverageTool).FileVersion
-            Scope = 'src files linked into sandbox and TLS binaries; Driver.c excluded'
+            Scope = 'src files linked into sandbox and TLS binaries'
             Profile = 'Fast plus dispatch/socket Sched/Stress; ClientFuzz 2000; node-table Sched/Stress excluded'
             Pins = @(& git -C $repoRoot submodule status)
         }
@@ -583,6 +577,7 @@ foreach ($r in $results) {
     if ($r.Detail) { $line += "  --  $($r.Detail)" }
 
     Write-Host $line -ForegroundColor $colour
+    if ($env:GITHUB_ACTIONS -and $r.Status -eq 'FAIL') { Write-Host "::error::$($r.Name): $($r.Detail)" }
 }
 
 if (-not $ok) {
