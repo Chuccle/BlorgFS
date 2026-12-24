@@ -84,7 +84,7 @@ static NTSTATUS DevIoCtrlFsdo(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
 // Each device must answer IOCTL_MOUNTDEV_QUERY_DEVICE_NAME with its own name,
 // or the volume lookup fails; refusing the disk IOCTLs fails process creation.
-static NTSTATUS DevIoCtrlDisk(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
+static NTSTATUS DevIoCtrlDisk(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     ULONG outLength = IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
 
@@ -92,10 +92,7 @@ static NTSTATUS DevIoCtrlDisk(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_L
     {
         case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME:
         {
-            UNICODE_STRING ddoName = RTL_CONSTANT_STRING(BLORGFS_DDO_STRING);
-            UNICODE_STRING vdoName = RTL_CONSTANT_STRING(BLORGFS_VDO_STRING);
-            UNICODE_STRING deviceName =
-                (BlorgDeviceDisk == BlorgDeviceKind(DeviceObject)) ? ddoName : vdoName;
+            UNICODE_STRING deviceName = RTL_CONSTANT_STRING(BLORGFS_DDO_STRING);
 
             if (outLength < sizeof(MOUNTDEV_NAME))
             {
@@ -239,8 +236,6 @@ static NTSTATUS DevIoCtrlDisk(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_L
 
 NTSTATUS BlorgDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
@@ -253,7 +248,7 @@ NTSTATUS BlorgDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         }
         case BlorgDeviceDisk:
         {
-            result = DevIoCtrlDisk(DeviceObject, Irp, irpSp);
+            result = DevIoCtrlDisk(Irp, irpSp);
             break;
         }
         case BlorgDeviceFileSystem:
@@ -264,8 +259,5 @@ NTSTATUS BlorgDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     }
     FsRtlExitFileSystem();
 
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }

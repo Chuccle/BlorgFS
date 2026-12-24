@@ -1,6 +1,6 @@
 ﻿#include "Driver.h"
 
-static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp)
+static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp, PBOOLEAN TakenOver)
 {
     PCOMMON_CONTEXT node = IrpSp->FileObject->FsContext;
     BOOLEAN sharedRequest = FsRtlOplockIsSharedRequest(Irp);
@@ -92,14 +92,15 @@ static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         ? C_CAST(ULONG, isFile && !FsRtlCheckLockForOplockRequest(&C_CAST(PFCB, node)->FileLock, &node->Header.AllocationSize))
         : C_CAST(PFCB, node)->UncleanCount;
 
-    C_CAST(VOID, FsRtlOplockFsctrl(&node->Header.Oplock, Irp, oplockCount));
+    const NTSTATUS result = FsRtlOplockFsctrl(&node->Header.Oplock, Irp, oplockCount);
+    *TakenOver = TRUE;
 
     node->Header.IsFastIoPossible =
         FsRtlOplockIsFastIoPossible(&node->Header.Oplock) ? FastIoIsPossible : FastIoIsNotPossible;
 
     ExReleaseResourceLite(node->Header.Resource);
 
-    return STATUS_PENDING;
+    return result;
 }
 
 static NTSTATUS FsCtrlMountVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp)
@@ -141,6 +142,7 @@ NTSTATUS BlorgFileSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
+    BOOLEAN takenOver = FALSE;
 
     FsRtlEnterFileSystem();
 
@@ -153,7 +155,7 @@ NTSTATUS BlorgFileSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             {
                 case IRP_MN_USER_FS_REQUEST:
                 {
-                    result = FsCtrlUser(Irp, irpSp);
+                    result = FsCtrlUser(Irp, irpSp, &takenOver);
                     break;
                 }
                 case IRP_MN_MOUNT_VOLUME:
@@ -180,13 +182,5 @@ NTSTATUS BlorgFileSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     FsRtlExitFileSystem();
 
-    if (STATUS_PENDING == result)
-    {
-        return STATUS_PENDING;
-    }
-
-    Irp->IoStatus.Status = result;
-
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return result;
+    return takenOver ? result : BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
 }
