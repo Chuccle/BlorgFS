@@ -458,6 +458,40 @@ The sandbox projects put their own directory on the include path so
 `src/Driver.h` can pull in `SandboxPrelude.h` without the driver naming a
 test directory.
 
+### Interleaving proofs
+
+A proof explores one switch point per lock operation unless
+`KmSchedSetAtomicYields` makes one of every interlocked and unlocked access
+too. A new proof should go through `Prove` in `SchedProof.h`, which sets it
+with weak memory, the reduction and race detection. At lock granularity a
+value read just before a lock is taken and one read just after it are the
+same step, so a ticket checked outside the bucket lock passed every path
+cache proof.
+
+A plain field makes no switch point, so a lock that is missing altogether
+is not seen as an interleaving. Register the access (`KmSchedNoteAccess`)
+and turn race detection on.
+
+Event waits and the driver's own thread are part of an exploration
+(`KeWaitForSingleObject` in `NtShim.c`, `PsCreateSystemThread` in
+`DispatchModel.c`). A wait with a timeout polls, so a body must end any loop
+of them. A loop around `KeDelayExecutionThread` needs no end: the thread goes
+again once another has changed something it looked at, and one that nothing
+left can satisfy is a violation. `TeardownSchedTest.cpp` proves with them that
+the HTTP drain, the change feed's stop and the disk cache's cleanup leave
+nothing running, that a pinned cache slot is not reused, and that a cached
+read split in parts is handed back once;
+`SocketSchedTest.cpp` that unload waits for the socket pre-warm.
+`PendedSchedTest.cpp` and `DispatchSchedTest.cpp` prove the requests that wait
+elsewhere: reads held for another file's fetches, reads the cache manager
+refuses, reads and opens an oplock break parks, and oplock requests, refused or
+granted and then broken, are each finished once.
+`ReadSchedTest.cpp` proves that closing a handle never takes its cache map
+from a read, for each way a cached read uses one.
+
+Break the driver on purpose and see the proof fail before trusting it. Look
+for the passed count rather than the exit code: under wine a crash exits 0.
+
 ### Load buffering
 
 Weak memory (`KmSchedSetWeakMemory`) never returns a write not yet made,

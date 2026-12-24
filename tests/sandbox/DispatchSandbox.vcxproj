@@ -123,6 +123,9 @@
     <ClCompile Include="StatisticsTest.cpp" />
     <ClCompile Include="PathCacheTest.cpp" />
     <ClCompile Include="PathCacheSchedTest.cpp" />
+    <ClCompile Include="PendedSchedTest.cpp" />
+    <ClCompile Include="ReadSchedTest.cpp" />
+    <ClCompile Include="TeardownSchedTest.cpp" />
     <ClCompile Include="ChangeFeedTest.cpp" />
     <ClCompile Include="DiskCacheIndexTest.cpp" />
     <ClCompile Include="DiskCacheTest.cpp" />

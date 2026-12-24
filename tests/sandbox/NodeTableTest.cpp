@@ -327,6 +327,41 @@ TEST_F(NodeTableTest, ReferencedNodeIsNotReaped)
 }
 
 //
+// A directory can be idle itself, with no reference, while a file
+// beneath it is open. That file's node names it as its parent and is linked
+// into its list of children, so reaping it would leave both dangling. Once
+// the file goes, nothing holds the directory and it is reaped with it.
+//
+TEST_F(NodeTableTest, AnIdleDirectoryWithAChildIsNotReaped)
+{
+    PCOMMON_CONTEXT directory = MakePublishedNode(L"\\a", TRUE);
+    ASSERT_NE(nullptr, directory);
+
+    PCOMMON_CONTEXT child = MakePublishedNode(L"\\a\\b.txt");
+    ASSERT_NE(nullptr, child);
+    ASSERT_EQ(directory, (PCOMMON_CONTEXT)child->ParentDcb);
+
+    BlorgNodeTablePublish(child);
+
+    UNICODE_STRING name = Path(L"\\a");
+
+    ASSERT_EQ(directory, BlorgNodeTableLookup(&name));
+    BlorgNodeDereference(directory);
+    ShimDrainWorkItems();
+
+    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
+    ASSERT_EQ(directory, found) << "a directory with an open file beneath it was reaped";
+
+    BlorgNodeDereference(found);
+    ShimDrainWorkItems();
+
+    BlorgNodeDereference(child);
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
+}
+
+//
 // A node opened and closed again before the worker runs is queued once. A
 // second push would corrupt the singly linked list it is threaded on.
 //

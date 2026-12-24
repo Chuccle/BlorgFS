@@ -28,7 +28,12 @@ extern "C" {
 #include "..\..\src\Socket.h"
 #include "Scheduler.h"
 #include "WskModel.h"
+
+// The handshake stub's control (NoTlsHandshakeStub.c, SandboxSocket.h).
+VOID SandboxResetHandshakes(VOID);
 }
+
+#include "SchedProof.h"
 
 namespace
 {
@@ -42,6 +47,7 @@ struct WatchdogProof
 
     volatile long Completions;
     volatile long Issued;
+    long WrongCompletions;
 
     volatile long TimerFired;
     volatile long DeferredReleased;
@@ -59,6 +65,11 @@ void CountCompletion(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context)
     {
         InterlockedIncrement(&Proof->Completions);
     }
+}
+
+void NothingToClaim(void* Parameter)
+{
+    (void)Parameter;
 }
 
 WSK_MODEL_BEHAVIOUR Behaviour(WSK_MODEL_COMPLETION completion, NTSTATUS status, SIZE_T bytes)
@@ -172,6 +183,11 @@ void WatchdogTeardown(void* Parameter)
     //
     WskModelPumpCancellations();
 
+    if (1 != proof->Completions)
+    {
+        proof->WrongCompletions++;
+    }
+
     if (proof->Socket)
     {
         BlorgCloseWskSocketAsync(proof->Socket);
@@ -199,11 +215,10 @@ protected:
 
 //
 // Every interleaving of the expiring watchdog and the landing completion.
-// The properties are per-schedule and enforced inside the run rather than
-// after it: exactly one completion reaches the caller, and the context is
-// freed exactly once -- the latter by ASan and the model's object
-// accounting, which fail the run at the moment of the second free rather
-// than reporting a count at the end.
+// In each, exactly one completion must reach the caller (counted by the
+// teardown) and the context must be freed exactly once, by whichever side
+// is last to use it. ASan and the model's object accounting fail the run at
+// a second free, a use after the free, or a leak.
 //
 TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
 {
@@ -237,6 +252,9 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
     EXPECT_LT(result.Schedules, 20000)
         << "hit the schedule cap -- sampled, not exhausted";
 
+    EXPECT_EQ(0, proof.WrongCompletions)
+        << "a schedule gave the caller no completion, or more than one";
+
     //
     // Coverage. If the receive never went pending, or one of the two racing
     // sides never ran, the schedules were trivial and prove nothing.
@@ -245,8 +263,185 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
     EXPECT_GT(proof.TimerFired, 0) << "the watchdog never expired";
     EXPECT_GT(proof.DeferredReleased, 0) << "the completion never landed";
 
-    printf("[  sched   ] %d interleavings, max depth %d, %ld completions delivered\n",
-        result.Schedules, result.MaxDepth, proof.Completions);
+    printf("[  sched   ] %d interleavings, max depth %d\n",
+        result.Schedules, result.MaxDepth);
+}
+
+//
+// The pool's fill against unload. Whatever the order, once the drain returns
+// no connect is outstanding, no work item is queued, and nothing of the fill
+// runs again; and the client's cleanup then closes every socket the fill put
+// in the pool.
+//
+// Connects complete at DISPATCH_LEVEL, and then the step ends on a worker, or
+// at PASSIVE_LEVEL, and then it ends where it completed. The second is where
+// one thread ends a step while another is still in the loop that issued it,
+// so there two threads answer connects.
+//
+// Unload polls, so it is spawned last (KmSchedDelay).
+//
+struct PrewarmProof
+{
+    //
+    // What a thread that serves the fill waits on. The explorer takes a
+    // wait's context for a lock, so sharing one would make the threads
+    // depend on each other.
+    //
+    struct Server
+    {
+        PrewarmProof* Proof;
+        ULONG Connect; // Answers this one of the fill's connects, or a later one
+    } Servers[2];
+
+    ULONG Steps;
+    BOOLEAN CompleteAtPassive;
+
+    DEVICE_OBJECT Device;
+    Gone Driver;
+    long Stopped;
+
+    long Outstanding;
+    long LeftOpen;
+    ULONG Fewest;
+    ULONG Most;
+};
+
+int PrewarmStopped(void* Parameter)
+{
+    const PrewarmProof* proof = ((const PrewarmProof::Server*)Parameter)->Proof;
+
+    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 0);
+
+    return 0 != proof->Stopped;
+}
+
+int ConnectToAnswer(void* Parameter)
+{
+    return PrewarmStopped(Parameter) ||
+        (WskModelDeferredCount() > 0 && WskModelConnects() >= ((const PrewarmProof::Server*)Parameter)->Connect);
+}
+
+int WorkToRun(void* Parameter)
+{
+    return PrewarmStopped(Parameter) || ShimPendingWorkItems() > 0;
+}
+
+void PrewarmTransportThread(void* Parameter)
+{
+    PrewarmProof::Server* server = (PrewarmProof::Server*)Parameter;
+
+    KmSchedWaitUntilClaim(ConnectToAnswer, server, NothingToClaim, nullptr, "a connect to answer");
+
+    if (WskModelDeferredCount() > 0)
+    {
+        server->Proof->Driver.Use();
+        WskModelReleaseDeferred();
+    }
+}
+
+void PrewarmWorkerThread(void* Parameter)
+{
+    PrewarmProof::Server* server = (PrewarmProof::Server*)Parameter;
+
+    KmSchedWaitUntilClaim(WorkToRun, server, NothingToClaim, nullptr, "a work item to run");
+
+    if (ShimPendingWorkItems() > 0)
+    {
+        server->Proof->Driver.Use();
+        ShimDrainWorkItems();
+    }
+}
+
+void PrewarmUnloadThread(void* Parameter)
+{
+    PrewarmProof* proof = (PrewarmProof*)Parameter;
+
+    BlorgDrainWskSocketPrewarm();
+    proof->Driver.Mark();
+
+    proof->Outstanding += WskModelDeferredCount() + (long)ShimPendingWorkItems();
+
+    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 1);
+    proof->Stopped = 1;
+}
+
+void PrewarmSetup(void* Parameter)
+{
+    PrewarmProof* proof = (PrewarmProof*)Parameter;
+
+    WskModelReset();
+    ShimReset();
+    SandboxResetHandshakes();
+
+    proof->Driver.Marked = 0;
+    proof->Stopped = 0;
+    proof->Servers[0] = { proof, 1 };
+    proof->Servers[1] = { proof, 2 };
+    global.FileSystemDeviceObject = &proof->Device;
+
+    BlorgInitialiseWskClient();
+
+    WSK_MODEL_BEHAVIOUR deferred = Behaviour(WskModelDeferred, STATUS_SUCCESS, 0);
+    WskModelSetConnectBehaviour(&deferred);
+    WskModelSetCompletionIrql(proof->CompleteAtPassive ? PASSIVE_LEVEL : DISPATCH_LEVEL);
+
+    SOCKADDR_IN remote = {};
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(80);
+
+    BlorgPrewarmSocketPool((PSOCKADDR)&remote, proof->Steps);
+
+    KmSchedSpawn(PrewarmTransportThread, &proof->Servers[0]);
+    KmSchedSpawn(proof->CompleteAtPassive ? PrewarmTransportThread : PrewarmWorkerThread, &proof->Servers[1]);
+    KmSchedSpawn(PrewarmUnloadThread, proof);
+}
+
+void PrewarmTeardown(void* Parameter)
+{
+    PrewarmProof* proof = (PrewarmProof*)Parameter;
+    const ULONG connects = WskModelConnects();
+
+    proof->Fewest = (connects < proof->Fewest) ? connects : proof->Fewest;
+    proof->Most = (connects > proof->Most) ? connects : proof->Most;
+
+    BlorgCleanupWskClient();
+    proof->LeftOpen += KmObjectsLive(KmObjectSocket);
+    global.FileSystemDeviceObject = nullptr;
+}
+
+void ProvePrewarm(BOOLEAN Tls, BOOLEAN CompleteAtPassive, ULONG Steps)
+{
+    static PrewarmProof proof;
+
+    proof = {};
+    proof.Fewest = MAXULONG;
+    proof.CompleteAtPassive = CompleteAtPassive;
+    proof.Steps = Steps;
+    global.TlsEnabled = Tls;
+
+    Prove(PrewarmSetup, PrewarmTeardown, &proof, Steps > 1);
+    global.TlsEnabled = FALSE;
+
+    EXPECT_EQ(0, proof.Driver.UsedAfter) << "a step ran after the drain returned";
+    EXPECT_EQ(0, proof.Outstanding) << "the drain returned with a step in flight";
+    EXPECT_EQ(0, proof.LeftOpen) << "a socket went into the pool after it was emptied";
+    EXPECT_EQ(1u, proof.Fewest) << "no schedule stopped the fill after its first step";
+    EXPECT_EQ(Steps, proof.Most) << "no schedule let the fill finish, or one overran its count";
+}
+
+TEST_F(SocketSchedTest, UnloadWaitsForAPrewarmStepThatEndsOnAWorker)
+{
+    ProvePrewarm(FALSE, FALSE, 1);
+}
+
+TEST_F(SocketSchedTest, UnloadWaitsForAPrewarmHandshake)
+{
+    ProvePrewarm(TRUE, FALSE, 1);
+}
+
+TEST_F(SocketSchedTest, UnloadWaitsForThePrewarmLoopAsWellAsItsStep)
+{
+    ProvePrewarm(FALSE, TRUE, 2);
 }
 
 } // namespace
