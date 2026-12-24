@@ -118,13 +118,80 @@ $proofs = @(
         Covers   = 'the receive behind every partial record an accumulator can be left with'
         Break    = '(BlorgTlsRecvCapacity - Socket->TlsRecvLength) < TLS_RECORD_MAX_BYTES', 'FALSE'
     }
+    @{
+        Name     = 'TlsHandshakeRecord'
+        Source   = 'TlsHandshake'
+        Function = 'TlsHandshakeRecordHarness'
+        Unwind   = 6
+        Covers   = 'any record in any state of the handshake'
+        Break    = '!Ctx->SawCertVerify || TLS_HASH_LEN != msgBodyLen', 'TLS_HASH_LEN != msgBodyLen'
+    }
+    @{
+        Name     = 'TlsHandshakeReceive'
+        Source   = 'TlsHandshake'
+        Function = 'TlsHandshakeReceiveHarness'
+        Unwind   = 3
+        Covers   = 'what every receive of the handshake leads to'
+        Break    = 'NT_SUCCESS(Status) && 0 == BytesTransferred', 'FALSE'
+    }
+    @{
+        Name     = 'RegistryConfig'
+        Source   = 'Registry'
+        Function = 'RegistryConfigHarness'
+        Unwind   = 36
+        Covers   = 'every answer the registry can give, strings up to 14 characters'
+        Break    = 'info->DataLength > BufferSize ||', ''
+    }
+    @{
+        Name     = 'DirCtrlEnumerate'
+        Source   = 'DirCtrl'
+        Function = 'DirCtrlEnumerateHarness'
+        Unwind   = 6
+        Covers   = 'any four entries, names of any length, into a buffer of any length'
+        Break    = 'RtlZeroMemory(Entry, EntryBytes);', 'RtlZeroMemory(Entry, NameOffset + Name->Length);'
+    }
+    @{
+        Name     = 'FileInfoQuery'
+        Source   = 'FileInfo'
+        Function = 'FileInfoQueryHarness'
+        Unwind   = 3
+        Covers   = 'every class, into a buffer of any length'
+        Break    = 'RtlZeroMemory(reply, minimum);', ''
+    }
+    @{
+        Name     = 'VolumeInfoQuery'
+        Source   = 'VolumeInfo'
+        Function = 'VolumeInfoQueryHarness'
+        Unwind   = 3
+        Covers   = 'every class, into a buffer of any length'
+        Break    = 'RtlZeroMemory(reply, minimum);', ''
+    }
+    @{
+        Name     = 'StatisticsReset'
+        Source   = 'Statistics'
+        Function = 'StatisticsResetHarness'
+        Unwind   = 600
+        Covers   = 'any counters on two processors'
+        Break    = 'RtlZeroMemory(entry, fetchCounters);', 'RtlZeroMemory(entry, sizeof(*entry));'
+    }
+    @{
+        Name     = 'StatisticsQuery'
+        Source   = 'Statistics'
+        Function = 'StatisticsQueryHarness'
+        Unwind   = 600
+        Covers   = 'a query and a reset that may overtake it'
+        Break    = '(Total > Epoch) ? (Total - Epoch) : 0', 'Total - Epoch'
+    }
 )
 
 #
 # Tls.c compiles without Driver.h; the rest need the sandbox's kernel.
 #
 $sandbox = @('-DBLORGFS_SANDBOX_BUILD', '-DBLORGFS_KERNEL_BUILD', '-I', (Join-Path $repoRoot 'tests\sandbox'))
-$defines = @{ Tls = @(); TlsRecord = $sandbox }
+$defines = @{
+    Tls = @(); TlsRecord = $sandbox; TlsHandshake = $sandbox; Registry = $sandbox; DirCtrl = $sandbox
+    FileInfo = $sandbox; VolumeInfo = $sandbox; Statistics = $sandbox
+}
 
 $cbmc = Get-Cbmc
 $vcvars = Get-VcVars
@@ -153,7 +220,7 @@ function Invoke-Harness {
     & $runner @Extra (Join-Path $repoRoot "tests\sandbox\verification\$($Proof.Source)Harness.c") `
         '--function' $Proof.Function `
         '--bounds-check' '--pointer-check' '--pointer-overflow-check' `
-        '--drop-unused-functions' `
+        '--object-bits' '10' '--drop-unused-functions' `
         '--unwind' $Proof.Unwind '--unwinding-assertions' `
         '-I' $sourceDir '-I' $repoRoot @($defines[$Proof.Source])
 }
