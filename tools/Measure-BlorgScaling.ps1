@@ -22,7 +22,7 @@
 
 .PARAMETER StreamCounts
     Concurrency levels to sweep. Default 1,2,4,8,12 -- spanning below, at, and
-    above the default ring budget, which is where the interesting behaviour is.
+    above the fetch limit, which is where the interesting behaviour is.
 
 .PARAMETER Seconds
     Duration of each run. Short runs are dominated by pipeline spin-up.
@@ -89,7 +89,7 @@ function Invoke-GuestPowerShell([string]$Command) {
 }
 
 function Reset-Driver {
-    Invoke-GuestPowerShell 'shutdown /r /t 0'
+    Invoke-GuestPowerShell 'shutdown /r /t 5'
 
     Start-Sleep -Seconds 20
 
