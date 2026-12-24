@@ -1,6 +1,7 @@
 ﻿#include "Driver.h"
 #include "Socket.h"
 #include "TlsHandshake.h"
+#include "TlsRecord.h"
 
 #define FLATCC_NO_ASSERT
 
@@ -148,8 +149,6 @@ typedef struct _HTTP_CONTEXT
 
     SIZE_T BodyEndOffset;
 
-    SIZE_T HeaderCount;
-
     SIZE_T ExpectedContentLength;
 
     union
@@ -183,7 +182,6 @@ typedef struct _HTTP_CONTEXT
     NTSTATUS FinalStatus;
     HTTP_CONNECTION_SOURCE ConnectionSource;
     HTTP_OPERATION Operation;
-    int MinorVersion;
     int StatusCode;
     int ExpectedStatusCode;
     ULONG RequestLength;
@@ -292,28 +290,37 @@ static BOOLEAN HttpTokenEquals(const char* Name, SIZE_T NameLength, const char* 
     return TRUE;
 }
 
-static NTSTATUS HttpGetContentLengthFromHeaders(const struct phr_header* Headers, SIZE_T HeaderCount, PSIZE_T ContentLength)
+// Two are refused, not the first taken: on a reused connection that is response
+// smuggling.
+static NTSTATUS HttpFindUniqueHeader(const struct phr_header* Headers, SIZE_T HeaderCount, const char* Name, SIZE_T NameLength, const struct phr_header** Header)
 {
-    static const char contentLengthName[] = "content-length";
-
-    NTSTATUS result = STATUS_NOT_FOUND;
+    *Header = NULL;
 
     for (SIZE_T i = 0; i < HeaderCount; ++i)
     {
-        if (!HttpTokenEquals(Headers[i].name, Headers[i].name_len, contentLengthName, sizeof(contentLengthName) - 1))
+        if (!HttpTokenEquals(Headers[i].name, Headers[i].name_len, Name, NameLength))
         {
             continue;
         }
 
-        if (STATUS_NOT_FOUND != result)
+        if (*Header)
         {
             return STATUS_INVALID_NETWORK_RESPONSE;
         }
 
-        result = HttpStrToSize(Headers[i].value, Headers[i].value_len, ContentLength);
+        *Header = &Headers[i];
     }
 
-    return result;
+    return *Header ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+static NTSTATUS HttpGetContentLengthFromHeaders(const struct phr_header* Headers, SIZE_T HeaderCount, PSIZE_T ContentLength)
+{
+    static const char contentLengthName[] = "content-length";
+    const struct phr_header* header;
+    NTSTATUS result = HttpFindUniqueHeader(Headers, HeaderCount, contentLengthName, sizeof(contentLengthName) - 1, &header);
+
+    return NT_SUCCESS(result) ? HttpStrToSize(header->value, header->value_len, ContentLength) : result;
 }
 
 static BOOLEAN HttpForbidsStoring(const struct phr_header* Headers, SIZE_T HeaderCount)
@@ -411,22 +418,10 @@ static BOOLEAN HttpParseFileVersion(const struct phr_header* Headers, SIZE_T Hea
     const ULONG64 ticksPerSecond = 10000000;
     const ULONG64 epochTicks = 116444736000000000ull;
 
-    const struct phr_header* tag = NULL;
+    const struct phr_header* tag;
 
-    for (SIZE_T i = 0; i < HeaderCount; ++i)
-    {
-        if (HttpTokenEquals(Headers[i].name, Headers[i].name_len, etagName, sizeof(etagName) - 1))
-        {
-            if (tag)
-            {
-                return FALSE;
-            }
-
-            tag = &Headers[i];
-        }
-    }
-
-    if (!tag || tag->value_len < 2 || '"' != tag->value[0] || '"' != tag->value[tag->value_len - 1])
+    if (!NT_SUCCESS(HttpFindUniqueHeader(Headers, HeaderCount, etagName, sizeof(etagName) - 1, &tag)) ||
+        tag->value_len < 2 || '"' != tag->value[0] || '"' != tag->value[tag->value_len - 1])
     {
         return FALSE;
     }
@@ -571,18 +566,6 @@ static NTSTATUS HttpUrlEncodePathToAnsi(const UNICODE_STRING* InputString, SIZE_
     }
 
     return status;
-}
-
-static PCHAR HttpAlignBodyInPlace(PCHAR Body, SIZE_T BodyLen)
-{
-    SIZE_T misalignment = C_CAST(UINT_PTR, Body) & 0x7;
-
-    if (misalignment)
-    {
-        RtlMoveMemory(Body - misalignment, Body, BodyLen);
-    }
-
-    return Body - misalignment;
 }
 
 static NTSTATUS HttpDecodeName(flatbuffers_string_t Utf8, PWCH* Cursor, PWCH* Name, PSIZE_T NameLength)
@@ -785,15 +768,7 @@ static NTSTATUS HttpDeserializeDirectoryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_INFO*
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
     SIZE_T bodyLen = Ctx->ContentLength;
 
-    if (0 == bodyLen)
-    {
-        BLORGFS_PRINT("HttpDeserializeDirectoryInfo() - empty body\n");
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    PCHAR alignedBuffer = HttpAlignBodyInPlace(body, bodyLen);
-
-    int verifyCode = BlorgMetaFlat_Directory_verify_as_root(alignedBuffer, bodyLen);
+    int verifyCode = BlorgMetaFlat_Directory_verify_as_root(body, bodyLen);
 
     if (flatcc_verify_ok != verifyCode)
     {
@@ -801,7 +776,7 @@ static NTSTATUS HttpDeserializeDirectoryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_INFO*
         return STATUS_INVALID_PARAMETER;
     }
 
-    BlorgMetaFlat_Directory_table_t directory = BlorgMetaFlat_Directory_as_root(alignedBuffer);
+    BlorgMetaFlat_Directory_table_t directory = BlorgMetaFlat_Directory_as_root(body);
 
     if (!directory)
     {
@@ -828,15 +803,7 @@ static NTSTATUS HttpDeserializeDirectoryEntryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
     SIZE_T bodyLen = Ctx->ContentLength;
 
-    if (0 == bodyLen)
-    {
-        BLORGFS_PRINT("HttpDeserializeDirectoryEntryInfo() - empty body\n");
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    PCHAR alignedBuffer = HttpAlignBodyInPlace(body, bodyLen);
-
-    int verifyCode = BlorgMetaFlat_DirectoryEntryMetadata_verify_as_root(alignedBuffer, bodyLen);
+    int verifyCode = BlorgMetaFlat_DirectoryEntryMetadata_verify_as_root(body, bodyLen);
 
     if (flatcc_verify_ok != verifyCode)
     {
@@ -844,7 +811,7 @@ static NTSTATUS HttpDeserializeDirectoryEntryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_
         return STATUS_INVALID_PARAMETER;
     }
 
-    BlorgMetaFlat_DirectoryEntryMetadata_table_t dirEntMeta = BlorgMetaFlat_DirectoryEntryMetadata_as_root(alignedBuffer);
+    BlorgMetaFlat_DirectoryEntryMetadata_table_t dirEntMeta = BlorgMetaFlat_DirectoryEntryMetadata_as_root(body);
 
     if (!dirEntMeta)
     {
@@ -866,21 +833,14 @@ static NTSTATUS HttpDeserializeChangeBatch(HTTP_CONTEXT* Ctx, PCHANGE_BATCH* Out
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
     SIZE_T bodyLen = Ctx->ContentLength;
 
-    if (0 == bodyLen)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    PCHAR alignedBuffer = HttpAlignBodyInPlace(body, bodyLen);
-
-    int verifyCode = BlorgMetaFlat_ChangeBatch_verify_as_root(alignedBuffer, bodyLen);
+    int verifyCode = BlorgMetaFlat_ChangeBatch_verify_as_root(body, bodyLen);
 
     if (flatcc_verify_ok != verifyCode)
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    BlorgMetaFlat_ChangeBatch_table_t flatBatch = BlorgMetaFlat_ChangeBatch_as_root(alignedBuffer);
+    BlorgMetaFlat_ChangeBatch_table_t flatBatch = BlorgMetaFlat_ChangeBatch_as_root(body);
 
     if (!flatBatch)
     {
@@ -1046,17 +1006,15 @@ static NTSTATUS HttpGrowBufferIfNeeded(HTTP_CONTEXT* Ctx, SIZE_T RequiredCapacit
         return STATUS_INVALID_PARAMETER;
     }
 
-    PCHAR newBuffer = BlorgReallocateBufferUninitialized(
-        Ctx->Buffer,
-        Ctx->Length,
-        NonPagedPoolNx,
-        RequiredCapacity,
-        HTTP_TAG);
+    PCHAR newBuffer = ExAllocatePoolUninitialized(NonPagedPoolNx, RequiredCapacity, HTTP_TAG);
 
-    if (newBuffer == Ctx->Buffer)
+    if (!newBuffer)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+
+    RtlCopyMemory(newBuffer, Ctx->Buffer, Ctx->Length);
+    ExFreePool(Ctx->Buffer);
 
     Ctx->Buffer = newBuffer;
     Ctx->Capacity = C_CAST(ULONG, RequiredCapacity);
@@ -1157,9 +1115,13 @@ static VOID HttpKick(HTTP_CONTEXT* Ctx)
     {
         case HttpStageAcquireSocket:
         {
-            BOOLEAN forceFresh = C_CAST(BOOLEAN, Ctx->ConnectionSource == HttpConnectionFresh);
+            NTSTATUS result = BlorgAcquireReusableWskSocketAsync(
+                C_CAST(PSOCKADDR, &Ctx->RemoteAddress),
+                C_CAST(BOOLEAN, HttpConnectionFresh == Ctx->ConnectionSource),
+                HttpOnSocket,
+                Ctx);
 
-            if (forceFresh && (DISPATCH_LEVEL <= KeGetCurrentIrql()))
+            if (STATUS_RETRY == result)
             {
                 if (!Ctx->WorkItem)
                 {
@@ -1175,12 +1137,6 @@ static VOID HttpKick(HTTP_CONTEXT* Ctx)
                 IoQueueWorkItem(Ctx->WorkItem, HttpAcquireSocketWorker, DelayedWorkQueue, Ctx);
                 break;
             }
-
-            NTSTATUS result = BlorgAcquireReusableWskSocketAsync(
-                C_CAST(PSOCKADDR, &Ctx->RemoteAddress),
-                forceFresh,
-                HttpOnSocket,
-                Ctx);
 
             if (!NT_SUCCESS(result) && STATUS_PENDING != result)
             {
@@ -1319,7 +1275,6 @@ static BOOLEAN HttpTryRetryReusedConnection(HTTP_CONTEXT* Ctx)
     Ctx->BodyOffset = 0;
     Ctx->ContentLength = 0;
     Ctx->BodyEndOffset = 0;
-    Ctx->HeaderCount = 0;
     Ctx->StatusCode = 0;
 
     Ctx->Stage = HttpStageAcquireSocket;
@@ -1443,6 +1398,8 @@ static VOID HttpIssueReceiveDispatch(HTTP_CONTEXT* Ctx)
     }
 }
 
+// WSK_FLAG_WAITALL completes only on a full buffer, so the length must be
+// exact.
 static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
 {
     SIZE_T remainingStack = IoGetRemainingStackSize();
@@ -1463,7 +1420,6 @@ static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
                 expandResult);
 
             HttpComplete(Ctx, STATUS_INSUFFICIENT_RESOURCES);
-            return;
         }
 
         return;
@@ -1570,58 +1526,42 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
 
     PKSOCKET socket = Ctx->Socket;
 
-    NTSTATUS accumulatorStatus = BlorgEnsureTlsRecvBuffer(socket);
-
-    if (!NT_SUCCESS(accumulatorStatus))
-    {
-        HttpComplete(Ctx, accumulatorStatus);
-        return;
-    }
-
     for (;;)
     {
-        PUCHAR record = socket->TlsRecvBuffer + socket->TlsRecvOffset;
-        ULONG buffered = socket->TlsRecvLength - socket->TlsRecvOffset;
+        PUCHAR record;
+        ULONG payloadLength;
+        NTSTATUS recordStatus = BlorgTlsNextRecord(socket, &record, &payloadLength);
 
-        if (buffered < 5)
+        if (STATUS_PENDING == recordStatus)
         {
             break;
         }
 
-        UCHAR recordType = record[0];
-        ULONG declaredLen = (C_CAST(ULONG, record[3]) << 8) | C_CAST(ULONG, record[4]);
+        if (!NT_SUCCESS(recordStatus))
+        {
+            HttpFailOrRetryReusedConnection(Ctx, recordStatus);
+            return;
+        }
 
-        if (0x15 == recordType)
+        if (TLS_CONTENT_CHANGE_CIPHER_SPEC == record[0])
+        {
+            continue;
+        }
+
+        if (TLS_CONTENT_ALERT == record[0])
         {
             HttpFailOrRetryReusedConnection(Ctx, STATUS_CONNECTION_RESET);
             return;
         }
 
-        if (declaredLen > TLS_RECORD_CIPHERTEXT_MAX ||
-            (0x17 != recordType && 0x14 != recordType))
+        if (TLS_CONTENT_APPLICATION_DATA != record[0] || payloadLength < TLS_TAG_LEN + 1)
         {
             HttpFailOrRetryReusedConnection(Ctx, STATUS_INVALID_PARAMETER);
             return;
         }
 
-        if (buffered < 5 + declaredLen)
-        {
-            break;
-        }
-
-        if (0x14 == recordType)
-        {
-            socket->TlsRecvOffset += 5 + declaredLen;
-            continue;
-        }
-
-        if (declaredLen < TLS_TAG_LEN + 1)
-        {
-            HttpFailOrRetryReusedConnection(Ctx, STATUS_INVALID_PARAMETER);
-            return;
-        }
-
-        ULONG innerLen = declaredLen - TLS_TAG_LEN;
+        ULONG innerLen = payloadLength - TLS_TAG_LEN;
+        PUCHAR ciphertext = record + TLS_RECORD_HEADER_LEN;
         PUCHAR plaintext;
         PUCHAR spillDest = NULL;
         ULONG spillRoom = 0;
@@ -1671,8 +1611,8 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
 
         NTSTATUS decStatus = BlorgTlsAeadDecryptKeyed(
             socket->Tls.ReadKeyHandle, socket->Tls.ReadIv, socket->Tls.ReadSeq,
-            record, 5,
-            record + 5, innerLen, record + 5 + innerLen,
+            record, TLS_RECORD_HEADER_LEN,
+            ciphertext, innerLen, ciphertext + innerLen,
             plaintext);
 
         if (!NT_SUCCESS(decStatus))
@@ -1682,7 +1622,6 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
         }
 
         socket->Tls.ReadSeq++;
-        socket->TlsRecvOffset += 5 + declaredLen;
 
         BLORGFS_STAT_INC(TlsRecordsDecrypted);
         BLORGFS_STAT_ADD(TlsBytesDecrypted, innerLen);
@@ -1696,12 +1635,12 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
             return;
         }
 
-        if (0x16 == contentType)
+        if (TLS_CONTENT_HANDSHAKE == contentType)
         {
             continue;
         }
 
-        if (0x17 != contentType)
+        if (TLS_CONTENT_APPLICATION_DATA != contentType)
         {
             HttpFailOrRetryReusedConnection(Ctx, STATUS_INVALID_PARAMETER);
             return;
@@ -1728,33 +1667,7 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
         }
     }
 
-    if (socket->TlsRecvOffset == socket->TlsRecvLength)
-    {
-        socket->TlsRecvLength = 0;
-        socket->TlsRecvOffset = 0;
-    }
-    else if (socket->TlsRecvOffset &&
-        (BlorgSocketTlsRecvCapacity - socket->TlsRecvLength) < (5 + TLS_RECORD_CIPHERTEXT_MAX))
-    {
-        RtlMoveMemory(
-            socket->TlsRecvBuffer,
-            socket->TlsRecvBuffer + socket->TlsRecvOffset,
-            socket->TlsRecvLength - socket->TlsRecvOffset);
-
-        socket->TlsRecvLength -= socket->TlsRecvOffset;
-        socket->TlsRecvOffset = 0;
-    }
-
-    BLORGFS_STAT_INC(TlsBulkReceives);
-
-    NTSTATUS result = BlorgReceiveWskAsyncMdl(
-        socket,
-        socket->TlsRecvMdl,
-        socket->TlsRecvLength,
-        BlorgSocketTlsRecvCapacity - socket->TlsRecvLength,
-        0,
-        HttpOnTlsReceive,
-        Ctx);
+    NTSTATUS result = BlorgTlsReceive(socket, HttpOnTlsReceive, Ctx);
 
     if (STATUS_PENDING != result)
     {
@@ -1787,14 +1700,22 @@ static NTSTATUS HttpStatusToNtStatus(int StatusCode)
 {
     switch (StatusCode)
     {
-    case 404:
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    case 403:
-        return STATUS_ACCESS_DENIED;
-    case 416:
-        return STATUS_END_OF_FILE;
-    default:
-        return STATUS_INVALID_PARAMETER;
+        case 404:
+        {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        case 403:
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+        case 416:
+        {
+            return STATUS_END_OF_FILE;
+        }
+        default:
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
     }
 }
 
@@ -1820,6 +1741,12 @@ static VOID HttpReadResponse(HTTP_CONTEXT* Ctx)
 
         if (Ctx->StatusCode != Ctx->ExpectedStatusCode)
         {
+            if (Ctx->Length == Ctx->BodyEndOffset)
+            {
+                BlorgReleaseReusableWskSocket(Ctx->Socket);
+                Ctx->Socket = NULL;
+            }
+
             HttpFail(Ctx, HttpStatusToNtStatus(Ctx->StatusCode));
             return;
         }
@@ -1933,11 +1860,12 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
     const char* msg;
     SIZE_T msgLen;
     SIZE_T headerCount = HTTP_MAX_HEADERS;
+    int minorVersion;
 
     int bytesProcessed = phr_parse_response(
         Ctx->Buffer,
         Ctx->Length,
-        &Ctx->MinorVersion,
+        &minorVersion,
         &Ctx->StatusCode,
         &msg,
         &msgLen,
@@ -1957,11 +1885,10 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
         return STATUS_INVALID_PARAMETER;
     }
 
-    Ctx->HeaderCount = headerCount;
     Ctx->BodyOffset = C_CAST(SIZE_T, bytesProcessed);
 
     SIZE_T contentLength = 0;
-    NTSTATUS status = HttpGetContentLengthFromHeaders(Ctx->Headers, Ctx->HeaderCount, &contentLength);
+    NTSTATUS status = HttpGetContentLengthFromHeaders(Ctx->Headers, headerCount, &contentLength);
 
     if (!NT_SUCCESS(status))
     {
@@ -1989,9 +1916,9 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
     Ctx->ContentLength = contentLength;
     Ctx->BodyEndOffset = bodyEndOffset;
     Ctx->NoStore = (HttpOpDirInfo == Ctx->Operation || HttpOpFileInfo == Ctx->Operation) &&
-        HttpForbidsStoring(Ctx->Headers, Ctx->HeaderCount);
+        HttpForbidsStoring(Ctx->Headers, headerCount);
     Ctx->HasVersion = (HttpOpFileRead == Ctx->Operation) &&
-        HttpParseFileVersion(Ctx->Headers, Ctx->HeaderCount, &Ctx->VersionSize, &Ctx->VersionTime);
+        HttpParseFileVersion(Ctx->Headers, headerCount, &Ctx->VersionSize, &Ctx->VersionTime);
 
     return STATUS_SUCCESS;
 }

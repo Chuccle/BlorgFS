@@ -109,6 +109,9 @@
     <ClCompile Include="TlsHandshake.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="TlsRecord.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="PathCache.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -169,6 +172,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="TlsHandshake.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="TlsRecord.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

@@ -5,9 +5,8 @@
 extern "C" {
 #include "..\..\src\Driver.h"
 #include "..\..\src\Socket.h"
+#include "..\..\src\TlsRecord.h"
 #include "Scheduler.h"
-
-ULONG BlorgPrewarmRemainingForDiagnostics(VOID);
 
 VOID SandboxFailNextHandshakesWith(ULONG Count, NTSTATUS Status);
 VOID SandboxResetHandshakes(VOID);
@@ -20,10 +19,6 @@ ULONG SandboxHandshakesAbovePassive(VOID);
 
 namespace
 {
-
-const long long kConnectTimeoutMs = 4000;
-const long long kSendTimeoutMs = 15000;
-const long long kReceiveTimeoutMs = 30000;
 
 struct CompletionRecord
 {
@@ -138,7 +133,7 @@ TEST_F(SocketKernelTest, ReceiveThatNeverCompletesTimesOut)
     ASSERT_EQ(STATUS_PENDING, status);
     EXPECT_EQ(0, LastCompletion.Calls) << "an operation that never completed must not have called back";
 
-    KmAdvanceTime(kReceiveTimeoutMs - 1);
+    KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS - 1);
     WskModelPumpCancellations();
 
     EXPECT_EQ(0, LastCompletion.Calls) << "watchdog fired early";
@@ -169,7 +164,7 @@ TEST_F(SocketKernelTest, SendUsesItsOwnTimeout)
 
     ASSERT_EQ(STATUS_PENDING, BlorgSendWskAsync(socket, buffer, sizeof(buffer), 0, RecordCompletion, nullptr));
 
-    KmAdvanceTime(kSendTimeoutMs - 1);
+    KmAdvanceTime(SOCKET_SEND_TIMEOUT_MS - 1);
     WskModelPumpCancellations();
     EXPECT_EQ(0, LastCompletion.Calls);
 
@@ -202,7 +197,7 @@ TEST_F(SocketKernelTest, NormalCompletionDisarmsTheWatchdog)
     EXPECT_EQ(sizeof(payload) - 1, LastCompletion.Bytes);
     EXPECT_STREQ("hello", (const char*)buffer);
 
-    int fired = KmAdvanceTime(kReceiveTimeoutMs * 4);
+    int fired = KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS * 4);
     EXPECT_EQ(0, fired) << "a completed operation left its watchdog armed";
     EXPECT_EQ(1, LastCompletion.Calls) << "completion delivered twice";
 
@@ -221,7 +216,7 @@ TEST_F(SocketKernelTest, CompletionRacingAnExpiredTimerFreesTheContextOnce)
 
     ASSERT_EQ(STATUS_PENDING, BlorgReceiveWskAsync(socket, buffer, sizeof(buffer), 0, RecordCompletion, nullptr));
 
-    EXPECT_EQ(1, KmAdvanceTime(kReceiveTimeoutMs + 1));
+    EXPECT_EQ(1, KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS + 1));
 
     WskModelReleaseDeferred();
 
@@ -246,14 +241,14 @@ TEST_F(SocketKernelTest, CompletionBeforeExpiryOwnsTheFree)
 
     ASSERT_EQ(STATUS_PENDING, BlorgReceiveWskAsync(socket, buffer, sizeof(buffer), 0, RecordCompletion, nullptr));
 
-    KmAdvanceTime(kReceiveTimeoutMs / 2);
+    KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS / 2);
 
     WskModelReleaseDeferred();
 
     EXPECT_EQ(1, LastCompletion.Calls);
     EXPECT_EQ(STATUS_SUCCESS, LastCompletion.Status);
 
-    EXPECT_EQ(0, KmAdvanceTime(kReceiveTimeoutMs * 2)) << "timer was not disarmed by the completion";
+    EXPECT_EQ(0, KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS * 2)) << "timer was not disarmed by the completion";
 
     BlorgCloseWskSocketAsync(socket);
 }
@@ -279,7 +274,7 @@ TEST_F(SocketKernelTest, ConcurrentWatchdogsAreIndependent)
 
     EXPECT_EQ(0, LastCompletion.Calls);
 
-    EXPECT_EQ(kOperations, KmAdvanceTime(kReceiveTimeoutMs + 1))
+    EXPECT_EQ(kOperations, KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS + 1))
         << "every outstanding operation should have its own armed watchdog";
 
     WskModelPumpCancellations();
@@ -407,6 +402,34 @@ TEST_F(SocketKernelTest, ReleasedSocketIsHandedBackAsReused)
     BlorgCloseWskSocketAsync(LastAcquire.Socket);
 }
 
+TEST_F(SocketKernelTest, AtDispatchLevelOnlyAPooledSocketIsHandedOver)
+{
+    SOCKADDR_IN address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(80);
+
+    PKSOCKET pooled = AcquireSocket();
+    BlorgReleaseReusableWskSocket(pooled);
+    LastAcquire = {};
+
+    KIRQL oldIrql;
+    KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
+
+    EXPECT_EQ(STATUS_PENDING,
+        BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, FALSE, RecordAcquire, nullptr));
+    EXPECT_EQ(pooled, LastAcquire.Socket);
+
+    EXPECT_EQ(STATUS_RETRY,
+        BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, FALSE, RecordAcquire, nullptr));
+
+    KeLowerIrql(oldIrql);
+
+    EXPECT_EQ(1, LastAcquire.Calls) << "a refused acquire must not call back";
+    EXPECT_EQ(1u, WskModelConnects());
+
+    BlorgCloseWskSocketAsync(pooled);
+}
+
 TEST_F(SocketKernelTest, ForceFreshBypassesThePool)
 {
     SOCKADDR_IN address = {};
@@ -447,7 +470,8 @@ TEST_F(SocketKernelTest, CleanupDrainsThePool)
 
     EXPECT_GT(KmObjectsLive(KmObjectSocket), 0);
 
-    BlorgCleanupWskSocketPool();
+    BlorgCleanupWskClient();
+    ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
 
     EXPECT_EQ(0, KmObjectsLive(KmObjectSocket)) << "the pool did not drain";
 }
@@ -503,13 +527,13 @@ TEST_F(SocketKernelTest, AllocationFailuresAreClean)
     }
 }
 
-TEST_F(SocketKernelTest, EnsureTlsRecvBufferFailsResourcesIndependently)
+TEST_F(SocketKernelTest, ATlsReceiveNeedsItsWholeAccumulatorAndBuildsItOnce)
 {
     PKSOCKET socket = AcquireSocket();
     ASSERT_NE(nullptr, socket);
 
     ShimPoolFailAt(0);
-    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgEnsureTlsRecvBuffer(socket));
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgTlsReceive(socket, RecordCompletion, nullptr));
     ShimPoolFailAt(-1);
 
     EXPECT_EQ(nullptr, socket->TlsRecvBuffer);
@@ -517,27 +541,76 @@ TEST_F(SocketKernelTest, EnsureTlsRecvBufferFailsResourcesIndependently)
         << "scratch must not be attempted once TlsRecvBuffer itself failed";
 
     ShimPoolFailAt(1);
-    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgEnsureTlsRecvBuffer(socket));
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, BlorgTlsReceive(socket, RecordCompletion, nullptr));
     ShimPoolFailAt(-1);
 
     EXPECT_NE(nullptr, socket->TlsRecvBuffer)
         << "TlsRecvBuffer succeeded on this call and must be kept for the retry";
     EXPECT_EQ(nullptr, socket->TlsPlaintextScratch);
+    EXPECT_EQ(0, LastCompletion.Calls);
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgEnsureTlsRecvBuffer(socket));
-    EXPECT_NE(nullptr, socket->TlsRecvBuffer);
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
     EXPECT_NE(nullptr, socket->TlsPlaintextScratch);
     ASSERT_NE(nullptr, socket->TlsRecvMdl);
+    EXPECT_EQ(1, LastCompletion.Calls);
 
     PUCHAR recvBuffer = socket->TlsRecvBuffer;
     PUCHAR scratch = socket->TlsPlaintextScratch;
     PMDL mdl = socket->TlsRecvMdl;
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgEnsureTlsRecvBuffer(socket))
-        << "a second call must be a no-op once the MDL already exists";
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
     EXPECT_EQ(recvBuffer, socket->TlsRecvBuffer);
     EXPECT_EQ(scratch, socket->TlsPlaintextScratch);
     EXPECT_EQ(mdl, socket->TlsRecvMdl);
+
+    BlorgCloseWskSocketAsync(socket);
+}
+
+TEST_F(SocketKernelTest, TlsRecordsAreFramedWholeAndAPartialOneIsKept)
+{
+    PKSOCKET socket = AcquireSocket();
+    ASSERT_NE(nullptr, socket);
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
+
+    PUCHAR record = nullptr;
+    ULONG payloadLength = 0;
+
+    static const UCHAR two[] = { 0x17, 3, 3, 0, 2, 0xAA, 0xBB, 0x14, 3, 3, 0, 0, 0x17, 3, 3, 0, 3, 0xCC };
+    memcpy(socket->TlsRecvBuffer, two, sizeof(two));
+    socket->TlsRecvOffset = 0;
+    socket->TlsRecvLength = 4;
+    EXPECT_EQ(STATUS_PENDING, BlorgTlsNextRecord(socket, &record, &payloadLength)) << "a partial header";
+    socket->TlsRecvLength = 6;
+    EXPECT_EQ(STATUS_PENDING, BlorgTlsNextRecord(socket, &record, &payloadLength)) << "a partial payload";
+    EXPECT_EQ(0u, socket->TlsRecvOffset);
+
+    socket->TlsRecvLength = sizeof(two);
+    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsNextRecord(socket, &record, &payloadLength));
+    EXPECT_EQ(socket->TlsRecvBuffer, record);
+    EXPECT_EQ(2u, payloadLength);
+    ASSERT_EQ(STATUS_SUCCESS, BlorgTlsNextRecord(socket, &record, &payloadLength));
+    EXPECT_EQ(0x14, record[0]);
+    EXPECT_EQ(0u, payloadLength);
+    EXPECT_EQ(STATUS_PENDING, BlorgTlsNextRecord(socket, &record, &payloadLength));
+
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
+    EXPECT_EQ(12u, socket->TlsRecvOffset) << "room for a whole record behind it, so nothing moves";
+
+    const ULONG tail = BlorgTlsRecvCapacity - 6;
+    memcpy(socket->TlsRecvBuffer + tail, two + 12, 6);
+    socket->TlsRecvOffset = tail;
+    socket->TlsRecvLength = BlorgTlsRecvCapacity;
+    ASSERT_EQ(STATUS_PENDING, BlorgTlsReceive(socket, RecordCompletion, nullptr));
+    EXPECT_EQ(0u, socket->TlsRecvOffset);
+    EXPECT_EQ(6u, socket->TlsRecvLength);
+    EXPECT_EQ(0, memcmp(socket->TlsRecvBuffer, two + 12, 6));
+
+    const ULONG largest = TLS_RECORD_CIPHERTEXT_MAX;
+    socket->TlsRecvBuffer[3] = (UCHAR)(largest >> 8);
+    socket->TlsRecvBuffer[4] = (UCHAR)largest;
+    EXPECT_EQ(STATUS_PENDING, BlorgTlsNextRecord(socket, &record, &payloadLength));
+    socket->TlsRecvBuffer[4]++;
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, BlorgTlsNextRecord(socket, &record, &payloadLength));
 
     BlorgCloseWskSocketAsync(socket);
 }
@@ -570,7 +643,8 @@ TEST_F(SocketKernelTest, PrewarmChainIssuesExactlyItsBudgetAndTerminates)
     EXPECT_EQ(3u, WskModelConnects());
     EXPECT_EQ(0u, SandboxHandshakesStarted()) << "a plaintext pre-warm must not handshake";
 
-    BlorgCleanupWskSocketPool();
+    BlorgCleanupWskClient();
+    ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
 
     EXPECT_EQ(0, KmObjectsLive(KmObjectSocket)) << "the filled pool did not drain";
 }
@@ -680,7 +754,7 @@ TEST_F(SocketStressTest, TeardownDrainsAPrewarmConnectThatOutlivesIt)
     BlorgPrewarmSocketPool((PSOCKADDR)&address, 1);
     ASSERT_EQ(1, WskModelDeferredCount());
 
-    std::thread cleaner(BlorgCleanupWskSocketPool);
+    std::thread cleaner(BlorgCleanupWskClient);
 
     Sleep(100);
 
@@ -688,6 +762,7 @@ TEST_F(SocketStressTest, TeardownDrainsAPrewarmConnectThatOutlivesIt)
     ShimDrainWorkItems();
 
     cleaner.join();
+    ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
 
     EXPECT_EQ(0, WskModelDeferredCount());
     EXPECT_EQ(0, KmObjectsLive(KmObjectSocket))
@@ -755,7 +830,7 @@ TEST_F(SocketStressTest, PrewarmChainSurvivesCompletionRacingThePumpLoop)
 
         int settle = 0;
 
-        while (BlorgPrewarmRemainingForDiagnostics() > 0 && settle < 2000)
+        while (WskModelConnects() < 2 && settle < 2000)
         {
             WskModelReleaseDeferred();
             ShimDrainWorkItems();
@@ -763,7 +838,7 @@ TEST_F(SocketStressTest, PrewarmChainSurvivesCompletionRacingThePumpLoop)
             ++settle;
         }
 
-        ULONG remaining = BlorgPrewarmRemainingForDiagnostics();
+        ULONG connects = WskModelConnects();
 
         InterlockedExchange(&proof.Stop, 1);
         completer.join();
@@ -774,7 +849,7 @@ TEST_F(SocketStressTest, PrewarmChainSurvivesCompletionRacingThePumpLoop)
             SwitchToThread();
         }
 
-        if (remaining == 0)
+        if (2 == connects)
         {
             InterlockedIncrement(&proof.Healthy);
         }
@@ -782,8 +857,8 @@ TEST_F(SocketStressTest, PrewarmChainSurvivesCompletionRacingThePumpLoop)
         {
             InterlockedIncrement(&proof.Stalls);
 
-            printf("[  diag    ] stall (iteration %d): remaining=%lu\n",
-                i, remaining);
+            printf("[  diag    ] stall (iteration %d): connects=%lu\n",
+                i, connects);
         }
 
         BlorgCleanupWskClient();
@@ -809,7 +884,7 @@ TEST_F(SocketKernelTest, ConnectThatNeverCompletesTimesOut)
         BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, TRUE, RecordAcquire, nullptr));
     EXPECT_EQ(0, LastAcquire.Calls);
 
-    KmAdvanceTime(kConnectTimeoutMs - 1);
+    KmAdvanceTime(SOCKET_CONNECT_TIMEOUT_MS - 1);
     WskModelPumpCancellations();
 
     EXPECT_EQ(0, LastAcquire.Calls) << "connect watchdog fired early";

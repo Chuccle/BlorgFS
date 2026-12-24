@@ -16,9 +16,6 @@
                                            BLORGFS_DISK_SECTORS_PER_TRACK *   \
                                            BLORGFS_DISK_BYTES_PER_SECTOR)
 
-#define IOCTL_BLORGFS_SET_TLS_PIN \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_WRITE_ACCESS)
-
 static NTSTATUS DevIoCtrlFsdo(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     switch (IrpSp->Parameters.DeviceIoControl.IoControlCode)

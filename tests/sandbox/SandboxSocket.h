@@ -37,7 +37,7 @@ typedef struct SANDBOX_PEER
 
     SIZE_T StepOffset;
 
-    unsigned char SentBuffer[8192];
+    unsigned char SentBuffer[128 * 1024];
     SIZE_T SentLength;
 
     BOOLEAN Stalled;
@@ -47,8 +47,6 @@ VOID SandboxInitialize(VOID);
 VOID SandboxCleanup(VOID);
 
 VOID SandboxSetPeerScript(const SANDBOX_STEP* Steps, SIZE_T StepCount);
-
-VOID SandboxFailNextAcquires(ULONG Count);
 
 VOID SandboxFailNextAcquiresWith(ULONG Count, NTSTATUS Status);
 
@@ -60,16 +58,26 @@ ULONG SandboxHandshakesAbovePassive(VOID);
 
 VOID SandboxSetTrafficKeys(const UCHAR* ClientKey, const UCHAR* ClientIv, const UCHAR* ServerKey, const UCHAR* ServerIv);
 
+VOID SandboxFailNextClientInitWith(NTSTATUS Status);
+VOID SandboxFailNextResolveWith(NTSTATUS Status);
+PCWSTR SandboxResolvedHost(VOID);
+PCWSTR SandboxResolvedPort(VOID);
+ULONG SandboxPrewarmRequested(VOID);
+
+VOID SandboxDrainAcquires(VOID);
+
 VOID SandboxDrainCompletions(VOID);
+
+BOOLEAN SandboxCompletionsPending(VOID);
+
+VOID SandboxCompleteOne(VOID);
 
 VOID SandboxResumeStalled(VOID);
 
 ULONG SandboxSocketsParked(VOID);
 
 ULONG SandboxSocketsCreated(VOID);
-ULONG SandboxSocketsClosed(VOID);
 ULONG SandboxSocketsPooled(VOID);
-ULONG SandboxSocketsLive(VOID);
 
 VOID SandboxSocketsReset(VOID);
 
