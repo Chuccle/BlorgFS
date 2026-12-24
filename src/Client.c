@@ -13,6 +13,7 @@
 #include "Driver.h"
 #include "Socket.h"
 #include "TlsHandshake.h"
+#include "TlsRecord.h"
 
 #define FLATCC_NO_ASSERT
 
@@ -62,16 +63,6 @@
 // bytes that at this size land in the MDL directly instead.
 //
 #define HTTP_MDL_INITIAL_RECV_CAPACITY 2048
-
-//
-// The TLS bulk-receive accumulator this file drains lives on the KSOCKET
-// and is sized and allocated by Socket.c (BlorgSocketTlsRecvCapacity,
-// BlorgEnsureTlsRecvBuffer). It is shared with the handshake, which fills it
-// first: bytes the handshake's last bulk receive pulled in past the
-// server's Finished -- a NewSessionTicket, typically -- stay buffered on
-// the connection and are drained by the first request to use it, rather
-// than being discarded and desyncing the record sequence.
-//
 
 //
 // Hard ceiling on a single response body's declared Content-Length. The
@@ -352,13 +343,8 @@ typedef struct _HTTP_CONTEXT
 
     //
     // TLS-encrypted record wrapping RequestBuffer, sent instead of it
-    // when Socket->Tls.State == TlsHandshakeComplete. Lazily allocated in
-    // HttpEncryptRequestRecord, sized for one record (requests are always
-    // small). TlsSendPlaintext is a separate staging buffer holding
-    // RequestBuffer's bytes plus the trailing TLS inner content-type
-    // byte; kept apart from TlsSendRecord because BlorgTlsAeadEncryptKeyed's
-    // Plaintext/CiphertextOut parameters are restrict-qualified
-    // (non-aliasing).
+    // when Socket->Tls.State == TlsHandshakeComplete. Allocated on the
+    // first encryption and reused by a retry, whose request is the same.
     //
     PCHAR TlsSendRecord;
     PCHAR TlsSendPlaintext;
@@ -393,8 +379,6 @@ typedef struct _HTTP_CONTEXT
     //
     SIZE_T BodyEndOffset;
 
-    SIZE_T HeaderCount;
-
     //
     // HttpOpFileRead only: exact byte count requested via the Range
     // header. A 206 response's Content-Length must equal this exactly,
@@ -402,6 +386,7 @@ typedef struct _HTTP_CONTEXT
     //
     SIZE_T ExpectedContentLength;
 
+    // Which one is set follows Operation.
     union
     {
         struct
@@ -438,7 +423,6 @@ typedef struct _HTTP_CONTEXT
     NTSTATUS FinalStatus;
     HTTP_CONNECTION_SOURCE ConnectionSource;
     HTTP_OPERATION Operation;
-    int MinorVersion;
     int StatusCode;
     int ExpectedStatusCode; // 200 for dir/file-info, 206 for ranged file read
     ULONG RequestLength;
@@ -630,44 +614,51 @@ static BOOLEAN HttpTokenEquals(const char* Name, SIZE_T NameLength, const char* 
 }
 
 //
-// Scans parsed headers for Content-Length and parses its value. Returns
-// STATUS_NOT_FOUND if absent (caller decides whether that's an error), and
-// STATUS_INVALID_NETWORK_RESPONSE if the response carries more than one.
+// Finds the one header called Name. STATUS_NOT_FOUND without one, and
+// STATUS_INVALID_NETWORK_RESPONSE for more than one.
 //
 // The whole header set is scanned rather than stopping at the first match,
-// which is the point. Taking the first and ignoring the rest is the classic
-// request-smuggling primitive read from the client side: this driver keeps
-// a keep-alive connection pool, so if a proxy or origin ahead of it frames
-// a response by a different Content-Length than the one used here, the
-// leftover bytes stay in the stream and become the head of the NEXT
-// response read on that socket -- one request's body served as another's.
-// A response that declares its own length twice is malformed by RFC 9110
-// either way; rejecting it costs nothing real and removes the ambiguity
-// entirely, which is what "be conservative in what you accept" means for a
-// length-prefixed protocol.
+// which is the point. Taking the first Content-Length and ignoring the rest
+// is the classic request-smuggling primitive read from the client side: this
+// driver keeps a keep-alive connection pool, so if a proxy or origin ahead
+// of it frames a response by a different Content-Length than the one used
+// here, the leftover bytes stay in the stream and become the head of the
+// NEXT response read on that socket -- one request's body served as
+// another's.
 //
-static NTSTATUS HttpGetContentLengthFromHeaders(const struct phr_header* Headers, SIZE_T HeaderCount, PSIZE_T ContentLength)
+static NTSTATUS HttpFindUniqueHeader(const struct phr_header* Headers, SIZE_T HeaderCount, const char* Name, SIZE_T NameLength, const struct phr_header** Header)
 {
-    static const char contentLengthName[] = "content-length";
-
-    NTSTATUS result = STATUS_NOT_FOUND;
+    *Header = NULL;
 
     for (SIZE_T i = 0; i < HeaderCount; ++i)
     {
-        if (!HttpTokenEquals(Headers[i].name, Headers[i].name_len, contentLengthName, sizeof(contentLengthName) - 1))
+        if (!HttpTokenEquals(Headers[i].name, Headers[i].name_len, Name, NameLength))
         {
             continue;
         }
 
-        if (STATUS_NOT_FOUND != result)
+        if (*Header)
         {
             return STATUS_INVALID_NETWORK_RESPONSE;
         }
 
-        result = HttpStrToSize(Headers[i].value, Headers[i].value_len, ContentLength);
+        *Header = &Headers[i];
     }
 
-    return result;
+    return *Header ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+//
+// Parses Content-Length. STATUS_NOT_FOUND if absent (the caller decides
+// whether that is an error).
+//
+static NTSTATUS HttpGetContentLengthFromHeaders(const struct phr_header* Headers, SIZE_T HeaderCount, PSIZE_T ContentLength)
+{
+    static const char contentLengthName[] = "content-length";
+    const struct phr_header* header;
+    NTSTATUS result = HttpFindUniqueHeader(Headers, HeaderCount, contentLengthName, sizeof(contentLengthName) - 1, &header);
+
+    return NT_SUCCESS(result) ? HttpStrToSize(header->value, header->value_len, ContentLength) : result;
 }
 
 //
@@ -788,22 +779,10 @@ static BOOLEAN HttpParseFileVersion(const struct phr_header* Headers, SIZE_T Hea
     const ULONG64 ticksPerSecond = 10000000;
     const ULONG64 epochTicks = 116444736000000000ull;
 
-    const struct phr_header* tag = NULL;
+    const struct phr_header* tag;
 
-    for (SIZE_T i = 0; i < HeaderCount; ++i)
-    {
-        if (HttpTokenEquals(Headers[i].name, Headers[i].name_len, etagName, sizeof(etagName) - 1))
-        {
-            if (tag)
-            {
-                return FALSE;
-            }
-
-            tag = &Headers[i];
-        }
-    }
-
-    if (!tag || tag->value_len < 2 || '"' != tag->value[0] || '"' != tag->value[tag->value_len - 1])
+    if (!NT_SUCCESS(HttpFindUniqueHeader(Headers, HeaderCount, etagName, sizeof(etagName) - 1, &tag)) ||
+        tag->value_len < 2 || '"' != tag->value[0] || '"' != tag->value[tag->value_len - 1])
     {
         return FALSE;
     }
@@ -978,28 +957,10 @@ static NTSTATUS HttpUrlEncodePathToAnsi(const UNICODE_STRING* InputString, SIZE_
 ///////////////////////////////////////////////////////////////////////////
 
 //
-// Give flatcc's verifier an 8-byte-aligned view of the body. The streaming
-// buffer base is pool-aligned, but BodyOffset can leave the body sub-region
-// misaligned. Alignment is fixed in place, allocation-free: the body is
-// slid down by the misalignment (at most 7 bytes) over the tail of the
-// already-consumed headers -- Ctx->Headers' pointers into Buffer are
-// single-shot and dead before dispatch runs (see the Headers field
-// comment), and this is only called from the deserializers, after header
-// parsing is long done. Cannot fail, so the callers carry no
-// alignment-failure cleanup path.
+// flatcc reads a buffer aligned to 8 bytes. HttpReadResponse leaves the body
+// at such an offset in the pool-aligned receive buffer, and the verifier
+// rejects a buffer that is empty or is not aligned.
 //
-static PCHAR HttpAlignBodyInPlace(PCHAR Body, SIZE_T BodyLen)
-{
-    SIZE_T misalignment = C_CAST(UINT_PTR, Body) & 0x7;
-
-    if (misalignment)
-    {
-        RtlMoveMemory(Body - misalignment, Body, BodyLen);
-    }
-
-    return Body - misalignment;
-}
-
 
 //
 // Converts one listed name into the names area of a listing being
@@ -1054,8 +1015,7 @@ static NTSTATUS HttpDecodeName(flatbuffers_string_t Utf8, PWCH* Cursor, PWCH* Na
 // empty name, or one longer than MAX_NAME_LEN - 1 characters, rejects the
 // listing. Each is converted with RtlUTF8ToUnicodeN straight into the
 // block -- no per-name intermediate allocation -- and stays NUL-terminated
-// because the block is zero-allocated with room for every terminator
-// (DirCtrlEnumerateDirectoryEntries reads Name as null-terminated).
+// because the block is zero-allocated with room for every terminator.
 //
 static NTSTATUS HttpDecodeListing(BlorgMetaFlat_Directory_table_t Directory, SIZE_T BodyLen, BOOLEAN NoStore, PDIRECTORY_INFO* OutDirInfo)
 {
@@ -1256,15 +1216,7 @@ static NTSTATUS HttpDeserializeDirectoryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_INFO*
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
     SIZE_T bodyLen = Ctx->ContentLength;
 
-    if (0 == bodyLen)
-    {
-        BLORGFS_PRINT("HttpDeserializeDirectoryInfo() - empty body\n");
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    PCHAR alignedBuffer = HttpAlignBodyInPlace(body, bodyLen);
-
-    int verifyCode = BlorgMetaFlat_Directory_verify_as_root(alignedBuffer, bodyLen);
+    int verifyCode = BlorgMetaFlat_Directory_verify_as_root(body, bodyLen);
 
     if (flatcc_verify_ok != verifyCode)
     {
@@ -1272,7 +1224,7 @@ static NTSTATUS HttpDeserializeDirectoryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_INFO*
         return STATUS_INVALID_PARAMETER;
     }
 
-    BlorgMetaFlat_Directory_table_t directory = BlorgMetaFlat_Directory_as_root(alignedBuffer);
+    BlorgMetaFlat_Directory_table_t directory = BlorgMetaFlat_Directory_as_root(body);
 
     if (!directory)
     {
@@ -1303,15 +1255,7 @@ static NTSTATUS HttpDeserializeDirectoryEntryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
     SIZE_T bodyLen = Ctx->ContentLength;
 
-    if (0 == bodyLen)
-    {
-        BLORGFS_PRINT("HttpDeserializeDirectoryEntryInfo() - empty body\n");
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    PCHAR alignedBuffer = HttpAlignBodyInPlace(body, bodyLen);
-
-    int verifyCode = BlorgMetaFlat_DirectoryEntryMetadata_verify_as_root(alignedBuffer, bodyLen);
+    int verifyCode = BlorgMetaFlat_DirectoryEntryMetadata_verify_as_root(body, bodyLen);
 
     if (flatcc_verify_ok != verifyCode)
     {
@@ -1319,7 +1263,7 @@ static NTSTATUS HttpDeserializeDirectoryEntryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_
         return STATUS_INVALID_PARAMETER;
     }
 
-    BlorgMetaFlat_DirectoryEntryMetadata_table_t dirEntMeta = BlorgMetaFlat_DirectoryEntryMetadata_as_root(alignedBuffer);
+    BlorgMetaFlat_DirectoryEntryMetadata_table_t dirEntMeta = BlorgMetaFlat_DirectoryEntryMetadata_as_root(body);
 
     if (!dirEntMeta)
     {
@@ -1360,21 +1304,14 @@ static NTSTATUS HttpDeserializeChangeBatch(HTTP_CONTEXT* Ctx, PCHANGE_BATCH* Out
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
     SIZE_T bodyLen = Ctx->ContentLength;
 
-    if (0 == bodyLen)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    PCHAR alignedBuffer = HttpAlignBodyInPlace(body, bodyLen);
-
-    int verifyCode = BlorgMetaFlat_ChangeBatch_verify_as_root(alignedBuffer, bodyLen);
+    int verifyCode = BlorgMetaFlat_ChangeBatch_verify_as_root(body, bodyLen);
 
     if (flatcc_verify_ok != verifyCode)
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    BlorgMetaFlat_ChangeBatch_table_t flatBatch = BlorgMetaFlat_ChangeBatch_as_root(alignedBuffer);
+    BlorgMetaFlat_ChangeBatch_table_t flatBatch = BlorgMetaFlat_ChangeBatch_as_root(body);
 
     if (!flatBatch)
     {
@@ -1541,13 +1478,9 @@ static VOID HttpFreeContext(HTTP_CONTEXT* Ctx)
 }
 
 //
-// Grows Ctx->Buffer in place (realloc) if RequiredCapacity exceeds the
-// current capacity; no-op otherwise. RequiredCapacity is rejected above
-// MAXULONG since Capacity is stored as ULONG.
-// BlorgReallocateBufferUninitialized returns the original buffer
-// (untouched) on allocation failure and always yields a distinct pointer
-// on success, so failure is detected by pointer equality with the prior
-// buffer.
+// Moves Ctx->Buffer to one of RequiredCapacity bytes if it holds fewer; a
+// failure leaves it as it was. Above MAXULONG is refused, since Capacity is
+// a ULONG.
 //
 static NTSTATUS HttpGrowBufferIfNeeded(HTTP_CONTEXT* Ctx, SIZE_T RequiredCapacity)
 {
@@ -1561,17 +1494,15 @@ static NTSTATUS HttpGrowBufferIfNeeded(HTTP_CONTEXT* Ctx, SIZE_T RequiredCapacit
         return STATUS_INVALID_PARAMETER;
     }
 
-    PCHAR newBuffer = BlorgReallocateBufferUninitialized(
-        Ctx->Buffer,
-        Ctx->Length,
-        NonPagedPoolNx,
-        RequiredCapacity,
-        HTTP_TAG);
+    PCHAR newBuffer = ExAllocatePoolUninitialized(NonPagedPoolNx, RequiredCapacity, HTTP_TAG);
 
-    if (newBuffer == Ctx->Buffer)
+    if (!newBuffer)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+
+    RtlCopyMemory(newBuffer, Ctx->Buffer, Ctx->Length);
+    ExFreePool(Ctx->Buffer);
 
     Ctx->Buffer = newBuffer;
     Ctx->Capacity = C_CAST(ULONG, RequiredCapacity);
@@ -1743,11 +1674,11 @@ static BOOLEAN HttpNeedsWorkItem(HTTP_OPERATION Operation)
 // HttpStageAcquireSocket bypasses the pool only on a retry attempt (the
 // idle-close retry or a timed-out connect, both of which force
 // ConnectionSource to Fresh); the initial attempt is free to reuse a pooled
-// connection. That fresh attempt is a WskSocketConnect, which reaches
-// pageable code in tcpip and so is issued below DISPATCH_LEVEL; a retry
-// runs from a receive or connect completion, so at
-// DISPATCH_LEVEL it bounces to PASSIVE first, allocating the work item a
-// plaintext file read does not carry. HttpStageTlsHandshake bounces to
+// connection. A connect cannot be made at DISPATCH_LEVEL, where a retry
+// runs, and a file read sent from another's completion (Read.c) that finds
+// the pool empty; the socket layer says so with STATUS_RETRY, and the stage
+// runs again from a work item, allocated here because a plaintext file read
+// carries none. HttpStageTlsHandshake bounces to
 // PASSIVE unconditionally (unlike HttpMustBounceToPassive, independent of
 // Ctx->Operation) because BlorgTlsStartHandshakeAsync's ECDH key-pair
 // generation is documented PASSIVE_LEVEL-only CNG, while this stage can be
@@ -1763,9 +1694,13 @@ static VOID HttpKick(HTTP_CONTEXT* Ctx)
     {
         case HttpStageAcquireSocket:
         {
-            BOOLEAN forceFresh = C_CAST(BOOLEAN, Ctx->ConnectionSource == HttpConnectionFresh);
+            NTSTATUS result = BlorgAcquireReusableWskSocketAsync(
+                C_CAST(PSOCKADDR, &Ctx->RemoteAddress),
+                C_CAST(BOOLEAN, HttpConnectionFresh == Ctx->ConnectionSource),
+                HttpOnSocket,
+                Ctx);
 
-            if (forceFresh && (DISPATCH_LEVEL <= KeGetCurrentIrql()))
+            if (STATUS_RETRY == result)
             {
                 if (!Ctx->WorkItem)
                 {
@@ -1781,12 +1716,6 @@ static VOID HttpKick(HTTP_CONTEXT* Ctx)
                 IoQueueWorkItem(Ctx->WorkItem, HttpAcquireSocketWorker, DelayedWorkQueue, Ctx);
                 break;
             }
-
-            NTSTATUS result = BlorgAcquireReusableWskSocketAsync(
-                C_CAST(PSOCKADDR, &Ctx->RemoteAddress),
-                forceFresh,
-                HttpOnSocket,
-                Ctx);
 
             if (!NT_SUCCESS(result) && STATUS_PENDING != result)
             {
@@ -1945,7 +1874,6 @@ static BOOLEAN HttpTryRetryReusedConnection(HTTP_CONTEXT* Ctx)
     Ctx->BodyOffset = 0;
     Ctx->ContentLength = 0;
     Ctx->BodyEndOffset = 0;
-    Ctx->HeaderCount = 0;
     Ctx->StatusCode = 0;
 
     Ctx->Stage = HttpStageAcquireSocket;
@@ -2183,38 +2111,24 @@ static VOID HttpIssueReceiveDispatch(HTTP_CONTEXT* Ctx)
 }
 
 //
-// Issues the next plaintext receive: header-phase (grows Buffer a page at
-// a time, bounded by HTTP_MAX_HEADER_BYTES in HttpParseHeaders) or
-// body-phase (exact remainder via WSK_FLAG_WAITALL, into
-// Buffer or the caller's MDL). Checks remaining stack first and expands via
-// callout if low -- see the stack-safety discussion above; Wait = FALSE is
-// required at DISPATCH_LEVEL (Wait = TRUE there returns
-// STATUS_INVALID_PARAMETER_4), and the callout is documented as not having
-// been invoked when expansion fails, so Ctx is untouched in that case --
-// but after a successful callout, the callout (and everything it did,
-// possibly including completing this request) has already run and Ctx may
-// already be freed. Two receive regimes are selected by whether headers
-// have been parsed yet (BodyOffset != 0): header phase posts the
-// remaining capacity and completes on whatever arrives (Flags = 0),
-// growing a page only once the headers have filled it (growing ahead of
-// that reallocated every zero-copy read's 2 KB header buffer before its
-// first receive, for room that only filled with body bytes to spill-copy),
-// and only re-posting while HttpParseHeaders keeps answering
-// STATUS_BUFFER_TOO_SMALL, which it stops doing past
-// HTTP_MAX_HEADER_BYTES; body phase
-// posts exactly the outstanding remainder with WSK_FLAG_WAITALL -- one
-// completion for the whole body rather than one per arriving segment,
-// into either the caller's locked MDL (TargetMdl set, body byte i at MDL
-// offset i) or Buffer, pre-grown to BodyEndOffset by HttpReadResponse.
-// The posted length must be exact: WAITALL only completes when the buffer
-// is filled or the connection breaks, so over-posting parks the request
-// until the receive watchdog kills it. A short or failed WAITALL
-// completion (peer close, cancellation) flows through HttpOnReceive ->
-// HttpReadResponse, which re-issues or fails via the same length checks.
-// The receive returns STATUS_PENDING once issued, even when HttpOnReceive
-// has already run inside the call, so Ctx is not touched after a pending
-// issue. Any other status is a failure before issue: HttpOnReceive never
-// runs, and the request is completed here.
+// Issues the next receive on a plaintext connection.
+//
+// Before the headers are parsed (BodyOffset 0) it posts the room left in
+// Buffer and completes on whatever arrives. Buffer grows a page only once
+// the headers have filled it, at most HTTP_MAX_HEADER_BYTES in all
+// (HttpParseHeaders).
+//
+// After that it posts exactly what is left of the body with
+// WSK_FLAG_WAITALL, into the caller's MDL or into Buffer, already grown to
+// hold it. The length must be exact: WAITALL completes only on a full
+// buffer or a broken connection, so asking for more parks the request until
+// the watchdog.
+//
+// Both can complete inline and come back here, so the stack is checked
+// first and expanded if low (see the stack-safety discussion above). Wait
+// is FALSE because TRUE is refused at DISPATCH_LEVEL. Ctx may be freed once
+// the callout has run or the receive has returned STATUS_PENDING. After any
+// other result it is untouched, and is completed here.
 //
 static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
 {
@@ -2236,7 +2150,6 @@ static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
                 expandResult);
 
             HttpComplete(Ctx, STATUS_INSUFFICIENT_RESOURCES);
-            return;
         }
 
         return;
@@ -2339,20 +2252,10 @@ static VOID HttpOnReceive(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Com
 // Buffer/TargetMdl", ending with the same ctx->Length += ...; ctx->Stage
 // = HttpStageReadResponse; HttpKick(ctx); tail HttpOnReceive uses.
 //
-// Framing: TLS 1.3 records don't align with HTTP body bytes -- each one
-// adds a 5-byte header plus (after decrypt) a 16-byte tag and an inner
-// content-type byte of overhead. Rather than receiving each record's
-// pieces with exact-length WSK ops (a header/ciphertext/tag receive
-// triplet -- three IRPs and three watchdog timers per 16 KB record),
-// ciphertext is received in bulk: one receive posts all remaining
-// TlsRecvBuffer space and completes on whatever arrives, and the drain
-// loop below then consumes every complete record already buffered
-// without touching the wire again. Decryption adds no copy of its own:
-// AES-GCM reads the ciphertext from TlsRecvBuffer and writes the
-// plaintext straight to its destination (target MDL or Buffer), so the
-// data movement is fused into the decrypt pass the CPU had to make
-// anyway -- the same zero-extra-copy property the old in-place MDL
-// decrypt had, minus its two extra receives per record.
+// Ciphertext comes from the connection's accumulator (TlsRecord.h), which
+// one receive fills with as many records as have arrived. Decryption adds
+// no copy of its own: AES-GCM reads the record where it lies and writes the
+// plaintext straight to its destination (target MDL or Buffer).
 //
 // KeExpandKernelStackAndCalloutEx callout target: re-enters HttpIssueTlsReceive
 // with more stack available, same reasoning as HttpIssueReceiveExpandedCallout.
@@ -2415,27 +2318,18 @@ static VOID HttpIssueTlsReceiveExpandedCallout(PVOID Parameter)
 //
 // Framing/AEAD failures inside the loop route through
 // HttpFailOrRetryReusedConnection rather than failing outright. The
-// accumulator lives on the KSOCKET, so ciphertext a bulk receive pulls
-// in past this response's boundary (e.g. a late NewSessionTicket) stays
-// buffered on the connection and is drained by whichever request reuses
-// it -- over-receiving no longer desyncs the read sequence the way the
-// old per-request accumulator's discard-on-free did. The retry is kept
-// for what remains: a pooled connection the peer corrupted or tore down
-// mid-record still surfaces as a framing/decrypt failure before any
+// accumulator belongs to the connection, so ciphertext received past this
+// response's boundary (e.g. a late NewSessionTicket) is drained by whichever
+// request uses it next. The retry is for a pooled connection the peer
+// corrupted or tore down mid-record, which surfaces here before any
 // plaintext has been delivered. On a fresh connection the same call
 // degrades to a hard failure. The one exception is the tail-spill
 // bound (real content overrunning the MDL), which is a provably
 // misbehaving server, not connection state.
 //
-// When no complete record remains, the accumulator cursors are reset
-// (fully drained) or the partial tail is compacted to the front of
-// TlsRecvBuffer -- lazily, only once the free tail can no longer hold a
-// max-size record -- and one bulk receive is posted for all remaining
-// space with Flags = 0 (completes on arrival, unlike the plaintext body
-// phase's exact-length WAITALL, since record boundaries can't be known
-// before the headers they carry arrive) through the socket's prebuilt
-// accumulator MDL. After issuing the receive, same STATUS_PENDING-vs-
-// synchronous-completion reasoning as HttpIssueReceive applies.
+// When no whole record remains, the next receive is posted (BlorgTlsReceive),
+// with the same STATUS_PENDING-vs-synchronous-completion reasoning as
+// HttpIssueReceive.
 //
 static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
 {
@@ -2460,58 +2354,42 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
 
     PKSOCKET socket = Ctx->Socket;
 
-    NTSTATUS accumulatorStatus = BlorgEnsureTlsRecvBuffer(socket);
-
-    if (!NT_SUCCESS(accumulatorStatus))
-    {
-        HttpComplete(Ctx, accumulatorStatus);
-        return;
-    }
-
     for (;;)
     {
-        PUCHAR record = socket->TlsRecvBuffer + socket->TlsRecvOffset;
-        ULONG buffered = socket->TlsRecvLength - socket->TlsRecvOffset;
+        PUCHAR record;
+        ULONG payloadLength;
+        NTSTATUS recordStatus = BlorgTlsNextRecord(socket, &record, &payloadLength);
 
-        if (buffered < 5)
+        if (STATUS_PENDING == recordStatus)
         {
             break;
         }
 
-        UCHAR recordType = record[0];
-        ULONG declaredLen = (C_CAST(ULONG, record[3]) << 8) | C_CAST(ULONG, record[4]);
+        if (!NT_SUCCESS(recordStatus))
+        {
+            HttpFailOrRetryReusedConnection(Ctx, recordStatus);
+            return;
+        }
 
-        if (0x15 == recordType)
+        if (TLS_CONTENT_CHANGE_CIPHER_SPEC == record[0])
+        {
+            continue;
+        }
+
+        if (TLS_CONTENT_ALERT == record[0])
         {
             HttpFailOrRetryReusedConnection(Ctx, STATUS_CONNECTION_RESET);
             return;
         }
 
-        if (declaredLen > TLS_RECORD_CIPHERTEXT_MAX ||
-            (0x17 != recordType && 0x14 != recordType))
+        if (TLS_CONTENT_APPLICATION_DATA != record[0] || payloadLength < TLS_TAG_LEN + 1)
         {
             HttpFailOrRetryReusedConnection(Ctx, STATUS_INVALID_PARAMETER);
             return;
         }
 
-        if (buffered < 5 + declaredLen)
-        {
-            break;
-        }
-
-        if (0x14 == recordType)
-        {
-            socket->TlsRecvOffset += 5 + declaredLen;
-            continue;
-        }
-
-        if (declaredLen < TLS_TAG_LEN + 1)
-        {
-            HttpFailOrRetryReusedConnection(Ctx, STATUS_INVALID_PARAMETER);
-            return;
-        }
-
-        ULONG innerLen = declaredLen - TLS_TAG_LEN;
+        ULONG innerLen = payloadLength - TLS_TAG_LEN;
+        PUCHAR ciphertext = record + TLS_RECORD_HEADER_LEN;
         PUCHAR plaintext;
         PUCHAR spillDest = NULL;
         ULONG spillRoom = 0;
@@ -2561,8 +2439,8 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
 
         NTSTATUS decStatus = BlorgTlsAeadDecryptKeyed(
             socket->Tls.ReadKeyHandle, socket->Tls.ReadIv, socket->Tls.ReadSeq,
-            record, 5,
-            record + 5, innerLen, record + 5 + innerLen,
+            record, TLS_RECORD_HEADER_LEN,
+            ciphertext, innerLen, ciphertext + innerLen,
             plaintext);
 
         if (!NT_SUCCESS(decStatus))
@@ -2572,7 +2450,6 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
         }
 
         socket->Tls.ReadSeq++;
-        socket->TlsRecvOffset += 5 + declaredLen;
 
         BLORGFS_STAT_INC(TlsRecordsDecrypted);
         BLORGFS_STAT_ADD(TlsBytesDecrypted, innerLen);
@@ -2586,12 +2463,12 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
             return;
         }
 
-        if (0x16 == contentType)
+        if (TLS_CONTENT_HANDSHAKE == contentType)
         {
             continue;
         }
 
-        if (0x17 != contentType)
+        if (TLS_CONTENT_APPLICATION_DATA != contentType)
         {
             HttpFailOrRetryReusedConnection(Ctx, STATUS_INVALID_PARAMETER);
             return;
@@ -2618,33 +2495,7 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
         }
     }
 
-    if (socket->TlsRecvOffset == socket->TlsRecvLength)
-    {
-        socket->TlsRecvLength = 0;
-        socket->TlsRecvOffset = 0;
-    }
-    else if (socket->TlsRecvOffset &&
-        (BlorgSocketTlsRecvCapacity - socket->TlsRecvLength) < (5 + TLS_RECORD_CIPHERTEXT_MAX))
-    {
-        RtlMoveMemory(
-            socket->TlsRecvBuffer,
-            socket->TlsRecvBuffer + socket->TlsRecvOffset,
-            socket->TlsRecvLength - socket->TlsRecvOffset);
-
-        socket->TlsRecvLength -= socket->TlsRecvOffset;
-        socket->TlsRecvOffset = 0;
-    }
-
-    BLORGFS_STAT_INC(TlsBulkReceives);
-
-    NTSTATUS result = BlorgReceiveWskAsyncMdl(
-        socket,
-        socket->TlsRecvMdl,
-        socket->TlsRecvLength,
-        BlorgSocketTlsRecvCapacity - socket->TlsRecvLength,
-        0,
-        HttpOnTlsReceive,
-        Ctx);
+    NTSTATUS result = BlorgTlsReceive(socket, HttpOnTlsReceive, Ctx);
 
     if (STATUS_PENDING != result)
     {
@@ -2657,8 +2508,7 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
 // an early close, otherwise accounts the newly arrived ciphertext and
 // re-enters the drain loop. Failure and 0-byte handling mirror
 // HttpOnReceive -- a failure or close on a reused pooled connection
-// before any response byte was delivered is the idle-close race
-// (HttpTryRetryReusedConnection also resets the ciphertext accumulator).
+// before any response byte was delivered is the idle-close race.
 // Unlike HttpOnReceive there is no complete-response carve-out for the
 // 0-byte case: a bulk receive is only ever posted while the drain loop
 // still needs plaintext, so a close here is always premature.
@@ -2695,14 +2545,22 @@ static NTSTATUS HttpStatusToNtStatus(int StatusCode)
 {
     switch (StatusCode)
     {
-    case 404:
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-    case 403:
-        return STATUS_ACCESS_DENIED;
-    case 416:
-        return STATUS_END_OF_FILE;
-    default:
-        return STATUS_INVALID_PARAMETER;
+        case 404:
+        {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        case 403:
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+        case 416:
+        {
+            return STATUS_END_OF_FILE;
+        }
+        default:
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
     }
 }
 
@@ -2718,6 +2576,14 @@ static NTSTATUS HttpStatusToNtStatus(int StatusCode)
 // sits entirely behind the HttpDispatch and HttpComplete gates (see
 // HttpMustBounceToPassive), so those ops pay exactly one PASSIVE hop per
 // request there, instead of one per receive completion here.
+//
+// A status the request did not expect fails it, but says nothing against
+// the connection: a 404 is how the server answers most of the names Windows
+// probes for. When the whole of its body arrived with the headers -- the
+// server's error answers have none -- the socket goes back to the pool, so
+// the next request does not pay a connect and a handshake for it. A body
+// still to come, or an over-sent one, leaves the socket to HttpComplete,
+// which closes it.
 //
 // A HttpOpFileRead 206 response whose Content-Length doesn't match
 // ExpectedContentLength is checked independently of, and in addition to,
@@ -2785,6 +2651,12 @@ static VOID HttpReadResponse(HTTP_CONTEXT* Ctx)
 
         if (Ctx->StatusCode != Ctx->ExpectedStatusCode)
         {
+            if (Ctx->Length == Ctx->BodyEndOffset)
+            {
+                BlorgReleaseReusableWskSocket(Ctx->Socket);
+                Ctx->Socket = NULL;
+            }
+
             HttpFail(Ctx, HttpStatusToNtStatus(Ctx->StatusCode));
             return;
         }
@@ -2922,11 +2794,12 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
     const char* msg;
     SIZE_T msgLen;
     SIZE_T headerCount = HTTP_MAX_HEADERS;
+    int minorVersion;
 
     int bytesProcessed = phr_parse_response(
         Ctx->Buffer,
         Ctx->Length,
-        &Ctx->MinorVersion,
+        &minorVersion,
         &Ctx->StatusCode,
         &msg,
         &msgLen,
@@ -2946,11 +2819,10 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
         return STATUS_INVALID_PARAMETER;
     }
 
-    Ctx->HeaderCount = headerCount;
     Ctx->BodyOffset = C_CAST(SIZE_T, bytesProcessed);
 
     SIZE_T contentLength = 0;
-    NTSTATUS status = HttpGetContentLengthFromHeaders(Ctx->Headers, Ctx->HeaderCount, &contentLength);
+    NTSTATUS status = HttpGetContentLengthFromHeaders(Ctx->Headers, headerCount, &contentLength);
 
     if (!NT_SUCCESS(status))
     {
@@ -2978,17 +2850,17 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
     Ctx->ContentLength = contentLength;
     Ctx->BodyEndOffset = bodyEndOffset;
     Ctx->NoStore = (HttpOpDirInfo == Ctx->Operation || HttpOpFileInfo == Ctx->Operation) &&
-        HttpForbidsStoring(Ctx->Headers, Ctx->HeaderCount);
+        HttpForbidsStoring(Ctx->Headers, headerCount);
     Ctx->HasVersion = (HttpOpFileRead == Ctx->Operation) &&
-        HttpParseFileVersion(Ctx->Headers, Ctx->HeaderCount, &Ctx->VersionSize, &Ctx->VersionTime);
+        HttpParseFileVersion(Ctx->Headers, headerCount, &Ctx->VersionSize, &Ctx->VersionTime);
 
     return STATUS_SUCCESS;
 }
 
 //
 // Deserializes the response body per Ctx->Operation and fires the caller's
-// completion callback on success, clearing Completion.*.Routine so
-// HttpComplete does not invoke it a second time (dirInfo ownership
+// completion callback on success; HttpComplete invokes it only for a
+// failure, so it runs once either way (dirInfo ownership
 // transfers to the caller with one reference, dropped with
 // BlorgReleaseDirectoryInfo). Must run at PASSIVE (see
 // HttpDispatch/HttpMustBounceToPassive) since flatcc and the callbacks
@@ -3131,14 +3003,11 @@ static VOID HttpCompleteWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 // must not invoke its completion callback yet: those callbacks take push
 // locks inside KeEnterCriticalRegion (PathCache, DCB listing), which is
 // APC_LEVEL-or-below work, so this hops to PASSIVE first as the
-// failure-path counterpart of HttpReadResponse's bounce. On failure, the
-// appropriate callback is fired here because HttpDispatch only clears
-// Completion.*.Routine on the success path, so on any failure path
-// (including ones that bypassed HttpDispatch entirely, e.g.
-// socket/send/receive errors) the routine is still set and must be
-// invoked exactly once. Any failure path that still holds a socket
-// reference did not go through the request/response cycle cleanly, so the
-// socket is closed rather than pooled.
+// failure-path counterpart of HttpReadResponse's bounce. HttpDispatchInline
+// calls the callback for a success and moves on to HttpStageComplete, so a
+// failure status here always means it has not run yet. Any failure path
+// that still holds a socket did not go through the request/response cycle
+// cleanly, so the socket is closed rather than pooled.
 //
 // The per-phase spans are computed once here and used twice: for the
 // latency sums, and for the outlier record. Whether that record is kept at

@@ -4,9 +4,9 @@
 //
 // The claim, stated in Socket.h:
 //
-//   RefCount starts at 2 -- the completion routine and the timeout DPC,
-//   each releasing one reference at most once. Whichever side drives it to
-//   zero owns the free.
+//   A completion routine that cancels its watchdog in time owns the free.
+//   Otherwise the timer expired, and the completion routine and the timeout
+//   DPC each finish with the context once; the second of them frees it.
 //
 // This is the most dangerous race in the driver. Both sides can run at
 // once, both believe they might be last, and the loser must not touch the

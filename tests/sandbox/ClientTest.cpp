@@ -22,6 +22,7 @@
 
 extern "C" {
 #include "SandboxSocket.h"
+#include "TlsRecord.h"
 
 }
 
@@ -1809,7 +1810,7 @@ protected:
     {
         HttpClientTest::SetUp();
 
-        SavedRecvCapacity = BlorgSocketTlsRecvCapacity;
+        SavedRecvCapacity = BlorgTlsRecvCapacity;
 
         ASSERT_EQ(STATUS_SUCCESS, BlorgTlsGlobalInit());
 
@@ -1822,7 +1823,7 @@ protected:
     {
         HttpClientTest::TearDown();
 
-        BlorgSocketTlsRecvCapacity = SavedRecvCapacity;
+        BlorgTlsRecvCapacity = SavedRecvCapacity;
         SandboxResetHandshakes();
         global.TlsEnabled = FALSE;
 
@@ -2201,7 +2202,7 @@ TEST_F(HttpClientTlsTest, PartialRecordIsMovedToTheFrontWhenTheTailCannotTakeAWh
 {
     const ULONG maxRecord = 5 + TLS_RECORD_CIPHERTEXT_MAX;
 
-    BlorgSocketTlsRecvCapacity = maxRecord + 2000;
+    BlorgTlsRecvCapacity = maxRecord + 2000;
 
     const std::string first(3000, 'a');
     const std::string second(16384, 'b');

@@ -227,7 +227,7 @@ correct drift when you find it.
   `SIZE_T bodyOffset = Ctx->BodyOffset;` inside.
 - **Functions are `PascalCase` with a module prefix, and the prefix says
   whether the name leaves the file.** A file-static helper takes the bare
-  module name (`ReadClaimStream`, `HttpFail`, `TlsHandshakeFail`). Anything
+  module name (`ReadClaimStream`, `HttpFail`, `TlsHandshakeFinish`). Anything
   with external linkage takes `Blorg`, with no exceptions for layer or
   ancestry -- `BlorgSendWskAsync`, `BlorgTlsSha256`, `BlorgFspDispatch`,
   `BlorgVolumeRead`. The fastfat-inherited names (`FsdPostRequest`,
@@ -237,7 +237,7 @@ correct drift when you find it.
   So `grep -n '^[A-Za-z].*Blorg'` is the export list, and a bare module
   name at file scope is a promise that it is `static`.
 - **File-scope statics are `PascalCase` with the module prefix**
-  (`SocketMaxPoolSize`, `HttpActiveRequests`). Driver-wide mutable state
+  (`SocketPrewarmInFlight`, `HttpRequests`). Driver-wide mutable state
   lives in the `global` struct rather than as loose globals — prefer adding
   a field there to introducing a new one.
 - **Struct fields are `PascalCase`; macros and constants are

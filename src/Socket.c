@@ -7,6 +7,7 @@
 #include "Driver.h"
 #include "Socket.h"
 #include "TlsHandshake.h"
+#include "TlsRecord.h"
 
 #define SOCKET_TAG 'kSPB'
 
@@ -67,263 +68,122 @@ static SOCKET_POOL_STATE SocketPool;
 // along with the ring. Peer idle-close of pooled connections is handled by
 // the reused-connection retry in the HTTP client.
 //
-static ULONG SocketMaxPoolSize = 64;
+#define SOCKET_MAX_POOL_SIZE 64
+
+// Synchronous (event-wait) IRP context for a single WSK call.
+typedef struct _KSOCKET_CONTEXT
+{
+    PIRP Irp;
+    KEVENT CompletionEvent;
+} KSOCKET_CONTEXT, * PKSOCKET_CONTEXT;
 
 //
-// TLS ciphertext accumulator sizing (see Socket.h). Ciphertext is
-// received in bulk and complete records are drained out of this buffer
-// without touching the wire again, so this bounds how many on-wire
-// records one WSK receive can pick up, not any per-response total. It
-// must exceed one max-size record or a drain loop could never make
-// progress on a full buffer.
+// One async send, receive or connect, with its watchdog. A WSK operation
+// that never completes (dead peer, half-open connection, server that
+// accepts but never answers) would otherwise leave the issuing IRP -- and
+// the user request behind it, up to and including an Explorer thread --
+// pending forever. The timer cancels the operation's IRP; WSK then
+// completes it with STATUS_CANCELLED, which the completion routine reports
+// as STATUS_IO_TIMEOUT.
 //
-// Tiered by machine size, the same coarse MmQuerySystemSize tiering
-// fastfat and ntfs use for cache sizing: the worst case is this times
-// SocketMaxPoolSize of NonPagedPoolNx, and a small machine has no
-// business reserving that to save receive IRPs. Only sockets that
-// actually carry TLS ever allocate one (BlorgEnsureTlsRecvBuffer), so a
-// plaintext deployment pays none of it.
+// The timer says who frees the context and its IRP. Cancelling it finds it
+// still pending in nearly every operation: the DPC will never run, and the
+// completion routine frees them. Otherwise it expired, and the DPC and the
+// completion routine each use the context once, in either order: the first
+// to finish sets OneDone, under the pool's lock, and the second frees.
 //
-#define SOCKET_TLS_RECV_RECORDS_LARGE  16
-#define SOCKET_TLS_RECV_RECORDS_MEDIUM 8
-#define SOCKET_TLS_RECV_RECORDS_SMALL  4
+typedef struct _KSOCKET_ASYNC_CONTEXT
+{
+    PIRP Irp;
 
-#define SOCKET_TLS_RECORD_MAX_BYTES (5 + TLS_RECORD_CIPHERTEXT_MAX)
+    // MDL built and locked for this operation; NULL when it borrows its
+    // caller's.
+    PMDL Mdl;
 
-ULONG BlorgSocketTlsRecvCapacity = SOCKET_TLS_RECV_RECORDS_LARGE * SOCKET_TLS_RECORD_MAX_BYTES;
+    // Socket a connect is bringing up; NULL for a send or receive.
+    PKSOCKET NewSocket;
+
+    // Acquire for a connect, Transfer for a send or receive.
+    union
+    {
+        PKSOCKET_COMPLETION_ROUTINE Transfer;
+        PKSOCKET_ACQUIRE_COMPLETION_ROUTINE Acquire;
+    } Completion;
+
+    PVOID CompletionContext;
+
+    KTIMER Timer;
+    KDPC Dpc;
+    BOOLEAN OneDone;  // The timer expired, and the DPC or the completion routine is finished with this
+} KSOCKET_ASYNC_CONTEXT, * PKSOCKET_ASYNC_CONTEXT;
 
 //
-// Every async send/receive needs a KSOCKET_ASYNC_CONTEXT; the TLS record
-// receive path in particular issues them at a high rate. A lookaside
-// keeps that per-op allocation off the general pool; entries are handed
-// out with every field explicitly initialized (SocketAllocateAsyncContext
-// / SocketArmTimeout), so no zeroing is needed on reuse.
+// Every async send, receive and connect takes a KSOCKET_ASYNC_CONTEXT; the
+// TLS record receive path in particular issues them at a high rate. A
+// lookaside keeps that per-op allocation off the general pool; entries are
+// handed out with every field explicitly initialized
+// (SocketAllocateAsyncContext), so no zeroing is needed on reuse.
 //
 static NPAGED_LOOKASIDE_LIST SocketAsyncContextLookaside;
 
 static IO_COMPLETION_ROUTINE SocketContextCompletionRoutine;
 static IO_COMPLETION_ROUTINE SocketAsyncCompletionRoutine;
+static IO_COMPLETION_ROUTINE SocketConnectAsyncCompletionRoutine;
+static IO_COMPLETION_ROUTINE SocketCloseAsyncCompletionRoutine;
 static KDEFERRED_ROUTINE SocketAsyncTimeoutDpc;
 static IO_WORKITEM_ROUTINE SocketPrewarmStepWorker;
 static IO_WORKITEM_ROUTINE SocketPrewarmHandshakeWorker;
 
 //
 // Pre-warm pump and teardown state, declared here because
-// BlorgInitialiseWskClient (below) resets it and BlorgCleanupWskSocketPool
+// BlorgInitialiseWskClient (below) resets it and BlorgDrainWskSocketPrewarm
 // waits on it.
 //
-// Remaining is the steps still owed by a fill. InFlight counts connects
-// issued but not yet accounted for by SocketPrewarmStepAccount -- 0 or 1,
-// since the pump keeps exactly one step outstanding (see SocketPrewarmPump)
-// -- and is what teardown polls. A step whose completion bounced to the work
-// item stays in flight until the work item has run, so teardown waits for
-// that too.
-// ShuttingDown latches teardown. Running/Pending carry the pump's liveness
-// hand-off (see their comment at the pump).
+// Remaining is the steps still owed by a fill, the one in flight included.
+// InFlight counts connects issued but not yet settled by SocketPrewarmPump: 0
+// or 1, since the pump keeps exactly one step outstanding. A step whose
+// completion bounced to the work item stays in flight until the work item has
+// run, so teardown waits for that too. ShuttingDown latches teardown.
+// PumpRunning says an issue loop is live.
 //
-// Ownership discipline: SocketPool.Lock is the single owner of every write
-// to all five words, which is why they are plain LONG/BOOLEAN rather than
-// interlocked -- an atomic on a lock-owned word costs a LOCK prefix and,
-// worse, misstates who protects it (the same reasoning that demoted the
-// reap gate's Queued/ShuttingDown in Structs.c). Check-and-act pairs sit
-// inside one locked section each, per the house claim-under-the-baton rule:
-// the fill-start admission, the latch-check-plus-raise, the consume, and
-// both Running/Pending transitions are linearized decisions, not fence
-// arguments -- on weakly-ordered ARM64 a bare read can miss a just-made
-// store on another word, and no schedule explorer catches it because the
-// model is sequentially consistent.
-//
-// The one access outside the lock is teardown's poll of InFlight, and it
-// is safe by direction: every increment was made inside a locked section
-// that completed before teardown's own locked latch section, so it cannot
-// be missed; only a not-yet-visible DECREMENT can delay an exit, never
-// shorten one.
+// SocketPool.Lock is held for every access to all four, which is why they
+// are plain rather than interlocked. Whether to issue a step is one
+// decision taken over all of them under one hold of that lock.
 //
 // IRQL is why the lock is the pool spinlock rather than anything APC-ish:
-// StepComplete runs on WSK completion chains at <= DISPATCH_LEVEL, where a
-// push lock or ERESOURCE would be illegal. The sections are a handful of
-// instructions with no blocking inside, so raising to DISPATCH for them
-// costs nothing. The pump itself runs only at PASSIVE_LEVEL, because the
-// WskSocketConnect it issues must (see SocketPrewarmStepFinish).
+// sockets are released to the pool on WSK completion chains at
+// <= DISPATCH_LEVEL, where a push lock or ERESOURCE would be illegal. The
+// pump itself runs only at PASSIVE_LEVEL, because the WskSocketConnect it
+// issues must (see SocketPrewarmStepFinish).
 //
 static LONG SocketPrewarmRemaining;
 static LONG SocketPrewarmInFlight;
-static LONG SocketPrewarmShuttingDown;
+static BOOLEAN SocketPrewarmShuttingDown;
+static BOOLEAN SocketPrewarmPumpRunning;
 
 //
 // Carries a step completed above PASSIVE_LEVEL to its handshake or to
-// SocketPrewarmStepAccount. One is enough: only one step is ever in flight,
+// SocketPrewarmPump. One is enough: only one step is ever in flight,
 // and it queues the item at most once at a time -- the handshake's
 // completion can queue it again only after the handshake worker has run.
 // Allocated by the first fill, freed by teardown once nothing is in flight.
 //
 static PIO_WORKITEM SocketPrewarmWorkItem;
 
-//
-// Pump-loop liveness flags, both owned by SocketPool.Lock -- which is what
-// lets them be plain BOOLEANs rather than interlocked LONGs: every writer
-// holds the lock, so plain accesses are exact inside it and no fence
-// argument is needed anywhere. Running says an issue loop is live; Pending
-// records that a completion published a step while one was. The old
-// PumpGate/PumpWanted pair carried this same protocol on bare atomics with
-// a barrier-recheck tail -- the shape that hides exactly the weak-memory
-// window the reap gate's rework removed.
-//
-static BOOLEAN SocketPrewarmPumpRunning;
-static BOOLEAN SocketPrewarmPumpPending;
-
-// SocketCloseWskSocket is defined below but referenced earlier
-// (BlorgCleanupWskSocketPool).
-static NTSTATUS SocketCloseWskSocket(PKSOCKET Socket);
-
-//
-// See Socket.h. The MDL is both the last thing built and the guard, so a
-// caller that failed partway through leaves nothing a later caller can
-// mistake for a finished accumulator. NonPagedPoolNx because the drain
-// loops read this at <= DISPATCH_LEVEL, and MmBuildMdlForNonPagedPool
-// because that lets every bulk receive skip a fresh IoAllocateMdl plus
-// MmProbeAndLockPages.
-//
-NTSTATUS BlorgEnsureTlsRecvBuffer(PKSOCKET Socket)
-{
-    if (Socket->TlsRecvMdl)
-    {
-        return STATUS_SUCCESS;
-    }
-
-    if (!Socket->TlsRecvBuffer)
-    {
-        Socket->TlsRecvBuffer = ExAllocatePoolUninitialized(NonPagedPoolNx, BlorgSocketTlsRecvCapacity, SOCKET_TAG);
-
-        if (!Socket->TlsRecvBuffer)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    if (!Socket->TlsPlaintextScratch)
-    {
-        Socket->TlsPlaintextScratch = ExAllocatePoolUninitialized(NonPagedPoolNx, TLS_RECORD_CIPHERTEXT_MAX, SOCKET_TAG);
-
-        if (!Socket->TlsPlaintextScratch)
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    Socket->TlsRecvMdl = IoAllocateMdl(Socket->TlsRecvBuffer, BlorgSocketTlsRecvCapacity, FALSE, FALSE, NULL);
-
-    if (!Socket->TlsRecvMdl)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    MmBuildMdlForNonPagedPool(Socket->TlsRecvMdl);
-
-    return STATUS_SUCCESS;
-}
+static VOID SocketCloseWskSocket(PKSOCKET Socket);
 
 //
 // Single free point for a KSOCKET and everything riding on it: the TLS
-// connection state and the TLS receive accumulator (allocated by the HTTP
-// client, freed here because every socket free funnels through this
-// file). Safe at <= DISPATCH_LEVEL: the buffers are NonPagedPoolNx and
-// the key handles are dispatch-safe (BCRYPT_PROV_DISPATCH).
+// connection state and the TLS receive accumulator. Safe at
+// <= DISPATCH_LEVEL: the buffers are NonPagedPoolNx and the key handles are
+// dispatch-safe (BCRYPT_PROV_DISPATCH).
 //
 static VOID SocketFreeKSocket(PKSOCKET Socket)
 {
     BlorgTlsDestroyConnectionState(&Socket->Tls);
-
-    if (Socket->TlsRecvMdl)
-    {
-        IoFreeMdl(Socket->TlsRecvMdl);
-    }
-
-    if (Socket->TlsRecvBuffer)
-    {
-        ExFreePool(Socket->TlsRecvBuffer);
-    }
-
-    if (Socket->TlsPlaintextScratch)
-    {
-        ExFreePool(Socket->TlsPlaintextScratch);
-    }
+    BlorgTlsFreeRecvBuffer(Socket);
 
     ExFreePool(Socket);
-}
-
-//
-// Per-operation timeouts. Generous but bounded -- the point is to fail a
-// stuck request in seconds rather than hang forever, not to police latency.
-// connect/send rarely block on a healthy LAN peer; receive is given more
-// room because the server may legitimately take longer to produce a chunk.
-//
-// Connect is the shortest because a timed-out connect is retried on a new
-// socket (HTTP_CONNECT_ATTEMPTS in Client.c) rather than failing the
-// request. 4 s covers the SYN and its first two retransmissions (sent at
-// 0, 1 and 3 s with Windows' 1 s initial RTO), so a connect that a
-// retransmission would have rescued is not cut short.
-//
-#define SOCKET_CONNECT_TIMEOUT_MS  4000
-#define SOCKET_SEND_TIMEOUT_MS     15000
-#define SOCKET_RECEIVE_TIMEOUT_MS  30000
-
-//
-// Arm a per-operation watchdog. Must be called *before* the WSK op is
-// issued, so the operation's completion can never observe an un-armed
-// timer. Initializes every SOCKET_OP_TIMEOUT field itself (no caller
-// zeroing precondition -- contexts come from a lookaside and may carry a
-// prior op's state); caller must not have started the op yet.
-//
-static VOID SocketArmTimeout(
-    PSOCKET_OP_TIMEOUT Timeout,
-    PIRP Irp,
-    PKDEFERRED_ROUTINE DpcRoutine,
-    PVOID DpcContext,
-    ULONG TimeoutMs
-)
-{
-    Timeout->Irp = Irp;
-    Timeout->RefCount = 2;
-    Timeout->TimedOut = 0;
-
-    KeInitializeTimer(&Timeout->Timer);
-    KeInitializeDpc(&Timeout->Dpc, DpcRoutine, DpcContext);
-
-    LARGE_INTEGER dueTime;
-    dueTime.QuadPart = -C_CAST(LONGLONG, TimeoutMs) * 10 * 1000;
-
-    KeSetTimer(&Timeout->Timer, dueTime, &Timeout->Dpc);
-}
-
-//
-// Called once at the top of a completion routine. Cancels the watchdog and,
-// if the timer was still pending (so the DPC will never run), releases the
-// reference reserved for the DPC. Returns the status the caller should
-// report, translating a timeout-induced cancel into STATUS_IO_TIMEOUT.
-//
-static NTSTATUS SocketDisarmTimeout(PSOCKET_OP_TIMEOUT Timeout, NTSTATUS Status)
-{
-    if (KeCancelTimer(&Timeout->Timer))
-    {
-        InterlockedDecrement(&Timeout->RefCount);
-    }
-
-    if (ReadNoFence(&Timeout->TimedOut) && (STATUS_CANCELLED == Status))
-    {
-        return STATUS_IO_TIMEOUT;
-    }
-
-    return Status;
-}
-
-//
-// Drop one reference. Returns TRUE to the caller that drives the count to
-// zero -- that caller, and only that caller, frees the enclosing context.
-//
-static BOOLEAN SocketReleaseTimeoutRef(PSOCKET_OP_TIMEOUT Timeout)
-{
-    return 0 == InterlockedDecrement(&Timeout->RefCount);
 }
 
 static const WSK_CLIENT_DISPATCH WskAppDispatch =
@@ -414,19 +274,17 @@ static VOID SocketWaitForContextCompletion(PKSOCKET_CONTEXT SocketContext, PNTST
 //
 // --- Asynchronous (callback) IRP path -------------------------------------
 //
-// Same per-call ownership model as the sync path: every async
-// send/receive draws its own KSOCKET_ASYNC_CONTEXT from the lookaside
-// (plus an IRP), and both are released unconditionally in
-// SocketAsyncCompletionRoutine once the caller's callback returns. Never
-// reused across concurrent ops -- the timeout DPC may still hold a
-// reference after the completion routine has run, so a context only goes
-// back to the lookaside when the refcount hits zero.
+// Every operation draws its own context and IRP, never reused across
+// operations: the timeout DPC may still hold a reference after the
+// completion routine has run.
 //
 
-static PKSOCKET_ASYNC_CONTEXT SocketAllocateAsyncContext(
-    PKSOCKET_COMPLETION_ROUTINE CompletionRoutine,
-    PVOID CompletionContext
-)
+//
+// Takes a context from the lookaside with its IRP allocated and
+// IrpCompletion set on it. The caller sets Completion and, if it has one,
+// Mdl or NewSocket.
+//
+static PKSOCKET_ASYNC_CONTEXT SocketAllocateAsyncContext(PIO_COMPLETION_ROUTINE IrpCompletion, PVOID CompletionContext)
 {
     PKSOCKET_ASYNC_CONTEXT asyncContext = ExAllocateFromNPagedLookasideList(&SocketAsyncContextLookaside);
 
@@ -443,27 +301,79 @@ static PKSOCKET_ASYNC_CONTEXT SocketAllocateAsyncContext(
         return NULL;
     }
 
-    asyncContext->CompletionRoutine = CompletionRoutine;
-    asyncContext->CompletionContext = CompletionContext;
     asyncContext->Mdl = NULL;
+    asyncContext->NewSocket = NULL;
+    asyncContext->CompletionContext = CompletionContext;
+    asyncContext->OneDone = FALSE;
 
-    IoSetCompletionRoutine(
-        asyncContext->Irp,
-        &SocketAsyncCompletionRoutine,
-        asyncContext,
-        TRUE,
-        TRUE,
-        TRUE
-    );
+    KeInitializeTimer(&asyncContext->Timer);
+    KeInitializeDpc(&asyncContext->Dpc, SocketAsyncTimeoutDpc, asyncContext);
+
+    IoSetCompletionRoutine(asyncContext->Irp, IrpCompletion, asyncContext, TRUE, TRUE, TRUE);
 
     return asyncContext;
 }
 
+static VOID SocketFreeAsyncContext(PKSOCKET_ASYNC_CONTEXT AsyncContext)
+{
+    IoFreeIrp(AsyncContext->Irp);
+    ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, AsyncContext);
+}
+
 //
-// Watchdog DPC for an async send/receive. Cancels the in-flight IRP (which
-// drives SocketAsyncCompletionRoutine to run with STATUS_CANCELLED) and
-// drops the timeout's reference -- freeing the context here only if the
-// completion routine has already run and released its own reference.
+// Ends the DPC's or the completion routine's use of a context whose timer
+// expired; the second of the two frees it.
+//
+static VOID SocketReleaseExpiredContext(PKSOCKET_ASYNC_CONTEXT AsyncContext)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
+
+    const BOOLEAN last = AsyncContext->OneDone;
+    AsyncContext->OneDone = TRUE;
+
+    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+
+    if (last)
+    {
+        SocketFreeAsyncContext(AsyncContext);
+    }
+}
+
+//
+// Arms the watchdog. Must be called *before* the WSK operation is issued,
+// so the operation's completion can never observe an un-armed timer.
+//
+static VOID SocketArmTimeout(PKSOCKET_ASYNC_CONTEXT AsyncContext, ULONG TimeoutMs)
+{
+    LARGE_INTEGER dueTime;
+    dueTime.QuadPart = -C_CAST(LONGLONG, TimeoutMs) * 10 * 1000;
+
+    KeSetTimer(&AsyncContext->Timer, dueTime, &AsyncContext->Dpc);
+}
+
+//
+// Ends a completion routine's use of its context: cancels the watchdog, and
+// frees the context unless the DPC has yet to finish with it. Returns the
+// status to report, which for an operation the watchdog cancelled is
+// STATUS_IO_TIMEOUT.
+//
+static NTSTATUS SocketEndAsyncContext(PKSOCKET_ASYNC_CONTEXT AsyncContext, NTSTATUS Status)
+{
+    if (KeCancelTimer(&AsyncContext->Timer))
+    {
+        SocketFreeAsyncContext(AsyncContext);
+        return Status;
+    }
+
+    SocketReleaseExpiredContext(AsyncContext);
+
+    return (STATUS_CANCELLED == Status) ? STATUS_IO_TIMEOUT : Status;
+}
+
+//
+// The watchdog's DPC. Cancels the in-flight IRP, which drives its
+// completion routine to run with STATUS_CANCELLED.
 //
 static VOID SocketAsyncTimeoutDpc(PKDPC Dpc, PVOID Context, PVOID SystemArgument1, PVOID SystemArgument2)
 {
@@ -473,62 +383,40 @@ static VOID SocketAsyncTimeoutDpc(PKDPC Dpc, PVOID Context, PVOID SystemArgument
 
     PKSOCKET_ASYNC_CONTEXT asyncContext = Context;
 
-    if (!asyncContext)
-    {
-        return;
-    }
-
     BLORGFS_STAT_INC(SocketTimeouts);
 
-    InterlockedExchange(&asyncContext->Timeout.TimedOut, 1);
-    IoCancelIrp(asyncContext->Timeout.Irp);
+    IoCancelIrp(asyncContext->Irp);
 
-    if (SocketReleaseTimeoutRef(&asyncContext->Timeout))
-    {
-        IoFreeIrp(asyncContext->Irp);
-        ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, asyncContext);
-    }
+    SocketReleaseExpiredContext(asyncContext);
 }
 
 //
-// Completion routine for async send/receive: disarms the timeout,
-// unlocks/frees an owned MDL, invokes the caller's callback, then frees
-// the IRP and context once the timeout ref is also released. The callback
-// runs at <= DISPATCH_LEVEL and must not block; if it wants to issue
-// another async op it must use a fresh SocketAllocateAsyncContext call (or
-// a queued work item), never a reuse of this context/IRP.
+// Completion routine for an async send or receive: unlocks and frees an
+// owned MDL, ends the context, then invokes the caller's callback. The
+// callback comes last because it can end the last
+// request the teardown waits for, and the lookaside goes soon after. It runs
+// at <= DISPATCH_LEVEL and must not block. Returns
+// STATUS_MORE_PROCESSING_REQUIRED since this IRP was allocated by
+// IoAllocateIrp and is freed here.
 //
 static NTSTATUS SocketAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
 
     PKSOCKET_ASYNC_CONTEXT asyncContext = Context;
-
-    if (!asyncContext)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    NTSTATUS status = SocketDisarmTimeout(&asyncContext->Timeout, Irp->IoStatus.Status);
-    ULONG_PTR bytesTransferred = Irp->IoStatus.Information;
+    ULONG_PTR information = Irp->IoStatus.Information;
+    PKSOCKET_COMPLETION_ROUTINE completionRoutine = asyncContext->Completion.Transfer;
+    PVOID completionContext = asyncContext->CompletionContext;
 
     if (asyncContext->Mdl)
     {
         MmUnlockPages(asyncContext->Mdl);
         IoFreeMdl(asyncContext->Mdl);
-        asyncContext->Mdl = NULL;
     }
 
-    if (asyncContext->CompletionRoutine)
-    {
-        asyncContext->CompletionRoutine(status, bytesTransferred, asyncContext->CompletionContext);
-    }
+    const NTSTATUS status = SocketEndAsyncContext(asyncContext, Irp->IoStatus.Status);
 
-    if (SocketReleaseTimeoutRef(&asyncContext->Timeout))
-    {
-        IoFreeIrp(asyncContext->Irp);
-        ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, asyncContext);
-    }
+    completionRoutine(status, information, completionContext);
 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -567,6 +455,7 @@ NTSTATUS BlorgInitialiseWskClient(VOID)
         BLORGFS_PRINT("WSK Provider Capture Failed: 0x%X\n", result);
         return result;
     }
+
     KeInitializeSpinLock(&SocketPool.Lock);
     InitializeListHead(&SocketPool.List);
     SocketPool.Count = 0;
@@ -575,111 +464,28 @@ NTSTATUS BlorgInitialiseWskClient(VOID)
 
     SocketPrewarmRemaining = 0;
     SocketPrewarmInFlight = 0;
-    SocketPrewarmShuttingDown = 0;
-    SocketPrewarmWorkItem = NULL;
+    SocketPrewarmShuttingDown = FALSE;
     SocketPrewarmPumpRunning = FALSE;
-    SocketPrewarmPumpPending = FALSE;
+    SocketPrewarmWorkItem = NULL;
 
-    ULONG tlsRecvRecords;
-
-    switch (MmQuerySystemSize())
-    {
-        case MmSmallSystem:
-        {
-            tlsRecvRecords = SOCKET_TLS_RECV_RECORDS_SMALL;
-            break;
-        }
-        case MmMediumSystem:
-        {
-            tlsRecvRecords = SOCKET_TLS_RECV_RECORDS_MEDIUM;
-            break;
-        }
-        default:
-        {
-            tlsRecvRecords = SOCKET_TLS_RECV_RECORDS_LARGE;
-            break;
-        }
-    }
-
-    BlorgSocketTlsRecvCapacity = tlsRecvRecords * SOCKET_TLS_RECORD_MAX_BYTES;
+    BlorgInitialiseTlsRecord();
 
     return STATUS_SUCCESS;
 }
 
 //
-// Tears down the WSK client: drains the pooled sockets, releases the
-// provider NPI, then deregisters. Order matters -- sockets must be
-// closed before the provider they were obtained from is released.
+// Tears down the WSK client: stops the pre-warm (nothing left to do when
+// BlorgDriverUnload already has), closes the pooled sockets, releases the
+// provider NPI, then deregisters. Order matters: a step in flight may still
+// put its socket in the pool, and sockets must be closed before the
+// provider they were obtained from is released. The pool lock is dropped
+// around each close, which waits.
 //
 VOID BlorgCleanupWskClient(VOID)
 {
-    BlorgCleanupWskSocketPool();
-    WskReleaseProviderNPI(&SocketWskRegistration);
-    WskDeregister(&SocketWskRegistration);
-    ExDeleteNPagedLookasideList(&SocketAsyncContextLookaside);
-}
-
-//
-// Stops the pre-warm and waits out the step in flight. Called from
-// BlorgDriverUnload, before the device objects are torn down, because
-// that step may still queue SocketPrewarmWorkItem against
-// global.FileSystemDeviceObject; and again from BlorgCleanupWskSocketPool,
-// where it finds nothing left to do.
-//
-// A pre-warm connect still in flight owns nothing teardown can see (it is
-// not in the pool yet), and its completion would otherwise run after
-// WskDeregister -- handing a socket to a pool nobody will drain again,
-// against a provider that has been released. Latching stops the chain; the
-// poll waits out any step already counted as in flight, whose completion
-// may still release a socket into the pool -- which is why this precedes
-// the pool drain rather than following it.
-//
-// Latch-and-zero run under SocketPool.Lock so they linearize against every
-// raise (see the state-block comment); the poll that follows is a bare read
-// by design -- increments were fenced out of their lock sections before
-// this thread acquired and released the same lock, and a late-arriving
-// decrement only makes an exit wait longer than necessary, never shorter.
-//
-// The poll itself is KeDelayExecutionThread-backed rather than one blocking
-// wait, matching BlorgNodeTableTeardown's poll of Queued: PASSIVE-only,
-// legal wherever teardown runs, and needing no cross-thread wakeup
-// primitive -- the completing side is an interlocked decrement, not a
-// signal.
-//
-VOID BlorgDrainWskSocketPrewarm(VOID)
-{
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-    SocketPrewarmShuttingDown = TRUE;
-    SocketPrewarmRemaining = 0;
-    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-
-    LARGE_INTEGER prewarmInterval = { .QuadPart = -10LL * 10 * 1000 };
-
-    while (ReadNoFence(&SocketPrewarmInFlight))
-    {
-        KeDelayExecutionThread(KernelMode, FALSE, &prewarmInterval);
-    }
-
-    if (SocketPrewarmWorkItem)
-    {
-        IoFreeWorkItem(SocketPrewarmWorkItem);
-        SocketPrewarmWorkItem = NULL;
-    }
-}
-
-//
-// Drains and synchronously closes every pooled socket. Releases the pool
-// lock around each SocketCloseWskSocket call since that call waits on an IRP
-// and must not hold a spinlock across a blocking wait. The pre-warm is
-// drained first (BlorgDrainWskSocketPrewarm).
-//
-VOID BlorgCleanupWskSocketPool(VOID)
-{
-    KIRQL oldIrql;
-
     BlorgDrainWskSocketPrewarm();
+
+    KIRQL oldIrql;
 
     KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
 
@@ -689,13 +495,65 @@ VOID BlorgCleanupWskSocketPool(VOID)
         SocketPool.Count--;
         KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-        PKSOCKET socket = CONTAINING_RECORD(listEntry, KSOCKET, PoolEntry);
-        SocketCloseWskSocket(socket);
+        SocketCloseWskSocket(CONTAINING_RECORD(listEntry, KSOCKET, PoolEntry));
 
         KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
     }
 
     KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+
+    WskReleaseProviderNPI(&SocketWskRegistration);
+    WskDeregister(&SocketWskRegistration);
+    ExDeleteNPagedLookasideList(&SocketAsyncContextLookaside);
+}
+
+//
+// Stops the pre-warm and waits out the step in flight. Called from
+// BlorgDriverUnload, before the device objects are torn down, because
+// that step may still queue SocketPrewarmWorkItem against
+// global.FileSystemDeviceObject; and again from BlorgCleanupWskClient, for
+// a load that failed before there was anything to unload.
+//
+// A pre-warm connect still in flight owns nothing teardown can see (it is
+// not in the pool yet), and its completion would otherwise run after
+// WskDeregister -- handing a socket to a pool nobody will drain again,
+// against a provider that has been released. Latching stops the chain; the
+// poll waits out any step already counted as in flight, whose completion
+// may still release a socket into the pool -- which is why this precedes
+// the pool drain rather than following it.
+//
+// The issue loop is waited for as well as its step: a step can complete on
+// another processor while the loop that issued it has yet to look again.
+//
+// The poll itself is KeDelayExecutionThread-backed rather than one blocking
+// wait, matching BlorgNodeTableTeardown's poll of Queued: PASSIVE-only,
+// legal wherever teardown runs, and needing no cross-thread wakeup
+// primitive.
+//
+VOID BlorgDrainWskSocketPrewarm(VOID)
+{
+    LARGE_INTEGER interval = { .QuadPart = -10LL * 10 * 1000 };
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
+
+    SocketPrewarmShuttingDown = TRUE;
+    SocketPrewarmRemaining = 0;
+
+    while (0 != SocketPrewarmInFlight || SocketPrewarmPumpRunning)
+    {
+        KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
+    }
+
+    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+
+    if (SocketPrewarmWorkItem)
+    {
+        IoFreeWorkItem(SocketPrewarmWorkItem);
+        SocketPrewarmWorkItem = NULL;
+    }
 }
 
 //
@@ -744,97 +602,47 @@ VOID BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
 }
 
 //
-// Synchronously closes a socket and frees its KSOCKET, including TLS
-// connection state. PASSIVE_LEVEL only (blocks waiting for the close IRP);
-// use BlorgCloseWskSocketAsync from the DISPATCH_LEVEL completion chain
-// instead. If the IRP allocation fails, the KSOCKET is still freed -- there
-// is no path that lets the caller retry a close, and leaking the struct on
-// an already-rare allocation failure is worse than leaking the (already
-// broken) underlying socket.
+// Closes a socket and frees its KSOCKET, waiting for the close.
+// PASSIVE_LEVEL only, for teardown; completion chains use
+// BlorgCloseWskSocketAsync. With no IRP for the close the KSOCKET is still
+// freed: nothing is left that could retry it.
 //
-static NTSTATUS SocketCloseWskSocket(PKSOCKET Socket)
+static VOID SocketCloseWskSocket(PKSOCKET Socket)
 {
     KSOCKET_CONTEXT socketContext;
 
-    NTSTATUS result = SocketInitializeContext(&socketContext);
-
-    if (!NT_SUCCESS(result))
+    if (NT_SUCCESS(SocketInitializeContext(&socketContext)))
     {
-        SocketFreeKSocket(Socket);
-        return result;
+        NTSTATUS result = Socket->WskDispatch->WskCloseSocket(Socket->WskSocket, socketContext.Irp);
+
+        SocketWaitForContextCompletion(&socketContext, &result);
+        SocketFreeContext(&socketContext);
     }
 
-    result = Socket->WskConnectionDispatch->WskCloseSocket(
-        Socket->WskSocket,
-        socketContext.Irp
-    );
-
-    SocketWaitForContextCompletion(&socketContext, &result);
-
-    SocketFreeContext(&socketContext);
-
     SocketFreeKSocket(Socket);
-
-    return result;
 }
 
 //
-// Fire-and-forget close. Unlike SocketCloseWskSocket, this never waits, so
-// it is safe to call from the WSK completion routines (<= DISPATCH_LEVEL)
-// that drive the async HTTP pipeline. The IRP, the KSOCKET, and this
-// context are all owned by SocketCloseAsyncCompletionRoutine once
-// WskCloseSocket is issued, and freed there. Use the synchronous
-// SocketCloseWskSocket only for PASSIVE_LEVEL teardown
-// (BlorgCleanupWskSocketPool).
-//
-
-// Context for a single async socket close, owned by its completion routine.
-typedef struct _KSOCKET_CLOSE_ASYNC_CONTEXT
-{
-    PIRP Irp;
-    PKSOCKET Socket;
-} KSOCKET_CLOSE_ASYNC_CONTEXT, * PKSOCKET_CLOSE_ASYNC_CONTEXT;
-
-static IO_COMPLETION_ROUTINE SocketCloseAsyncCompletionRoutine;
-
-//
-// Completion for an async socket close: frees the IRP, destroys TLS
-// connection state, and frees the KSOCKET and close context. Safe at
-// DISPATCH_LEVEL because the TLS key handles were opened with
-// BCRYPT_PROV_DISPATCH (TlsAesGcmProvider / BlorgTlsGlobalInit), so
-// BlorgTlsDestroyConnectionState's BCryptDestroyKey calls are guaranteed
-// dispatch-safe here. Returns STATUS_MORE_PROCESSING_REQUIRED since this
-// IRP was allocated by IoAllocateIrp and we own its completion.
+// Completion for an async socket close: frees the IRP and the KSOCKET with
+// the TLS state on it. Returns STATUS_MORE_PROCESSING_REQUIRED since this
+// IRP was allocated by IoAllocateIrp and is freed here.
 //
 static NTSTATUS SocketCloseAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
-    UNREFERENCED_PARAMETER(Irp);
 
-    PKSOCKET_CLOSE_ASYNC_CONTEXT closeCtx = Context;
-
-    if (!closeCtx)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    IoFreeIrp(closeCtx->Irp);
-
-    SocketFreeKSocket(closeCtx->Socket);
-    ExFreePool(closeCtx);
+    IoFreeIrp(Irp);
+    SocketFreeKSocket(C_CAST(PKSOCKET, Context));
 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
 //
-// Issues WskCloseSocket without waiting; ownership of the socket, IRP,
-// and close context transfers to SocketCloseAsyncCompletionRoutine as
-// soon as the close is issued. Safe to call at DISPATCH_LEVEL. If the
-// close context can't be allocated, the socket is deliberately leaked
-// rather than falling back to a blocking close -- under pool exhaustion
-// there is no context left to drive an async close, and a
-// KeWaitForSingleObject here would be a fatal IRQL violation on this
-// rare path.
+// Issues WskCloseSocket without waiting; the socket and the IRP belong to
+// SocketCloseAsyncCompletionRoutine once it is issued. Safe to call at
+// DISPATCH_LEVEL. If the IRP can't be allocated, the socket is deliberately
+// leaked rather than closed with a wait, which would be a fatal IRQL
+// violation on this rare path.
 //
 NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
 {
@@ -843,42 +651,24 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
         return STATUS_INVALID_PARAMETER;
     }
 
-    PKSOCKET_CLOSE_ASYNC_CONTEXT closeCtx = ExAllocatePoolZero(
-        NonPagedPoolNx,
-        sizeof(KSOCKET_CLOSE_ASYNC_CONTEXT),
-        SOCKET_TAG
-    );
+    PIRP irp = IoAllocateIrp(1, FALSE);
 
-    if (!closeCtx)
+    if (!irp)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    closeCtx->Irp = IoAllocateIrp(1, FALSE);
+    IoSetCompletionRoutine(irp, &SocketCloseAsyncCompletionRoutine, Socket, TRUE, TRUE, TRUE);
 
-    if (!closeCtx->Irp)
-    {
-        ExFreePool(closeCtx);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    closeCtx->Socket = Socket;
-
-    IoSetCompletionRoutine(
-        closeCtx->Irp,
-        &SocketCloseAsyncCompletionRoutine,
-        closeCtx,
-        TRUE,
-        TRUE,
-        TRUE
-    );
-
-    Socket->WskConnectionDispatch->WskCloseSocket(
-        Socket->WskSocket,
-        closeCtx->Irp
-    );
+    Socket->WskDispatch->WskCloseSocket(Socket->WskSocket, irp);
 
     return STATUS_PENDING;
+}
+
+// Bytes of an AF_INET or AF_INET6 address: what may be read of a caller's.
+static SIZE_T SocketAddressLength(const SOCKADDR* Address)
+{
+    return (AF_INET6 == Address->sa_family) ? sizeof(SOCKADDR_IN6) : sizeof(SOCKADDR_IN);
 }
 
 //
@@ -933,65 +723,15 @@ static BOOLEAN SocketAddressEqual(const SOCKADDR* restrict A, const SOCKADDR* re
 // connect is issued only after the previous one has completed, so
 // pre-warming cannot itself create the SYN burst it exists to avoid.
 // Nothing on this path waits -- the one exception is teardown
-// (BlorgCleanupWskSocketPool), which waits for the step already in flight,
+// (BlorgDrainWskSocketPrewarm), which waits for the step already in flight,
 // because a connect that outlives WskDeregister completes into an unloaded
 // image. A fill refused by that latch is dropped whole: DriverEntry runs
 // long before any unload, and a pre-warm that loses the race leaves exactly
 // the behaviour that existed before pre-warming.
 //
-static VOID SocketPrewarmPump(VOID);
+static VOID SocketPrewarmPump(LONG StepsFinished);
 
 static SOCKADDR_STORAGE SocketPrewarmAddress;
-
-//
-// Diagnostic read of the pump's budget word, used solely by the
-// socket-sandbox race test to assert that a fill fully drains. Reading
-// Remaining without the lock is the same benign-direction access
-// teardown's poll makes: a not-yet-visible decrement can only delay the
-// test's observation, never fabricate a stale non-zero after settling.
-//
-ULONG BlorgPrewarmRemainingForDiagnostics(VOID)
-{
-    return C_CAST(ULONG, ReadNoFence(&SocketPrewarmRemaining));
-}
-
-//
-// A completed step owes the next one to the pump rather than issuing it.
-// Calling the issuer from here would nest a WSK dispatch frame inside the
-// one that completed, because BlorgAcquireReusableWskSocketAsync runs the
-// completion routine inline on every path that finishes synchronously (see
-// SocketPrewarmPump).
-//
-// The in-flight drop comes after the socket handoff, which
-// SocketPrewarmStepComplete or SocketPrewarmHandshakeComplete makes before
-// calling or queueing this. The
-// accounting runs under the pool lock (see the state-block comment for why
-// the consume is a plain locked read-and-write rather than a CAS loop),
-// with the pump re-entry -- which takes that same lock again inside the
-// acquire -- deferred until after it is dropped.
-//
-static VOID SocketPrewarmStepAccount(VOID)
-{
-    KIRQL oldIrql;
-    BOOLEAN chain = FALSE;
-
-    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-
-    --SocketPrewarmInFlight;
-
-    if (!SocketPrewarmShuttingDown && 0 < SocketPrewarmRemaining)
-    {
-        SocketPrewarmRemaining--;
-        chain = (0 < SocketPrewarmRemaining);
-    }
-
-    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-
-    if (chain)
-    {
-        SocketPrewarmPump();
-    }
-}
 
 //
 // PASSIVE-level target for SocketPrewarmStepFinish's bounce.
@@ -1001,11 +741,11 @@ static VOID SocketPrewarmStepWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
     UNREFERENCED_PARAMETER(DeviceObject);
     UNREFERENCED_PARAMETER(Context);
 
-    SocketPrewarmStepAccount();
+    SocketPrewarmPump(1);
 }
 
 //
-// The accounting, and with it the next connect, runs at PASSIVE_LEVEL.
+// Settling a step, and with it the next connect, runs at PASSIVE_LEVEL.
 // WskSocketConnect reaches pageable code in tcpip (it captures the caller's
 // security context), and a connect completion can arrive at
 // DISPATCH_LEVEL, so a completion above PASSIVE hands the step to the work
@@ -1019,7 +759,7 @@ static VOID SocketPrewarmStepFinish(VOID)
         return;
     }
 
-    SocketPrewarmStepAccount();
+    SocketPrewarmPump(1);
 }
 
 //
@@ -1065,11 +805,11 @@ static VOID SocketPrewarmHandshakeWorker(PDEVICE_OBJECT DeviceObject, PVOID Cont
 // the first reader to take one after that paid a failed handshake and a
 // fresh connect. The step stays in flight through the handshake.
 //
-// The socket handoff precedes the in-flight drop so that a teardown which
-// observes InFlight == 0 knows the step's socket is already in the pool its
-// drain loop is about to walk -- drop first and the poll could exit in the
-// gap, resurrecting exactly the post-teardown release this whole protocol
-// exists to prevent.
+// The socket handoff precedes the in-flight drop (SocketPrewarmPump) so that
+// a teardown which observes InFlight == 0 knows the step's socket is already
+// in the pool its drain loop is about to walk -- drop first and the poll
+// could exit in the gap, resurrecting exactly the post-teardown release this
+// whole protocol exists to prevent.
 //
 static VOID SocketPrewarmStepComplete(NTSTATUS Status, PKSOCKET Socket, BOOLEAN Reused, PVOID CompletionContext)
 {
@@ -1097,148 +837,77 @@ static VOID SocketPrewarmStepComplete(NTSTATUS Status, PKSOCKET Socket, BOOLEAN 
 }
 
 //
-// Issues pre-warm steps, one at a time, from a single loop.
+// Settles StepsFinished steps, one for a completion and none for a fill
+// that is starting, then issues the next if one is owed and none is in
+// flight.
 //
-// Every path in BlorgAcquireReusableWskSocketAsync that starts an operation
-// returns STATUS_PENDING, including the ones that finish it synchronously
-// and call the completion routine inline. WskSocketConnect completes its
-// IRP inline whenever the connect fails immediately -- an unreachable host,
-// or a provider that is not ready -- and the completion routine is armed
-// InvokeOnError, so on that path the completion runs on the issuing
-// thread's own stack. A completion that issued the next step directly would
-// therefore nest one WSK dispatch frame inside the previous one,
-// BLORGFS_SOCKET_PREWARM_COUNT deep. Driver load against an unreachable
-// backend is exactly the case where every step fails that way, so the
-// recursion was reachable precisely when it ran to full depth.
+// WskSocketConnect completes its IRP inline when a connect fails
+// immediately, so a completion that issued the next step itself would nest
+// one WSK dispatch frame per step, BLORGFS_SOCKET_PREWARM_COUNT deep.
+// Driver load against an unreachable backend fails every step that way.
 //
-// So a completion sets Pending and calls this; if a loop is already
-// running -- on this stack or on another processor -- the flag pair turns
-// that call into a return, and the running loop takes the step instead.
-// Stack depth is constant no matter how the connects complete, and the "one
-// connect at a time" property the SYN-burst avoidance depends on is
-// unchanged: only the Running holder ever issues.
+// So one loop issues every step. A completion that finds it running only
+// settles its step, and the loop decides again under the lock before it
+// exits. A completion that arrives after PumpRunning is cleared becomes the
+// loop.
 //
-// Both flags are read and written under SocketPool.Lock, which is what
-// replaces the old gate-clear-then-recheck tail: a completion publishing
-// Pending either lands before the holder's final locked section (which
-// consumes it there) or after Running was cleared (so its own Pump call
-// becomes the new loop). No schedule drops a step by both paths.
+// Settling a step and raising the count for the next are one locked
+// section, so teardown never takes a fill between two steps for finished. A
+// step that could not be issued ends the fill.
 //
-// Every call publishes one owed step up front -- including the chain
-// re-entry from the completion routine, which arrives holding no Pending of
-// its own. Publishing before the Running check is what keeps both exits
-// correct: a loop already live consumes the publication in its normal
-// sweep, and a call that becomes the loop consumes it itself.
-//
-// Inside the loop, the teardown-latch check and the in-flight raise are one
-// locked decision -- see the state-block comment for why that pairing must
-// not become a bare read followed by an action. Once the raise has
-// happened the issue is unconditional even if teardown latches immediately
-// after: a step counted as in flight must go out, because only its
-// completion, or the synchronous-failure arm, brings the count back down.
-//
-// The tail is the gate-clear/recheck pattern. Running is released and
-// Pending re-read in one locked section, so a completion publishing during
-// that release either takes Running itself or is seen by the re-read. A
-// TRUE Pending is deliberately not consumed there -- the inner loop is the
-// only path that issues a connect, so the tail loops back and lets it.
-//
-static VOID SocketPrewarmPump(VOID)
+static VOID SocketPrewarmPump(LONG StepsFinished)
 {
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-    SocketPrewarmPumpPending = TRUE;
-    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-    for (;;)
+    SocketPrewarmInFlight -= StepsFinished;
+
+    if (!SocketPrewarmShuttingDown)
     {
-        BOOLEAN run = FALSE;
+        SocketPrewarmRemaining -= StepsFinished;
+    }
 
-        KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
+    if (SocketPrewarmPumpRunning)
+    {
+        KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
+        return;
+    }
 
-        if (!SocketPrewarmPumpRunning)
-        {
-            SocketPrewarmPumpRunning = TRUE;
-            run = TRUE;
-        }
+    SocketPrewarmPumpRunning = TRUE;
+
+    while (0 < SocketPrewarmRemaining && 0 == SocketPrewarmInFlight)
+    {
+        ++SocketPrewarmInFlight;
 
         KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-        if (!run)
-        {
-            return;
-        }
-
-        for (;;)
-        {
-            BOOLEAN more = FALSE;
-
-            KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-            more = SocketPrewarmPumpPending;
-            SocketPrewarmPumpPending = FALSE;
-            KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-
-            if (!more)
-            {
-                break;
-            }
-
-            KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-
-            BOOLEAN latched = C_CAST(BOOLEAN, SocketPrewarmShuttingDown);
-
-            if (!latched)
-            {
-                ++SocketPrewarmInFlight;
-            }
-
-            KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-
-            if (latched)
-            {
-                break;
-            }
-
-            NTSTATUS status = BlorgAcquireReusableWskSocketAsync(
-                C_CAST(const SOCKADDR*, &SocketPrewarmAddress),
-                TRUE,
-                SocketPrewarmStepComplete,
-                NULL);
-
-            if (STATUS_PENDING != status)
-            {
-                KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-                --SocketPrewarmInFlight;
-                SocketPrewarmRemaining = 0;
-                KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-                break;
-            }
-        }
+        NTSTATUS status = BlorgAcquireReusableWskSocketAsync(
+            C_CAST(const SOCKADDR*, &SocketPrewarmAddress),
+            TRUE,
+            SocketPrewarmStepComplete,
+            NULL);
 
         KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-        SocketPrewarmPumpRunning = FALSE;
-        BOOLEAN pending = SocketPrewarmPumpPending;
-        KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-        if (!pending)
+        if (STATUS_PENDING != status)
         {
-            return;
+            --SocketPrewarmInFlight;
+            SocketPrewarmRemaining = 0;
         }
     }
+
+    SocketPrewarmPumpRunning = FALSE;
+
+    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 }
 
 //
 // Starts filling the pool. Safe to call more than once: a second call while
-// a fill is running -- owed steps left, or the tail connect still in
-// flight -- is ignored rather than doubling the rate.
+// a fill is running is ignored rather than doubling the rate.
 //
-// Admission is one locked decision: not while teardown has latched, not
-// while another fill's steps are owed, not while its tail step is still in
-// flight, which is the state a finished budget leaves behind. Checking and
-// claiming under the same lock section is what makes this safe against a
-// concurrently running teardown on weakly ordered silicon -- see the
-// state-block comment above.
+// Admission is one locked decision: not while teardown has latched, and not
+// while another fill's steps are owed or one it gave up on is in flight.
 //
 // Only the family-sized address is copied. The caller hands a PSOCKADDR at
 // an object sized for its family -- DriverEntry passes ai_addr, the sandbox
@@ -1258,9 +927,7 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
         return;
     }
 
-    ULONG addressLength = (AF_INET6 == RemoteAddress->sa_family)
-        ? C_CAST(ULONG, sizeof(SOCKADDR_IN6))
-        : C_CAST(ULONG, sizeof(SOCKADDR_IN));
+    const SIZE_T addressLength = SocketAddressLength(RemoteAddress);
 
     SOCKADDR_STORAGE address;
     RtlCopyMemory(&address, RemoteAddress, addressLength);
@@ -1293,7 +960,7 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
 
     KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
-    SocketPrewarmPump();
+    SocketPrewarmPump(0);
 }
 
 //
@@ -1332,7 +999,7 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
     KIRQL oldIrql;
     KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
 
-    if (SocketPool.Count >= SocketMaxPoolSize)
+    if (SocketPool.Count >= SOCKET_MAX_POOL_SIZE)
     {
         KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
         BLORGFS_STAT_INC(ConnectionsClosedPoolFull);
@@ -1349,113 +1016,36 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
 }
 
 //
-// Caller contract: on a failed send/receive, do not call
-// BlorgReleaseReusableWskSocket -- call SocketCloseWskSocket (or just drop the
-// socket and let it be closed) instead, so a connection the peer may
-// have already torn down never goes back into the pool to be handed to
-// a different caller.
+// Arms the watchdog and issues the send or receive. From here on
+// AsyncContext, its IRP and its MDL belong to the completion routine and
+// the timeout DPC, and are never touched by the issuer again. WSK always
+// completes the IRP, so the caller's CompletionRoutine is guaranteed to run
+// and STATUS_PENDING is the only answer.
 //
-
-//
-// Async path: one IRP + one KSOCKET_ASYNC_CONTEXT per call, freed in
-// SocketAsyncCompletionRoutine once CompletionRoutine returns. No
-// BytesWritten out-param -- the result is only known once the operation
-// completes, which is after this function has already returned, so the
-// byte count is delivered to CompletionRoutine instead (its
-// BytesTransferred parameter).
-//
-// Socket ownership: per the pool's "one socket per caller" contract, the
-// caller must not issue a second async op on the same KSOCKET until the
-// CompletionRoutine for the first has run. Nothing here enforces that --
-// it's the same single-owner discipline the pool already depends on,
-// just without a wait to make it automatic.
-//
-
-NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
+static NTSTATUS SocketIssueTransfer(PKSOCKET Socket, PKSOCKET_ASYNC_CONTEXT AsyncContext, PWSK_BUF Buffer, ULONG Flags, BOOLEAN Send)
 {
-    return BlorgSendRecvWskAsync(Socket, C_CAST(PVOID, Buffer), Length, Flags, TRUE, CompletionRoutine, CompletionContext);
-}
-
-//
-// Async receive into a plain (non-MDL) buffer; thin wrapper over
-// BlorgSendRecvWskAsync with Send = FALSE.
-//
-NTSTATUS BlorgReceiveWskAsync(PKSOCKET Socket, PVOID Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
-{
-    return BlorgSendRecvWskAsync(Socket, Buffer, Length, Flags, FALSE, CompletionRoutine, CompletionContext);
-}
-
-//
-// Async receive directly into a caller-owned MDL. The MDL is borrowed,
-// not owned: asyncContext->Mdl stays NULL (set by
-// SocketAllocateAsyncContext), so SocketAsyncCompletionRoutine's
-// unlock/free of an owned MDL is naturally skipped -- no mode flag needed.
-// Same ownership handoff as BlorgSendRecvWskAsync: the watchdog is armed before
-// the op is issued, and asyncContext must not be touched again after the
-// WskReceive call. Same return contract too: STATUS_PENDING once WskReceive
-// is issued (CompletionRoutine owns the outcome), a hard error only for the
-// pre-issue context-allocation failure (caller must complete the request).
-//
-NTSTATUS BlorgReceiveWskAsyncMdl(
-    PKSOCKET Socket,
-    PMDL Mdl,
-    ULONG Offset,
-    ULONG Length,
-    ULONG Flags,
-    PKSOCKET_COMPLETION_ROUTINE CompletionRoutine,
-    PVOID CompletionContext
-)
-{
-    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(CompletionRoutine, CompletionContext);
-
-    if (!asyncContext)
+    if (Send)
     {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        SocketArmTimeout(AsyncContext, SOCKET_SEND_TIMEOUT_MS);
+        Socket->WskDispatch->WskSend(Socket->WskSocket, Buffer, Flags, AsyncContext->Irp);
     }
-
-    WSK_BUF wskBuffer =
+    else
     {
-        .Offset = Offset,
-        .Length = Length,
-        .Mdl = Mdl
-    };
-
-    SocketArmTimeout(
-        &asyncContext->Timeout,
-        asyncContext->Irp,
-        SocketAsyncTimeoutDpc,
-        asyncContext,
-        SOCKET_RECEIVE_TIMEOUT_MS);
-
-    Socket->WskConnectionDispatch->WskReceive(
-        Socket->WskSocket,
-        &wskBuffer,
-        Flags,
-        asyncContext->Irp
-    );
+        SocketArmTimeout(AsyncContext, SOCKET_RECEIVE_TIMEOUT_MS);
+        Socket->WskDispatch->WskReceive(Socket->WskSocket, Buffer, Flags, AsyncContext->Irp);
+    }
 
     return STATUS_PENDING;
 }
 
 //
-// Allocates and probes/locks an MDL over Buffer, arms the watchdog, then
-// issues WskSend or WskReceive. The watchdog is armed before the op is
-// issued -- once WskSend/WskReceive is called the completion can run on
-// another CPU immediately and must never see an un-armed timer. From that
-// point on asyncContext (and its IRP/MDL) is owned jointly by the
-// completion routine and the timeout DPC (refcount), and is never touched
-// directly here again.
+// Sends or receives through an MDL built and locked over Buffer for this
+// operation. An error other than STATUS_PENDING (no memory, a probe fault)
+// comes back only before the operation is issued, when CompletionRoutine
+// will not run, so the caller's one rule is: if the return is not
+// STATUS_PENDING, fail the request with it.
 //
-// Return contract: STATUS_PENDING once the WSK op has been issued -- from
-// then on the CompletionRoutine is guaranteed to run (WSK always completes
-// the IRP) and owns the outcome, so callers must NOT complete the request
-// themselves. A hard error (STATUS_INSUFFICIENT_RESOURCES, a probe fault
-// code) is returned ONLY for the pre-issue setup failures below, where the
-// CompletionRoutine never runs and no watchdog is armed -- on those the
-// caller must fail/complete the request itself. So the single caller rule
-// is: if the return is not STATUS_PENDING, fail the request with it.
-//
-NTSTATUS BlorgSendRecvWskAsync(
+static NTSTATUS SocketTransferBuffer(
     PKSOCKET Socket,
     PVOID Buffer,
     ULONG Length,
@@ -1465,19 +1055,19 @@ NTSTATUS BlorgSendRecvWskAsync(
     PVOID CompletionContext
 )
 {
-    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(CompletionRoutine, CompletionContext);
+    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(SocketAsyncCompletionRoutine, CompletionContext);
 
     if (!asyncContext)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    asyncContext->Completion.Transfer = CompletionRoutine;
     asyncContext->Mdl = IoAllocateMdl(Buffer, Length, FALSE, FALSE, NULL);
 
     if (!asyncContext->Mdl)
     {
-        IoFreeIrp(asyncContext->Irp);
-        ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, asyncContext);
+        SocketFreeAsyncContext(asyncContext);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1489,8 +1079,7 @@ NTSTATUS BlorgSendRecvWskAsync(
     {
         NTSTATUS exceptionCode = GetExceptionCode();
         IoFreeMdl(asyncContext->Mdl);
-        IoFreeIrp(asyncContext->Irp);
-        ExFreeToNPagedLookasideList(&SocketAsyncContextLookaside, asyncContext);
+        SocketFreeAsyncContext(asyncContext);
         return exceptionCode;
     }
 
@@ -1501,127 +1090,86 @@ NTSTATUS BlorgSendRecvWskAsync(
         .Mdl = asyncContext->Mdl
     };
 
-    SocketArmTimeout(
-        &asyncContext->Timeout,
-        asyncContext->Irp,
-        SocketAsyncTimeoutDpc,
-        asyncContext,
-        Send ? SOCKET_SEND_TIMEOUT_MS : SOCKET_RECEIVE_TIMEOUT_MS);
-
-    if (Send)
-    {
-        Socket->WskConnectionDispatch->WskSend(
-            Socket->WskSocket,
-            &wskBuffer,
-            Flags,
-            asyncContext->Irp
-        );
-    }
-    else
-    {
-        Socket->WskConnectionDispatch->WskReceive(
-            Socket->WskSocket,
-            &wskBuffer,
-            Flags,
-            asyncContext->Irp
-        );
-    }
-
-    return STATUS_PENDING;
+    return SocketIssueTransfer(Socket, asyncContext, &wskBuffer, Flags, Send);
 }
 
-// Context for a single async connect, owned by its completion routine.
-typedef struct _KSOCKET_CONNECT_ASYNC_CONTEXT
+NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
 {
-    PIRP Irp;
-    PKSOCKET NewSocket;
-    SOCKADDR_STORAGE RemoteAddress; // copy: caller's RemoteAddress may not outlive this call
-    PKSOCKET_ACQUIRE_COMPLETION_ROUTINE CompletionRoutine;
-    PVOID CompletionContext;
-    SOCKET_OP_TIMEOUT Timeout;
-} KSOCKET_CONNECT_ASYNC_CONTEXT, * PKSOCKET_CONNECT_ASYNC_CONTEXT;
+    return SocketTransferBuffer(Socket, C_CAST(PVOID, Buffer), Length, Flags, TRUE, CompletionRoutine, CompletionContext);
+}
 
-static IO_COMPLETION_ROUTINE SocketConnectAsyncCompletionRoutine;
-static KDEFERRED_ROUTINE SocketConnectTimeoutDpc;
-
-//
-// Watchdog DPC for an async connect. Same handshake as the send/receive
-// DPC: cancel the IRP (forcing the completion to run with STATUS_CANCELLED)
-// and free the context only if the completion has already released its ref.
-//
-static VOID SocketConnectTimeoutDpc(PKDPC Dpc, PVOID Context, PVOID SystemArgument1, PVOID SystemArgument2)
+NTSTATUS BlorgReceiveWskAsync(PKSOCKET Socket, PVOID Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
 {
-    UNREFERENCED_PARAMETER(Dpc);
-    UNREFERENCED_PARAMETER(SystemArgument1);
-    UNREFERENCED_PARAMETER(SystemArgument2);
-
-    PKSOCKET_CONNECT_ASYNC_CONTEXT connectCtx = Context;
-
-    if (!connectCtx)
-    {
-        return;
-    }
-
-    BLORGFS_STAT_INC(SocketTimeouts);
-
-    InterlockedExchange(&connectCtx->Timeout.TimedOut, 1);
-    IoCancelIrp(connectCtx->Timeout.Irp);
-
-    if (SocketReleaseTimeoutRef(&connectCtx->Timeout))
-    {
-        IoFreeIrp(connectCtx->Irp);
-        ExFreePool(connectCtx);
-    }
+    return SocketTransferBuffer(Socket, Buffer, Length, Flags, FALSE, CompletionRoutine, CompletionContext);
 }
 
 //
-// Completion for an async connect: on success, populates the new
-// KSOCKET's dispatch table and remote address and hands it to the
-// caller's callback; on failure, frees the half-built socket instead.
-// Returns STATUS_MORE_PROCESSING_REQUIRED since this IRP was allocated via
-// IoAllocateIrp and we own its completion; the actual free is gated on the
-// timeout refcount so the watchdog DPC cannot pull the IRP/context out
-// from under a completion running concurrently.
+// Async receive directly into a caller-owned MDL. The MDL is borrowed, so
+// the context's own stays NULL and the completion routine leaves it alone.
+// Same return contract as SocketTransferBuffer.
+//
+NTSTATUS BlorgReceiveWskAsyncMdl(
+    PKSOCKET Socket,
+    PMDL Mdl,
+    ULONG Offset,
+    ULONG Length,
+    ULONG Flags,
+    PKSOCKET_COMPLETION_ROUTINE CompletionRoutine,
+    PVOID CompletionContext
+)
+{
+    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(SocketAsyncCompletionRoutine, CompletionContext);
+
+    if (!asyncContext)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    asyncContext->Completion.Transfer = CompletionRoutine;
+
+    WSK_BUF wskBuffer =
+    {
+        .Offset = Offset,
+        .Length = Length,
+        .Mdl = Mdl
+    };
+
+    return SocketIssueTransfer(Socket, asyncContext, &wskBuffer, Flags, FALSE);
+}
+
+//
+// Completion for an async connect: on success, fills in the new KSOCKET's
+// WSK socket and hands it to the caller's callback; on failure, frees the
+// half-built socket instead. The callback comes last, as in
+// SocketAsyncCompletionRoutine. Returns STATUS_MORE_PROCESSING_REQUIRED since
+// this IRP was allocated via IoAllocateIrp and is freed here.
 //
 static NTSTATUS SocketConnectAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
 
-    PKSOCKET_CONNECT_ASYNC_CONTEXT connectCtx = Context;
-
-    if (!connectCtx)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    NTSTATUS status = SocketDisarmTimeout(&connectCtx->Timeout, Irp->IoStatus.Status);
+    PKSOCKET_ASYNC_CONTEXT asyncContext = Context;
+    PKSOCKET newSocket = asyncContext->NewSocket;
+    PKSOCKET_ACQUIRE_COMPLETION_ROUTINE completionRoutine = asyncContext->Completion.Acquire;
+    PVOID completionContext = asyncContext->CompletionContext;
+    const ULONG_PTR information = Irp->IoStatus.Information;
+    const NTSTATUS status = SocketEndAsyncContext(asyncContext, Irp->IoStatus.Status);
 
     if (NT_SUCCESS(status))
     {
-        connectCtx->NewSocket->WskSocket = C_CAST(PWSK_SOCKET, Irp->IoStatus.Information);
-        connectCtx->NewSocket->WskDispatch = C_CAST(PVOID, connectCtx->NewSocket->WskSocket->Dispatch);
-
-        RtlCopyMemory(
-            &connectCtx->NewSocket->RemoteAddress,
-            &connectCtx->RemoteAddress,
-            (connectCtx->RemoteAddress.ss_family == AF_INET6) ? sizeof(SOCKADDR_IN6) : sizeof(SOCKADDR_IN)
-        );
+        newSocket->WskSocket = C_CAST(PWSK_SOCKET, information);
+        newSocket->WskDispatch = newSocket->WskSocket->Dispatch;
 
         BLORGFS_STAT_INC(ConnectionsFresh);
-        connectCtx->CompletionRoutine(STATUS_SUCCESS, connectCtx->NewSocket, FALSE, connectCtx->CompletionContext);
     }
     else
     {
         BLORGFS_STAT_INC(ConnectionsFailed);
-        ExFreePool(connectCtx->NewSocket);
-        connectCtx->CompletionRoutine(status, NULL, FALSE, connectCtx->CompletionContext);
+        SocketFreeKSocket(newSocket);
+        newSocket = NULL;
     }
 
-    if (SocketReleaseTimeoutRef(&connectCtx->Timeout))
-    {
-        IoFreeIrp(connectCtx->Irp);
-        ExFreePool(connectCtx);
-    }
+    completionRoutine(status, newSocket, FALSE, completionContext);
 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -1639,11 +1187,13 @@ static NTSTATUS SocketConnectAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject,
 // falls through to the slow path below; this is rare, hit only when the
 // configured remote address changes.
 //
-// Slow path: connects a brand-new socket, fully async. The connect
+// Slow path: connects a brand-new socket, fully async. WskSocketConnect
+// reaches pageable code in tcpip, so at DISPATCH_LEVEL this returns
+// STATUS_RETRY instead, for the caller to ask again from below it. The connect
 // watchdog is armed before WskSocketConnect is issued -- a dead/unreachable
 // peer is exactly the case where the connect would otherwise never
-// complete -- after which connectCtx is jointly owned by the completion
-// routine and the timeout DPC (refcount) and is never touched here again.
+// complete -- after which the context belongs to the completion routine and
+// the timeout DPC and is never touched here again.
 // WskSocketConnect normally returns STATUS_PENDING; the completion routine
 // set above handles every outcome, including one that comes back
 // already-completed (WSK/IoCompletion still guarantees it runs).
@@ -1683,7 +1233,6 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
             KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
             PKSOCKET pooledSocket = CONTAINING_RECORD(listEntry, KSOCKET, PoolEntry);
-            RtlZeroMemory(&pooledSocket->PoolEntry, sizeof(pooledSocket->PoolEntry));
 
             if (SocketAddressEqual(C_CAST(const SOCKADDR*, &pooledSocket->RemoteAddress), RemoteAddress))
             {
@@ -1700,6 +1249,11 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
         }
     }
 
+    if (DISPATCH_LEVEL <= KeGetCurrentIrql())
+    {
+        return STATUS_RETRY;
+    }
+
     PKSOCKET newSocket = ExAllocatePoolZero(NonPagedPoolNx, sizeof(KSOCKET), SOCKET_TAG);
 
     if (!newSocket)
@@ -1709,56 +1263,24 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
 
     BlorgTlsInitializeConnectionState(&newSocket->Tls);
 
-    PKSOCKET_CONNECT_ASYNC_CONTEXT connectCtx = ExAllocatePoolZero(
-        NonPagedPoolNx,
-        sizeof(KSOCKET_CONNECT_ASYNC_CONTEXT),
-        SOCKET_TAG
-    );
+    RtlCopyMemory(&newSocket->RemoteAddress, RemoteAddress, SocketAddressLength(RemoteAddress));
 
-    if (!connectCtx)
+    PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(SocketConnectAsyncCompletionRoutine, CompletionContext);
+
+    if (!asyncContext)
     {
-        ExFreePool(newSocket);
+        SocketFreeKSocket(newSocket);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    connectCtx->Irp = IoAllocateIrp(1, FALSE);
-
-    if (!connectCtx->Irp)
-    {
-        ExFreePool(connectCtx);
-        ExFreePool(newSocket);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    connectCtx->NewSocket = newSocket;
-    connectCtx->CompletionRoutine = CompletionRoutine;
-    connectCtx->CompletionContext = CompletionContext;
-
-    RtlCopyMemory(
-        &connectCtx->RemoteAddress,
-        RemoteAddress,
-        (RemoteAddress->sa_family == AF_INET6) ? sizeof(SOCKADDR_IN6) : sizeof(SOCKADDR_IN)
-    );
-
-    IoSetCompletionRoutine(
-        connectCtx->Irp,
-        &SocketConnectAsyncCompletionRoutine,
-        connectCtx,
-        TRUE,
-        TRUE,
-        TRUE
-    );
+    asyncContext->NewSocket = newSocket;
+    asyncContext->Completion.Acquire = CompletionRoutine;
 
     SOCKADDR_STORAGE localAddress = { 0 };
 
     localAddress.ss_family = RemoteAddress->sa_family;
 
-    SocketArmTimeout(
-        &connectCtx->Timeout,
-        connectCtx->Irp,
-        SocketConnectTimeoutDpc,
-        connectCtx,
-        SOCKET_CONNECT_TIMEOUT_MS);
+    SocketArmTimeout(asyncContext, SOCKET_CONNECT_TIMEOUT_MS);
 
     SocketWskProviderNpi.Dispatch->WskSocketConnect(
         SocketWskProviderNpi.Client,
@@ -1772,7 +1294,7 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
         NULL,
         NULL,
         NULL,
-        connectCtx->Irp
+        asyncContext->Irp
     );
 
     return STATUS_PENDING;

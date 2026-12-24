@@ -362,11 +362,8 @@ BOOLEAN BlorgTlsStripInnerPlaintext(const UCHAR* Plaintext, ULONG PlaintextLen, 
 // State == TlsHandshakeNotStarted is a plain socket, and every pre-TLS
 // code path never touches this struct at all.
 //
-// WriteKey/IV/Seq and ReadKey/IV/Seq hold whatever the *current* traffic
-// keys are -- handshake-traffic keys during the handshake, replaced with
-// application-traffic keys once it completes (RFC 8446 7.2's key
-// schedule transition). This struct is just storage; whoever drives the
-// handshake (HttpStageTlsHandshake in Client.c) owns updating it.
+// Only the application traffic keys are kept here; the handshake's own live
+// in its context (TlsHandshake.c), which fills this in as it completes.
 //
 
 // Handshake progress for a TLS connection.
@@ -383,25 +380,19 @@ typedef struct _TLS_CONNECTION_STATE
 {
     TLS_HANDSHAKE_STATE State; // current handshake progress
 
-    UCHAR WriteKey[TLS_KEY_LEN];  // current outbound traffic key
-    UCHAR WriteIv[TLS_IV_LEN];    // current outbound static IV
+    UCHAR WriteIv[TLS_IV_LEN];    // outbound static IV
+    UCHAR ReadIv[TLS_IV_LEN];     // inbound static IV
+    ULONG Reserved;               // explicit padding
     ULONGLONG WriteSeq;           // outbound record sequence number
-
-    UCHAR ReadKey[TLS_KEY_LEN];   // current inbound traffic key
-    UCHAR ReadIv[TLS_IV_LEN];     // current inbound static IV
     ULONGLONG ReadSeq;            // inbound record sequence number
 
     //
-    //  Cached BCRYPT_KEY_HANDLEs imported (BlorgTlsImportKeyHandle) from
-    //  WriteKey/ReadKey once the handshake derives them
-    //  (TlsHandshakeSendClientFinished) -- what makes the record-layer hot
-    //  path DISPATCH-safe; see
-    //  BlorgTlsAeadEncryptKeyed/BlorgTlsAeadDecryptKeyed above. NULL until
-    //  the handshake completes. Destroyed by
-    //  BlorgTlsDestroyConnectionState.
+    //  The application traffic keys, as imported by the handshake
+    //  (BlorgTlsImportKeyHandle) and so usable at DISPATCH_LEVEL. NULL
+    //  until it completes; destroyed by BlorgTlsDestroyConnectionState.
     //
-    BCRYPT_KEY_HANDLE WriteKeyHandle; // imported handle for WriteKey, DISPATCH-usable
-    BCRYPT_KEY_HANDLE ReadKeyHandle;  // imported handle for ReadKey, DISPATCH-usable
+    BCRYPT_KEY_HANDLE WriteKeyHandle;
+    BCRYPT_KEY_HANDLE ReadKeyHandle;
 } TLS_CONNECTION_STATE, *PTLS_CONNECTION_STATE;
 
 //

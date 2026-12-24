@@ -7,12 +7,9 @@
 // prerequisites.
 //
 // Drives a full TLS 1.3 handshake (ClientHello through client Finished)
-// over an already-connected KSOCKET, using the same async WSK primitives
-// (BlorgSendWskAsync/BlorgReceiveWskAsync) and completion-chain idioms as
-// the HTTP client (Client.c) -- including its stack-safety discipline for
-// synchronous completion chains (see HttpIssueReceive's comment there for
-// why that matters). This is the kernel-specific I/O-driving glue; the
-// actual protocol logic (message construction/parsing, key schedule,
+// over an already-connected KSOCKET, on the same async WSK primitives as
+// the HTTP client (Client.c). This is the kernel-specific I/O-driving glue;
+// the actual protocol logic (message construction/parsing, key schedule,
 // crypto) lives entirely in Tls.c.
 //
 
@@ -24,8 +21,8 @@ typedef VOID(*PBLORG_TLS_HANDSHAKE_COMPLETION)(NTSTATUS Status, PVOID CallerCont
 // completed a handshake must skip straight past this, see HttpOnSocket).
 //
 // On success: Socket->Tls.State == TlsHandshakeComplete, with
-// WriteKey/WriteIv (client) and ReadKey/ReadIv (server) set to the
-// derived *application* traffic keys (sequence numbers reset to 0) --
+// its key handles and IVs set to the derived *application* traffic keys
+// (sequence numbers reset to 0) --
 // ready for wrapping ordinary HTTP send/receive through the record
 // layer. On failure: Socket->Tls.State == TlsHandshakeFailed -- the
 // caller must close this socket, never pool it.
@@ -34,6 +31,24 @@ VOID BlorgTlsStartHandshakeAsync(
     PKSOCKET Socket,
     PBLORG_TLS_HANDSHAKE_COMPLETION CompletionRoutine,
     PVOID CallerContext);
+
+//
+// Pushes a new TLS certificate pin (32-byte SHA-256 of the leaf's DER
+// SubjectPublicKeyInfo -- see BlorgTlsSetPin, below) without a driver
+// reload, handled in DevIoCtrl.c. 0x800 is the first function
+// code in Microsoft's reserved-for-vendor-use range. METHOD_BUFFERED:
+// fixed 32-byte payload. FILE_WRITE_ACCESS: this changes what the driver
+// trusts, so it requires the same access an admin-only write would; also
+// enforced by the FSDO device SDDL (BLORGFS_FSDO_DEVICE_SDDL_STRING in
+// Driver.h), which grants World no write access. Device type is
+// FILE_DEVICE_UNKNOWN, not FILE_DEVICE_FILE_SYSTEM: the latter makes the
+// I/O manager route the request as IRP_MJ_FILE_SYSTEM_CONTROL instead of
+// the IRP_MJ_DEVICE_CONTROL this is handled under, so it would never reach
+// DevIoCtrlFsdo at all (see the same note on the statistics IOCTLs in
+// Statistics.h).
+//
+#define IOCTL_BLORGFS_SET_TLS_PIN \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 //
 // Runtime-updatable certificate pin (SHA-256 of the leaf's DER-encoded
@@ -62,5 +77,5 @@ VOID BlorgTlsStartHandshakeAsync(
 // registry read that may call BlorgTlsSetPin.
 //
 VOID BlorgTlsHandshakeGlobalInit(VOID);
-NTSTATUS BlorgTlsSetPin(const UCHAR Pin[TLS_HASH_LEN]);
+VOID BlorgTlsSetPin(const UCHAR Pin[TLS_HASH_LEN]);
 BOOLEAN BlorgTlsCheckPin(const UCHAR* Spki, ULONG SpkiLen);
