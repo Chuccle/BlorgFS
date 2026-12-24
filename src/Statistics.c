@@ -352,6 +352,16 @@ static VOID StatisticsAccumulate(PBLORGFS_STATISTICS Out, const BLORGFS_STATISTI
 }
 
 //
+// What a kept counter has gained since the window began (BlorgStatisticsReset).
+// A reset that overtakes a query can record more than the query had summed,
+// which counts as nothing rather than wrapping.
+//
+static ULONG64 StatisticsSince(ULONG64 Total, ULONG64 Epoch)
+{
+    return (Total > Epoch) ? (Total - Epoch) : 0;
+}
+
+//
 // Counters are read without any lock against the CPUs still updating
 // them: a rate taken over a window of thousands of operations does not
 // need the fields to be mutually instantaneous, and a lock here would
@@ -397,9 +407,9 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
         StatisticsAccumulate(&Out->Totals, StatisticsEntry(i));
     }
 
-    Out->Totals.FetchesIssued -= StatisticsEpochCompleted + StatisticsEpochFailed;
-    Out->Totals.FetchesCompleted -= StatisticsEpochCompleted;
-    Out->Totals.FetchesFailed -= StatisticsEpochFailed;
+    Out->Totals.FetchesIssued = StatisticsSince(Out->Totals.FetchesIssued, StatisticsEpochCompleted + StatisticsEpochFailed);
+    Out->Totals.FetchesCompleted = StatisticsSince(Out->Totals.FetchesCompleted, StatisticsEpochCompleted);
+    Out->Totals.FetchesFailed = StatisticsSince(Out->Totals.FetchesFailed, StatisticsEpochFailed);
     Out->FetchesActive = BlorgStatisticsFetchesActive();
 
     Out->SlowFetchesSeen = 0;
