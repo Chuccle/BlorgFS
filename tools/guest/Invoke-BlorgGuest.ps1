@@ -49,6 +49,21 @@
 
         Exit codes: 0 ready now; 3010 ready after a reboot; 1 failed.
 
+    -Step Quiet
+        Stops what would run beside a benchmark, then waits for the guest to
+        be idle. For measurements only: a correctness run wants a guest like
+        the ones people have.
+
+          - Defender's real-time scanning and scheduled scans, which open and
+            read every file a benchmark opens.
+          - Search indexing, SysMain, telemetry, and automatic maintenance
+            with the scheduled tasks it runs.
+          - Refuses while Driver Verifier is on: it skews every timing.
+
+        Settings persist across a reboot, the waiting does not, so run it
+        after each one. Exit code 1 if a setting did not take or the guest
+        never went idle.
+
     -Step Test
         The runtime test run: real driver, real server, real kernel. Runs inside
         the guest and leaves a machine-readable verdict.
@@ -128,7 +143,7 @@
     Windows PowerShell 5.1: no PowerShell 7 syntax.
 
 .PARAMETER Step
-    Image, Prepare, Test or Diagnostics.
+    Image, Prepare, Quiet, Test or Diagnostics.
 
 .PARAMETER ConfigDrive
     Image: the config ISO's drive, e.g. "E:". Holds this script, the
@@ -175,7 +190,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('Image', 'Prepare', 'Test', 'Diagnostics')][string]$Step,
+    [Parameter(Mandatory = $true)][ValidateSet('Image', 'Prepare', 'Quiet', 'Test', 'Diagnostics')][string]$Step,
     [string]$ConfigDrive,
     [string]$BundleDir = 'C:\blorgfs-ci\bundle',
     [string]$ResultsDir = 'C:\blorgfs-ci\results',
@@ -409,6 +424,64 @@ function Invoke-PrepareStep {
     exit 0
 }
 
+function Invoke-QuietStep {
+    $ErrorActionPreference = 'Stop'
+    $bad = @()
+
+    if ((verifier /querysettings | Out-String) -match '(?im)^\s*BlorgFS\.sys\s*$') {
+        Write-Host 'Driver Verifier is on for BlorgFS.sys: -Step Prepare -NoVerifier first' -ForegroundColor Red
+        exit 1
+    }
+
+    if (Get-Command Set-MpPreference -ErrorAction SilentlyContinue) {
+        Set-MpPreference -DisableRealtimeMonitoring $true -ScanScheduleDay Never -DisableCatchupQuickScan $true -DisableCatchupFullScan $true -ErrorAction SilentlyContinue
+    }
+
+    foreach ($name in 'WSearch', 'SysMain', 'DiagTrack') {
+        $service = Get-Service $name -ErrorAction SilentlyContinue
+        if (-not $service) { continue }
+        Set-Service $name -StartupType Disabled
+        Stop-Service $name -Force -ErrorAction SilentlyContinue
+        if ((Get-Service $name).Status -ne 'Stopped') { $bad += "$name is still running" }
+    }
+
+    Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance' MaintenanceDisabled 1 -Type DWord
+    foreach ($path in '\Microsoft\Windows\Defrag\', '\Microsoft\Windows\Servicing\', '\Microsoft\Windows\Windows Defender\',
+                      '\Microsoft\Windows\.NET Framework\', '\Microsoft\Windows\Customer Experience Improvement Program\',
+                      '\Microsoft\Windows\Application Experience\') {
+        Get-ScheduledTask -TaskPath $path -ErrorAction SilentlyContinue | ForEach-Object {
+            Stop-ScheduledTask -InputObject $_ -ErrorAction SilentlyContinue
+            Disable-ScheduledTask -InputObject $_ -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+
+    # A performance counter, not Win32_Processor: a WMI query a second is
+    # itself over 5% of a two-processor guest.
+    $idle = New-Object System.Diagnostics.PerformanceCounter 'Processor', '% Idle Time', '_Total'
+    $null = $idle.NextValue()
+    $quiet = 0
+    for ($i = 0; $i -lt 180 -and $quiet -lt 5; $i++) {
+        Start-Sleep 1
+        if ($idle.NextValue() -gt 95) { $quiet++ } else { $quiet = 0 }
+    }
+    if ($quiet -lt 5) {
+        $busy = (Get-Process | Sort-Object CPU -Descending | Select-Object -First 3 -ExpandProperty Name) -join ', '
+        $bad += "not idle after $i s (most CPU so far: $busy)"
+    }
+
+    # Asked after the wait: Defender takes a while to act on the setting, and
+    # tamper protection makes it a silent no-op.
+    if ((Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) -and
+        (Get-MpComputerStatus -ErrorAction SilentlyContinue).RealTimeProtectionEnabled) { $bad += 'Defender real-time scanning is still on' }
+
+    if ($bad) {
+        $bad | ForEach-Object { Write-Host "NOT QUIET: $_" -ForegroundColor Red }
+        exit 1
+    }
+    Write-Host "Quiet: idle after $i s."
+    exit 0
+}
+
 function Invoke-TestStep {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -579,9 +652,8 @@ function Invoke-TestStep {
         Invoke-Step 'service' $serviceRunning | Out-Null
 
         # What the volume says it is, and that it answers the standard
-        # statistics query on \\.\B: itself rather than its root, which
-        # nothing else here opens. fsutil is no use for either: it refuses
-        # to ask a file system whose name it does not know for statistics.
+        # statistics query on \\.\B:. fsutil refuses to query a file system
+        # whose name it does not know.
         Invoke-Step 'volume' -NeedsMount {
             param($log)
             if (-not ('BlorgVolume' -as [type])) {
@@ -674,6 +746,60 @@ public static class BlorgVolume {
             }
             "checked $($want.files.Count) files, $($want.directories.Count) directories" | Set-Content $log
             if ($bad) { $bad | Add-Content $log; $bad | Select-Object -First 20 | Write-Host; return "$($bad.Count) listing mismatches (first: $($bad[0]))" }
+            $true
+        } | Out-Null
+
+        # Buffered reads issued many at a time from handles opened for
+        # overlapped I/O, against a file nothing has cached: the cache
+        # manager finishes each when its pages arrive (ReadCachedAsync in
+        # Read.c). FileStream also sets such a handle's position on every
+        # seek and read, which reaches the driver.
+        Invoke-Step 'overlapped' -NeedsMount {
+            param($log)
+            if (-not ('BlorgOverlapped' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Threading.Tasks;
+
+public static class BlorgOverlapped {
+    public static byte[] Read(string path, int streams, int block) {
+        var length = (int)new FileInfo(path).Length;
+        var result = new byte[length];
+        var readers = new Task[streams];
+        for (int s = 0; s < streams; s++) { readers[s] = ReadEvery(path, result, s * block, streams * block, block); }
+        if (!Task.WaitAll(readers, 180000)) { throw new TimeoutException("overlapped reads did not all finish"); }
+        return result;
+    }
+
+    static async Task ReadEvery(string path, byte[] result, int first, int stride, int block) {
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, true)) {
+            for (int at = first; at < result.Length; at += stride) {
+                file.Position = at;
+                int want = Math.Min(block, result.Length - at);
+                int got = await file.ReadAsync(result, at, want).ConfigureAwait(false);
+                if (got != want) { throw new IOException("read " + got + " of " + want + " bytes at " + at); }
+            }
+        }
+    }
+}
+'@
+            }
+
+            $req = [System.Net.HttpWebRequest]::Create("$backendUrl/get_file?path=/large/overlapped.bin")
+            $req.Timeout = 120000
+            $req.ReadWriteTimeout = 120000
+            $resp = $req.GetResponse()
+            try {
+                $ms = New-Object System.IO.MemoryStream
+                $resp.GetResponseStream().CopyTo($ms)
+                $want = $ms.ToArray()
+            } finally { $resp.Close() }
+
+            $got = [BlorgOverlapped]::Read("${Drive}:\large\overlapped.bin", 32, 20000)
+            $same = [System.Linq.Enumerable]::SequenceEqual($got, $want)
+            "32 overlapped streams over $($want.Length) bytes: same=$same" | Write-StepLog -Log $log
+            if (-not $same) { return 'overlapped reads returned other bytes than the server' }
             $true
         } | Out-Null
 
@@ -1089,6 +1215,7 @@ function Invoke-DiagnosticsStep {
 switch ($Step) {
     'Image'       { if (-not $ConfigDrive) { throw '-Step Image needs -ConfigDrive' }; Invoke-ImageStep }
     'Prepare'     { Invoke-PrepareStep }
+    'Quiet'       { Invoke-QuietStep }
     'Test'        { Invoke-TestStep }
     'Diagnostics' { Invoke-DiagnosticsStep }
 }

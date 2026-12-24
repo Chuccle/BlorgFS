@@ -46,6 +46,9 @@
 #   guest push <local> <guest-path> copy into the guest (guest paths: C:/x/y)
 #   guest pull <guest-path> <local> copy out of the guest
 #   guest reboot [timeout-s]        restart Windows and wait until it is back
+#   guest quiet                     for a measurement: background work off, wait
+#                                   until idle, vCPUs on their own processors
+#                                   (GUEST_CPUS below nproc); after each boot
 #   guest boot-id                   the guest's last boot time (changes on any
 #                                   reboot, including a bugcheck's)
 #   guest snapshot|revert <name>    save a live snapshot (RAM + disk), or
@@ -522,6 +525,31 @@ guest_status() {
     if ssh_guest 'exit 0' >/dev/null 2>&1; then echo "running, ssh up"; else echo "running, ssh not answering"; fi
 }
 
+# blorg guest quiet: settle the guest for a measurement (-Step Quiet) and
+# give its vCPUs processors of their own. With GUEST_CPUS below nproc the
+# vCPUs get the last GUEST_CPUS processors, and QEMU's other threads and
+# server-rs the rest. Run it after every boot and reboot.
+guest_quiet() {
+    guest_running || die "no guest to quiet"
+    local total first qemu tid
+    total="$(nproc)"
+    first=$(( total - GUEST_CPUS ))
+    if (( first > 0 )); then
+        qemu="$(cat "$GUEST_PIDFILE")"
+        taskset -a -c -p "0-$(( first - 1 ))" "$qemu" >/dev/null || die "could not pin QEMU"
+        for tid in $(pgrep -x server-rs); do taskset -a -c -p "0-$(( first - 1 ))" "$tid" >/dev/null || die "could not pin server-rs"; done
+        local cpu="$first"
+        for tid in $(guest_qmp query-cpus-fast | python3 -c 'import json,sys; print(*(c["thread-id"] for c in json.load(sys.stdin)))'); do
+            taskset -c -p "$cpu" "$tid" >/dev/null || die "could not pin vCPU thread $tid"
+            cpu=$(( cpu + 1 ))
+        done
+        note "vCPUs on processors $first-$(( total - 1 )), QEMU and server-rs on 0-$(( first - 1 ))"
+    else
+        note "not pinned: $GUEST_CPUS vCPUs on a host with $total processors (boot with a smaller GUEST_CPUS)"
+    fi
+    guest_ps "$REPO/tools/guest/Invoke-BlorgGuest.ps1" -Step Quiet
+}
+
 guest_boot_id() {
     ssh_guest "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')" | tr -d '\r'
 }
@@ -803,6 +831,7 @@ cmd_guest() {
                     scp_guest "${1:?}" "Administrator@127.0.0.1:$2" ;;
         pull)       scp_guest "Administrator@127.0.0.1:${1:?}" "${2:?}" ;;
         reboot)     guest_reboot "$@" ;;
+        quiet)      guest_quiet ;;
         boot-id)    guest_boot_id ;;
         snapshot)   guest_snapshot "$@" ;;
         revert)     guest_revert "$@" ;;
@@ -1634,6 +1663,7 @@ def main():
               MIB - 1, MIB + 1, 2 * MIB - 1, 2 * MIB + 1, 2 * MIB + 4097, 8 * MIB + 3):
         add(f"boundaries/size-{s:09d}.bin", s)
     add("large/past-hash-limit.bin", 40 * MIB + 5)
+    add("large/overlapped.bin", 8 * MIB + 3)
     for i in range(300):
         add(f"many/entry-{i:04d}.dat", (i * 37) % 3000 + 1)
     for name in ("with spaces.bin",

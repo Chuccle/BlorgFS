@@ -37,6 +37,10 @@ on:
         description: 'Optional bash to run against the live guest afterwards (blorg on PATH, $SESSION_OUT for files to keep)'
         required: false
         default: ''
+      compare_run_id:
+        description: 'Optional second Build BlorgFS run, whose package the script finds in $COMPARE_PACKAGE'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -54,6 +58,7 @@ jobs:
       GUEST_HOME: /mnt/blorgfs-guest
       PACKAGE_ARTIFACT: blorg-package-windows-x64
       SCRIPT: ${{ inputs.script || '' }}
+      COMPARE_PACKAGE: ${{ github.workspace }}/compare-package
 
     steps:
     - name: Checkout repository
@@ -159,6 +164,13 @@ jobs:
         echo "Testing the package from https://github.com/$REPO/actions/runs/$RUN_ID"
         gh run download "$RUN_ID" -R "$REPO" -n "$PACKAGE_ARTIFACT" -D package
         echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+    - name: Download the package to compare with
+      if: inputs.compare_run_id
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN_ID: ${{ inputs.compare_run_id }}
+      run: gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "$PACKAGE_ARTIFACT" -D "$COMPARE_PACKAGE"
 
     - name: Run the tests in the guest
       id: test
