@@ -455,6 +455,81 @@ TEST_F(DispatchSchedTest, AGrantedOplockRequestIsFinishedOnceHoweverSoonItIsBrok
     EXPECT_GT(proof.BrokenFirst, 0) << "no schedule broke the oplock before the request returned";
 }
 
+struct FastIoProof
+{
+    OplockRequestProof Request;
+    IO_STACK_LOCATION ReadStack;
+    IRP Read;
+
+    long LeftOn;
+    long Allowed;
+    long NotAllowed;
+};
+
+UCHAR FastIoFlag(const FastIoProof* proof)
+{
+    return ((PFCB)proof->Request.Dispatch.OpenerA.FileObject.FsContext)->Header.IsFastIoPossible;
+}
+
+void FastIoRequestThread(void* Parameter)
+{
+    OplockRequestThread(&((FastIoProof*)Parameter)->Request);
+}
+
+void FastIoReadThread(void* Parameter)
+{
+    FastIoProof* proof = (FastIoProof*)Parameter;
+
+    ShimCallDriver(BlorgRead, proof->Request.Dispatch.Volume, &proof->Read);
+
+    proof->Allowed += (FastIoIsPossible == FastIoFlag(proof));
+    proof->NotAllowed += (FastIoIsPossible != FastIoFlag(proof));
+}
+
+void FastIoSetup(void* Parameter)
+{
+    FastIoProof* proof = (FastIoProof*)Parameter;
+
+    OplockRequestBuild(&proof->Request);
+
+    memset(&proof->ReadStack, 0, sizeof(proof->ReadStack));
+    memset(&proof->Read, 0, sizeof(proof->Read));
+
+    proof->ReadStack.MajorFunction = IRP_MJ_READ;
+    proof->ReadStack.DeviceObject = proof->Request.Dispatch.Volume;
+    proof->ReadStack.FileObject = &proof->Request.Dispatch.OpenerA.FileObject;
+    proof->ReadStack.Parameters.Read.Length = 1;
+    proof->ReadStack.Parameters.Read.ByteOffset.QuadPart = MAXLONG64 - 1;
+    proof->Read.Flags = IRP_NOCACHE;
+    proof->Read.StackLocation = &proof->ReadStack;
+
+    KmSchedSpawn(FastIoRequestThread, proof);
+    KmSchedSpawn(FastIoReadThread, proof);
+}
+
+void FastIoTeardown(void* Parameter)
+{
+    FastIoProof* proof = (FastIoProof*)Parameter;
+
+    proof->LeftOn += (!ShimOplockGranted() || FastIoIsPossible == FastIoFlag(proof));
+
+    ShimBreakGrantedOplock();
+    DispatchProofTeardown(&proof->Request.Dispatch);
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingLeavesFastIoOnUnderAnExclusiveOplock)
+{
+    static FastIoProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(FastIoSetup, FastIoTeardown, &proof));
+
+    EXPECT_EQ(0, proof.LeftOn);
+    EXPECT_GT(proof.Allowed, 0) << "no schedule let the read turn fast I/O on";
+    EXPECT_GT(proof.NotAllowed, 0) << "no schedule granted the oplock first";
+}
+
 struct UnwaitingOpenProof
 {
     DispatchProof Dispatch;
