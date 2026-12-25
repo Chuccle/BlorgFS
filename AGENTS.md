@@ -1887,14 +1887,14 @@ measured in one guest and dropped:
 **Closing a handle mid-read.** An overlapped handle can be closed while a read
 uses its cache map, so each handle has rundown protection that its reads hold
 and its cleanup waits for (`ReadAcquireCacheMap`). Holding the FCB resource
-across the read, as fastfat does, was measured beside it in one guest on a
-20 ms link, against no protection, and dropped. Medians of six rounds:
+across the read, as fastfat does, was measured beside it in two guests on a
+20 ms link, against no protection, and dropped. Medians of six rounds in each:
 
 | | None | Resource | Rundown |
 |---|---|---|---|
-| Open during another handle's first synchronous miss, ms | 0.03 | 36 | 0.03 |
-| Close of another handle during it, ms | 0.02 | 16 | 0.01 |
-| Cached 4 KB overlapped read, three threads, us | 6.2 | 6.6 | 6.3 |
+| Open during another handle's first synchronous miss, ms | 0.03 | 31 to 36 | 0.03 |
+| Close of another handle during it, ms | 0.01 | 16 to 36 | 0.01 to 0.02 |
+| Cached 4 KB overlapped read, three threads, us | 4.6 to 4.7 | 4.9 to 5.1 | 4.6 to 4.8 |
 
 A later synchronous miss is fast I/O, which holds the resource over the
 network in `FsRtlCopyRead`, as Cc's read-ahead does: opens and closes of that
