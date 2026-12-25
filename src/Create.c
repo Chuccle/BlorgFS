@@ -183,16 +183,26 @@ static BOOLEAN CreateFcbIsCurrent(PFCB Fcb)
            (cached.LastModifiedTime == Fcb->LastModifiedTime);
 }
 
+// A view outlives its handle and an image section its file, so the purge can
+// fail; the FCB then keeps its old copy whole.
 static VOID CreateFcbRefresh(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket, PFILE_OBJECT FileObject)
 {
     PSECTION_OBJECT_POINTERS sections = &Fcb->NonPaged->SectionObjectPointers;
 
     ExAcquireResourceExclusiveLite(Fcb->Header.Resource, TRUE);
 
+    if (Ticket->IssueTime < Fcb->MetaTicket.IssueTime)
+    {
+        ExReleaseResourceLite(Fcb->Header.Resource);
+        return;
+    }
+
+    WriteNoFence64(&Fcb->MetaTicket.Sequence, Ticket->Sequence);
+    WriteNoFence64(C_CAST(LONG64 volatile*, &Fcb->MetaTicket.IssueTime), C_CAST(LONG64, Ticket->IssueTime));
+
     if ((C_CAST(LONGLONG, Meta->Size) == Fcb->Header.FileSize.QuadPart) &&
         (Meta->LastModifiedTime == Fcb->LastModifiedTime))
     {
-        Fcb->MetaTicket = *Ticket;
         ExReleaseResourceLite(Fcb->Header.Resource);
         return;
     }
@@ -202,7 +212,6 @@ static VOID CreateFcbRefresh(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, con
         !CcPurgeCacheSection(sections, NULL, 0, UNINITIALIZE_CACHE_MAPS))
     {
         BLORGFS_STAT_INC(FcbRefreshesDeferred);
-        Fcb->MetaTicket = *Ticket;
         ExReleaseResourceLite(Fcb->Header.Resource);
         return;
     }
@@ -213,8 +222,6 @@ static VOID CreateFcbRefresh(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, con
     Fcb->LastAccessedTime = Meta->LastAccessedTime;
     Fcb->LastModifiedTime = Meta->LastModifiedTime;
     ExReleaseResourceLite(Fcb->Header.PagingIoResource);
-
-    Fcb->MetaTicket = *Ticket;
 
     FileObject->SectionObjectPointer = sections;
 
@@ -317,7 +324,6 @@ static BOOLEAN CreateTakeNetResult(PIRP Irp, PDIRECTORY_ENTRY_METADATA Meta, PPA
     const CREATE_NET_RESULT* answer = Irp->Tail.Overlay.DriverContext[1];
 
     *Meta = answer->Meta;
-
     *Ticket = answer->Ticket;
 
     if (answer->Meta.NoStore)
