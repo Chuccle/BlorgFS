@@ -389,7 +389,16 @@ NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, POPLOCK_WAIT_COMPLETE_ROUT
     return result;
 }
 
-BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK O) { (void)O; return TRUE; }
+BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK O)
+{
+    const BOOLEAN possible = !ShimOplockGranted();
+
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(O, 1, 1);
+
+    return possible;
+}
+
 static volatile LONG OplockNextExclusive = 0;
 
 VOID ShimForceNextOplockRequestExclusive(VOID)
