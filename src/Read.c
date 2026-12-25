@@ -1172,6 +1172,24 @@ static NTSTATUS ReadCached(PIRP Irp, PIO_STACK_LOCATION IrpSp, PFCB Fcb, ULONG L
     return result;
 }
 
+// Under the resource, or an answer from before a grant could overwrite it.
+static VOID ReadAllowFastIo(PFCB Fcb)
+{
+    if (FastIoIsPossible == Fcb->Header.IsFastIoPossible ||
+        !FsRtlOplockIsFastIoPossible(&Fcb->Header.Oplock) ||
+        !ExAcquireResourceSharedLite(Fcb->Header.Resource, FALSE))
+    {
+        return;
+    }
+
+    if (FsRtlOplockIsFastIoPossible(&Fcb->Header.Oplock))
+    {
+        Fcb->Header.IsFastIoPossible = FastIoIsPossible;
+    }
+
+    ExReleaseResourceLite(Fcb->Header.Resource);
+}
+
 NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
@@ -1253,7 +1271,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             return result;
         }
 
-        fcb->Header.IsFastIoPossible = FsRtlOplockIsFastIoPossible(&fcb->Header.Oplock);
+        ReadAllowFastIo(fcb);
 
         if (!FsRtlCheckLockForReadAccess(&fcb->FileLock, Irp))
         {
