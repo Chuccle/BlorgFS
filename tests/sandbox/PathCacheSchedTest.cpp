@@ -6,6 +6,7 @@ extern "C" {
 }
 
 #include "ListingBuilder.h"
+#include "SchedProof.h"
 
 namespace
 {
@@ -556,6 +557,73 @@ TEST_F(PathCacheSchedTest, NoInterleavingStampsAnFcbCurrentWithWhatAnInvalidatio
     EXPECT_GT(proof.InvalidateRan, 0);
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
+}
+
+struct FeedStampProof
+{
+    PATH_CACHE_TICKET Ticket;
+
+    long Trusted;
+    long JudgedDown;
+    long JudgedLive;
+};
+
+void FeedStampJudgeThread(void* Parameter)
+{
+    FeedStampProof* proof = (FeedStampProof*)Parameter;
+
+    const bool liveBefore = 0 != ReadNoFence(&global.ChangeFeedLive);
+
+    proof->Trusted += BlorgPathCacheTicketCurrent(&proof->Ticket);
+
+    const bool liveAfter = 0 != ReadNoFence(&global.ChangeFeedLive);
+
+    proof->JudgedDown += !liveAfter;
+    proof->JudgedLive += liveBefore;
+}
+
+void FeedStampLiveThread(void* Parameter)
+{
+    (void)Parameter;
+
+    KeEnterCriticalRegion();
+    BlorgPathCacheFollowFeed(TRUE);
+    KeLeaveCriticalRegion();
+}
+
+void FeedStampSetup(void* Parameter)
+{
+    FeedStampProof* proof = (FeedStampProof*)Parameter;
+
+    ShimReset();
+    BlorgPathCacheInit();
+    BlorgPathCacheFollowFeed(FALSE);
+    BlorgPathCacheTakeTicket(&proof->Ticket);
+    ShimAdvanceInterruptTime(5ULL * 10 * 1000 * 1000);
+
+    KmSchedSpawn(FeedStampJudgeThread, proof);
+    KmSchedSpawn(FeedStampLiveThread, proof);
+}
+
+void FeedStampTeardown(void* Parameter)
+{
+    (void)Parameter;
+
+    BlorgPathCacheFollowFeed(FALSE);
+    BlorgPathCacheCleanup();
+}
+
+TEST_F(PathCacheSchedTest, NoInterleavingTrustsAStampFromBeforeTheFeedForItsLongLifetime)
+{
+    static FeedStampProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(FeedStampSetup, FeedStampTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Trusted) << "a stamp past its lifetime was trusted as the feed went live";
+    EXPECT_GT(proof.JudgedDown, 0) << "no schedule judged it before the feed went live";
+    EXPECT_GT(proof.JudgedLive, 0) << "nor after";
 }
 
 struct ListingBudgetProof
