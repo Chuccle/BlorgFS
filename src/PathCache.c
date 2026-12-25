@@ -234,11 +234,16 @@ VOID BlorgPathCacheTakeTicket(PPATH_CACHE_TICKET Ticket)
     Ticket->IssueTime = KeQueryInterruptTime();
 }
 
+// The lifetime is read first: going live advances the sequence before
+// lengthening it.
 BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket)
 {
-    return (0 != Ticket->IssueTime) &&
-           (Ticket->Sequence == ReadNoFence64(&PathCache.Sequence)) &&
-           (PathCacheAge(Ticket->IssueTime, KeQueryInterruptTime()) < PathCacheLifetime());
+    const ULONG64 lifetime = PathCacheLifetime();
+    const ULONG64 issueTime = C_CAST(ULONG64, ReadNoFence64(C_CAST(LONG64 volatile*, &Ticket->IssueTime)));
+
+    return (0 != issueTime) &&
+           (ReadNoFence64(&Ticket->Sequence) == ReadNoFence64(&PathCache.Sequence)) &&
+           (PathCacheAge(issueTime, KeQueryInterruptTime()) < lifetime);
 }
 
 PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket)
