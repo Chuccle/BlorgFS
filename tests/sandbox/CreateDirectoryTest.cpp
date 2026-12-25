@@ -922,6 +922,37 @@ TEST_F(FcbReopenTest, FileResolvedFromANoStoreAnswerIsNotStamped)
     CloseOpener(&opener);
 }
 
+TEST_F(FcbReopenTest, AnAnswerReadBeforeTheOneTheFileHoldsIsNotApplied)
+{
+    UNICODE_STRING path = Path(L"\\media\\clip.bin");
+
+    for (const BOOLEAN noStore : { FALSE, TRUE })
+    {
+        BlorgPathCacheInvalidate(&path);
+
+        PATH_CACHE_TICKET before;
+        BlorgPathCacheTakeTicket(&before);
+        ShimAdvanceInterruptTime(1);
+
+        PATH_CACHE_TICKET after;
+        BlorgPathCacheTakeTicket(&after);
+
+        CreateOpener later;
+        ASSERT_EQ(STATUS_SUCCESS, Redrive(&later, L"\\media\\clip.bin", after, noStore));
+        ASSERT_EQ(4096, File->Header.FileSize.QuadPart);
+        CloseOpener(&later);
+
+        File->Header.FileSize.QuadPart = 5096;
+        BlorgPathCacheInvalidate(&path);
+
+        CreateOpener earlier;
+        ASSERT_EQ(STATUS_SUCCESS, Redrive(&earlier, L"\\media\\clip.bin", before, noStore));
+        EXPECT_EQ(5096, File->Header.FileSize.QuadPart);
+        EXPECT_EQ(after.IssueTime, File->MetaTicket.IssueTime);
+        CloseOpener(&earlier);
+    }
+}
+
 TEST_F(FcbReopenTest, AFileReplacedByADirectoryIsNotRefreshedFromTheDirectory)
 {
     CreateOpener first;
