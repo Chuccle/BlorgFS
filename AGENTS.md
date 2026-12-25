@@ -492,6 +492,8 @@ granted and then broken, are each finished once.
 live gets its long lifetime.
 `DispatchSchedTest.cpp` proves that of two answers about a file the one read
 later stands.
+A read never turns fast I/O on under an exclusive oplock, which
+`DispatchSchedTest.cpp` proves too.
 `ReadSchedTest.cpp` proves that closing a handle never takes its cache map
 from a read, for each way a cached read uses one.
 

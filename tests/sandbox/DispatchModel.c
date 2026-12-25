@@ -490,7 +490,22 @@ NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, POPLOCK_WAIT_COMPLETE_ROUT
     return result;
 }
 
-BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK O) { (void)O; return TRUE; }
+
+//
+// Not while a request is granted, every one being taken for exclusive. The
+// caller may be preempted between the answer and storing it, which is a plain
+// write, so the step that makes it is recorded here.
+//
+BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK O)
+{
+    const BOOLEAN possible = !ShimOplockGranted();
+
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(O, 1, 1);
+
+    return possible;
+}
+
 //
 // Every request is a shared one unless a test asks for the next to be
 // exclusive (batch, filter, level 1, or RWH), the only kind whose grant

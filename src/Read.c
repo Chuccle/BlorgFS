@@ -1760,6 +1760,34 @@ static NTSTATUS ReadCached(PIRP Irp, PIO_STACK_LOCATION IrpSp, PFCB Fcb)
 }
 
 //
+// Lets fast I/O resume once no oplock stands in its way. An oplock can go
+// without a request this driver sees, as when the request holding it is
+// cancelled, so the next read is what notices.
+//
+// An exclusive oplock is granted, and the flag cleared with it, under the FCB
+// resource held exclusive (FsCtrlUser). Without the resource, an answer from
+// before the grant could be written over that. A read may not wait here, and
+// whoever holds the resource leaves the flag clear at worst, which costs only
+// the slower path until a later read.
+//
+static VOID ReadAllowFastIo(PFCB Fcb)
+{
+    if (FastIoIsPossible == Fcb->Header.IsFastIoPossible ||
+        !FsRtlOplockIsFastIoPossible(&Fcb->Header.Oplock) ||
+        !ExAcquireResourceSharedLite(Fcb->Header.Resource, FALSE))
+    {
+        return;
+    }
+
+    if (FsRtlOplockIsFastIoPossible(&Fcb->Header.Oplock))
+    {
+        Fcb->Header.IsFastIoPossible = FastIoIsPossible;
+    }
+
+    ExReleaseResourceLite(Fcb->Header.Resource);
+}
+
+//
 // Volume IRP_MJ_READ handler: validates the node/request, then dispatches to
 // either the non-cached path (paging reads served inline by a direct async
 // HTTP fetch) or the cached path (CcCopyReadEx, initializing the cache map
@@ -1789,8 +1817,7 @@ static NTSTATUS ReadCached(PIRP Irp, PIO_STACK_LOCATION IrpSp, PFCB Fcb)
 // For non-paging requests, FsRtlCheckOplock's result must be returned as-is
 // without completing the IRP when it is cancelled or pending. A non-error
 // result means the oplock check may have broken an existing conflicting
-// oplock, so IsFastIoPossible is refreshed from FsRtlOplockIsFastIoPossible
-// before the read-access lock check.
+// oplock, so fast I/O may be possible again (ReadAllowFastIo).
 //
 // A non-cached read is issued inline, on the caller's thread, and never
 // waits: the fetch, the disk cache and the fair share all complete or hold
@@ -1999,7 +2026,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             return result;
         }
 
-        fcb->Header.IsFastIoPossible = FsRtlOplockIsFastIoPossible(&fcb->Header.Oplock);
+        ReadAllowFastIo(fcb);
 
         if (!FsRtlCheckLockForReadAccess(&fcb->FileLock, Irp))
         {
