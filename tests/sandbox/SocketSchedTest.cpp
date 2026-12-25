@@ -268,6 +268,146 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
 }
 
 //
+// The end of an operation against unload, which waits for the callback, as
+// the HTTP client's drain does, and then tears the client down. The watchdog
+// may be expiring meanwhile and the completion routine is still on its way
+// out, and neither may have a context left when the lookaside goes; the model
+// reports one that does.
+//
+struct EndProof
+{
+    BOOLEAN Connect;
+
+    PKSOCKET Socket;
+    unsigned char Buffer[64];
+    LONG Ended;
+
+    long Fired;
+    long Disarmed;
+};
+
+void EndTransfer(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context)
+{
+    (void)Status;
+    (void)BytesTransferred;
+
+    InterlockedIncrement(&((EndProof*)Context)->Ended);
+}
+
+void EndAcquire(NTSTATUS Status, PKSOCKET Socket, BOOLEAN Reused, PVOID Context)
+{
+    (void)Status;
+    (void)Reused;
+
+    ((EndProof*)Context)->Socket = Socket;
+    InterlockedIncrement(&((EndProof*)Context)->Ended);
+}
+
+int OperationEnded(void* Parameter)
+{
+    const EndProof* proof = (const EndProof*)Parameter;
+
+    KmSchedNoteFootprint(&proof->Ended, sizeof(LONG), 0);
+
+    return 0 != proof->Ended;
+}
+
+void EndExpiryThread(void* Parameter)
+{
+    EndProof* proof = (EndProof*)Parameter;
+
+    if (KmAdvanceTime(kSchedReceiveTimeoutMs + 1) > 0)
+    {
+        proof->Fired++;
+    }
+    else
+    {
+        proof->Disarmed++;
+    }
+}
+
+void EndCompletionThread(void* Parameter)
+{
+    (void)Parameter;
+
+    WskModelReleaseDeferred();
+}
+
+void EndUnloadThread(void* Parameter)
+{
+    EndProof* proof = (EndProof*)Parameter;
+
+    KmSchedWaitUntilClaim(OperationEnded, proof, NothingToClaim, nullptr, "the operation to end");
+
+    BlorgCloseWskSocketAsync(proof->Socket);
+    BlorgCleanupWskClient();
+}
+
+void EndSetup(void* Parameter)
+{
+    EndProof* proof = (EndProof*)Parameter;
+
+    WskModelReset();
+    ShimReset();
+
+    proof->Socket = nullptr;
+    proof->Ended = 0;
+
+    BlorgInitialiseWskClient();
+
+    WSK_MODEL_BEHAVIOUR connect = Behaviour(proof->Connect ? WskModelDeferred : WskModelInline, STATUS_SUCCESS, 0);
+    WskModelSetConnectBehaviour(&connect);
+
+    SOCKADDR_IN remote = {};
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(80);
+
+    BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&remote, TRUE, EndAcquire, proof);
+
+    if (!proof->Connect)
+    {
+        proof->Ended = 0;
+
+        WSK_MODEL_BEHAVIOUR receive = Behaviour(WskModelDeferred, STATUS_SUCCESS, 4);
+        WskModelSetReceiveBehaviour(&receive);
+
+        BlorgReceiveWskAsync(proof->Socket, proof->Buffer, sizeof(proof->Buffer), 0, EndTransfer, proof);
+    }
+
+    KmSchedSpawn(EndExpiryThread, proof);
+    KmSchedSpawn(EndCompletionThread, proof);
+    KmSchedSpawn(EndUnloadThread, proof);
+}
+
+void EndTeardown(void* Parameter)
+{
+    (void)Parameter;
+}
+
+void ProveEnd(BOOLEAN Connect)
+{
+    static EndProof proof;
+
+    proof = {};
+    proof.Connect = Connect;
+
+    Prove(EndSetup, EndTeardown, &proof);
+
+    EXPECT_GT(proof.Fired, 0) << "the watchdog never expired";
+    EXPECT_GT(proof.Disarmed, 0) << "the completion never disarmed the watchdog";
+}
+
+TEST_F(SocketSchedTest, UnloadWaitsForTheWatchdogAndCompletionOfAReceive)
+{
+    ProveEnd(FALSE);
+}
+
+TEST_F(SocketSchedTest, UnloadWaitsForTheWatchdogAndCompletionOfAConnect)
+{
+    ProveEnd(TRUE);
+}
+
+//
 // The pool's fill against unload. Whatever the order, once the drain returns
 // no connect is outstanding, no work item is queued, and nothing of the fill
 // runs again; and the client's cleanup then closes every socket the fill put

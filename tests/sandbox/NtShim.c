@@ -351,6 +351,8 @@ VOID ExInitializeNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside, PVOID All
 
 VOID ExDeleteNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside)
 {
+    KmSchedNoteFootprint(&Lookaside->Outstanding, sizeof(Lookaside->Outstanding), 0);
+
     if (Lookaside->Outstanding != 0)
     {
         KmReportViolation(KmViolationLifetime,
@@ -371,6 +373,7 @@ PVOID ExAllocateFromNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside)
 
     if (entry)
     {
+        KmSchedNoteFootprint(&Lookaside->Outstanding, sizeof(Lookaside->Outstanding), 1);
         InterlockedIncrement(&Lookaside->Outstanding);
     }
 
@@ -379,6 +382,7 @@ PVOID ExAllocateFromNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside)
 
 VOID ExFreeToNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside, PVOID Entry)
 {
+    KmSchedNoteFootprint(&Lookaside->Outstanding, sizeof(Lookaside->Outstanding), 1);
     InterlockedDecrement(&Lookaside->Outstanding);
     ExFreePool(Entry);
 }
@@ -441,6 +445,11 @@ BOOLEAN KeCancelTimer(PKTIMER Timer)
     KmSchedNoteFootprint(Timer, sizeof(*Timer), 1);
 
     return KmCancelTimer((KM_TIMER*)Timer);
+}
+
+VOID KeFlushQueuedDpcs(VOID)
+{
+    KmFlushDpcs();
 }
 
 ///////////////////////////////////////////////////////////////////////////

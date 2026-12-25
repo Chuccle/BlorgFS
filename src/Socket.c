@@ -481,6 +481,11 @@ NTSTATUS BlorgInitialiseWskClient(VOID)
 // provider they were obtained from is released. The pool lock is dropped
 // around each close, which waits.
 //
+// A watchdog that expired as its operation completed is counted by nothing:
+// its DPC may yet release the context into the lookaside, and raise a
+// counter. No operation is left to arm another, so flushing the DPCs is the
+// end of them.
+//
 VOID BlorgCleanupWskClient(VOID)
 {
     BlorgDrainWskSocketPrewarm();
@@ -504,6 +509,7 @@ VOID BlorgCleanupWskClient(VOID)
 
     WskReleaseProviderNPI(&SocketWskRegistration);
     WskDeregister(&SocketWskRegistration);
+    KeFlushQueuedDpcs();
     ExDeleteNPagedLookasideList(&SocketAsyncContextLookaside);
 }
 

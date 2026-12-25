@@ -873,6 +873,7 @@ static KM_DPC* DpcQueueHead = NULL;
 static KM_DPC* DpcQueueTail = NULL;
 static CRITICAL_SECTION DpcCs;
 static long DpcCsInit = 0;
+static volatile long DpcsPending = 0; // Queued or running
 
 static void KmEnsureDpcCs(void)
 {
@@ -929,6 +930,9 @@ BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2)
 
     DpcQueueTail = Dpc;
 
+    KmSchedNoteFootprint((const void*)&DpcsPending, sizeof(DpcsPending), 1);
+    InterlockedIncrement(&DpcsPending);
+
     LeaveCriticalSection(&DpcCs);
 
     return TRUE;
@@ -978,6 +982,40 @@ int KmDrainDpcs(void)
 
         state->Irql = saved;
         ran++;
+
+        KmSchedNoteFootprint((const void*)&DpcsPending, sizeof(DpcsPending), 1);
+        InterlockedDecrement(&DpcsPending);
+    }
+}
+
+static int KmDpcsIdle(void* Context)
+{
+    (void)Context;
+
+    KmSchedNoteFootprint((const void*)&DpcsPending, sizeof(DpcsPending), 0);
+
+    return 0 == DpcsPending;
+}
+
+static void KmDpcsClaim(void* Context)
+{
+    (void)Context;
+}
+
+void KmFlushDpcs(void)
+{
+    KmRequireIrqlAtMost(KM_PASSIVE_LEVEL, "KeFlushQueuedDpcs");
+
+    if (KmSchedActive())
+    {
+        KmSchedWaitUntilClaim(KmDpcsIdle, NULL, KmDpcsClaim, NULL, "queued DPCs to finish");
+        return;
+    }
+
+    while (0 != DpcsPending)
+    {
+        KmDrainDpcs();
+        Sleep(0);
     }
 }
 
@@ -1073,6 +1111,8 @@ int KmAdvanceTime(long long Milliseconds)
     while (*link)
     {
         KM_TIMER* timer = *link;
+
+        KmSchedNoteFootprint(timer, sizeof(*timer), 1);
 
         if (timer->DueTime <= VirtualNow)
         {

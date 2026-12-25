@@ -260,6 +260,12 @@ BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2);
 //
 int KmDrainDpcs(void);
 
+//
+// KeFlushQueuedDpcs: returns once no DPC is queued or running. A wait under
+// the explorer; otherwise it runs what is queued.
+//
+void KmFlushDpcs(void);
+
 typedef struct _KM_TIMER
 {
     KM_DPC* Dpc;

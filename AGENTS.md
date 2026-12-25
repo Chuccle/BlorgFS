@@ -482,6 +482,8 @@ the HTTP drain, the change feed's stop and the disk cache's cleanup leave
 nothing running, that a pinned cache slot is not reused, and that a cached
 read split in parts is handed back once;
 `SocketSchedTest.cpp` that unload waits for the socket pre-warm.
+Unload waits as well for the watchdog and the completion routine of the last
+operation (`SocketSchedTest.cpp`).
 `PendedSchedTest.cpp` and `DispatchSchedTest.cpp` prove the requests that wait
 elsewhere: reads held for another file's fetches, reads the cache manager
 refuses, reads and opens an oplock break parks, and oplock requests, refused or
