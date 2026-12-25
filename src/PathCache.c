@@ -418,11 +418,25 @@ VOID BlorgPathCacheTakeTicket(PPATH_CACHE_TICKET Ticket)
 // it, and a caller falls back to a lookup rather than trusting less. A zero
 // IssueTime is a ticket never taken.
 //
+// The lifetime is read first. The feed going live advances the sequence and
+// then lengthens the lifetime (BlorgPathCacheFollowFeed), so a reader that
+// sees the long one sees the new sequence. Read the other way round, a
+// ticket from before the feed was judged by the long lifetime.
+//
+// Ticket may be rewritten meanwhile by a refresh of its FCB, so each half is
+// read once. The halves of two tickets may then meet, and an old time only
+// errs towards a lookup. An old sequence that is still current beside a new
+// time describes the new ticket too, unless its answer is one to use once
+// (CreateTakeNetResult), and that was read this moment.
+//
 BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket)
 {
-    return (0 != Ticket->IssueTime) &&
-           (Ticket->Sequence == ReadNoFence64(&PathCache.Sequence)) &&
-           (PathCacheAge(Ticket->IssueTime, KeQueryInterruptTime()) < PathCacheLifetime());
+    const ULONG64 lifetime = PathCacheLifetime();
+    const ULONG64 issueTime = C_CAST(ULONG64, ReadNoFence64(C_CAST(LONG64 volatile*, &Ticket->IssueTime)));
+
+    return (0 != issueTime) &&
+           (ReadNoFence64(&Ticket->Sequence) == ReadNoFence64(&PathCache.Sequence)) &&
+           (PathCacheAge(issueTime, KeQueryInterruptTime()) < lifetime);
 }
 
 //

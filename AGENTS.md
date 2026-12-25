@@ -486,6 +486,8 @@ read split in parts is handed back once;
 elsewhere: reads held for another file's fetches, reads the cache manager
 refuses, reads and opens an oplock break parks, and oplock requests, refused or
 granted and then broken, are each finished once.
+`PathCacheSchedTest.cpp` proves that no stamp from before the change feed went
+live gets its long lifetime.
 `ReadSchedTest.cpp` proves that closing a handle never takes its cache map
 from a read, for each way a cached read uses one.
 
@@ -1776,7 +1778,9 @@ makes win over a read racing it. The lifetime is applied when an entry is
 read, not when it is written: the feed going down shortens everything
 already cached at once. Going live flushes first, because nothing cached
 before then was covered by any feed (`BlorgPathCacheFollowFeed` has the
-ordering argument).
+ordering argument). So a reader takes the lifetime before the sequence: the
+other way round, a stamp from before the flush could pass on the old sequence
+and the new lifetime.
 
 The feed is live from the first reset the server answers until the first
 poll that fails (a 503 while the server's watcher is down, a 404 from a
