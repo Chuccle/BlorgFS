@@ -245,26 +245,14 @@ static void PrintSlowFetches(const BLORGFS_STATISTICS_RESPONSE& stats)
     printf("      %6s %9s %8s %8s %8s %8s %9s %6s %5s\n",
         "seq", "total us", "acquire", "send", "wait", "ttfb", "body us", "KB", "activ");
 
-    for (unsigned long long want = (stats.SlowFetchesSeen > kept)
-             ? (stats.SlowFetchesSeen - kept + 1) : 1;
-         want <= stats.SlowFetchesSeen;
-         ++want)
+    for (unsigned long long i = 0; i < kept; ++i)
     {
-        for (ULONG i = 0; i < BLORGFS_SLOW_FETCH_SAMPLES; ++i)
-        {
-            const BLORGFS_SLOW_FETCH& f = stats.SlowFetches[i];
+        const BLORGFS_SLOW_FETCH& f = stats.SlowFetches[i];
 
-            if (f.Sequence != want)
-            {
-                continue;
-            }
-
-            printf("      %6llu %9llu %8llu %8llu %8llu %8llu %9llu %6llu %5lld%s\n",
-                f.Sequence, f.TotalUs, f.AcquireUs, f.SendUs, f.WaitUs,
-                f.TtfbUs, f.BodyUs, f.Bytes / 1024, f.FetchesActive,
-                f.ConnectionReused ? "" : "  (fresh connection)");
-            break;
-        }
+        printf("      %6llu %9llu %8llu %8llu %8llu %8llu %9llu %6llu %5lld%s\n",
+            f.Sequence, f.TotalUs, f.AcquireUs, f.SendUs, f.WaitUs,
+            f.TtfbUs, f.BodyUs, f.Bytes / 1024, f.FetchesActive,
+            f.ConnectionReused ? "" : "  (fresh connection)");
     }
 }
 
