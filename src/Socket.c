@@ -300,6 +300,7 @@ NTSTATUS BlorgInitialiseWskClient(VOID)
     return STATUS_SUCCESS;
 }
 
+// A late watchdog DPC still uses the lookaside, so DPCs are flushed first.
 VOID BlorgCleanupWskClient(VOID)
 {
     BlorgDrainWskSocketPrewarm();
@@ -323,6 +324,7 @@ VOID BlorgCleanupWskClient(VOID)
 
     WskReleaseProviderNPI(&SocketWskRegistration);
     WskDeregister(&SocketWskRegistration);
+    KeFlushQueuedDpcs();
     ExDeleteNPagedLookasideList(&SocketAsyncContextLookaside);
 }
 
