@@ -98,6 +98,8 @@ BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2);
 
 int KmDrainDpcs(void);
 
+void KmFlushDpcs(void);
+
 typedef struct _KM_TIMER
 {
     KM_DPC* Dpc;
