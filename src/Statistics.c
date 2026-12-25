@@ -51,6 +51,19 @@ static LONG64 StatisticsEpochQpc = 0;
 static LONG64 StatisticsSlowFetchThresholdQpc = 0;
 
 //
+// The most recent outliers, and how many the window has had. A reset, a
+// query and any number of fetches meet here, and a record half one fetch
+// and half another is a fabricated one, so one lock covers all of it. Only a
+// fetch already over the threshold takes it. See Statistics.h.
+//
+static struct
+{
+    KSPIN_LOCK Lock;
+    ULONG64 Seen;
+    BLORGFS_SLOW_FETCH Ring[BLORGFS_SLOW_FETCH_SAMPLES]; // record n is at (n - 1) % BLORGFS_SLOW_FETCH_SAMPLES
+} StatisticsSlow;
+
+//
 // Byte offset of processor Index's entry. The table is one flat
 // allocation strided by BlorgStatisticsEntryStride rather than an array
 // of BLORGFS_STATISTICS, because the stride is rounded up to a 64-byte
@@ -207,6 +220,9 @@ NTSTATUS BlorgStatisticsInitialize(VOID)
     ULONG stride = (entrySize + 63) & ~C_CAST(ULONG, 63);
     ULONG processors = KeQueryMaximumProcessorCountEx(ALL_PROCESSOR_GROUPS);
 
+    KeInitializeSpinLock(&StatisticsSlow.Lock);
+    StatisticsSlow.Seen = 0;
+
     if (0 == processors)
     {
         return STATUS_UNSUCCESSFUL;
@@ -317,17 +333,12 @@ static BOOLEAN StatisticsFieldIsMax(SIZE_T ByteOffset)
 // because summing two processors' worst fetches describes a latency no
 // fetch ever had.
 //
-// The walk stops before the outlier ring. Everything above it is a counter
-// or a maximum and merges arithmetically; the ring is per-processor
-// diagnostic state, and summing a record's fields across processors would
-// produce a fetch that never happened.
-//
 static VOID StatisticsAccumulate(PBLORGFS_STATISTICS Out, const BLORGFS_STATISTICS* Entry)
 {
     ULONG64* out = C_CAST(ULONG64*, Out);
     const ULONG64* entry = C_CAST(const ULONG64*, Entry);
 
-    const SIZE_T fields = FIELD_OFFSET(BLORGFS_STATISTICS, SlowFetchSequence) / sizeof(ULONG64);
+    const SIZE_T fields = sizeof(BLORGFS_STATISTICS) / sizeof(ULONG64);
 
     for (SIZE_T i = 0; i < fields; ++i)
     {
@@ -348,17 +359,8 @@ static VOID StatisticsAccumulate(PBLORGFS_STATISTICS Out, const BLORGFS_STATISTI
 // need the fields to be mutually instantaneous, and a lock here would
 // cost every counter site more than the precision is worth.
 //
-// The outlier ring is the exception, because a torn record is a fabricated
-// one rather than a stale one. Each slot's sequence is read, the record
-// copied, and the sequence read again: the owning processor can wrap onto
-// that slot mid-copy and leave a record half one fetch and half another, so
-// a sequence that moved means the copy is discarded. A missing tail sample
-// is worth more than an invented one.
-//
-// Surviving records are insertion-sorted by completion stamp, oldest first,
-// capped at the response's size. Per-processor sequence numbers order one
-// processor's records and say nothing about another's, so the stamp is the
-// only thing that puts a merged tail back into the order it happened.
+// The outliers are the exception, and are copied under their lock, oldest
+// first.
 //
 VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
 {
@@ -390,56 +392,21 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
 
     Out->FetchesActive = BlorgStatisticsFetchesActive();
 
-    Out->SlowFetchesSeen = 0;
+    KIRQL oldIrql;
 
-    ULONG kept = 0;
+    KeAcquireSpinLock(&StatisticsSlow.Lock, &oldIrql);
 
-    for (ULONG cpu = 0; cpu < BlorgStatisticsProcessorCount; ++cpu)
+    const ULONG64 seen = StatisticsSlow.Seen;
+    const ULONG64 kept = min(seen, BLORGFS_SLOW_FETCH_SAMPLES);
+
+    for (ULONG64 i = 0; i < kept; ++i)
     {
-        PBLORGFS_STATISTICS entry = StatisticsEntry(cpu);
-
-        Out->SlowFetchesSeen += entry->SlowFetchSequence;
-
-        for (ULONG i = 0; i < BLORGFS_SLOW_FETCH_PER_CPU; ++i)
-        {
-            BLORGFS_SLOW_FETCH record;
-
-            const ULONG64 before =
-                C_CAST(ULONG64, ReadAcquire64(C_CAST(LONG64 volatile*, &entry->SlowFetches[i].Sequence)));
-
-            record = entry->SlowFetches[i];
-
-            const ULONG64 after =
-                C_CAST(ULONG64, ReadNoFence64(C_CAST(LONG64 volatile*, &entry->SlowFetches[i].Sequence)));
-
-            if (0 == before || before != after)
-            {
-                continue;
-            }
-
-            ULONG at = kept;
-
-            while (at > 0 && Out->SlowFetches[at - 1].CompletedQpc > record.CompletedQpc)
-            {
-                if (at < BLORGFS_SLOW_FETCH_SAMPLES)
-                {
-                    Out->SlowFetches[at] = Out->SlowFetches[at - 1];
-                }
-
-                --at;
-            }
-
-            if (at < BLORGFS_SLOW_FETCH_SAMPLES)
-            {
-                Out->SlowFetches[at] = record;
-
-                if (kept < BLORGFS_SLOW_FETCH_SAMPLES)
-                {
-                    ++kept;
-                }
-            }
-        }
+        Out->SlowFetches[i] = StatisticsSlow.Ring[(seen - kept + i) % BLORGFS_SLOW_FETCH_SAMPLES];
     }
+
+    KeReleaseSpinLock(&StatisticsSlow.Lock, oldIrql);
+
+    Out->SlowFetchesSeen = seen;
 }
 
 //
@@ -457,26 +424,21 @@ VOID BlorgStatisticsReset(VOID)
     }
 
     StatisticsEpochQpc = BlorgStatisticsNow();
+
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&StatisticsSlow.Lock, &oldIrql);
+    StatisticsSlow.Seen = 0;
+    KeReleaseSpinLock(&StatisticsSlow.Lock, oldIrql);
 }
 
 //
-// Files one outlier into the shared ring.
+// Files one outlier into the shared ring, which wraps by design: with a
+// 250 ms threshold the fetches that reach here are rare, and when they are
+// not, the most recent are more useful than the first few of a flood.
 //
-// The slots live in the calling processor's own block, so the claim on the
-// sequence is a plain increment: no other processor can be handing out this
-// slot, and nothing here needs a locked read-modify-write at any IRQL. The
-// ring wraps by design -- with a 250 ms threshold the fetches that reach
-// here are rare, and when they are not, the most recent are more useful
-// than the first few of a flood.
-//
-// Sequence is written last, and with a release rather than a plain store:
-// the writer is this processor but the reader is whichever one serves the
-// query, and on a weakly ordered machine a plain store could advertise the
-// slot as filled before the fields it describes are visible. A
-// store-release is not a locked operation -- nothing on x64, one STLR on
-// ARM64. The reader still has to tolerate a slot being overwritten
-// underneath it, which BlorgStatisticsQuery does by re-reading the
-// sequence; that is the only part of this that has to be exact.
+// The completion stamp is taken under the lock, so the ring is in the order
+// of its stamps. Everything else is worked out before it.
 //
 VOID BlorgStatisticsRecordSlowFetch(
     LONG64 TotalQpc,
@@ -493,31 +455,28 @@ VOID BlorgStatisticsRecordSlowFetch(
         return;
     }
 
-    const ULONG64 TotalUs = StatisticsQpcToMicroseconds(TotalQpc);
-
-    PBLORGFS_STATISTICS statsBlock = BlorgStatisticsForCurrentProcessor();
-
-    if (!statsBlock)
+    BLORGFS_SLOW_FETCH record =
     {
-        return;
-    }
+        .TotalUs = StatisticsQpcToMicroseconds(TotalQpc),
+        .AcquireUs = StatisticsQpcToMicroseconds(AcquireQpc),
+        .SendUs = StatisticsQpcToMicroseconds(SendQpc),
+        .WaitUs = StatisticsQpcToMicroseconds(WaitQpc),
+        .TtfbUs = StatisticsQpcToMicroseconds(TtfbQpc),
+        .BodyUs = StatisticsQpcToMicroseconds(BodyQpc),
+        .Bytes = Bytes,
+        .FetchesActive = BlorgReadFetchesInFlight(),
+        .ConnectionReused = ConnectionReused ? 1u : 0u
+    };
 
-    const ULONG64 sequence = ++statsBlock->SlowFetchSequence;
-    PBLORGFS_SLOW_FETCH slot =
-        &statsBlock->SlowFetches[(sequence - 1) % BLORGFS_SLOW_FETCH_PER_CPU];
+    KIRQL oldIrql;
 
-    slot->CompletedQpc = C_CAST(ULONG64, BlorgStatisticsNow());
-    slot->TotalUs = TotalUs;
-    slot->AcquireUs = StatisticsQpcToMicroseconds(AcquireQpc);
-    slot->SendUs = StatisticsQpcToMicroseconds(SendQpc);
-    slot->WaitUs = StatisticsQpcToMicroseconds(WaitQpc);
-    slot->TtfbUs = StatisticsQpcToMicroseconds(TtfbQpc);
-    slot->BodyUs = StatisticsQpcToMicroseconds(BodyQpc);
-    slot->Bytes = Bytes;
-    slot->FetchesActive = BlorgStatisticsFetchesActive();
-    slot->ConnectionReused = ConnectionReused ? 1u : 0u;
+    KeAcquireSpinLock(&StatisticsSlow.Lock, &oldIrql);
 
-    WriteRelease64(C_CAST(LONG64 volatile*, &slot->Sequence), C_CAST(LONG64, sequence));
+    record.Sequence = ++StatisticsSlow.Seen;
+    record.CompletedQpc = C_CAST(ULONG64, BlorgStatisticsNow());
+    StatisticsSlow.Ring[(record.Sequence - 1) % BLORGFS_SLOW_FETCH_SAMPLES] = record;
+
+    KeReleaseSpinLock(&StatisticsSlow.Lock, oldIrql);
 }
 
 //

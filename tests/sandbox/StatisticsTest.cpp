@@ -282,6 +282,94 @@ TEST_F(StatisticsTest, InFlightClampsRatherThanWrappingWhenSettledLeadsIssued)
 }
 
 ///////////////////////////////////////////////////////////////////////////
+// Outlier records
+///////////////////////////////////////////////////////////////////////////
+
+//
+// Files a fetch that took Microseconds, and as long in every phase, so that
+// a record mixing two fetches shows.
+//
+void FileSlowFetch(ULONG64 Microseconds)
+{
+    LARGE_INTEGER frequency;
+    KeQueryPerformanceCounter(&frequency);
+
+    const LONG64 ticks = C_CAST(LONG64, Microseconds) * (frequency.QuadPart / 1000000);
+
+    BlorgStatisticsRecordSlowFetch(ticks, ticks, ticks, ticks, ticks, ticks, Microseconds, TRUE);
+}
+
+const ULONG64 kSlowUs = BLORGFS_SLOW_FETCH_THRESHOLD_US;
+
+//
+// How many of the records returned are not what they should be: the newest of
+// those seen, oldest first, each all of one fetch.
+//
+ULONG WrongRecords(const BLORGFS_STATISTICS_RESPONSE& Response)
+{
+    const ULONG64 kept = min(Response.SlowFetchesSeen, BLORGFS_SLOW_FETCH_SAMPLES);
+    ULONG64 last = 0;
+    ULONG wrong = 0;
+
+    for (ULONG64 i = 0; i < BLORGFS_SLOW_FETCH_SAMPLES; ++i)
+    {
+        const BLORGFS_SLOW_FETCH& f = Response.SlowFetches[i];
+
+        if (i >= kept)
+        {
+            wrong += (0 != f.Sequence);
+            continue;
+        }
+
+        wrong += f.Sequence != Response.SlowFetchesSeen - kept + i + 1 || f.CompletedQpc <= last ||
+            f.TotalUs != f.Bytes || f.AcquireUs != f.Bytes || f.SendUs != f.Bytes || f.WaitUs != f.Bytes ||
+            f.TtfbUs != f.Bytes || f.BodyUs != f.Bytes;
+        last = f.CompletedQpc;
+    }
+
+    return wrong;
+}
+
+TEST_F(StatisticsTest, OnlyAFetchOverTheThresholdIsFiled)
+{
+    FileSlowFetch(kSlowUs - 1);
+    FileSlowFetch(kSlowUs);
+
+    BLORGFS_STATISTICS_RESPONSE response;
+    BlorgStatisticsQuery(&response);
+
+    EXPECT_EQ(1u, response.SlowFetchesSeen);
+    EXPECT_EQ(0u, WrongRecords(response));
+    EXPECT_EQ(kSlowUs, response.SlowFetches[0].TotalUs);
+    EXPECT_EQ(1u, response.SlowFetches[0].ConnectionReused);
+}
+
+TEST_F(StatisticsTest, TheNewestOutliersAreKeptAndAResetStartsAgain)
+{
+    const ULONG64 filed = BLORGFS_SLOW_FETCH_SAMPLES + 3;
+
+    for (ULONG64 i = 1; i <= filed; ++i)
+    {
+        FileSlowFetch(kSlowUs + i);
+    }
+
+    BLORGFS_STATISTICS_RESPONSE response;
+    BlorgStatisticsQuery(&response);
+
+    EXPECT_EQ(filed, response.SlowFetchesSeen);
+    EXPECT_EQ(0u, WrongRecords(response));
+    EXPECT_EQ(kSlowUs + filed, response.SlowFetches[BLORGFS_SLOW_FETCH_SAMPLES - 1].TotalUs);
+
+    BlorgStatisticsReset();
+    FileSlowFetch(kSlowUs + 100);
+    BlorgStatisticsQuery(&response);
+
+    EXPECT_EQ(1u, response.SlowFetchesSeen);
+    EXPECT_EQ(0u, WrongRecords(response));
+    EXPECT_EQ(kSlowUs + 100, response.SlowFetches[0].TotalUs);
+}
+
+///////////////////////////////////////////////////////////////////////////
 // StatisticsFillFat, via BlorgStatisticsFillFsctlBuffer
 ///////////////////////////////////////////////////////////////////////////
 

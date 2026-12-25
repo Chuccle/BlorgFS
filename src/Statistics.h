@@ -50,27 +50,16 @@
 // maximum that summed two processors' worst fetches described a latency no
 // fetch had, was entirely plausible, and cost a day's wrong conclusions
 // before the per-fetch records contradicted it. So: counters may be lossy,
-// and nothing here may be fabricated. That is why the outlier ring's
-// publish is a store-release and its read is checked for tearing -- neither
-// is a locked operation, and both exist to stop a reader seeing a record
-// that never happened rather than to make anything exact.
+// and nothing here may be fabricated. That is why the outlier records alone
+// are filed and read under a lock: a reader without it could see a record
+// that never happened.
 //
-// There are no exceptions to that rule, and there used to be one. A gauge
-// -- fetches in flight -- was kept in a shared interlocked word on the
-// argument that a value going up and down cannot be split across per-CPU
-// entries, because the decrement can land on a different processor than
-// the increment. That argument is wrong: splitting it into two monotone
-// counters makes the difference of their sums exact wherever the halves
-// land. The gauge was also redundant, being raised at the same point as
-// FetchesIssued and dropped at the same points as FetchesCompleted and
-// FetchesFailed, so in-flight is simply
-//
-//     FetchesIssued - (FetchesCompleted + FetchesFailed)
-//
-// computed by the reader. What went with it is the running peak, which
-// cannot be maintained without knowing the global depth at every issue.
-// The per-processor outlier records carry the depth at the moment of each
-// slow fetch, which is what the peak was being read for and is strictly
+// Nothing the driver acts on comes from here for the same reason. The
+// fetches in flight, which the read-ahead policy asks for, are the count the
+// fair share admits against (BlorgReadFetchesInFlight), and are reported
+// from there. Derived from the counters below, one lost update would have
+// skewed the policy until the next load. No running peak is kept: the
+// outlier records carry the depth at the moment of each slow fetch, which is
 // more useful than one high-water mark.
 //
 // Compiled into two places, same arrangement as Tls.h:
@@ -144,38 +133,34 @@
 // So the outliers are kept individually. They are rare enough to afford it
 // -- four fetches over 250 ms in a 49-second playback window.
 //
-// Filed per processor, like every other counter here, and for the same
-// reason: a shared ring needs an interlocked increment to hand out a slot,
-// and this block exists so that no processor ever takes a lock or dirties
-// another processor's line to record something. Rarity was the argument
-// for tolerating an exception, which is not the same as needing one. The
-// merge a per-processor arrangement costs is a sort by completion stamp at
-// query time, paid once by a reader rather than on every outlier.
+// That rarity is also why they share one ring under a spin lock, where every
+// counter here is per processor and lock-free. A ring for each processor and
+// a sequence to spot a torn record looked cheaper and was wrong three ways:
+// a record being overwritten still carried its old sequence, a reset handed
+// the same sequences out again, and a fetch that completes at PASSIVE_LEVEL
+// can be preempted halfway by one that files into the same slot. A fetch
+// under the threshold still pays one comparison.
 //
 #define BLORGFS_SLOW_FETCH_THRESHOLD_US 250000
 
 //
-// Slots per processor, and the total the query merges them into. Small,
-// because a processor filing more than four outliers inside one
-// measurement window has a problem the newest four will describe just as
-// well as the oldest.
+// Slots in the ring. Small, because a measurement window with more outliers
+// than this has a problem the newest will describe just as well as the
+// oldest.
 //
-#define BLORGFS_SLOW_FETCH_PER_CPU      4
 #define BLORGFS_SLOW_FETCH_SAMPLES      16
 
 //
 // All fields are 8 bytes so the record carries no padding into the wire
-// format. Sequence is 1-based; zero means the slot was never filled.
+// format. Sequence numbers the window's outliers from 1; zero means the slot
+// was never filled.
 //
 typedef struct _BLORGFS_SLOW_FETCH
 {
     ULONG64 Sequence;
 
     //
-    // Completion stamp, in QPC ticks. Records are filed per processor, so
-    // this is what puts them back in the order they happened when the
-    // query merges the rings -- a per-processor sequence number orders a
-    // processor's own records and says nothing about anyone else's.
+    // Completion stamp, in QPC ticks.
     //
     ULONG64 CompletedQpc;
     ULONG64 TotalUs;
@@ -510,17 +495,6 @@ typedef struct _BLORGFS_STATISTICS
     ULONG64 FetchBodySumUs;
     ULONG64 FetchBodyMaxUs;
     ULONG64 FetchSplitSamples;
-
-    //
-    // Everything from here down is per-processor diagnostic state rather
-    // than a counter, and must not be summed across processors.
-    // StatisticsAccumulate stops at SlowFetchSequence's offset for exactly
-    // that reason, so anything added below is excluded automatically and
-    // anything added above is summed automatically -- which is the right
-    // default in both directions.
-    //
-    ULONG64 SlowFetchSequence;
-    BLORGFS_SLOW_FETCH SlowFetches[BLORGFS_SLOW_FETCH_PER_CPU];
 } BLORGFS_STATISTICS, * PBLORGFS_STATISTICS;
 
 //
@@ -542,8 +516,8 @@ typedef struct _BLORGFS_STATISTICS
 
 //
 // Wire format for IOCTL_BLORGFS_QUERY_STATISTICS: the summed per-CPU
-// counters, the merged outlier records, and enough timebase to turn counts
-// into rates.
+// counters, the outlier records, oldest first, and enough timebase to turn
+// counts into rates.
 // Version is checked by the driver so a stale harness fails loudly
 // instead of misreading a struct whose tail moved.
 //
