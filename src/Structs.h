@@ -542,8 +542,9 @@ typedef struct _FCB BLORGFS_COMMON_CONTEXT_BASE
     // the path cache's rule (BlorgPathCacheTicketCurrent): no invalidation
     // since, and younger than the cache's lifetime. Stamped by the open
     // that inserted this FCB, before publishing it, or that refreshed it,
-    // or found the refresh blocked, under the FCB resource. Zero is never
-    // current. See CreateFcbIsCurrent and CreateFcbRefresh (Create.c).
+    // or found the refresh blocked, under the FCB resource, and only ever
+    // moves forward in time. Zero is never current. See CreateFcbIsCurrent
+    // and CreateFcbRefresh (Create.c).
     //
     PATH_CACHE_TICKET MetaTicket;
 

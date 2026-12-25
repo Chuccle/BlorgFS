@@ -488,6 +488,8 @@ refuses, reads and opens an oplock break parks, and oplock requests, refused or
 granted and then broken, are each finished once.
 `PathCacheSchedTest.cpp` proves that no stamp from before the change feed went
 live gets its long lifetime.
+`DispatchSchedTest.cpp` proves that of two answers about a file the one read
+later stands.
 `ReadSchedTest.cpp` proves that closing a handle never takes its cache map
 from a read, for each way a cached read uses one.
 
@@ -1801,8 +1803,10 @@ the open resolves cold and `CreateFcbRefresh` purges the old pages and takes
 the new size, so a file that changed on the server reopens as it is now:
 NFS's close-to-open rule. A stamp taken from a cached path entry is the
 ticket of the read behind that entry, not of the lookup, so an invalidation
-that advanced the sequence before sweeping the entry still fails it. While
-any handle is open the FCB is left alone, since its readers share one cache,
+that advanced the sequence before sweeping the entry still fails it. Two opens
+can resolve cold at once and finish in either order, so an answer read before
+the one the FCB holds is dropped, and a `no-store` one never counts as current.
+While any handle is open the FCB is left alone, since its readers share one cache,
 and a purge refused by a mapped view or a running image keeps the old copy
 until the next reported change or the cache's lifetime, so opens in between
 do not retry it (`FcbRefreshesDeferred`). Directories' own times are not

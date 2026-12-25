@@ -39,6 +39,7 @@ extern "C" {
 #include "..\..\src\Driver.h"
 #include "Scheduler.h"
 
+NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject);
 }
 
 #include "ListingBuilder.h"
@@ -634,6 +635,106 @@ TEST_F(DispatchSchedTest, AnOpenThatWillNotWaitForABreakIsOpenedWhateverRunsBesi
     EXPECT_EQ(0, proof.Dispatch.Violations) << "the node's counts disagree with the opens that succeeded";
     EXPECT_GT(proof.ToldA, 0) << "the first open was never the one told of the break";
     EXPECT_GT(proof.ToldB, 0) << "nor was the second";
+}
+
+//
+// Two opens of one resident file, closed and out of date, that asked the
+// server either side of a change to it. The answers may be applied in either
+// order and the second may find the first's handle gone, which is when an FCB
+// may take a new size. One that has taken the later answer never goes back to
+// the earlier.
+//
+struct TwoAnswersProof
+{
+    DispatchProof Dispatch;
+    CREATE_NET_RESULT Before;
+    CREATE_NET_RESULT After;
+    long TookAfter;
+
+    long WentBack;
+    long BeforeApplied;
+    long AfterApplied;
+};
+
+const ULONG64 kSizeBefore = 5000;
+const ULONG64 kSizeAfter = 6000;
+
+void AnswerOpen(TwoAnswersProof* proof, OpenerState* opener, CREATE_NET_RESULT* answer)
+{
+    opener->CreateIrp.Tail.Overlay.DriverContext[0] =
+        (PVOID)(ULONG_PTR)(IRP_CONTEXT_FLAG_WAIT | IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_NET_DONE);
+    opener->CreateIrp.Tail.Overlay.DriverContext[1] = answer;
+
+    FsRtlEnterFileSystem();
+    opener->CreateIrp.IoStatus.Status =
+        BlorgVolumeCreate(&opener->CreateIrp, &opener->CreateStack, proof->Dispatch.Volume);
+    FsRtlExitFileSystem();
+    opener->CreateIrp.CompletionCount = 1;
+}
+
+void BeforeAnswerThread(void* Parameter)
+{
+    TwoAnswersProof* proof = (TwoAnswersProof*)Parameter;
+
+    AnswerOpen(proof, &proof->Dispatch.OpenerA, &proof->Before);
+}
+
+void AfterAnswerThread(void* Parameter)
+{
+    TwoAnswersProof* proof = (TwoAnswersProof*)Parameter;
+    OpenerState* opener = &proof->Dispatch.OpenerB;
+
+    AnswerOpen(proof, opener, &proof->After);
+
+    proof->TookAfter = (LONGLONG)kSizeAfter == ((PFCB)proof->Dispatch.Node)->Header.FileSize.QuadPart;
+
+    ShimCallDriver(BlorgCleanup, proof->Dispatch.Volume, &opener->CleanupIrp);
+    ShimCallDriver(BlorgClose, proof->Dispatch.Volume, &opener->CloseIrp);
+    opener->CreateIrp.CompletionCount = 0;
+}
+
+void TwoAnswersSetup(void* Parameter)
+{
+    TwoAnswersProof* proof = (TwoAnswersProof*)Parameter;
+
+    DispatchBuild(&proof->Dispatch);
+    memset(&((PFCB)proof->Dispatch.Node)->MetaTicket, 0, sizeof(PATH_CACHE_TICKET));
+    proof->TookAfter = 0;
+
+    proof->Before.Meta.Size = kSizeBefore;
+    BlorgPathCacheTakeTicket(&proof->Before.Ticket);
+    ShimAdvanceInterruptTime(1);
+    proof->After.Meta.Size = kSizeAfter;
+    BlorgPathCacheTakeTicket(&proof->After.Ticket);
+
+    KmSchedSpawn(BeforeAnswerThread, proof);
+    KmSchedSpawn(AfterAnswerThread, proof);
+}
+
+void TwoAnswersTeardown(void* Parameter)
+{
+    TwoAnswersProof* proof = (TwoAnswersProof*)Parameter;
+    const LONGLONG size = ((PFCB)proof->Dispatch.Node)->Header.FileSize.QuadPart;
+
+    proof->WentBack += (proof->TookAfter && (LONGLONG)kSizeAfter != size);
+    proof->BeforeApplied += ((LONGLONG)kSizeBefore == size);
+    proof->AfterApplied += ((LONGLONG)kSizeAfter == size);
+
+    DispatchProofTeardown(&proof->Dispatch);
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingOfTwoAnswersTakesAFileBackToTheEarlier)
+{
+    static TwoAnswersProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(TwoAnswersSetup, TwoAnswersTeardown, &proof, true));
+
+    EXPECT_EQ(0, proof.WentBack) << "a file that had its new size was given the old one again";
+    EXPECT_EQ(0, proof.Dispatch.Violations) << "the node's counts disagree with the opens that succeeded";
+    EXPECT_GT(proof.BeforeApplied, 0) << "no schedule kept the earlier answer while its handle was open";
+    EXPECT_GT(proof.AfterApplied, 0) << "no schedule ended with the later one";
 }
 
 //
