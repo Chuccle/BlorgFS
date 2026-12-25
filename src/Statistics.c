@@ -14,6 +14,13 @@ static LONG64 StatisticsEpochQpc = 0;
 
 static LONG64 StatisticsSlowFetchThresholdQpc = 0;
 
+static struct
+{
+    KSPIN_LOCK Lock;
+    ULONG64 Seen;
+    BLORGFS_SLOW_FETCH Ring[BLORGFS_SLOW_FETCH_SAMPLES];
+} StatisticsSlow;
+
 static PBLORGFS_STATISTICS StatisticsEntry(ULONG Index)
 {
     return C_CAST(PBLORGFS_STATISTICS,
@@ -116,6 +123,9 @@ NTSTATUS BlorgStatisticsInitialize(VOID)
     ULONG stride = (entrySize + 63) & ~C_CAST(ULONG, 63);
     ULONG processors = KeQueryMaximumProcessorCountEx(ALL_PROCESSOR_GROUPS);
 
+    KeInitializeSpinLock(&StatisticsSlow.Lock);
+    StatisticsSlow.Seen = 0;
+
     if (0 == processors)
     {
         return STATUS_UNSUCCESSFUL;
@@ -202,7 +212,7 @@ static VOID StatisticsAccumulate(PBLORGFS_STATISTICS Out, const BLORGFS_STATISTI
     ULONG64* out = C_CAST(ULONG64*, Out);
     const ULONG64* entry = C_CAST(const ULONG64*, Entry);
 
-    const SIZE_T fields = FIELD_OFFSET(BLORGFS_STATISTICS, SlowFetchSequence) / sizeof(ULONG64);
+    const SIZE_T fields = sizeof(BLORGFS_STATISTICS) / sizeof(ULONG64);
 
     for (SIZE_T i = 0; i < fields; ++i)
     {
@@ -247,56 +257,21 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
 
     Out->FetchesActive = BlorgStatisticsFetchesActive();
 
-    Out->SlowFetchesSeen = 0;
+    KIRQL oldIrql;
 
-    ULONG kept = 0;
+    KeAcquireSpinLock(&StatisticsSlow.Lock, &oldIrql);
 
-    for (ULONG cpu = 0; cpu < BlorgStatisticsProcessorCount; ++cpu)
+    const ULONG64 seen = StatisticsSlow.Seen;
+    const ULONG64 kept = min(seen, BLORGFS_SLOW_FETCH_SAMPLES);
+
+    for (ULONG64 i = 0; i < kept; ++i)
     {
-        PBLORGFS_STATISTICS entry = StatisticsEntry(cpu);
-
-        Out->SlowFetchesSeen += entry->SlowFetchSequence;
-
-        for (ULONG i = 0; i < BLORGFS_SLOW_FETCH_PER_CPU; ++i)
-        {
-            BLORGFS_SLOW_FETCH record;
-
-            const ULONG64 before =
-                C_CAST(ULONG64, ReadAcquire64(C_CAST(LONG64 volatile*, &entry->SlowFetches[i].Sequence)));
-
-            record = entry->SlowFetches[i];
-
-            const ULONG64 after =
-                C_CAST(ULONG64, ReadNoFence64(C_CAST(LONG64 volatile*, &entry->SlowFetches[i].Sequence)));
-
-            if (0 == before || before != after)
-            {
-                continue;
-            }
-
-            ULONG at = kept;
-
-            while (at > 0 && Out->SlowFetches[at - 1].CompletedQpc > record.CompletedQpc)
-            {
-                if (at < BLORGFS_SLOW_FETCH_SAMPLES)
-                {
-                    Out->SlowFetches[at] = Out->SlowFetches[at - 1];
-                }
-
-                --at;
-            }
-
-            if (at < BLORGFS_SLOW_FETCH_SAMPLES)
-            {
-                Out->SlowFetches[at] = record;
-
-                if (kept < BLORGFS_SLOW_FETCH_SAMPLES)
-                {
-                    ++kept;
-                }
-            }
-        }
+        Out->SlowFetches[i] = StatisticsSlow.Ring[(seen - kept + i) % BLORGFS_SLOW_FETCH_SAMPLES];
     }
+
+    KeReleaseSpinLock(&StatisticsSlow.Lock, oldIrql);
+
+    Out->SlowFetchesSeen = seen;
 }
 
 VOID BlorgStatisticsReset(VOID)
@@ -307,6 +282,12 @@ VOID BlorgStatisticsReset(VOID)
     }
 
     StatisticsEpochQpc = BlorgStatisticsNow();
+
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&StatisticsSlow.Lock, &oldIrql);
+    StatisticsSlow.Seen = 0;
+    KeReleaseSpinLock(&StatisticsSlow.Lock, oldIrql);
 }
 
 VOID BlorgStatisticsRecordSlowFetch(
@@ -324,31 +305,28 @@ VOID BlorgStatisticsRecordSlowFetch(
         return;
     }
 
-    const ULONG64 TotalUs = StatisticsQpcToMicroseconds(TotalQpc);
-
-    PBLORGFS_STATISTICS statsBlock = BlorgStatisticsForCurrentProcessor();
-
-    if (!statsBlock)
+    BLORGFS_SLOW_FETCH record =
     {
-        return;
-    }
+        .TotalUs = StatisticsQpcToMicroseconds(TotalQpc),
+        .AcquireUs = StatisticsQpcToMicroseconds(AcquireQpc),
+        .SendUs = StatisticsQpcToMicroseconds(SendQpc),
+        .WaitUs = StatisticsQpcToMicroseconds(WaitQpc),
+        .TtfbUs = StatisticsQpcToMicroseconds(TtfbQpc),
+        .BodyUs = StatisticsQpcToMicroseconds(BodyQpc),
+        .Bytes = Bytes,
+        .FetchesActive = BlorgReadFetchesInFlight(),
+        .ConnectionReused = ConnectionReused ? 1u : 0u
+    };
 
-    const ULONG64 sequence = ++statsBlock->SlowFetchSequence;
-    PBLORGFS_SLOW_FETCH slot =
-        &statsBlock->SlowFetches[(sequence - 1) % BLORGFS_SLOW_FETCH_PER_CPU];
+    KIRQL oldIrql;
 
-    slot->CompletedQpc = C_CAST(ULONG64, BlorgStatisticsNow());
-    slot->TotalUs = TotalUs;
-    slot->AcquireUs = StatisticsQpcToMicroseconds(AcquireQpc);
-    slot->SendUs = StatisticsQpcToMicroseconds(SendQpc);
-    slot->WaitUs = StatisticsQpcToMicroseconds(WaitQpc);
-    slot->TtfbUs = StatisticsQpcToMicroseconds(TtfbQpc);
-    slot->BodyUs = StatisticsQpcToMicroseconds(BodyQpc);
-    slot->Bytes = Bytes;
-    slot->FetchesActive = BlorgStatisticsFetchesActive();
-    slot->ConnectionReused = ConnectionReused ? 1u : 0u;
+    KeAcquireSpinLock(&StatisticsSlow.Lock, &oldIrql);
 
-    WriteRelease64(C_CAST(LONG64 volatile*, &slot->Sequence), C_CAST(LONG64, sequence));
+    record.Sequence = ++StatisticsSlow.Seen;
+    record.CompletedQpc = C_CAST(ULONG64, BlorgStatisticsNow());
+    StatisticsSlow.Ring[(record.Sequence - 1) % BLORGFS_SLOW_FETCH_SAMPLES] = record;
+
+    KeReleaseSpinLock(&StatisticsSlow.Lock, oldIrql);
 }
 
 static ULONG StatisticsClampToUlong(ULONG64 Value)
