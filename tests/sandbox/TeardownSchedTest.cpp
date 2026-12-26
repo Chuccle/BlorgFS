@@ -1,3 +1,16 @@
+int DrainIssued(void* Parameter)
+{
+    const DrainProof* proof = (const DrainProof*)Parameter;
+
+    KmSchedNoteFootprint(&proof->Outstanding, sizeof(long), 0);
+
+    return !proof->Issuing;
+}
+
+
+    // The caller being refused reads the gate, and is itself in the driver.
+    KmSchedWaitUntilClaim(DrainIssued, Parameter, Nothing, Parameter, "the refused caller to leave");
+    KmRetireLocks();
 }
 
 void CacheSetup(void* Parameter)

@@ -111,8 +111,8 @@
 #define HTTP_CONNECT_ATTEMPTS 4u
 
 //
-// In-flight request gate, and why it is a base-referenced count rather
-// than a rundown reference.
+// In-flight request gate, and why it is a count rather than a rundown
+// reference.
 //
 // Driver unload has to outlive nothing: a request still on the wire will
 // later run its completion chain and its work items out of this image, so
@@ -121,60 +121,60 @@
 // is documented IRQL <= APC_LEVEL, and HttpFreeContext runs at
 // DISPATCH_LEVEL on the WSK completion chain for every file read.
 //
-// So: a plain interlocked count that starts at 1. That standing reference
-// is what unload releases, and it is what makes the count reach zero
-// exactly once -- an acquire refuses to lift the count off zero, so once
-// the drain has started no new request can slip in behind it. Both
-// operations are interlocked and legal at any IRQL, and the event is only
-// ever waited on by the single PASSIVE-level unload path.
+// So: a count, and whether requests are let in, under one spin lock. Unload
+// stops letting them in and waits for the count to reach zero; the two are
+// decided together, so no new request can slip in behind the drain. The
+// lock is legal wherever a request starts or ends, and only the single
+// PASSIVE-level unload path waits, polling as the socket pre-warm's drain
+// does (Socket.c).
 //
 // The other candidate primitive is IO_REMOVE_LOCK: IoReleaseRemoveLock is
 // documented <= DISPATCH_LEVEL where the rundown release is not, acquire
 // refuses after IoReleaseRemoveLockAndWait exactly as above, and it would
 // delete this whole block. Kept out deliberately -- it buys I/O-manager
-// machinery for what two LONGs express -- but it is the shape to grow into
+// machinery for what two fields express -- but it is the shape to grow into
 // if a third async issuer ever needs to share one unload gate with this
 // one (the pre-warm pump's gate in Socket.c is the second of that kind).
 //
-static volatile LONG HttpActiveRequests = 1;
-static KEVENT HttpDrainEvent;
+static struct
+{
+    KSPIN_LOCK Lock;
+    ULONG Active;    // Requests let in and not yet over
+    BOOLEAN Open;    // Whether another may start
+} HttpRequests;
 
 //
-// Takes a reference for one request. Returns FALSE once the count has
-// reached zero, which only happens after BlorgDrainHttpClient has released the
-// standing reference -- so a request issued during unload is refused
-// rather than racing the teardown.
+// Lets one request in. Returns FALSE once BlorgDrainHttpClient has begun, so
+// a request issued during unload is refused rather than racing the teardown.
 //
 static BOOLEAN HttpAcquireActive(VOID)
 {
-    LONG current = ReadNoFence(&HttpActiveRequests);
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&HttpRequests.Lock, &oldIrql);
 
-    while (0 != current)
+    const BOOLEAN open = HttpRequests.Open;
+
+    if (open)
     {
-        LONG previous = InterlockedCompareExchange(&HttpActiveRequests, current + 1, current);
-
-        if (previous == current)
-        {
-            return TRUE;
-        }
-
-        current = previous;
+        HttpRequests.Active++;
     }
 
-    return FALSE;
+    KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
+
+    return open;
 }
 
 //
-// Drops one reference; whoever drops the last one signals the drain.
-// Callable at <= DISPATCH_LEVEL: KeSetEvent with Wait = FALSE is legal
-// there, and no other side of this touches anything paged.
+// Ends one request. <= DISPATCH_LEVEL.
 //
 static VOID HttpReleaseActive(VOID)
 {
-    if (0 == InterlockedDecrement(&HttpActiveRequests))
-    {
-        KeSetEvent(&HttpDrainEvent, IO_NO_INCREMENT, FALSE);
-    }
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&HttpRequests.Lock, &oldIrql);
+
+    HttpRequests.Active--;
+
+    KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
 }
 
 //
@@ -3779,15 +3779,17 @@ VOID BlorgFreeHttpAddrInfo(PADDRINFOEXW AddrInfo)
 //
 NTSTATUS BlorgInitialiseHttpClient(VOID)
 {
-    KeInitializeEvent(&HttpDrainEvent, NotificationEvent, FALSE);
+    KeInitializeSpinLock(&HttpRequests.Lock);
+    HttpRequests.Active = 0;
+    HttpRequests.Open = TRUE;
 
     return BlorgInitialiseWskClient();
 }
 
 //
-// Releases the standing reference and waits for every in-flight request
-// to finish. From here on HttpAllocateContext refuses new requests, so
-// the count is monotonically decreasing and the wait terminates as soon
+// Stops letting requests in and waits for every one in flight to finish.
+// From here on HttpAllocateContext refuses new requests, so the
+// count is monotonically decreasing and the wait terminates as soon
 // as the last outstanding completion runs -- bounded by the per-operation
 // socket watchdogs (SOCKET_RECEIVE_TIMEOUT_MS), so a dead peer cannot
 // hang unload indefinitely.
@@ -3798,9 +3800,21 @@ NTSTATUS BlorgInitialiseHttpClient(VOID)
 //
 VOID BlorgDrainHttpClient(VOID)
 {
-    HttpReleaseActive();
+    LARGE_INTEGER interval = { .QuadPart = -10LL * 10 * 1000 };
+    KIRQL oldIrql;
 
-    KeWaitForSingleObject(&HttpDrainEvent, Executive, KernelMode, FALSE, NULL);
+    KeAcquireSpinLock(&HttpRequests.Lock, &oldIrql);
+
+    HttpRequests.Open = FALSE;
+
+    while (0 != HttpRequests.Active)
+    {
+        KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
+        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        KeAcquireSpinLock(&HttpRequests.Lock, &oldIrql);
+    }
+
+    KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
 }
 
 //

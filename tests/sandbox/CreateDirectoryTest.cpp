@@ -72,7 +72,7 @@ class CreateDirectoryTest : public ::testing::Test
 protected:
     void SetUp() override
     {
-        ShimReset();
+        SandboxInitialize();
 
         Volume = StructsModelCreateVolume();
         ASSERT_NE(nullptr, Volume);
