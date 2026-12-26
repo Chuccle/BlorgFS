@@ -339,7 +339,6 @@ extern struct GLOBAL
     PSTR RemoteHostSniAnsi;
 
     CACHE_MANAGER_CALLBACKS CacheManagerCallbacks; // Cc lazy-write/read-ahead callback table
-    PVOID LazyWriteThread;                     // thread pointer Cc supplies to lazy-write callbacks
 
     //
     // Cc read-ahead granularity actually in force, in bytes. Defaults to

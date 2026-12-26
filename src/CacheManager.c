@@ -15,15 +15,6 @@
 // cannot deliver one to, or has already disabled kernel APCs. That holds
 // for every pre-acquire routine in this file.
 //
-// The lazy writer takes an FCB only once, so LazyWriteThread is clear on
-// entry (asserted) and is set here, so it never tries to advance valid
-// data or deadlocks trying to take the FCB exclusive.
-//
-// Cc can run this on several worker threads at once for different files,
-// so the first lazy writer's seed of global.LazyWriteThread is claimed
-// with an interlocked compare-exchange: a plain check-then-set let two
-// racing acquires both see NULL and the second overwrite the first.
-//
 // The top-level IRP is set to FSRTL_CACHE_TOP_LEVEL_IRP because Cc is
 // really the top level: without it, its entry into the file system would
 // look like a recursive call and be completed with hard errors or verify.
@@ -38,12 +29,6 @@ BOOLEAN BlorgAcquireNodeForLazyWrite(PVOID Context, BOOLEAN Wait)
 
     NT_ASSERT(BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(Context));
     NT_ASSERT(NULL != PsGetCurrentThread());
-    NT_ASSERT(NULL == C_CAST(PFCB, Context)->LazyWriteThread);
-
-    C_CAST(PFCB, Context)->LazyWriteThread = PsGetCurrentThread();
-
-    InterlockedCompareExchangePointer(&global.LazyWriteThread, PsGetCurrentThread(), NULL);
-
     NT_ASSERT(NULL == IoGetTopLevelIrp());
 
     IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
@@ -60,9 +45,6 @@ VOID BlorgReleaseNodeFromLazyWrite(PVOID Context)
 {
     NT_ASSERT(BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(Context));
     NT_ASSERT(NULL != PsGetCurrentThread());
-    NT_ASSERT(PsGetCurrentThread() == C_CAST(PFCB, Context)->LazyWriteThread);
-
-    C_CAST(PFCB, Context)->LazyWriteThread = NULL;
 
     ExReleaseResourceLite(C_CAST(PFCB, Context)->Header.PagingIoResource);
 

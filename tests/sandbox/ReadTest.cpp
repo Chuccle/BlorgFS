@@ -1246,20 +1246,16 @@ TEST_F(ReadTest, FastIoGateAllowsOnlyFileReads)
 //
 // Cc calls the lazy-write and read-ahead callbacks itself, so no read
 // through the copy stub reaches them. Each acquire marks the thread as
-// Cc's top-level IRP and each release must clear it again, along with the
-// FCB's lazy writer, and the kernel model checks the resources balance.
+// Cc's top-level IRP and each release must clear it again, and the kernel
+// model checks the resources balance.
 //
 TEST_F(ReadTest, CacheManagerCallbacksBalanceResourcesAndTopLevelIrp)
 {
-    const PVOID lazyWriter = global.LazyWriteThread;
-
     KeEnterCriticalRegion();
 
     EXPECT_TRUE(BlorgAcquireNodeForLazyWrite(Fcb, TRUE));
-    EXPECT_EQ(PsGetCurrentThread(), Fcb->LazyWriteThread);
     EXPECT_EQ(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP), IoGetTopLevelIrp());
     BlorgReleaseNodeFromLazyWrite(Fcb);
-    EXPECT_EQ(nullptr, Fcb->LazyWriteThread);
     EXPECT_EQ(nullptr, IoGetTopLevelIrp());
 
     EXPECT_TRUE(BlorgAcquireNodeForReadAhead(Fcb, TRUE));
@@ -1268,8 +1264,6 @@ TEST_F(ReadTest, CacheManagerCallbacksBalanceResourcesAndTopLevelIrp)
     EXPECT_EQ(nullptr, IoGetTopLevelIrp());
 
     KeLeaveCriticalRegion();
-
-    global.LazyWriteThread = lazyWriter;
 }
 
 //
