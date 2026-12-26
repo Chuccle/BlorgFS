@@ -1,41 +1,32 @@
 #include <gtest/gtest.h>
+#include <thread>
 #include <vector>
 
 extern "C" {
 #include "..\..\src\Driver.h"
 }
 
+#include "StatisticsEnvironment.h"
+
 namespace
 {
-
-class StatisticsEnvironment : public ::testing::Environment
-{
-public:
-    void SetUp() override
-    {
-        ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
-
-        KmAbsorbBaseline();
-    }
-
-    void TearDown() override
-    {
-        BlorgStatisticsCleanup();
-    }
-};
-
-::testing::Environment* const g_statisticsEnvironment =
-    ::testing::AddGlobalTestEnvironment(new StatisticsEnvironment());
 
 class StatisticsTest : public ::testing::Test
 {
 protected:
     void SetUp() override
     {
-        BlorgStatisticsReset();
+        BlorgStatisticsCleanup();
+        ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
 
         Block = BlorgStatisticsForCurrentProcessor();
         ASSERT_NE(nullptr, Block);
+    }
+
+    void TearDown() override
+    {
+        BlorgStatisticsCleanup();
+        ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
     }
 
     PBLORGFS_STATISTICS Block = nullptr;
@@ -120,40 +111,15 @@ TEST_F(StatisticsTest, QueryReflectsDirectCounterIncrements)
     EXPECT_EQ(1u, response.Totals.CreateHits);
 }
 
-TEST_F(StatisticsTest, InFlightIsIssuedMinusSettled)
-{
-    BLORGFS_STAT_INC(FetchesIssued);
-    BLORGFS_STAT_INC(FetchesIssued);
-    BLORGFS_STAT_INC(FetchesCompleted);
-
-    BLORGFS_STATISTICS_RESPONSE response;
-    BlorgStatisticsQuery(&response);
-
-    EXPECT_EQ(1, response.FetchesActive);
-}
-
-TEST_F(StatisticsTest, InFlightCountsAFailedFetchAsSettled)
-{
-    BLORGFS_STAT_INC(FetchesIssued);
-    BLORGFS_STAT_INC(FetchesFailed);
-
-    BLORGFS_STATISTICS_RESPONSE response;
-    BlorgStatisticsQuery(&response);
-
-    EXPECT_EQ(0, response.FetchesActive);
-}
-
-TEST_F(StatisticsTest, ResetZeroesCountersAndTheDepthDerivedFromThem)
+TEST_F(StatisticsTest, ResetZeroesTheCountersAndRestampsTheEpoch)
 {
     BLORGFS_STAT_ADD(FetchBytes, 999);
-    BLORGFS_STAT_INC(FetchesIssued);
     BLORGFS_STAT_INC(FetchesIssued);
     BLORGFS_STAT_INC(FetchesCompleted);
 
     BLORGFS_STATISTICS_RESPONSE before;
     BlorgStatisticsQuery(&before);
     ASSERT_EQ(999u, before.Totals.FetchBytes);
-    ASSERT_EQ(1, before.FetchesActive);
 
     BlorgStatisticsReset();
 
@@ -161,20 +127,9 @@ TEST_F(StatisticsTest, ResetZeroesCountersAndTheDepthDerivedFromThem)
     BlorgStatisticsQuery(&after);
 
     EXPECT_EQ(0u, after.Totals.FetchBytes);
-    EXPECT_EQ(0, after.FetchesActive)
-        << "depth is derived from the counters the reset just cleared";
+    EXPECT_EQ(0u, after.Totals.FetchesIssued);
+    EXPECT_EQ(0u, after.Totals.FetchesCompleted);
     EXPECT_GT(after.EpochQpc, before.EpochQpc) << "Reset must restamp the epoch to start a fresh window";
-}
-
-TEST_F(StatisticsTest, InFlightClampsRatherThanWrappingWhenSettledLeadsIssued)
-{
-    BLORGFS_STAT_INC(FetchesCompleted);
-    BLORGFS_STAT_INC(FetchesCompleted);
-
-    BLORGFS_STATISTICS_RESPONSE response;
-    BlorgStatisticsQuery(&response);
-
-    EXPECT_EQ(0, response.FetchesActive);
 }
 
 void FileSlowFetch(ULONG64 Microseconds)
@@ -270,25 +225,16 @@ TEST_F(StatisticsTest, FillFsctlBufferNonExtendedMapsFieldsAndClampsToUlong)
     Block->UserFileReads = 10;
     Block->UserFileReadBytes = 20;
     Block->UserDiskReads = 30;
-    Block->UserFileWrites = 40;
-    Block->UserFileWriteBytes = 50;
-    Block->UserDiskWrites = 60;
     Block->MetaDataReads = 70;
     Block->MetaDataReadBytes = 80;
     Block->MetaDataDiskReads = 90;
-    Block->MetaDataWrites = 100;
-    Block->MetaDataWriteBytes = 110;
-    Block->MetaDataDiskWrites = 120;
 
     Block->CreateHits = 1;
     Block->SuccessfulCreates = 2;
     Block->FailedCreates = 3;
     Block->NonCachedReads = 4;
-    Block->NonCachedReadBytes = 5;
-    Block->NonCachedWrites = 6;
-    Block->NonCachedWriteBytes = C_CAST(ULONG64, MAXULONG) + 1000;
+    Block->NonCachedReadBytes = C_CAST(ULONG64, MAXULONG) + 1000;
     Block->NonCachedDiskReads = 8;
-    Block->NonCachedDiskWrites = 9;
 
     ULONG stride = NonExtendedStride();
     std::vector<unsigned char> buffer(stride, 0xCD);
@@ -304,26 +250,26 @@ TEST_F(StatisticsTest, FillFsctlBufferNonExtendedMapsFieldsAndClampsToUlong)
     EXPECT_EQ(10u, header->UserFileReads);
     EXPECT_EQ(20u, header->UserFileReadBytes);
     EXPECT_EQ(30u, header->UserDiskReads);
-    EXPECT_EQ(40u, header->UserFileWrites);
-    EXPECT_EQ(50u, header->UserFileWriteBytes);
-    EXPECT_EQ(60u, header->UserDiskWrites);
+    EXPECT_EQ(0u, header->UserFileWrites);
+    EXPECT_EQ(0u, header->UserFileWriteBytes);
+    EXPECT_EQ(0u, header->UserDiskWrites);
     EXPECT_EQ(70u, header->MetaDataReads);
     EXPECT_EQ(80u, header->MetaDataReadBytes);
     EXPECT_EQ(90u, header->MetaDataDiskReads);
-    EXPECT_EQ(100u, header->MetaDataWrites);
-    EXPECT_EQ(110u, header->MetaDataWriteBytes);
-    EXPECT_EQ(120u, header->MetaDataDiskWrites);
+    EXPECT_EQ(0u, header->MetaDataWrites);
+    EXPECT_EQ(0u, header->MetaDataWriteBytes);
+    EXPECT_EQ(0u, header->MetaDataDiskWrites);
 
     auto* fat = reinterpret_cast<PFAT_STATISTICS>(buffer.data() + sizeof(FILESYSTEM_STATISTICS));
     EXPECT_EQ(1u, fat->CreateHits);
     EXPECT_EQ(2u, fat->SuccessfulCreates);
     EXPECT_EQ(3u, fat->FailedCreates);
     EXPECT_EQ(4u, fat->NonCachedReads);
-    EXPECT_EQ(5u, fat->NonCachedReadBytes);
-    EXPECT_EQ(6u, fat->NonCachedWrites);
-    EXPECT_EQ(MAXULONG, fat->NonCachedWriteBytes) << "a counter above MAXULONG must saturate, not wrap";
+    EXPECT_EQ(MAXULONG, fat->NonCachedReadBytes) << "a counter above MAXULONG must saturate, not wrap";
+    EXPECT_EQ(0u, fat->NonCachedWrites);
+    EXPECT_EQ(0u, fat->NonCachedWriteBytes);
     EXPECT_EQ(8u, fat->NonCachedDiskReads);
-    EXPECT_EQ(9u, fat->NonCachedDiskWrites);
+    EXPECT_EQ(0u, fat->NonCachedDiskWrites);
 }
 
 TEST_F(StatisticsTest, FillFsctlBufferExtendedPassesFullWidthCountersUnclamped)
