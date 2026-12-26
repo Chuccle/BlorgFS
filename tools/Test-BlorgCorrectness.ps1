@@ -91,6 +91,7 @@ function To-BackendPath {
     return "/" + ($segments -join "/")
 }
 
+# The comma returns the array whole, not byte by byte.
 function Get-HttpBytes {
     param([string]$BackendPath, [long]$Offset = -1, [long]$Last = -1)
     $req = [System.Net.HttpWebRequest]::Create("$BackendUrl/get_file?path=$BackendPath")
@@ -101,7 +102,7 @@ function Get-HttpBytes {
     try {
         $ms = New-Object System.IO.MemoryStream
         $resp.GetResponseStream().CopyTo($ms)
-        return $ms.ToArray()
+        return , $ms.ToArray()
     } finally { $resp.Close() }
 }
 
@@ -141,9 +142,9 @@ function Read-DriverRange {
             if ($n -le 0) { break }
             $got += $n
         }
-        if ($got -eq $Count) { return $buf }
-        if ($got -eq 0) { return @() }
-        return $buf[0..($got - 1)]
+        if ($got -eq $Count) { return , $buf }
+        if ($got -eq 0) { return , [byte[]]@() }
+        return , $buf[0..($got - 1)]
     } finally { $fs.Dispose() }
 }
 
