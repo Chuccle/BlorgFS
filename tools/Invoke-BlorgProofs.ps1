@@ -26,7 +26,7 @@
     Path to cbmc.exe. Default: the cached copy under LOCALAPPDATA, then PATH.
 
 .NOTES
-    CBMC preprocesses with MSVC's cl, so this shells through vcvars64.bat.
+    CBMC preprocesses with MSVC's cl, so this takes vcvars64.bat's environment.
     Without that it fails with "CL Preprocessing failed / PARSING ERROR".
 #>
 [CmdletBinding()]
@@ -74,6 +74,22 @@ function Get-VcVars {
 
 $proofs = @(
     @{
+        Name     = 'TlsHandshakeRecord'
+        Source   = 'TlsHandshake'
+        Function = 'TlsHandshakeRecordHarness'
+        Unwind   = 6
+        Covers   = 'any record in any state of the handshake'
+        Break    = '!Ctx->SawCertVerify || TLS_HASH_LEN != msgBodyLen', 'TLS_HASH_LEN != msgBodyLen'
+    }
+    @{
+        Name     = 'TlsHandshakeReceive'
+        Source   = 'TlsHandshake'
+        Function = 'TlsHandshakeReceiveHarness'
+        Unwind   = 3
+        Covers   = 'what every receive of the handshake leads to'
+        Break    = 'NT_SUCCESS(Status) && 0 == BytesTransferred', 'FALSE'
+    }
+    @{
         Name     = 'TlsDerReadTlv'
         Source   = 'Tls'
         Function = 'TlsDerReadTlvHarness'
@@ -112,22 +128,6 @@ $proofs = @(
         Unwind   = 2
         Covers   = 'the receive behind every partial record an accumulator can be left with'
         Break    = '(BlorgTlsRecvCapacity - Socket->TlsRecvLength) < TLS_RECORD_MAX_BYTES', 'FALSE'
-    }
-    @{
-        Name     = 'TlsHandshakeRecord'
-        Source   = 'TlsHandshake'
-        Function = 'TlsHandshakeRecordHarness'
-        Unwind   = 6
-        Covers   = 'any record in any state of the handshake'
-        Break    = '!Ctx->SawCertVerify || TLS_HASH_LEN != msgBodyLen', 'TLS_HASH_LEN != msgBodyLen'
-    }
-    @{
-        Name     = 'TlsHandshakeReceive'
-        Source   = 'TlsHandshake'
-        Function = 'TlsHandshakeReceiveHarness'
-        Unwind   = 3
-        Covers   = 'what every receive of the handshake leads to'
-        Break    = 'NT_SUCCESS(Status) && 0 == BytesTransferred', 'FALSE'
     }
     @{
         Name     = 'RegistryConfig'
@@ -199,57 +199,48 @@ $defines = @{
 $cbmc = Get-Cbmc
 $vcvars = Get-VcVars
 
-$runner = Join-Path $env:TEMP 'blorgfs-cbmc.bat'
-@"
-@echo off
-call "$vcvars" >nul 2>&1
-"$cbmc" %*
-"@ | Set-Content -Encoding ascii $runner
-
-$sourceDir = Join-Path $repoRoot 'src'
-$brokenDir = Join-Path $env:TEMP 'blorgfs-cbmc-broken'
-New-Item -ItemType Directory -Force $brokenDir | Out-Null
-
-#
-# CBMC's report on one harness, Extra first so that an include path in it is
-# searched before the driver's. No 2>&1 here: in Windows PowerShell 5.1
-# redirecting a native executable's stderr wraps every line in an
-# ErrorRecord and trips $ErrorActionPreference='Stop' even when CBMC exits
-# 0. CBMC writes its verdict to stdout, which is all this needs.
-#
-function Invoke-Harness {
-    param($Proof, [string[]]$Extra = @())
-
-    & $runner @Extra (Join-Path $repoRoot "tests\sandbox\verification\$($Proof.Source)Harness.c") `
-        '--function' $Proof.Function `
-        '--bounds-check' '--pointer-check' '--pointer-overflow-check' `
-        '--object-bits' '10' '--drop-unused-functions' `
-        '--unwind' $Proof.Unwind '--unwinding-assertions' `
-        '-I' $sourceDir '-I' $repoRoot @($defines[$Proof.Source])
+foreach ($line in & cmd.exe /c "`"$vcvars`" >nul 2>&1 && set") {
+    $name, $value = $line -split '=', 2
+    if ($name -and $null -ne $value) { Set-Item -LiteralPath "Env:$name" $value }
 }
 
-#
-# What is wrong with one proof, or nothing if it holds.
-#
-function Test-Proof {
+$sourceDir = Join-Path $repoRoot 'src'
+$work = Join-Path $env:TEMP 'blorgfs-cbmc'
+Remove-Item -Recurse $work -ErrorAction SilentlyContinue
+New-Item -ItemType Directory $work | Out-Null
+
+function Start-Harness {
+    param($Proof, [string]$Kind, [string[]]$Extra = @())
+
+    while (@($runs.Values | Where-Object { -not $_.Process.HasExited }).Count -ge [Environment]::ProcessorCount) {
+        Start-Sleep -Milliseconds 100
+    }
+
+    $arguments = $Extra + @(
+        (Join-Path $repoRoot "tests\sandbox\verification\$($Proof.Source)Harness.c")
+        '--function', $Proof.Function
+        '--bounds-check', '--pointer-check', '--pointer-overflow-check'
+        '--object-bits', '10', '--drop-unused-functions'
+        '--unwind', $Proof.Unwind, '--unwinding-assertions'
+        '-I', $sourceDir, '-I', $repoRoot) + $defines[$Proof.Source]
+
+    $output = Join-Path $work "$($Proof.Name).$Kind.txt"
+    $process = Start-Process $cbmc ($arguments | ForEach-Object { "`"$_`"" }) -NoNewWindow -PassThru `
+        -RedirectStandardOutput $output -RedirectStandardError "$output.err"
+
+    $runs["$($Proof.Name).$Kind"] = @{ Process = $process; Output = $output }
+}
+
+function Get-Report {
+    param($Proof, [string]$Kind)
+
+    $run = $runs["$($Proof.Name).$Kind"]
+    $run.Process.WaitForExit()
+    Get-Content $run.Output
+}
+
+function Start-Proof {
     param($Proof)
-
-    $output = Invoke-Harness $Proof
-
-    if (-not ($output -match 'VERIFICATION SUCCESSFUL')) {
-        'not verified'
-        $output | Where-Object { $_ -cmatch 'FAILURE|ERROR|error' } | Select-Object -First 10
-        return
-    }
-
-    $probes = @(Invoke-Harness $Proof '-DBLORGFS_PROOF_REACHABILITY_PROBE' | Where-Object { $_ -match 'reached: ' })
-    $missed = @($probes | Where-Object { $_ -notmatch 'FAILURE' })
-
-    if (($probes.Count -eq 0) -or ($missed.Count -ne 0)) {
-        'vacuous: a branch it asserts in is never reached'
-        $missed
-        return
-    }
 
     $file = "$($Proof.Source).c"
     $source = Get-Content -Raw -Encoding utf8 (Join-Path $sourceDir $file)
@@ -260,23 +251,53 @@ function Test-Proof {
         return
     }
 
+    $brokenDir = Join-Path $work $Proof.Name
+    New-Item -ItemType Directory $brokenDir | Out-Null
     Set-Content -Encoding utf8 (Join-Path $brokenDir $file) $source.Replace($find, $replace)
 
-    if (-not (Invoke-Harness $Proof '-I', $brokenDir | Where-Object { $_ -match 'VERIFICATION FAILED' })) {
-        "still not refuted with this check removed: $find"
+    Start-Harness $Proof 'real'
+    Start-Harness $Proof 'probe' '-DBLORGFS_PROOF_REACHABILITY_PROBE'
+    Start-Harness $Proof 'broken' '-I', $brokenDir
+}
+
+function Test-Proof {
+    param($Proof)
+
+    $output = Get-Report $Proof 'real'
+
+    if (-not ($output -match 'VERIFICATION SUCCESSFUL')) {
+        'not verified'
+        $output | Where-Object { $_ -cmatch 'FAILURE|ERROR|error' } | Select-Object -First 10
+        return
+    }
+
+    $probes = @(Get-Report $Proof 'probe' | Where-Object { $_ -match 'reached: ' })
+    $missed = @($probes | Where-Object { $_ -notmatch 'FAILURE' })
+
+    if (($probes.Count -eq 0) -or ($missed.Count -ne 0)) {
+        'vacuous: a branch it asserts in is never reached'
+        $missed
+        return
+    }
+
+    if (-not (Get-Report $Proof 'broken' | Where-Object { $_ -match 'VERIFICATION FAILED' })) {
+        "still not refuted with this check removed: $($Proof.Break[0])"
     }
 }
 
 Write-Host "==> CBMC proofs ($([IO.Path]::GetFileName($cbmc)))" -ForegroundColor Cyan
 
 $failed = 0
-$ran = 0
+$runs = @{}
+$chosen = @($proofs | Where-Object { -not $Harness -or $_.Name -like "*$Harness*" })
+if ($chosen.Count -eq 0) { throw "No harness matched '$Harness'." }
 
-foreach ($proof in $proofs) {
-    if ($Harness -and $proof.Name -notlike "*$Harness*") { continue }
+$unstarted = @{}
+foreach ($proof in $chosen) { $unstarted[$proof.Name] = @(Start-Proof $proof) }
 
-    $ran++
-    $problem = @(Test-Proof $proof)
+foreach ($proof in $chosen) {
+    $problem = $unstarted[$proof.Name]
+    if ($problem.Count -eq 0) { $problem = @(Test-Proof $proof) }
 
     if ($problem.Count -eq 0) {
         Write-Host ("  PROVED    {0}  --  {1} (unwind {2})" -f $proof.Name, $proof.Covers, $proof.Unwind) -ForegroundColor Green
@@ -288,15 +309,12 @@ foreach ($proof in $proofs) {
     }
 }
 
-Remove-Item -Recurse $brokenDir -ErrorAction SilentlyContinue
-Remove-Item $runner -ErrorAction SilentlyContinue
-
-if ($ran -eq 0) { throw "No harness matched '$Harness'." }
+Remove-Item -Recurse $work -ErrorAction SilentlyContinue
 
 if ($failed -gt 0) {
-    Write-Host "`nFAILED ($failed of $ran)" -ForegroundColor Red
+    Write-Host "`nFAILED ($failed of $($chosen.Count))" -ForegroundColor Red
     exit 1
 }
 
-Write-Host "`nOK ($ran proved)" -ForegroundColor Green
+Write-Host "`nOK ($($chosen.Count) proved)" -ForegroundColor Green
 exit 0
