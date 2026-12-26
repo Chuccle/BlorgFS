@@ -34,30 +34,22 @@ typedef struct _BLORGFS_SLOW_FETCH
     ULONG64 ConnectionReused;
 } BLORGFS_SLOW_FETCH, * PBLORGFS_SLOW_FETCH;
 
+// Nothing but ULONG64 fields.
 typedef struct _BLORGFS_STATISTICS
 {
     ULONG64 UserFileReads;
     ULONG64 UserFileReadBytes;
     ULONG64 UserDiskReads;
-    ULONG64 UserFileWrites;
-    ULONG64 UserFileWriteBytes;
-    ULONG64 UserDiskWrites;
     ULONG64 MetaDataReads;
     ULONG64 MetaDataReadBytes;
     ULONG64 MetaDataDiskReads;
-    ULONG64 MetaDataWrites;
-    ULONG64 MetaDataWriteBytes;
-    ULONG64 MetaDataDiskWrites;
 
     ULONG64 CreateHits;
     ULONG64 SuccessfulCreates;
     ULONG64 FailedCreates;
     ULONG64 NonCachedReads;
     ULONG64 NonCachedReadBytes;
-    ULONG64 NonCachedWrites;
-    ULONG64 NonCachedWriteBytes;
     ULONG64 NonCachedDiskReads;
-    ULONG64 NonCachedDiskWrites;
 
     ULONG64 ReadsCached;
     ULONG64 ReadsPagingInline;
@@ -187,7 +179,7 @@ typedef struct _BLORGFS_STATISTICS
 
 #define BLORGFS_STATS_FLAG_CHANGE_FEED_LIVE 0x00000002
 
-#define BLORGFS_STATISTICS_VERSION 21
+#define BLORGFS_STATISTICS_VERSION 23
 
 typedef struct _BLORGFS_STATISTICS_RESPONSE
 {
@@ -209,6 +201,7 @@ typedef struct _BLORGFS_STATISTICS_RESPONSE
     BLORGFS_SLOW_FETCH SlowFetches[BLORGFS_SLOW_FETCH_SAMPLES];
 } BLORGFS_STATISTICS_RESPONSE, * PBLORGFS_STATISTICS_RESPONSE;
 
+// Not FILE_DEVICE_FILE_SYSTEM: the I/O manager would route these as FSCTLs.
 #define IOCTL_BLORGFS_QUERY_STATISTICS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
 
@@ -242,8 +235,6 @@ VOID BlorgStatisticsRecordLatency(
     LONG64 ElapsedQpc);
 
 LONG64 BlorgStatisticsNow(VOID);
-
-LONG64 BlorgStatisticsFetchesActive(VOID);
 
 VOID BlorgStatisticsRecordSlowFetch(
     LONG64 TotalQpc,

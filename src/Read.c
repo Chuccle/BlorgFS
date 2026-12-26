@@ -90,6 +90,18 @@ VOID BlorgReadInit(VOID)
     InitializeListHead(&ReadFair.Waiting);
 }
 
+ULONG BlorgReadFetchesInFlight(VOID)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&ReadFair.Lock, &oldIrql);
+
+    const ULONG fetches = ReadFair.InFlightFetches;
+
+    KeReleaseSpinLock(&ReadFair.Lock, oldIrql);
+
+    return fetches;
+}
+
 static IO_WORKITEM_ROUTINE ReadFairWorker;
 static IO_WORKITEM_ROUTINE ReadRefetchWorker;
 
@@ -326,7 +338,7 @@ static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
     const ULONG honoured = Fcb->ReadMaxPagingBytes;
 
     const BOOLEAN greedy = global.ReadAheadSlackGrowth &&
-                           BlorgStatisticsFetchesActive() < READ_AHEAD_ADAPT_QUIET_DEPTH &&
+                           BlorgReadFetchesInFlight() < READ_AHEAD_ADAPT_QUIET_DEPTH &&
                            ReadIsGreedy(Fcb);
 
     Fcb->ReadAheadConsumedBytes = 0;

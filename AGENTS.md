@@ -322,7 +322,6 @@ correct drift when you find it.
   FetchesFailed)`, each term a per-processor counter, because the gauge
   was redundant with counters that already existed and an interlocked op
   on that path was paid on every fetch for nothing. Where atomicity is
-  genuinely required — a cross-thread reference count (`Fcb`/`Dcb`/
   `Vcb->RefCount`), a claim/idempotency flag two threads can race to set
   (`OnReapList`, `FspQueue.ThreadsActive`) — use `Interlocked*`, not a
   lock, and say in a comment why the operation has to be atomic so the
@@ -1419,11 +1418,14 @@ correctness work and off for measurement, and which one is in force must be
 stated alongside the numbers.
 
 Counters are **always on**, including in release builds (`Statistics.h`/`.c`),
-stored per-processor and read two ways:
+stored per-processor and read through two surfaces, both printed by
+`PerfHarness.exe stats`:
 
-- `fsutil fsinfo statistics B:` — the standard `FILESYSTEM_STATISTICS` /
-  `FAT_STATISTICS` surface, via `FSCTL_FILESYSTEM_GET_STATISTICS(_EX)`.
-- `PerfHarness.exe` — the driver-specific counters (read dispatch mix,
+- The standard `FILESYSTEM_STATISTICS` / `FAT_STATISTICS` one, via
+  `FSCTL_FILESYSTEM_GET_STATISTICS(_EX)` on `\\.\B:`. `fsutil fsinfo
+  statistics B:` cannot read it: fsutil refuses any file system not named
+  NTFS, ReFS or one of the FAT family.
+- The driver-specific counters (read dispatch mix,
   chunk-fetch latency histogram, connection pool, TLS) over `IOCTL_BLORGFS_QUERY_STATISTICS` on `\\.\BlorgFS`.
 
 Two things to know before reading read numbers:
