@@ -48,6 +48,8 @@ VOID DiskCacheModelSetOwner(PSID Owner);
 VOID DiskCacheModelFailNext(UCHAR MajorFunction, NTSTATUS Status);
 
 VOID DiskCacheModelHold(BOOLEAN Hold);
+ULONG DiskCacheModelHeld(VOID);
+BOOLEAN DiskCacheModelCompleteOne(VOID);
 ULONG DiskCacheModelCompleteHeld(VOID);
 
 ULONG DiskCacheModelIrps(UCHAR MajorFunction);

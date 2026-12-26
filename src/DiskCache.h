@@ -15,6 +15,8 @@
 
 #define DISK_CACHE_MAX_READ_BLOCKS 64
 
+#define DISK_CACHE_MAX_FILLS (32u << (20 - DISK_CACHE_BLOCK_SHIFT))
+
 #define DISK_CACHE_DEFAULT_PATH L"\\??\\C:\\ProgramData\\BlorgFS\\BlockCache.bin"
 
 typedef struct _DISK_CACHE_KEY
@@ -54,6 +56,7 @@ CHECK_PADDING_BETWEEN(DISK_CACHE_SLOT, State, Referenced);
 CHECK_PADDING_BETWEEN(DISK_CACHE_SLOT, Referenced, Reserved);
 CHECK_PADDING_END(DISK_CACHE_SLOT, Reserved);
 
+// Live is also read without Lock, only to skip work.
 typedef struct _DISK_CACHE_INDEX
 {
     KSPIN_LOCK Lock;
@@ -64,6 +67,11 @@ typedef struct _DISK_CACHE_INDEX
     ULONG HashMask;
     ULONG Hand;
     ULONG GhostMask;
+    LONG Live;
+    ULONG Pins;
+    ULONG Fills;
+    ULONG Reserved;
+    KEVENT Idle;
 } DISK_CACHE_INDEX, * PDISK_CACHE_INDEX;
 
 CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Lock, Slots);
@@ -73,18 +81,29 @@ CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Ghosts, SlotCount);
 CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, SlotCount, HashMask);
 CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, HashMask, Hand);
 CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Hand, GhostMask);
-CHECK_PADDING_END(DISK_CACHE_INDEX, GhostMask);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, GhostMask, Live);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Live, Pins);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Pins, Fills);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Fills, Reserved);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Reserved, Idle);
+CHECK_PADDING_END(DISK_CACHE_INDEX, Idle);
 
 typedef enum _DISK_CACHE_ADMIT
 {
     DiskCacheReserved,
     DiskCacheHeld,
     DiskCacheFirstMiss,
-    DiskCacheNoVictim
+    DiskCacheNoVictim,
+    DiskCacheBacklogged,
+    DiskCacheOff
 } DISK_CACHE_ADMIT;
 
 NTSTATUS BlorgDiskCacheIndexInitialize(PDISK_CACHE_INDEX Index, ULONG SlotCount);
+VOID BlorgDiskCacheIndexSetLive(PDISK_CACHE_INDEX Index, BOOLEAN Live);
 VOID BlorgDiskCacheIndexCleanup(PDISK_CACHE_INDEX Index);
+
+VOID BlorgDiskCacheIndexHold(PDISK_CACHE_INDEX Index);
+VOID BlorgDiskCacheIndexRelease(PDISK_CACHE_INDEX Index);
 
 ULONG BlorgDiskCacheIndexPinHeld(PDISK_CACHE_INDEX Index, const DISK_CACHE_KEY* Key, ULONG64 LastBlock, PULONG Slots);
 VOID BlorgDiskCacheIndexUnpin(PDISK_CACHE_INDEX Index, const ULONG* Slots, ULONG Count, BOOLEAN Served);
