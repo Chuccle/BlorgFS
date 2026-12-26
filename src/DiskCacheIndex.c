@@ -34,6 +34,27 @@
 #define DISK_CACHE_GOLDEN    0x9E3779B97F4A7C15ull
 
 //
+// FNV-1a, and a rotate-multiply over the same characters, upcased.
+//
+VOID BlorgDiskCacheHashPath(const UNICODE_STRING* Path, ULONG64 File[2])
+{
+    ULONG64 first = 0xCBF29CE484222325ull;
+    ULONG64 second = DISK_CACHE_GOLDEN;
+
+    for (USHORT i = 0; i < Path->Length / sizeof(WCHAR); ++i)
+    {
+        const WCHAR c = RtlUpcaseUnicodeChar(Path->Buffer[i]);
+
+        first = (first ^ c) * 0x100000001B3ull;
+        second = (second + c) * 0xBF58476D1CE4E5B9ull;
+        second = (second << 23) | (second >> 41);
+    }
+
+    File[0] = first;
+    File[1] = second;
+}
+
+//
 // Mixes every field of Key, so the high half picks a chain and the low half
 // a ghost set independently of it.
 //

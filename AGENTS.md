@@ -1957,10 +1957,11 @@ RAM.
   and last-write time the FCB names, read together under the paging
   resource that a refresh changes them under (`ReadSnapshotFile`); the
   same snapshot trims the read, and the cache refuses a read whose valid
-  bytes run past the size its key names. A fill is kept only if the
-  response's entity tag names that same version (`HttpParseFileVersion`;
-  server-rs spells it `"<secs>.<nanos>-<size>"` in hex for resident and
-  streamed files alike). Once the change feed or a reopen refreshes the FCB
+  bytes run past the size its key names. A fill is kept under the version
+  the response's entity tag names (`HttpParseFileVersion`; server-rs spells
+  it `"<secs>.<nanos>-<size>"` in hex for resident and streamed files
+  alike), whatever the read expected, so nothing has to carry the read's
+  version to its completion. Once the change feed or a reopen refreshes the FCB
   to a new version, its old blocks stop matching and age out; there is no
   explicit invalidation. This holds once the volume is writable too, as
   long as a write changes the version the FCB names. A run a partly held
@@ -2057,7 +2058,7 @@ Counters: `PerfHarness stats` prints `DiskCacheHits` (served wholly),
 `PartialHits` (served partly, the rest fetched), `HitBytes` (read from the
 cache file by both), `ReadFailures` (the cache file's, not the server's),
 `FirstMisses`, `Fills`, `FillFailures`, `Dropped` and
-`Stale` (a fetch whose tag named another version than the FCB).
+`Stale` (a fetched run of another version than the held blocks beside it).
 
 Sources: [TinyLFU (ACM ToS)](https://dl.acm.org/doi/10.1145/3149371),
 [size-aware admission for CDN memory caches (CMU)](http://reports-archive.adm.cs.cmu.edu/anon/2016/CMU-CS-16-120.pdf),

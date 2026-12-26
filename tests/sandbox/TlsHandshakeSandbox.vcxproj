@@ -137,6 +137,7 @@
     <ClCompile Include="NoDriverStub.c" />
     <ClCompile Include="..\..\src\TlsHandshake.c" />
     <ClCompile Include="..\..\src\Structs.c" />
+    <ClCompile Include="..\..\src\DiskCacheIndex.c" />
     <ClCompile Include="..\..\third_party\googletest\googletest\src\gtest-all.cc" />
     <ClCompile Include="..\..\third_party\googletest\googlemock\src\gmock-all.cc" />
     <ClCompile Include="..\..\third_party\googletest\googlemock\src\gmock_main.cc" />

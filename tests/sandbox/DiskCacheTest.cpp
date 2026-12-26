@@ -356,11 +356,36 @@ protected:
     struct SnapshotProof
     {
         DiskCacheTest* Fixture;
-        ULONG64 Size;
-        ULONG64 Time;
         ULONG64 Trimmed;
         ULONG Bad;
+        ULONG SawOld;
+        ULONG SawNew;
     };
+
+    // Admits Length bytes at Offset of the version of Fcb named, for good.
+    void Hold(ULONG64 Offset, ULONG Length, ULONG64 Size, ULONG64 ModifiedTime)
+    {
+        FILE_BUFFER body = {};
+        body.BodyBuffer = C_CAST(PCHAR, Body.data() + Offset);
+        body.BodyBufferSize = Length;
+        body.HasVersion = TRUE;
+        body.VersionSize = Size;
+        body.VersionTime = ModifiedTime;
+
+        BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &body, Offset, Length);
+        BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &body, Offset, Length);
+        Settle();
+    }
+
+    DISK_CACHE_KEY KeyOf(ULONG64 Size, ULONG64 ModifiedTime)
+    {
+        DISK_CACHE_KEY key = {};
+        key.File[0] = Fcb->NonPaged->DiskCacheFile[0];
+        key.File[1] = Fcb->NonPaged->DiskCacheFile[1];
+        key.Size = Size;
+        key.ModifiedTime = ModifiedTime;
+        return key;
+    }
 
     static void SnapshotWriter(void* Context)
     {
@@ -378,9 +403,6 @@ protected:
         SnapshotProof* proof = C_CAST(SnapshotProof*, Context);
         unsigned char* buffer = nullptr;
         proof->Fixture->Start(kBlock, 3 * kBlock, &buffer);
-        PNON_PAGED_NODE node = proof->Fixture->Fcb->NonPaged;
-        proof->Size = node->DiskCacheSize;
-        proof->Time = node->DiskCacheModifiedTime;
         proof->Trimmed = proof->Fixture->Totals().NonCachedReadBytes;
     }
 
@@ -389,7 +411,6 @@ protected:
         SnapshotProof* proof = C_CAST(SnapshotProof*, Context);
         proof->Fixture->Fcb->Header.FileSize.QuadPart = kFileSize;
         proof->Fixture->Fcb->LastModifiedTime = kModifiedTime;
-        proof->Fixture->ScriptedEtag = "unversioned";
         BlorgStatisticsReset();
         proof->Fixture->Answer(kBlock, 3 * kBlock);
         KmSchedSpawn(SnapshotWriter, Context);
@@ -399,12 +420,14 @@ protected:
     static void SnapshotTeardown(void* Context)
     {
         SnapshotProof* proof = C_CAST(SnapshotProof*, Context);
-        const bool oldVersion = kFileSize == proof->Size && kModifiedTime == proof->Time &&
-            3 * kBlock == proof->Trimmed;
-        const bool newVersion = 2 * kBlock == proof->Size &&
-            kModifiedTime + 10000000 == proof->Time && kBlock == proof->Trimmed;
-        proof->Bad += !oldVersion && !newVersion;
         proof->Fixture->Settle();
+        const BLORGFS_STATISTICS totals = proof->Fixture->Totals();
+        const bool oldVersion = 3 * kBlock == proof->Trimmed;
+        const bool newVersion = kBlock == proof->Trimmed;
+        proof->Bad += (!oldVersion && !newVersion) || 1 != totals.DiskCacheHits ||
+            proof->Trimmed != totals.DiskCacheHitBytes;
+        proof->SawOld += oldVersion;
+        proof->SawNew += newVersion;
         BlorgCleanupWskClient();
     }
 
@@ -510,21 +533,41 @@ TEST_F(DiskCacheTest, ABlockIsWrittenOnItsSecondFetchNotItsFirst)
 
 //
 // A fetch that read another version of the file than the open's FCB names
-// is not kept under the open's key: the tag the server answered with is
-// the only thing that can tell them apart, and a block kept under the
-// wrong key would be served as the file's current contents.
+// is kept as what it is: the tag the server answered with is the only thing
+// that can tell them apart, and a block kept under the open's version would
+// be served as the file's current contents. It is not served to the open
+// until its FCB names that version too.
 //
-TEST_F(DiskCacheTest, AFetchOfAnotherVersionIsNotKept)
+TEST_F(DiskCacheTest, AFetchOfAnotherVersionIsKeptUnderThatVersion)
 {
     StartCache();
 
     ScriptedEtag = "\"2.0-40000\"";
 
-    Read(0, kBlock);
-    Read(0, kBlock);
+    Warm(0, kBlock);
+    EXPECT_EQ(1u, Totals().DiskCacheFills);
 
-    EXPECT_EQ(2u, Totals().DiskCacheStale);
-    EXPECT_EQ(0u, Totals().DiskCacheFills);
+    Read(0, kBlock);
+    EXPECT_EQ(0u, Totals().DiskCacheHits) << "the open was served another version's block";
+
+    Fcb->LastModifiedTime = (2ull * 10000000) + 116444736000000000ull;
+
+    Read(0, kBlock);
+    EXPECT_EQ(1u, Totals().DiskCacheHits);
+}
+
+//
+// Without a version nothing says which one the bytes belong to.
+//
+TEST_F(DiskCacheTest, AFetchThatNamesNoVersionIsNotKept)
+{
+    StartCache();
+
+    ScriptedEtag = "unversioned";
+
+    Warm(0, kBlock);
+
+    EXPECT_EQ(0u, Totals().DiskCacheFirstMisses);
     EXPECT_EQ(0u, DiskCacheModelIrps(IRP_MJ_WRITE));
 }
 
@@ -675,24 +718,18 @@ TEST_F(DiskCacheTest, APartlyHeldReadWhoseFetchIsAnotherVersionIsFetchedWhole)
 }
 
 //
-// A read is looked up under the version its own BlorgDiskCacheNoteFile
-// noted, not under what the node records by the time it looks. A read from
-// a handle opened before the FCB was refreshed (Create.c) can note the old
-// version between a reopened handle's read noting the new one and looking
-// it up; looked up through the node, that read was served the old
-// version's blocks. The block is still there under the old version.
+// A read is looked up under the version it was trimmed by. Two reads of one
+// file can be for two versions at once, one from a handle opened before the
+// FCB was refreshed (Create.c), and neither may be served the other's blocks.
 //
-TEST_F(DiskCacheTest, AReadIsLookedUpUnderTheVersionItNoted)
+TEST_F(DiskCacheTest, AReadIsLookedUpUnderItsOwnVersion)
 {
     StartCache();
 
     Warm(0, kBlock);
 
-    UNICODE_STRING name = Path(L"\\media\\clip.bin");
-    DISK_CACHE_KEY reopened;
-    DISK_CACHE_KEY earlier;
-    BlorgDiskCacheNoteFile(Fcb->NonPaged, &name, kFileSize, (2ull * 10000000) + 116444736000000000ull, &reopened);
-    BlorgDiskCacheNoteFile(Fcb->NonPaged, &name, kFileSize, kModifiedTime, &earlier);
+    const DISK_CACHE_KEY reopened = KeyOf(kFileSize, (2ull * 10000000) + 116444736000000000ull);
+    const DISK_CACHE_KEY earlier = KeyOf(kFileSize, kModifiedTime);
 
     IRP irp = {};
     irp.MdlAddress = IoAllocateMdl(PageAlignedBuffer(kBlock), kBlock, FALSE, FALSE, nullptr);
@@ -714,10 +751,9 @@ TEST_F(DiskCacheTest, AReadIsLookedUpUnderTheVersionItNoted)
 
 //
 // The version a fetched run is checked against is the one the read pinned
-// its held blocks under, not whatever the file's node says when the run
-// arrives. A reopen after a change on the server refreshes the FCB, and the
-// next read moves the node's key to the new version, while a read that
-// started before can still be in flight; checked against the node, its
+// its held blocks under, not whatever the FCB says when the run arrives. A
+// reopen after a change on the server refreshes the FCB while a read that
+// started before can still be in flight; checked against the FCB, its
 // new-version run would be accepted beside its old-version blocks.
 //
 TEST_F(DiskCacheTest, AFetchedRunIsCheckedAgainstTheVersionTheReadStartedWith)
@@ -733,9 +769,7 @@ TEST_F(DiskCacheTest, AFetchedRunIsCheckedAgainstTheVersionTheReadStartedWith)
     ReadRequest* req = Start(0, 2 * kBlock, &buffer);
     Settle();
 
-    UNICODE_STRING name = Path(L"\\media\\clip.bin");
-    DISK_CACHE_KEY refreshed;
-    BlorgDiskCacheNoteFile(Fcb->NonPaged, &name, kFileSize, (2ull * 10000000) + 116444736000000000ull, &refreshed);
+    Fcb->LastModifiedTime = (2ull * 10000000) + 116444736000000000ull;
 
     SandboxResumeStalled();
     Settle();
@@ -936,8 +970,7 @@ TEST_F(DiskCacheTest, FairQueueReleaseResamplesSizeAndTimeBeforeUsingWarmBlocks)
     EXPECT_EQ(STATUS_SUCCESS, held->Irp.IoStatus.Status);
     EXPECT_EQ(2 * kBlock, held->Irp.IoStatus.Information);
     EXPECT_EQ(0, memcmp(buffer, Body.data(), 2 * kBlock));
-    EXPECT_EQ(2 * kBlock, Fcb->NonPaged->DiskCacheSize);
-    EXPECT_EQ(kModifiedTime + 10000000, Fcb->NonPaged->DiskCacheModifiedTime);
+    EXPECT_EQ(0u, Totals().DiskCacheHits + Totals().DiskCachePartialHits);
 }
 
 //
@@ -1103,16 +1136,14 @@ TEST_F(DiskCacheTest, FillAllocationFailuresCountTheRemainingBlocksAndRollBack)
         for (LONG stage : {0, 1, 2})
         {
             StartCache(8);
-            DISK_CACHE_KEY key;
             const ULONG64 size = (length & (kBlock - 1)) ? length : kFileSize;
-            BlorgDiskCacheNoteFile(Fcb->NonPaged, &Fcb->FullPath, size, kModifiedTime, &key);
             FILE_BUFFER body = {};
             body.BodyBuffer = C_CAST(PCHAR, Body.data());
             body.BodyBufferSize = Body.size();
             body.HasVersion = TRUE;
             body.VersionSize = size;
             body.VersionTime = kModifiedTime;
-            ASSERT_TRUE(BlorgDiskCacheAdmit(Fcb->NonPaged, &body, 0, length));
+            BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &body, 0, length);
 
             const ULONG64 dropped = Totals().DiskCacheDropped;
             const ULONG64 filled = Totals().DiskCacheFills;
@@ -1124,13 +1155,13 @@ TEST_F(DiskCacheTest, FillAllocationFailuresCountTheRemainingBlocksAndRollBack)
             {
                 ShimPoolFailAt(stage);
             }
-            ASSERT_TRUE(BlorgDiskCacheAdmit(Fcb->NonPaged, &body, 0, length));
+            BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &body, 0, length);
             ShimPoolFailAt(-1);
             EXPECT_EQ(dropped + 3, Totals().DiskCacheDropped);
-            ASSERT_TRUE(BlorgDiskCacheAdmit(Fcb->NonPaged, &body, 0, length));
+            BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &body, 0, length);
             Settle();
             EXPECT_EQ(filled + 2, Totals().DiskCacheFills);
-            ASSERT_TRUE(BlorgDiskCacheAdmit(Fcb->NonPaged, &body, 0, length));
+            BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &body, 0, length);
             Settle();
             EXPECT_EQ(filled + 3, Totals().DiskCacheFills);
             BlorgDiskCacheCleanup();
@@ -1153,8 +1184,7 @@ TEST_F(DiskCacheTest, ValidBytesCannotExtendBeyondTheImmutableKey)
     Warm(0, kBlock);
     ASSERT_EQ(STATUS_SUCCESS, LastStatus);
     ASSERT_EQ(kBlock - 1, LastInformation);
-    DISK_CACHE_KEY key;
-    BlorgDiskCacheNoteFile(Fcb->NonPaged, &Fcb->FullPath, kBlock - 1, kModifiedTime, &key);
+    const DISK_CACHE_KEY key = KeyOf(kBlock - 1, kModifiedTime);
     IRP irp = {};
     irp.MdlAddress = IoAllocateMdl(PageAlignedBuffer(kBlock), kBlock, FALSE, FALSE, nullptr);
     ULONG fetches = 0;
@@ -1188,11 +1218,14 @@ TEST_F(DiskCacheTest, ValidBytesCannotExtendBeyondTheImmutableKey)
 // A refresh that yields between its size and write-time stores, holding
 // the paging resource as Create.c does, against a non-cached read. In every
 // interleaving the read trims by and keys its blocks by one version, the
-// old or the new, never the new size with the old time.
+// old or the new, never the new size with the old time. The cache holds what
+// the read asks for of both, so only a key that names neither misses.
 //
 TEST_F(DiskCacheTest, PagingResourceKeepsTrimAndCacheKeyInOneVersion)
 {
     StartCache(8);
+    Hold(kBlock, 3 * kBlock, kFileSize, kModifiedTime);
+    Hold(kBlock, kBlock, 2 * kBlock, kModifiedTime + 10000000);
     SnapshotProof proof = {};
     proof.Fixture = this;
     KmSchedSetAtomicYields(0);
@@ -1202,6 +1235,8 @@ TEST_F(DiskCacheTest, PagingResourceKeepsTrimAndCacheKeyInOneVersion)
     EXPECT_EQ(0, result.Truncated);
     EXPECT_EQ(0, result.Deadlocks);
     EXPECT_EQ(0u, proof.Bad);
+    EXPECT_LT(0u, proof.SawOld);
+    EXPECT_LT(0u, proof.SawNew);
 }
 
 //
@@ -1342,9 +1377,6 @@ TEST_F(DiskCacheTest, CleanupWaitsForFillsInFlight)
 {
     StartCache();
 
-    DISK_CACHE_KEY key;
-    BlorgDiskCacheNoteFile(Fcb->NonPaged, &Fcb->FullPath, kFileSize, kModifiedTime, &key);
-
     FILE_BUFFER first = {};
     first.BodyBuffer = C_CAST(PCHAR, Body.data());
     first.BodyBufferSize = kBlock;
@@ -1357,14 +1389,14 @@ TEST_F(DiskCacheTest, CleanupWaitsForFillsInFlight)
 
     DiskCacheModelHold(TRUE);
 
-    ASSERT_TRUE(BlorgDiskCacheAdmit(Fcb->NonPaged, &first, 0, kBlock));
-    ASSERT_TRUE(BlorgDiskCacheAdmit(Fcb->NonPaged, &first, 0, kBlock));
+    BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &first, 0, kBlock);
+    BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &first, 0, kBlock);
     ShimDrainWorkItems();
 
     ASSERT_EQ(1u, DiskCacheModelIrps(IRP_MJ_WRITE)) << "the first fill's write should be held by the cache file";
 
-    ASSERT_TRUE(BlorgDiskCacheAdmit(Fcb->NonPaged, &second, kBlock, kBlock));
-    ASSERT_TRUE(BlorgDiskCacheAdmit(Fcb->NonPaged, &second, kBlock, kBlock));
+    BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &second, kBlock, kBlock);
+    BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &second, kBlock, kBlock);
 
     HANDLE cleaner = CreateThread(NULL, 0, [](LPVOID) -> DWORD { BlorgDiskCacheCleanup(); return 0; }, NULL, 0, NULL);
     ASSERT_NE((HANDLE)NULL, cleaner);

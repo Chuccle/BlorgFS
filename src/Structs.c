@@ -173,6 +173,11 @@ NTSTATUS BlorgCreateFCB(_Outptr_result_nullonfailure_ FCB** Fcb, CSHORT NodeType
         return result;
     }
 
+    if (Name)
+    {
+        BlorgDiskCacheHashPath(Name, fcb->NonPaged->DiskCacheFile);
+    }
+
     FsRtlInitializeFileLock(&fcb->FileLock, NULL, NULL);
     fcb->Header.FileSize.QuadPart = fcb->Header.AllocationSize.QuadPart = Size;
 

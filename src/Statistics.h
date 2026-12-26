@@ -394,7 +394,7 @@ typedef struct _BLORGFS_STATISTICS
     ULONG64 DiskCacheFills;              // blocks written into the cache
     ULONG64 DiskCacheFillFailures;       // blocks whose write failed, their slot freed
     ULONG64 DiskCacheDropped;            // admissible blocks not kept: backlog full, every slot pinned, no memory
-    ULONG64 DiskCacheStale;              // fetches of a version other than the open's, not kept
+    ULONG64 DiskCacheStale;              // fetches of another version than the held blocks beside them
 
     // --- connections -----------------------------------------------------
     ULONG64 ConnectionsPooled;           // acquire satisfied from the keep-alive pool

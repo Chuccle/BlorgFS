@@ -392,16 +392,12 @@ typedef struct _NON_PAGED_NODE
     UCHAR   Reserved[4];             // Pad to 8-byte alignment
 
     //
-    // What this file's blocks are stored under in the disk cache
-    // (DiskCache.c): two hashes of its path, and the version its FCB last
-    // named when a read was issued. Here so a fetch completion at
-    // DISPATCH_LEVEL can key what it admits. Written at PASSIVE_LEVEL by
-    // BlorgDiskCacheNoteFile; DiskCacheFile[0] is zero until both hashes
-    // are set.
+    // The two hashes of this file's path its blocks are stored under in the
+    // disk cache (BlorgDiskCacheHashPath). Set when the node is created and
+    // never changed, as the path is not. Here so a fetch completion at
+    // DISPATCH_LEVEL can key what it admits. Zero on a directory or the VCB.
     //
     ULONG64 DiskCacheFile[2];
-    ULONG64 DiskCacheSize;
-    ULONG64 DiskCacheModifiedTime;
 } NON_PAGED_NODE, * PNON_PAGED_NODE;
 
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, SectionObjectPointers, HdrFastMutex);
@@ -411,9 +407,7 @@ CHECK_PADDING_BETWEEN(NON_PAGED_NODE, HdrPagingIoResource, ReadFinishTag);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFinishTag, ReadFetchesInFlight);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFetchesInFlight, Reserved);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, Reserved, DiskCacheFile);
-CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheFile, DiskCacheSize);
-CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheSize, DiskCacheModifiedTime);
-CHECK_PADDING_END(NON_PAGED_NODE, DiskCacheModifiedTime);
+CHECK_PADDING_END(NON_PAGED_NODE, DiskCacheFile);
 
 //
 // Fields shared by every file-context node (FCB/DCB); embedded as the first

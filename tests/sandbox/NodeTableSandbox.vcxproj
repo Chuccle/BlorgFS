@@ -131,6 +131,7 @@
     <ClCompile Include="WskModel.c" />
     <ClCompile Include="StructsModel.c" />
     <ClCompile Include="..\..\src\Structs.c" />
+    <ClCompile Include="..\..\src\DiskCacheIndex.c" />
     <ClCompile Include="..\..\src\Tls.c" />
     <ClCompile Include="..\..\src\DirInfo.c" />
     <ClCompile Include="..\..\src\Statistics.c" />

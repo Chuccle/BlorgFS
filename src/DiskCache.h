@@ -172,6 +172,11 @@ typedef enum _DISK_CACHE_ADMIT
 } DISK_CACHE_ADMIT;
 
 //
+// Path's two hashes, what DISK_CACHE_KEY.File holds. PASSIVE_LEVEL.
+//
+VOID BlorgDiskCacheHashPath(const UNICODE_STRING* Path, ULONG64 File[2]);
+
+//
 // The index, which has no I/O of its own. Allocates the arrays for
 // SlotCount slots, or fails leaving Index empty; Cleanup frees them and
 // tolerates an empty index. Nothing is pinned or reserved until SetLive says
@@ -239,24 +244,12 @@ NTSTATUS BlorgDiskCacheInitialize(const UNICODE_STRING* Path, ULONG SizeMb);
 VOID BlorgDiskCacheCleanup(VOID);
 
 //
-// Records which file and version Node's reads are for, from its FCB, so a
-// fetch completion at DISPATCH_LEVEL can key what it admits without the
-// paged FCB, and sets Key to that file and version for the read at hand,
-// all zero while the cache is off. The read looks itself up under Key, not
-// under what Node records: another read of the same node, one whose handle
-// predates a refresh of the FCB (Create.c), can record its own version
-// there in between, and only costs the fills of the reads beside it.
-// PASSIVE_LEVEL, before every read that may fetch or hit.
-//
-VOID BlorgDiskCacheNoteFile(PNON_PAGED_NODE Node, const UNICODE_STRING* Path, ULONG64 Size, ULONG64 ModifiedTime, PDISK_CACHE_KEY Key);
-
-//
 // Serves a non-cached read of Length bytes at Offset into Irp->MdlAddress
 // from the cache, as far as the blocks it covers are held for the version
-// Key names (BlorgDiskCacheNoteFile): held blocks are read from the cache
-// file, and the runs between them -- at most *Fetches, the closest
-// merged -- are fetched from Path on the server into the same buffer and
-// offered to the cache as any fetch is. TRUE means the read is under way,
+// Key names: held blocks are read from the cache file, and the runs between
+// them -- at most *Fetches, the closest merged -- are fetched from Path on
+// the server into the same buffer and offered to the cache as any fetch is.
+// TRUE means the read is under way,
 // *Fetches is how many fetches it issued, and Completion will be called
 // once with the IRP, its outcome, the Valid it was given and that same
 // count, at <= DISPATCH_LEVEL, and with Refetch set when the caller is to
@@ -289,15 +282,15 @@ BOOLEAN BlorgDiskCacheLive(VOID);
 
 //
 // Offers what a fetch just received into FileBuffer's body to the cache:
-// Length bytes of Node's file at Offset, belonging to the version
-// FileBuffer's entity tag names. Every whole block in it -- or the last
-// block of the file, if the fetch reached end of file -- is copied and
-// queued to be written, if admitted. Nothing is kept unless that version
-// is the one Node's reads are for, nor from a fetch received straight into
-// the reader's pages. A full write backlog or a failed allocation drops the
-// rest of the body, each block counted as dropped: nothing this completion
-// could do for the next block would succeed where that one failed. FALSE
-// means the fetch was of another version than that. <= DISPATCH_LEVEL, from
-// a fetch completion.
+// Length bytes at Offset of the file whose path hashes to File
+// (BlorgDiskCacheHashPath), kept under the version FileBuffer's entity tag
+// names, which is what the bytes are whatever version the read expected.
+// Every whole block in it -- or the last block of the file, if the fetch
+// reached end of file -- is copied and queued to be written, if admitted.
+// Nothing is kept of a fetch that named no version or was received straight
+// into the reader's pages. A full write backlog or a failed allocation drops
+// the rest of the body, each block counted as dropped: nothing this
+// completion could do for the next block would succeed where that one
+// failed. <= DISPATCH_LEVEL, from a fetch completion.
 //
-BOOLEAN BlorgDiskCacheAdmit(PNON_PAGED_NODE Node, const FILE_BUFFER* FileBuffer, ULONG64 Offset, ULONG Length);
+VOID BlorgDiskCacheAdmit(const ULONG64 File[2], const FILE_BUFFER* FileBuffer, ULONG64 Offset, ULONG Length);

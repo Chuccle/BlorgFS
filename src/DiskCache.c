@@ -214,29 +214,6 @@ static VOID DiskCacheLost(VOID)
 }
 
 //
-// The key a fetch for Node is admitted under, as the last read noted it,
-// with Block left zero, or FALSE if BlorgDiskCacheNoteFile has not run for
-// it yet. File[0] is published last
-// and is never zero once set, so seeing it means File[1] is there too.
-//
-static BOOLEAN DiskCacheKeyOf(PNON_PAGED_NODE Node, PDISK_CACHE_KEY Key)
-{
-    Key->File[0] = C_CAST(ULONG64, ReadAcquire64(C_CAST(volatile LONG64*, &Node->DiskCacheFile[0])));
-
-    if (0 == Key->File[0])
-    {
-        return FALSE;
-    }
-
-    Key->File[1] = Node->DiskCacheFile[1];
-    Key->Size = Node->DiskCacheSize;
-    Key->ModifiedTime = Node->DiskCacheModifiedTime;
-    Key->Block = 0;
-
-    return TRUE;
-}
-
-//
 // Sends one read or write of Length bytes at DiskOffset in the cache file,
 // described by Mdl, to the cache file's device. Routine runs with Context
 // when it is done and owns the IRP from then: it frees it and returns
@@ -388,10 +365,9 @@ static VOID DiskCacheFill(const DISK_CACHE_KEY* Key, const UCHAR* Source, ULONG6
 // buffer, for the reason BlorgDiskCacheLive gives; it is copied into the
 // read's pages and offered to the cache before the read is settled. A body
 // of another version than the one the read's held blocks were pinned for
-// is not copied, and the read is fetched whole instead. That is checked
-// against the read's own key, not the node's: the node's moves on when its
-// FCB is refreshed, and the check must not depend on whether the cache is
-// still live, since the held blocks were read either way.
+// is not copied, and the read is fetched whole instead. That does not
+// depend on whether the cache is still live, since the held blocks were read
+// either way.
 //
 static VOID DiskCacheReadFetched(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerContext)
 {
@@ -785,50 +761,6 @@ VOID BlorgDiskCacheCleanup(VOID)
 }
 
 //
-// Two independent 64-bit hashes of the case-folded path: FNV-1a, and a
-// rotate-multiply over the same characters. Computed once per node; File[0]
-// is forced nonzero, since zero means not computed yet.
-//
-VOID BlorgDiskCacheNoteFile(PNON_PAGED_NODE Node, const UNICODE_STRING* Path, ULONG64 Size, ULONG64 ModifiedTime, PDISK_CACHE_KEY Key)
-{
-    RtlZeroMemory(Key, sizeof(*Key));
-
-    if (!ReadNoFence(&DiskCache.Live))
-    {
-        return;
-    }
-
-    LONG64 file = ReadAcquire64(C_CAST(volatile LONG64*, &Node->DiskCacheFile[0]));
-
-    if (0 == file)
-    {
-        ULONG64 first = 0xCBF29CE484222325ull;
-        ULONG64 second = 0x9E3779B97F4A7C15ull;
-
-        for (USHORT i = 0; i < Path->Length / sizeof(WCHAR); ++i)
-        {
-            const WCHAR c = RtlUpcaseUnicodeChar(Path->Buffer[i]);
-
-            first = (first ^ c) * 0x100000001B3ull;
-            second = (second + c) * 0xBF58476D1CE4E5B9ull;
-            second = (second << 23) | (second >> 41);
-        }
-
-        file = C_CAST(LONG64, first | 1);
-        Node->DiskCacheFile[1] = second;
-        WriteRelease64(C_CAST(volatile LONG64*, &Node->DiskCacheFile[0]), file);
-    }
-
-    Node->DiskCacheSize = Size;
-    Node->DiskCacheModifiedTime = ModifiedTime;
-
-    Key->File[0] = C_CAST(ULONG64, file);
-    Key->File[1] = Node->DiskCacheFile[1];
-    Key->Size = Size;
-    Key->ModifiedTime = ModifiedTime;
-}
-
-//
 // What is read from the file is the valid bytes rounded up to a page, whose
 // tail past end of file the fill wrote as zeros; what is fetched stops at
 // the valid bytes, as a whole fetch would. A held part is read into a
@@ -1161,22 +1093,19 @@ static VOID DiskCacheFill(const DISK_CACHE_KEY* Key, const UCHAR* Source, ULONG6
     }
 }
 
-BOOLEAN BlorgDiskCacheAdmit(PNON_PAGED_NODE Node, const FILE_BUFFER* FileBuffer, ULONG64 Offset, ULONG Length)
+VOID BlorgDiskCacheAdmit(const ULONG64 File[2], const FILE_BUFFER* FileBuffer, ULONG64 Offset, ULONG Length)
 {
-    DISK_CACHE_KEY key;
-
-    if (!ReadNoFence(&DiskCache.Live) || !FileBuffer->BodyBuffer || 0 == Length || !DiskCacheKeyOf(Node, &key))
+    if (!BlorgDiskCacheLive() || !FileBuffer->HasVersion)
     {
-        return TRUE;
+        return;
     }
 
-    if (!DiskCacheIsVersion(&key, FileBuffer))
+    const DISK_CACHE_KEY key =
     {
-        BLORGFS_STAT_INC(DiskCacheStale);
-        return FALSE;
-    }
+        .File = { File[0], File[1] },
+        .Size = FileBuffer->VersionSize,
+        .ModifiedTime = FileBuffer->VersionTime
+    };
 
     DiskCacheFill(&key, C_CAST(const UCHAR*, FileBuffer->BodyBuffer), Offset, Length);
-
-    return TRUE;
 }

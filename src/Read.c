@@ -1086,7 +1086,7 @@ static VOID ReadComplete(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerC
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(irp);
 
     BlorgDiskCacheAdmit(
-        ReadFairNode(irp),
+        ReadFairNode(irp)->DiskCacheFile,
         FileBuffer,
         C_CAST(ULONG64, irpSp->Parameters.Read.ByteOffset.QuadPart),
         C_CAST(ULONG, FileBuffer->BodyBufferSize));
@@ -1232,6 +1232,21 @@ static NTSTATUS ReadTrimToFileSize(LARGE_INTEGER FileSize, LARGE_INTEGER Startin
 }
 
 //
+// What the disk cache keeps Version of the file under.
+//
+static DISK_CACHE_KEY ReadDiskCacheKey(const FCB* Fcb, const READ_FILE_VERSION* Version)
+{
+    const DISK_CACHE_KEY key =
+    {
+        .File = { Fcb->NonPaged->DiskCacheFile[0], Fcb->NonPaged->DiskCacheFile[1] },
+        .Size = C_CAST(ULONG64, Version->Size.QuadPart),
+        .ModifiedTime = Version->ModifiedTime
+    };
+
+    return key;
+}
+
+//
 // Issues the direct fetch for a non-cached read whose IRP is already marked
 // pending, and does the issue-time accounting BlorgVolumeRead's header
 // describes. Shared by the inline path and by ReadIssueReleased, so a held
@@ -1311,17 +1326,15 @@ static BOOLEAN ReadFromDiskCache(PIRP Irp, PFCB Fcb, const DISK_CACHE_KEY* Key, 
 // Offers a read ReadFairAdmit held to the disk cache once it is admitted,
 // as BlorgVolumeRead would have had it not been held: whole, or in part
 // through ReadFromDiskCache. Its key is taken from Version, the snapshot
-// its length was trimmed by, as the read's own (BlorgDiskCacheNoteFile).
+// its length was trimmed by.
 // TRUE means the cache took the read. PASSIVE_LEVEL.
 //
 static BOOLEAN ReadFromDiskCacheReleased(PIRP Irp, PFCB Fcb, const READ_FILE_VERSION* Version, ULONG Valid)
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     const ULONG64 offset = C_CAST(ULONG64, irpSp->Parameters.Read.ByteOffset.QuadPart);
-    DISK_CACHE_KEY key;
+    const DISK_CACHE_KEY key = ReadDiskCacheKey(Fcb, Version);
     ULONG runs = 0;
-
-    BlorgDiskCacheNoteFile(Fcb->NonPaged, &Fcb->FullPath, C_CAST(ULONG64, Version->Size.QuadPart), Version->ModifiedTime, &key);
 
     return BlorgDiskCacheRead(Irp, &key, &Fcb->FullPath, offset, irpSp->Parameters.Read.Length, Valid, &runs, ReadDiskComplete) ||
         ((0 != runs) && ReadFromDiskCache(Irp, Fcb, &key, offset, irpSp->Parameters.Read.Length, Valid, runs));
@@ -1712,14 +1725,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             }
         }
 
-        DISK_CACHE_KEY cacheKey;
-
-        BlorgDiskCacheNoteFile(
-            fcb->NonPaged,
-            &fcb->FullPath,
-            C_CAST(ULONG64, version.Size.QuadPart),
-            version.ModifiedTime,
-            &cacheKey);
+        const DISK_CACHE_KEY cacheKey = ReadDiskCacheKey(fcb, &version);
 
         IoMarkIrpPending(Irp);
 
