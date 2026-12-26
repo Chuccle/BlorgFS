@@ -594,7 +594,7 @@ static VOID ReadComplete(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerC
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(irp);
 
     BlorgDiskCacheAdmit(
-        ReadFairNode(irp),
+        ReadFairNode(irp)->DiskCacheFile,
         FileBuffer,
         C_CAST(ULONG64, irpSp->Parameters.Read.ByteOffset.QuadPart),
         C_CAST(ULONG, FileBuffer->BodyBufferSize));
@@ -699,6 +699,18 @@ static NTSTATUS ReadTrimToFileSize(LARGE_INTEGER FileSize, LARGE_INTEGER Startin
     return STATUS_SUCCESS;
 }
 
+static DISK_CACHE_KEY ReadDiskCacheKey(const FCB* Fcb, const READ_FILE_VERSION* Version)
+{
+    const DISK_CACHE_KEY key =
+    {
+        .File = { Fcb->NonPaged->DiskCacheFile[0], Fcb->NonPaged->DiskCacheFile[1] },
+        .Size = C_CAST(ULONG64, Version->Size.QuadPart),
+        .ModifiedTime = Version->ModifiedTime
+    };
+
+    return key;
+}
+
 static NTSTATUS ReadIssueFetch(PIRP Irp, PFCB Fcb, LONGLONG StartingByte, ULONG Length)
 {
     Irp->Tail.Overlay.DriverContext[2] =
@@ -753,10 +765,8 @@ static BOOLEAN ReadFromDiskCacheReleased(PIRP Irp, PFCB Fcb, const READ_FILE_VER
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     const ULONG64 offset = C_CAST(ULONG64, irpSp->Parameters.Read.ByteOffset.QuadPart);
-    DISK_CACHE_KEY key;
+    const DISK_CACHE_KEY key = ReadDiskCacheKey(Fcb, Version);
     ULONG runs = 0;
-
-    BlorgDiskCacheNoteFile(Fcb->NonPaged, &Fcb->FullPath, C_CAST(ULONG64, Version->Size.QuadPart), Version->ModifiedTime, &key);
 
     return BlorgDiskCacheRead(Irp, &key, &Fcb->FullPath, offset, irpSp->Parameters.Read.Length, Valid, &runs, ReadDiskComplete) ||
         ((0 != runs) && ReadFromDiskCache(Irp, Fcb, &key, offset, irpSp->Parameters.Read.Length, Valid, runs));
@@ -972,14 +982,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             }
         }
 
-        DISK_CACHE_KEY cacheKey;
-
-        BlorgDiskCacheNoteFile(
-            fcb->NonPaged,
-            &fcb->FullPath,
-            C_CAST(ULONG64, version.Size.QuadPart),
-            version.ModifiedTime,
-            &cacheKey);
+        const DISK_CACHE_KEY cacheKey = ReadDiskCacheKey(fcb, &version);
 
         IoMarkIrpPending(Irp);
 

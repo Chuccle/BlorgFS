@@ -98,6 +98,8 @@ typedef enum _DISK_CACHE_ADMIT
     DiskCacheOff
 } DISK_CACHE_ADMIT;
 
+VOID BlorgDiskCacheHashPath(const UNICODE_STRING* Path, ULONG64 File[2]);
+
 NTSTATUS BlorgDiskCacheIndexInitialize(PDISK_CACHE_INDEX Index, ULONG SlotCount);
 VOID BlorgDiskCacheIndexSetLive(PDISK_CACHE_INDEX Index, BOOLEAN Live);
 VOID BlorgDiskCacheIndexCleanup(PDISK_CACHE_INDEX Index);
@@ -116,8 +118,6 @@ VOID BlorgDiskCacheIndexCommit(PDISK_CACHE_INDEX Index, ULONG Slot, BOOLEAN Writ
 NTSTATUS BlorgDiskCacheInitialize(const UNICODE_STRING* Path, ULONG SizeMb);
 VOID BlorgDiskCacheCleanup(VOID);
 
-VOID BlorgDiskCacheNoteFile(PNON_PAGED_NODE Node, const UNICODE_STRING* Path, ULONG64 Size, ULONG64 ModifiedTime, PDISK_CACHE_KEY Key);
-
 typedef VOID DISK_CACHE_READ_COMPLETION(PIRP Irp, NTSTATUS Status, ULONG Valid, ULONG Fetches, BOOLEAN Refetch);
 typedef DISK_CACHE_READ_COMPLETION* PDISK_CACHE_READ_COMPLETION;
 
@@ -127,4 +127,4 @@ BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_ST
 // change them under the cache's copy.
 BOOLEAN BlorgDiskCacheLive(VOID);
 
-BOOLEAN BlorgDiskCacheAdmit(PNON_PAGED_NODE Node, const FILE_BUFFER* FileBuffer, ULONG64 Offset, ULONG Length);
+VOID BlorgDiskCacheAdmit(const ULONG64 File[2], const FILE_BUFFER* FileBuffer, ULONG64 Offset, ULONG Length);

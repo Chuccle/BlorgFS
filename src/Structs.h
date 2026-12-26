@@ -251,8 +251,6 @@ typedef struct _NON_PAGED_NODE
     UCHAR   Reserved[4];
 
     ULONG64 DiskCacheFile[2];
-    ULONG64 DiskCacheSize;
-    ULONG64 DiskCacheModifiedTime;
 } NON_PAGED_NODE, * PNON_PAGED_NODE;
 
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, SectionObjectPointers, HdrFastMutex);
@@ -262,9 +260,7 @@ CHECK_PADDING_BETWEEN(NON_PAGED_NODE, HdrPagingIoResource, ReadFinishTag);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFinishTag, ReadFetchesInFlight);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, ReadFetchesInFlight, Reserved);
 CHECK_PADDING_BETWEEN(NON_PAGED_NODE, Reserved, DiskCacheFile);
-CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheFile, DiskCacheSize);
-CHECK_PADDING_BETWEEN(NON_PAGED_NODE, DiskCacheSize, DiskCacheModifiedTime);
-CHECK_PADDING_END(NON_PAGED_NODE, DiskCacheModifiedTime);
+CHECK_PADDING_END(NON_PAGED_NODE, DiskCacheFile);
 
 typedef struct _COMMON_CONTEXT
 {

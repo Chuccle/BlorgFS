@@ -94,23 +94,6 @@ static VOID DiskCacheLost(VOID)
     BlorgDiskCacheIndexSetLive(&DiskCache.Index, FALSE);
 }
 
-static BOOLEAN DiskCacheKeyOf(PNON_PAGED_NODE Node, PDISK_CACHE_KEY Key)
-{
-    Key->File[0] = C_CAST(ULONG64, ReadAcquire64(C_CAST(volatile LONG64*, &Node->DiskCacheFile[0])));
-
-    if (0 == Key->File[0])
-    {
-        return FALSE;
-    }
-
-    Key->File[1] = Node->DiskCacheFile[1];
-    Key->Size = Node->DiskCacheSize;
-    Key->ModifiedTime = Node->DiskCacheModifiedTime;
-    Key->Block = 0;
-
-    return TRUE;
-}
-
 static NTSTATUS DiskCacheIssue(UCHAR MajorFunction, PMDL Mdl, ULONG Length, ULONG64 DiskOffset, PIO_COMPLETION_ROUTINE Routine, PVOID Context)
 {
     PIRP irp = IoAllocateIrp(DiskCache.Device->StackSize, FALSE);
@@ -601,45 +584,6 @@ VOID BlorgDiskCacheCleanup(VOID)
     DiskCache.Handle = NULL;
 }
 
-VOID BlorgDiskCacheNoteFile(PNON_PAGED_NODE Node, const UNICODE_STRING* Path, ULONG64 Size, ULONG64 ModifiedTime, PDISK_CACHE_KEY Key)
-{
-    RtlZeroMemory(Key, sizeof(*Key));
-
-    if (!ReadNoFence(&DiskCache.Live))
-    {
-        return;
-    }
-
-    LONG64 file = ReadAcquire64(C_CAST(volatile LONG64*, &Node->DiskCacheFile[0]));
-
-    if (0 == file)
-    {
-        ULONG64 first = 0xCBF29CE484222325ull;
-        ULONG64 second = 0x9E3779B97F4A7C15ull;
-
-        for (USHORT i = 0; i < Path->Length / sizeof(WCHAR); ++i)
-        {
-            const WCHAR c = RtlUpcaseUnicodeChar(Path->Buffer[i]);
-
-            first = (first ^ c) * 0x100000001B3ull;
-            second = (second + c) * 0xBF58476D1CE4E5B9ull;
-            second = (second << 23) | (second >> 41);
-        }
-
-        file = C_CAST(LONG64, first | 1);
-        Node->DiskCacheFile[1] = second;
-        WriteRelease64(C_CAST(volatile LONG64*, &Node->DiskCacheFile[0]), file);
-    }
-
-    Node->DiskCacheSize = Size;
-    Node->DiskCacheModifiedTime = ModifiedTime;
-
-    Key->File[0] = C_CAST(ULONG64, file);
-    Key->File[1] = Node->DiskCacheFile[1];
-    Key->Size = Size;
-    Key->ModifiedTime = ModifiedTime;
-}
-
 static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* Path, ULONG64 Offset, ULONG64 At, ULONG Length, ULONG Slot)
 {
     PMDL source = Read->Irp->MdlAddress;
@@ -939,22 +883,19 @@ static VOID DiskCacheFill(const DISK_CACHE_KEY* Key, const UCHAR* Source, ULONG6
     }
 }
 
-BOOLEAN BlorgDiskCacheAdmit(PNON_PAGED_NODE Node, const FILE_BUFFER* FileBuffer, ULONG64 Offset, ULONG Length)
+VOID BlorgDiskCacheAdmit(const ULONG64 File[2], const FILE_BUFFER* FileBuffer, ULONG64 Offset, ULONG Length)
 {
-    DISK_CACHE_KEY key;
-
-    if (!ReadNoFence(&DiskCache.Live) || !FileBuffer->BodyBuffer || 0 == Length || !DiskCacheKeyOf(Node, &key))
+    if (!BlorgDiskCacheLive() || !FileBuffer->HasVersion)
     {
-        return TRUE;
+        return;
     }
 
-    if (!DiskCacheIsVersion(&key, FileBuffer))
+    const DISK_CACHE_KEY key =
     {
-        BLORGFS_STAT_INC(DiskCacheStale);
-        return FALSE;
-    }
+        .File = { File[0], File[1] },
+        .Size = FileBuffer->VersionSize,
+        .ModifiedTime = FileBuffer->VersionTime
+    };
 
     DiskCacheFill(&key, C_CAST(const UCHAR*, FileBuffer->BodyBuffer), Offset, Length);
-
-    return TRUE;
 }
