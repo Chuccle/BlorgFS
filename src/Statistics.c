@@ -109,36 +109,6 @@ PBLORGFS_STATISTICS BlorgStatisticsForCurrentProcessor(VOID)
 }
 
 //
-// Fetches in flight, derived from the monotone counters rather than kept
-// in a gauge.
-//
-// Issue raises FetchesIssued and completion raises FetchesCompleted or
-// FetchesFailed, so the difference of the sums is the live depth wherever
-// the two halves landed -- which is what makes a per-processor
-// arrangement work here at all, and why the shared interlocked word this
-// replaces was never necessary.
-//
-// Summing every processor is a reader's cost. The only writer-side caller
-// is the outlier record, which by construction runs a handful of times per
-// measurement window.
-//
-LONG64 BlorgStatisticsFetchesActive(VOID)
-{
-    ULONG64 issued = 0;
-    ULONG64 settled = 0;
-
-    for (ULONG i = 0; i < BlorgStatisticsProcessorCount; ++i)
-    {
-        const BLORGFS_STATISTICS* entry = StatisticsEntry(i);
-
-        issued += entry->FetchesIssued;
-        settled += entry->FetchesCompleted + entry->FetchesFailed;
-    }
-
-    return (issued > settled) ? C_CAST(LONG64, issued - settled) : 0;
-}
-
-//
 // QPC ticks to microseconds. Returns zero for a negative or unmeasurable
 // span rather than wrapping it into an enormous unsigned one.
 //
@@ -390,7 +360,7 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
         StatisticsAccumulate(&Out->Totals, StatisticsEntry(i));
     }
 
-    Out->FetchesActive = BlorgStatisticsFetchesActive();
+    Out->FetchesActive = BlorgReadFetchesInFlight();
 
     KIRQL oldIrql;
 
@@ -410,11 +380,8 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
 }
 
 //
-// FetchesActive is deliberately NOT zeroed: it is a gauge, and a reset
-// that cleared it would make the driver report fewer in-flight fetches
-// than there are, permanently, once the outstanding ones complete and
-// decrement. Only the peak -- a window-scoped high-water mark -- is
-// restarted, from the current depth.
+// A fetch in flight here settles in the window that starts, so it counts as
+// issued in it.
 //
 VOID BlorgStatisticsReset(VOID)
 {
@@ -423,6 +390,7 @@ VOID BlorgStatisticsReset(VOID)
         RtlZeroMemory(StatisticsEntry(i), sizeof(BLORGFS_STATISTICS));
     }
 
+    BLORGFS_STAT_ADD(FetchesIssued, BlorgReadFetchesInFlight());
     StatisticsEpochQpc = BlorgStatisticsNow();
 
     KIRQL oldIrql;
@@ -498,10 +466,7 @@ static VOID StatisticsFillFat(PFAT_STATISTICS Fat, const BLORGFS_STATISTICS* Ent
     Fat->FailedCreates = StatisticsClampToUlong(Entry->FailedCreates);
     Fat->NonCachedReads = StatisticsClampToUlong(Entry->NonCachedReads);
     Fat->NonCachedReadBytes = StatisticsClampToUlong(Entry->NonCachedReadBytes);
-    Fat->NonCachedWrites = StatisticsClampToUlong(Entry->NonCachedWrites);
-    Fat->NonCachedWriteBytes = StatisticsClampToUlong(Entry->NonCachedWriteBytes);
     Fat->NonCachedDiskReads = StatisticsClampToUlong(Entry->NonCachedDiskReads);
-    Fat->NonCachedDiskWrites = StatisticsClampToUlong(Entry->NonCachedDiskWrites);
 }
 
 //
@@ -563,15 +528,9 @@ NTSTATUS BlorgStatisticsFillFsctlBuffer(
             header->UserFileReads = source->UserFileReads;
             header->UserFileReadBytes = source->UserFileReadBytes;
             header->UserDiskReads = source->UserDiskReads;
-            header->UserFileWrites = source->UserFileWrites;
-            header->UserFileWriteBytes = source->UserFileWriteBytes;
-            header->UserDiskWrites = source->UserDiskWrites;
             header->MetaDataReads = source->MetaDataReads;
             header->MetaDataReadBytes = source->MetaDataReadBytes;
             header->MetaDataDiskReads = source->MetaDataDiskReads;
-            header->MetaDataWrites = source->MetaDataWrites;
-            header->MetaDataWriteBytes = source->MetaDataWriteBytes;
-            header->MetaDataDiskWrites = source->MetaDataDiskWrites;
         }
         else
         {
@@ -584,15 +543,9 @@ NTSTATUS BlorgStatisticsFillFsctlBuffer(
             header->UserFileReads = StatisticsClampToUlong(source->UserFileReads);
             header->UserFileReadBytes = StatisticsClampToUlong(source->UserFileReadBytes);
             header->UserDiskReads = StatisticsClampToUlong(source->UserDiskReads);
-            header->UserFileWrites = StatisticsClampToUlong(source->UserFileWrites);
-            header->UserFileWriteBytes = StatisticsClampToUlong(source->UserFileWriteBytes);
-            header->UserDiskWrites = StatisticsClampToUlong(source->UserDiskWrites);
             header->MetaDataReads = StatisticsClampToUlong(source->MetaDataReads);
             header->MetaDataReadBytes = StatisticsClampToUlong(source->MetaDataReadBytes);
             header->MetaDataDiskReads = StatisticsClampToUlong(source->MetaDataDiskReads);
-            header->MetaDataWrites = StatisticsClampToUlong(source->MetaDataWrites);
-            header->MetaDataWriteBytes = StatisticsClampToUlong(source->MetaDataWriteBytes);
-            header->MetaDataDiskWrites = StatisticsClampToUlong(source->MetaDataDiskWrites);
         }
 
         StatisticsFillFat(C_CAST(PFAT_STATISTICS, entryBase + headerSize), source);

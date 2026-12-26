@@ -789,6 +789,32 @@ TEST_F(ReadFairTest, ReadAheadPastTheBudgetWaitsThenIssues)
 }
 
 //
+// A reset forgets the counters and not the fetches on the link, which settle
+// in the window it starts. They count as issued there, so that window never
+// ends with more settled than issued.
+//
+TEST_F(ReadFairTest, AResetCountsWhatIsOnTheLinkInTheWindowItStarts)
+{
+    ReadRequest* first = ReadAhead(CopyFcb, NewBuffer(4));
+    Fault(2);
+    ASSERT_EQ(3u, OnTheLink());
+
+    BlorgStatisticsReset();
+
+    EXPECT_EQ(3u, OnTheLink());
+
+    Settle();
+
+    BLORGFS_STATISTICS_RESPONSE response;
+    BlorgStatisticsQuery(&response);
+
+    EXPECT_EQ(1, first->Irp.CompletionCount);
+    EXPECT_EQ(0, response.FetchesActive);
+    EXPECT_EQ(3u, response.Totals.FetchesIssued);
+    EXPECT_EQ(3u, response.Totals.FetchesCompleted + response.Totals.FetchesFailed);
+}
+
+//
 // A read admitted to the fair share that then fails to issue must give its
 // bytes back, or every later read-ahead on the volume is held behind a
 // fetch that will never complete. A paging read with no MDL is refused by
@@ -1691,6 +1717,43 @@ TEST_F(ReadAdaptTest, GreedySequentialReaderGrowsTheGranuleOnlyWhenEverySignalAg
     EXPECT_EQ(2 * kGranule, ShimReadAheadGranularity(&Handle));
     EXPECT_EQ(1u, Stats->ReadAheadGrows);
     EXPECT_EQ(0u, Stats->ReadAheadShrinks);
+}
+
+//
+// A greedy reader on a busy link is one that has fallen behind, whichever
+// file keeps it busy, so nothing grows until the link goes quiet.
+//
+TEST_F(ReadAdaptTest, NothingGrowsWhileTheLinkIsBusy)
+{
+    static const SANDBOX_STEP script[] =
+    {
+        DELIVER_LATER("HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nWXYZ")
+    };
+
+    Open();
+    SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+    PFCB other = nullptr;
+    UNICODE_STRING name = Path(L"\\media\\other.bin");
+    ASSERT_EQ(STATUS_SUCCESS,
+        BlorgCreateFCB(&other, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, kFileSize));
+    InitializeListHead(&other->Links);
+
+    for (ULONG i = 0; i < 6; ++i)
+    {
+        ReadRequest* fault = PrepareRead(other, i * 4ull, 4, IRP_PAGING_IO | IRP_NOCACHE, 0, NewBuffer(4));
+        ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &fault->Irp));
+    }
+
+    GreedySequentialWindow();
+    EXPECT_EQ(0u, Stats->ReadAdaptVotesGrow);
+
+    Drain();
+
+    GreedySequentialWindow();
+    EXPECT_EQ(1u, Stats->ReadAdaptVotesGrow) << "the link is quiet again";
+
+    BlorgFreeFileContext(other, Volume);
 }
 
 //

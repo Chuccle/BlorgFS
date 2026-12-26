@@ -7,9 +7,10 @@
 //
 //  - The standard one. FSCTL_FILESYSTEM_GET_STATISTICS and its _EX
 //    variant, answered in the documented FILESYSTEM_STATISTICS /
-//    FAT_STATISTICS shape, so `fsutil fsinfo statistics B:` and anything
-//    else that already speaks this protocol works against this volume
-//    with no bespoke tooling. FILESYSTEM_STATISTICS_TYPE_FAT is the
+//    FAT_STATISTICS shape, so anything that already speaks this protocol
+//    works against this volume. `fsutil fsinfo statistics` does not: it
+//    refuses, by name, any file system but NTFS, ReFS and the FAT family
+//    before it asks. FILESYSTEM_STATISTICS_TYPE_FAT is the
 //    honest choice of the four documented types: this driver has no
 //    NTFS/ReFS metadata concepts to report, and FAT_STATISTICS's
 //    create/non-cached-read counters map cleanly onto what it does.
@@ -37,7 +38,7 @@
 //    an update. That is the accepted trade for the above, and it is what
 //    every in-box filesystem does with these counters: they are advisory
 //    aggregates read over windows of thousands of operations, not ledger
-//    entries. Anything that must be exact does not belong in this block.
+//    entries.
 //
 // Eventually consistent is the standard these hold themselves to, and it
 // is good enough deliberately. A lost increment moves a rate by a
@@ -127,8 +128,8 @@
 // slow in every phase or slow in one, nor what else was in flight beside
 // it. That distinction is the whole question, because contention between
 // concurrent fetches accounts for the spread up to roughly four times the
-// base latency and does not account for the far tail (README, "Playback lag
-// is seek latency").
+// base latency and does not account for the far tail ("Evidence trail" in
+// AGENTS.md).
 //
 // So the outliers are kept individually. They are rare enough to afford it
 // -- four fetches over 250 ms in a 49-second playback window.
@@ -187,8 +188,8 @@ typedef struct _BLORGFS_SLOW_FETCH
 // non-EX FSCTL: a media stream moves 4 GB in minutes, so 32-bit byte
 // counters wrap almost immediately, and clamping at the reporting
 // boundary keeps the wrap out of the source of truth. The first two
-// groups mirror FILESYSTEM_STATISTICS_EX and FAT_STATISTICS field for
-// field so the standard output can be built by straight assignment.
+// groups are the fields of FILESYSTEM_STATISTICS_EX and FAT_STATISTICS
+// this driver counts, under their names; a query reports the rest as zero.
 //
 typedef struct _BLORGFS_STATISTICS
 {
@@ -196,15 +197,9 @@ typedef struct _BLORGFS_STATISTICS
     ULONG64 UserFileReads;
     ULONG64 UserFileReadBytes;
     ULONG64 UserDiskReads;
-    ULONG64 UserFileWrites;
-    ULONG64 UserFileWriteBytes;
-    ULONG64 UserDiskWrites;
     ULONG64 MetaDataReads;               // create-time path resolutions: every lookup, cache hit or miss
     ULONG64 MetaDataReadBytes;
     ULONG64 MetaDataDiskReads;
-    ULONG64 MetaDataWrites;
-    ULONG64 MetaDataWriteBytes;
-    ULONG64 MetaDataDiskWrites;
 
     // --- FAT_STATISTICS ------------------------------------------------
     ULONG64 CreateHits;
@@ -212,10 +207,7 @@ typedef struct _BLORGFS_STATISTICS
     ULONG64 FailedCreates;
     ULONG64 NonCachedReads;
     ULONG64 NonCachedReadBytes;
-    ULONG64 NonCachedWrites;
-    ULONG64 NonCachedWriteBytes;
     ULONG64 NonCachedDiskReads;
-    ULONG64 NonCachedDiskWrites;
 
     // --- read dispatch, BlorgFS-specific -------------------------------
     ULONG64 ReadsCached;                 // served through Cc (copy or MDL)
@@ -512,7 +504,7 @@ typedef struct _BLORGFS_STATISTICS
 //
 #define BLORGFS_STATS_FLAG_CHANGE_FEED_LIVE 0x00000002
 
-#define BLORGFS_STATISTICS_VERSION 21
+#define BLORGFS_STATISTICS_VERSION 23
 
 //
 // Wire format for IOCTL_BLORGFS_QUERY_STATISTICS: the summed per-CPU
@@ -552,11 +544,8 @@ typedef struct _BLORGFS_STATISTICS_RESPONSE
     BLORGFS_STATISTICS Totals;
 
     //
-    // Fetches in flight when this response was built, derived rather than
-    // tracked: FetchesIssued minus the fetches that have completed or
-    // failed. No running peak, because maintaining one would mean knowing
-    // the global depth at every issue; the outlier records below carry the
-    // depth at each slow fetch instead.
+    // Fetches in flight when this response was built
+    // (BlorgReadFetchesInFlight).
     //
     LONG64 FetchesActive;
 
@@ -573,7 +562,7 @@ typedef struct _BLORGFS_STATISTICS_RESPONSE
 
 //
 //  Vendor IOCTLs on the FSDO. 0x800 is IOCTL_BLORGFS_SET_TLS_PIN
-//  (DevIoCtrl.c); these continue that range. Device type is
+//  (TlsHandshake.h); these continue that range. Device type is
 //  FILE_DEVICE_UNKNOWN, not FILE_DEVICE_FILE_SYSTEM: the I/O manager
 //  routes any IOCTL whose CTL_CODE device type is FILE_DEVICE_FILE_SYSTEM
 //  as IRP_MJ_FILE_SYSTEM_CONTROL (an FSCTL) instead of
@@ -654,14 +643,6 @@ VOID BlorgStatisticsRecordLatency(
 LONG64 BlorgStatisticsNow(VOID);
 
 //
-// Fetches in flight across the whole driver, derived from the monotone
-// counters rather than kept in a gauge. Summing every processor is a
-// reader's cost, so this is for decisions taken once per evaluation
-// window -- never per read.
-//
-LONG64 BlorgStatisticsFetchesActive(VOID);
-
-//
 // Files one outlier. Callable at <= DISPATCH_LEVEL, like everything else
 // on the completion chain, and cheap enough to call unconditionally
 // because the threshold test happens here rather than at every call site.
@@ -693,7 +674,7 @@ VOID BlorgStatisticsCleanup(VOID);
 //
 VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out);
 
-// Zeroes every counter and restamps the epoch, starting a fresh window.
+// Starts a fresh window. Fetches in flight count as issued in it.
 VOID BlorgStatisticsReset(VOID);
 
 //

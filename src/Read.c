@@ -371,6 +371,18 @@ VOID BlorgReadInit(VOID)
     InitializeListHead(&ReadFair.Waiting);
 }
 
+ULONG BlorgReadFetchesInFlight(VOID)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&ReadFair.Lock, &oldIrql);
+
+    const ULONG fetches = ReadFair.InFlightFetches;
+
+    KeReleaseSpinLock(&ReadFair.Lock, oldIrql);
+
+    return fetches;
+}
+
 static IO_WORKITEM_ROUTINE ReadFairWorker;
 static IO_WORKITEM_ROUTINE ReadRefetchWorker;
 
@@ -746,7 +758,7 @@ static VOID ReadAdaptGranularity(FCB* Fcb, PFILE_OBJECT FileObject)
     const ULONG honoured = Fcb->ReadMaxPagingBytes;
 
     const BOOLEAN greedy = global.ReadAheadSlackGrowth &&
-                           BlorgStatisticsFetchesActive() < READ_AHEAD_ADAPT_QUIET_DEPTH &&
+                           BlorgReadFetchesInFlight() < READ_AHEAD_ADAPT_QUIET_DEPTH &&
                            ReadIsGreedy(Fcb);
 
     Fcb->ReadAheadConsumedBytes = 0;
@@ -1485,17 +1497,14 @@ static VOID ReadRefetchWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 // the backend.
 //
 // Both counters are raised before the issue, because a synchronously
-// completing issue runs ReadComplete -- and its matching decrement --
+// completing issue runs ReadComplete -- and its matching count --
 // before the call returns. That ordering makes the synchronous FAILURE
 // case this path's own to settle: the client's contract is that a
 // non-STATUS_PENDING return means the callback never ran (see
 // HttpGetFileCommon), so nothing else will ever terminate the fetch just
 // counted. Left unsettled, FetchesIssued outruns
-// FetchesCompleted + FetchesFailed permanently, and since in-flight is now
-// derived from exactly that difference rather than tracked in a gauge, the
-// reported depth would never return to zero. Compare-BlorgMetrics.ps1
-// reports the same difference as a note about fetches "in flight at sample
-// time".
+// FetchesCompleted + FetchesFailed, which Compare-BlorgMetrics.ps1 reports
+// as a note about fetches "in flight at sample time".
 //
 // The NonCachedReads/NonCachedReadBytes pair is counted only on an IRP's
 // first pass through here, gated on IRP_CONTEXT_FLAG_IN_FSP. A read that

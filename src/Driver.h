@@ -278,6 +278,10 @@ BOOLEAN BlorgFastIoRead(
 // before any read can arrive.
 VOID BlorgReadInit(VOID);
 
+// Fetches admitted to the link and not yet settled (Read.c, ReadFair).
+// <= DISPATCH_LEVEL.
+ULONG BlorgReadFetchesInFlight(VOID);
+
 _Dispatch_type_(IRP_MJ_WRITE)                    DRIVER_DISPATCH BlorgWrite;
 _Dispatch_type_(IRP_MJ_QUERY_INFORMATION)        DRIVER_DISPATCH BlorgQueryInformation;
 _Dispatch_type_(IRP_MJ_SET_INFORMATION)          DRIVER_DISPATCH BlorgSetInformation;
