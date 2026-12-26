@@ -84,9 +84,7 @@ a task needs it.
   correctness requires them.** Lay data out for its access pattern
   (per-processor where contended), pad/align contended state to a cache
   line, and reach for a non-atomic or per-processor design before an
-  `Interlocked*` op — this codebase has already removed a shared atomic
-  gauge in favour of per-processor counters for exactly this reason. See
-  [Conventions](#conventions).
+  `Interlocked*` op. See [Conventions](#conventions).
 
 ### Top footguns (full detail in "Debugging the VM")
 
