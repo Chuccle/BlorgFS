@@ -22,6 +22,7 @@ protected:
     void SetUp() override
     {
         ASSERT_EQ(STATUS_SUCCESS, BlorgDiskCacheIndexInitialize(&index, 4));
+        BlorgDiskCacheIndexSetLive(&index, TRUE);
     }
 
     void TearDown() override
@@ -100,6 +101,7 @@ TEST_F(DiskCacheIndexTest, EveryBlockMissedOnceIsAdmittedOnItsNextMiss)
 {
     DISK_CACHE_INDEX wide;
     ASSERT_EQ(STATUS_SUCCESS, BlorgDiskCacheIndexInitialize(&wide, 64));
+    BlorgDiskCacheIndexSetLive(&wide, TRUE);
 
     ULONG slot = DISK_CACHE_NO_SLOT;
 
@@ -229,6 +231,7 @@ TEST_F(DiskCacheIndexTest, AReadWithTooManyHolesJoinsTheClosest)
 {
     DISK_CACHE_INDEX wide;
     ASSERT_EQ(STATUS_SUCCESS, BlorgDiskCacheIndexInitialize(&wide, 16));
+    BlorgDiskCacheIndexSetLive(&wide, TRUE);
 
     ULONG slot = DISK_CACHE_NO_SLOT;
 
@@ -280,6 +283,7 @@ TEST_F(DiskCacheIndexTest, AReadAllowedOneFetchJoinsEveryHole)
 {
     DISK_CACHE_INDEX wide;
     ASSERT_EQ(STATUS_SUCCESS, BlorgDiskCacheIndexInitialize(&wide, 16));
+    BlorgDiskCacheIndexSetLive(&wide, TRUE);
 
     ULONG slot = DISK_CACHE_NO_SLOT;
 
@@ -322,6 +326,7 @@ TEST_F(DiskCacheIndexTest, AGivenUpGapIsCountedOutWhole)
 {
     DISK_CACHE_INDEX wide;
     ASSERT_EQ(STATUS_SUCCESS, BlorgDiskCacheIndexInitialize(&wide, 16));
+    BlorgDiskCacheIndexSetLive(&wide, TRUE);
 
     ULONG slot = DISK_CACHE_NO_SLOT;
 
@@ -373,6 +378,7 @@ TEST_F(DiskCacheIndexTest, TheClockLooksNoFurtherThanItsReach)
     const ULONG count = 4 * DISK_CACHE_CLOCK_REACH;
     DISK_CACHE_INDEX big;
     ASSERT_EQ(STATUS_SUCCESS, BlorgDiskCacheIndexInitialize(&big, count));
+    BlorgDiskCacheIndexSetLive(&big, TRUE);
 
     ULONG slot = DISK_CACHE_NO_SLOT;
 

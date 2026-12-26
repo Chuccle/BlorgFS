@@ -120,10 +120,27 @@ static ULONG DiskCacheIndexVictim(PDISK_CACHE_INDEX Index)
     return fallback;
 }
 
+//
+// Drops Count pins, and lets teardown go on after the last. The event is set
+// under Lock, which teardown takes before it looks, so nothing of this
+// touches the index once teardown has gone on. Under Lock.
+//
+static VOID DiskCacheIndexDrop(PDISK_CACHE_INDEX Index, ULONG Count)
+{
+    NT_ASSERT(Count <= Index->Pins);
+    Index->Pins -= Count;
+
+    if (0 == Index->Pins && !Index->Live)
+    {
+        KeSetEvent(&Index->Idle, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 NTSTATUS BlorgDiskCacheIndexInitialize(PDISK_CACHE_INDEX Index, ULONG SlotCount)
 {
     RtlZeroMemory(Index, sizeof(DISK_CACHE_INDEX));
     KeInitializeSpinLock(&Index->Lock);
+    KeInitializeEvent(&Index->Idle, NotificationEvent, FALSE);
 
     if (0 == SlotCount || SlotCount > (DISK_CACHE_MAX_MB << (20 - DISK_CACHE_BLOCK_SHIFT)))
     {
@@ -166,6 +183,38 @@ NTSTATUS BlorgDiskCacheIndexInitialize(PDISK_CACHE_INDEX Index, ULONG SlotCount)
     return STATUS_SUCCESS;
 }
 
+VOID BlorgDiskCacheIndexSetLive(PDISK_CACHE_INDEX Index, BOOLEAN Live)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Index->Lock, &oldIrql);
+
+    WriteNoFence(&Index->Live, Live);
+    DiskCacheIndexDrop(Index, 0);
+
+    KeReleaseSpinLock(&Index->Lock, oldIrql);
+}
+
+VOID BlorgDiskCacheIndexHold(PDISK_CACHE_INDEX Index)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Index->Lock, &oldIrql);
+
+    NT_ASSERT(0 != Index->Pins);
+    Index->Pins++;
+
+    KeReleaseSpinLock(&Index->Lock, oldIrql);
+}
+
+VOID BlorgDiskCacheIndexRelease(PDISK_CACHE_INDEX Index)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Index->Lock, &oldIrql);
+
+    DiskCacheIndexDrop(Index, 1);
+
+    KeReleaseSpinLock(&Index->Lock, oldIrql);
+}
+
 VOID BlorgDiskCacheIndexCleanup(PDISK_CACHE_INDEX Index)
 {
     if (Index->Slots)
@@ -197,7 +246,7 @@ ULONG BlorgDiskCacheIndexPinHeld(PDISK_CACHE_INDEX Index, const DISK_CACHE_KEY* 
     KIRQL oldIrql;
     KeAcquireSpinLock(&Index->Lock, &oldIrql);
 
-    for (ULONG i = 0; key.Block <= LastBlock; ++key.Block, ++i)
+    for (ULONG i = 0; Index->Live && key.Block <= LastBlock; ++key.Block, ++i)
     {
         const ULONG slot = DiskCacheIndexFind(Index, &key, DiskCacheIndexMix(&key));
 
@@ -212,6 +261,8 @@ ULONG BlorgDiskCacheIndexPinHeld(PDISK_CACHE_INDEX Index, const DISK_CACHE_KEY* 
         pinned++;
     }
 
+    Index->Pins += pinned;
+
     KeReleaseSpinLock(&Index->Lock, oldIrql);
 
     return pinned;
@@ -219,6 +270,8 @@ ULONG BlorgDiskCacheIndexPinHeld(PDISK_CACHE_INDEX Index, const DISK_CACHE_KEY* 
 
 VOID BlorgDiskCacheIndexUnpin(PDISK_CACHE_INDEX Index, const ULONG* Slots, ULONG Count, BOOLEAN Served)
 {
+    ULONG dropped = 0;
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&Index->Lock, &oldIrql);
 
@@ -233,12 +286,15 @@ VOID BlorgDiskCacheIndexUnpin(PDISK_CACHE_INDEX Index, const ULONG* Slots, ULONG
 
         NT_ASSERT(0 < entry->Pins);
         entry->Pins--;
+        dropped++;
 
         if (Served)
         {
             entry->Referenced = TRUE;
         }
     }
+
+    DiskCacheIndexDrop(Index, dropped);
 
     KeReleaseSpinLock(&Index->Lock, oldIrql);
 }
@@ -302,6 +358,15 @@ DISK_CACHE_ADMIT BlorgDiskCacheIndexReserve(PDISK_CACHE_INDEX Index, const DISK_
     KIRQL oldIrql;
     KeAcquireSpinLock(&Index->Lock, &oldIrql);
 
+    if (!Index->Live || DISK_CACHE_MAX_FILLS == Index->Fills)
+    {
+        admit = Index->Live ? DiskCacheBacklogged : DiskCacheOff;
+
+        KeReleaseSpinLock(&Index->Lock, oldIrql);
+
+        return admit;
+    }
+
     PULONG64 ghosts = &Index->Ghosts[C_CAST(SIZE_T, C_CAST(ULONG, mix) & Index->GhostMask) * DISK_CACHE_GHOST_WAYS];
     ULONG way = 0;
 
@@ -344,6 +409,8 @@ DISK_CACHE_ADMIT BlorgDiskCacheIndexReserve(PDISK_CACHE_INDEX Index, const DISK_
             entry->Pins = 1;
             entry->Next = *head;
             *head = slot;
+            Index->Pins++;
+            Index->Fills++;
 
             ghosts[way] = 0;
             *Slot = slot;
@@ -377,6 +444,8 @@ VOID BlorgDiskCacheIndexCommit(PDISK_CACHE_INDEX Index, ULONG Slot, BOOLEAN Writ
     }
 
     entry->Pins--;
+    Index->Fills--;
+    DiskCacheIndexDrop(Index, 1);
 
     KeReleaseSpinLock(&Index->Lock, oldIrql);
 }

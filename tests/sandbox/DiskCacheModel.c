@@ -303,6 +303,7 @@ NTSTATUS IoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     if (Model.Hold && Model.HeldCount < DISK_CACHE_MODEL_HELD_MAX)
     {
+        KmSchedNoteFootprint(&Model.HeldCount, sizeof(Model.HeldCount), 1);
         Model.Held[Model.HeldCount++] = Irp;
         return STATUS_PENDING;
     }
@@ -312,16 +313,39 @@ NTSTATUS IoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     return STATUS_PENDING;
 }
 
+ULONG DiskCacheModelHeld(VOID)
+{
+    KmSchedNoteFootprint(&Model.HeldCount, sizeof(Model.HeldCount), 0);
+
+    return Model.HeldCount;
+}
+
+BOOLEAN DiskCacheModelCompleteOne(VOID)
+{
+    if (0 == DiskCacheModelHeld())
+    {
+        return FALSE;
+    }
+
+    PIRP irp = Model.Held[0];
+
+    KmSchedNoteFootprint(&Model.HeldCount, sizeof(Model.HeldCount), 1);
+    Model.HeldCount--;
+    memmove(&Model.Held[0], &Model.Held[1], Model.HeldCount * sizeof(Model.Held[0]));
+
+    DiskCacheModelComplete(irp);
+
+    return TRUE;
+}
+
 ULONG DiskCacheModelCompleteHeld(VOID)
 {
     ULONG completed = 0;
 
-    while (completed < Model.HeldCount)
+    while (DiskCacheModelCompleteOne())
     {
-        DiskCacheModelComplete(Model.Held[completed++]);
+        completed++;
     }
-
-    Model.HeldCount = 0;
 
     return completed;
 }

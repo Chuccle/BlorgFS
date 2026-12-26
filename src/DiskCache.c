@@ -40,7 +40,7 @@
 // owns them, and queued. A file system can only be called at <= APC_LEVEL,
 // and a fetch completes at DISPATCH_LEVEL, so the writes are issued from a
 // work item. Copies waiting for their write are bounded by
-// DISK_CACHE_FILL_BACKLOG; past it, fetched blocks are simply not kept.
+// DISK_CACHE_MAX_FILLS; past it, fetched blocks are simply not kept.
 //
 // Versions
 // ---------------------------------------------------------------------
@@ -89,21 +89,17 @@
 //
 // Teardown
 // ---------------------------------------------------------------------
-// Busy counts the cache's own work in flight -- each read, each fill from
-// admission to the end of its write, and the fill worker -- plus one for
-// the cache being live. Cleanup clears Live, which stops new work, drops
-// that one, and waits for the count to reach zero before closing the file.
-// Work already counted may count more (a fill counts the worker it starts),
-// which a rundown reference could not do once teardown began.
+// The index's pins are the cache's work in flight: a read holds the slots it
+// is served from until its last part is done, a fill holds its slot until
+// its write is, and the fill worker is held for as well. Cleanup turns the
+// cache off, which stops new work, and waits for the last pin to go before
+// closing the file. A read's or a fill's pins are therefore the last thing
+// of the cache it lets go of. Work already pinned may hold more (a fill
+// holds for the worker it starts), which a rundown reference could not do
+// once teardown began.
 //
 
 #define DISK_CACHE_TAG 'cDPB'
-
-//
-// Bytes of fetched blocks copied but not yet written, past which a fetched
-// block is not kept. A slow or busy disk then costs hit rate, not memory.
-//
-#define DISK_CACHE_FILL_BACKLOG (32ull * 1024 * 1024)
 
 //
 // One block on its way into the cache: a copy of what a fetch received,
@@ -164,31 +160,31 @@ typedef struct _DISK_CACHE_READ
     PIRP Irp;                               // The read being served
     PDISK_CACHE_READ_COMPLETION Completion; // Called once, when the last part is done
     DISK_CACHE_KEY Key;                     // The file and version the held blocks were pinned under; every fetched run must be of it
-    volatile LONG Outstanding;              // Parts in flight, plus one the issuer holds
-    volatile LONG Status;                   // First failure, or STATUS_SUCCESS
-    volatile LONG64 Bytes;                  // Bytes the parts reported read
-    ULONG Span;                             // Bytes asked of the cache file and the server in all
-    ULONG DiskSpan;                         // Of those, bytes before end of file asked of the cache file
+    KSPIN_LOCK Lock;                        // Guards Holds, Status and Refetch, which the parts settle as each finishes
+    LONG Holds;                             // One per part in flight, and what the issuer has yet to give one of
+    NTSTATUS Status;                        // A failed fetch's status, or STATUS_SUCCESS
+    ULONG DiskSpan;                         // Bytes before end of file asked of the cache file
     ULONG Valid;                            // The caller's Valid, handed back
     ULONG SlotCount;
     ULONG FetchCount;
-    volatile LONG Refetch;                  // DISK_CACHE_READ_* reasons it must be fetched whole instead
+    LONG Refetch;                           // DISK_CACHE_READ_* reasons it must be fetched whole instead
+    ULONG Reserved;                         // explicit padding
     DISK_CACHE_READ_FETCH Fetches[DISK_CACHE_MAX_READ_FETCHES];
     ULONG Slots[DISK_CACHE_MAX_READ_BLOCKS]; // Pinned, one per block in file order, or DISK_CACHE_NO_SLOT where fetched
 } DISK_CACHE_READ, * PDISK_CACHE_READ;
 
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Irp, Completion);
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Completion, Key);
-CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Key, Outstanding);
-CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Outstanding, Status);
-CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Status, Bytes);
-CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Bytes, Span);
-CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Span, DiskSpan);
+CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Key, Lock);
+CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Lock, Holds);
+CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Holds, Status);
+CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Status, DiskSpan);
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ, DiskSpan, Valid);
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Valid, SlotCount);
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ, SlotCount, FetchCount);
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ, FetchCount, Refetch);
-CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Refetch, Fetches);
+CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Refetch, Reserved);
+CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Reserved, Fetches);
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Fetches, Slots);
 CHECK_PADDING_END(DISK_CACHE_READ, Slots);
 
@@ -201,10 +197,6 @@ static struct
     KSPIN_LOCK FillLock;
     LIST_ENTRY Fills;            // Copied blocks waiting for the worker, under FillLock
     BOOLEAN FillWorkerQueued;    // The worker is queued or running, under FillLock
-    volatile LONG64 FillBytes;   // Bytes of fills copied and not yet written
-    volatile LONG Live;          // Nonzero while new reads and fills may start
-    volatile LONG Busy;          // Work in flight, plus one while Live; see the file header
-    KEVENT Idle;                 // Set when Busy reaches zero
 } DiskCache;
 
 static IO_WORKITEM_ROUTINE DiskCacheFillWorker;
@@ -244,12 +236,12 @@ static VOID DiskCacheLeave(VOID)
 
 //
 // Turns the cache off after an I/O on its file failed; see "Losing the
-// file". Work already counted finishes, and the file is closed at unload
+// file". Work already pinned finishes, and the file is closed at unload
 // as usual. <= DISPATCH_LEVEL.
 //
 static VOID DiskCacheLost(VOID)
 {
-    InterlockedExchange(&DiskCache.Live, 0);
+    BlorgDiskCacheIndexSetLive(&DiskCache.Index, FALSE);
 }
 
 //
@@ -321,33 +313,42 @@ static NTSTATUS DiskCacheIssue(UCHAR MajorFunction, PMDL Mdl, ULONG Length, ULON
 }
 
 //
-// Drops one hold on Read; the last unpins its blocks, marking them served
-// if the read succeeded, and hands the IRP back through its completion,
-// saying whether it is to be fetched whole. A read that came back short
-// failed. A fetch that failed fails the read outright: fetching it whole
-// would ask the same server again. <= DISPATCH_LEVEL.
+// Drops Holds holds on Read, noting how the part they were for ended:
+// Status, and Refetch if the read must be fetched whole. The last counts the
+// read, unpins its blocks, marking them served if it succeeded, and hands
+// the IRP back through its completion, saying whether to fetch it whole. A
+// fetch that failed fails the read outright: fetching it whole would ask the
+// same server again. <= DISPATCH_LEVEL.
 //
-static VOID DiskCacheReadSettle(PDISK_CACHE_READ Read)
+static VOID DiskCacheReadSettle(PDISK_CACHE_READ Read, LONG Holds, NTSTATUS Status, LONG Refetch)
 {
-    if (0 != InterlockedDecrement(&Read->Outstanding))
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Read->Lock, &oldIrql);
+
+    if (!NT_SUCCESS(Status))
+    {
+        Read->Status = Status;
+    }
+
+    Read->Refetch |= Refetch;
+    Read->Holds -= Holds;
+
+    const BOOLEAN last = (0 == Read->Holds);
+
+    KeReleaseSpinLock(&Read->Lock, oldIrql);
+
+    if (!last)
     {
         return;
     }
 
     NTSTATUS status = Read->Status;
-    LONG refetch = Read->Refetch;
-
-    if (NT_SUCCESS(status) && 0 == refetch && Read->Bytes != Read->Span)
-    {
-        refetch |= DISK_CACHE_READ_FAILED;
-    }
+    const LONG refetch = Read->Refetch;
 
     if (0 != refetch)
     {
         status = STATUS_UNEXPECTED_IO_ERROR;
     }
-
-    BlorgDiskCacheIndexUnpin(&DiskCache.Index, Read->Slots, Read->SlotCount, NT_SUCCESS(status));
 
     if (FlagOn(refetch, DISK_CACHE_READ_FAILED))
     {
@@ -373,32 +374,30 @@ static VOID DiskCacheReadSettle(PDISK_CACHE_READ Read)
     const ULONG valid = Read->Valid;
     const ULONG fetches = Read->FetchCount;
 
+    BlorgDiskCacheIndexUnpin(&DiskCache.Index, Read->Slots, Read->SlotCount, NT_SUCCESS(status));
     ExFreePool(Read);
-    DiskCacheLeave();
 
     completion(irp, status, valid, fetches, 0 != refetch);
 }
 
+// A part that came back short failed, as one that failed outright did.
 static NTSTATUS DiskCacheReadDone(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
 
     PDISK_CACHE_READ read = Context;
 
-    if (NT_SUCCESS(Irp->IoStatus.Status))
+    const BOOLEAN whole = NT_SUCCESS(Irp->IoStatus.Status) && MmGetMdlByteCount(Irp->MdlAddress) == Irp->IoStatus.Information;
+
+    if (!NT_SUCCESS(Irp->IoStatus.Status))
     {
-        InterlockedAdd64(&read->Bytes, C_CAST(LONG64, Irp->IoStatus.Information));
-    }
-    else
-    {
-        InterlockedOr(&read->Refetch, DISK_CACHE_READ_FAILED);
         DiskCacheLost();
     }
 
     IoFreeMdl(Irp->MdlAddress);
     IoFreeIrp(Irp);
 
-    DiskCacheReadSettle(read);
+    DiskCacheReadSettle(read, 1, STATUS_SUCCESS, whole ? 0 : DISK_CACHE_READ_FAILED);
 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
@@ -429,6 +428,7 @@ static VOID DiskCacheReadFetched(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID
 {
     PDISK_CACHE_READ_FETCH fetch = CallerContext;
     PDISK_CACHE_READ read = fetch->Read;
+    LONG refetch = 0;
 
     if (NT_SUCCESS(Status))
     {
@@ -440,13 +440,17 @@ static VOID DiskCacheReadFetched(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID
         if (DiskCacheIsVersion(&read->Key, FileBuffer))
         {
             RtlCopyMemory(fetch->Target, FileBuffer->BodyBuffer, received);
-            InterlockedAdd64(&read->Bytes, C_CAST(LONG64, received));
             DiskCacheFill(&read->Key, C_CAST(const UCHAR*, FileBuffer->BodyBuffer), fetch->Offset, received);
+
+            if (received != fetch->Length)
+            {
+                refetch = DISK_CACHE_READ_FAILED;
+            }
         }
         else
         {
             BLORGFS_STAT_INC(DiskCacheStale);
-            InterlockedOr(&read->Refetch, DISK_CACHE_READ_STALE);
+            refetch = DISK_CACHE_READ_STALE;
         }
 
         BlorgFreeHttpFile(FileBuffer);
@@ -454,30 +458,18 @@ static VOID DiskCacheReadFetched(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID
     else
     {
         BLORGFS_STAT_INC(FetchesFailed);
-        InterlockedCompareExchange(&read->Status, Status, STATUS_SUCCESS);
     }
 
-    DiskCacheReadSettle(read);
+    DiskCacheReadSettle(read, 1, Status, refetch);
 }
 
 //
-// Gives back one block of the fill backlog. A fill charges its block
-// before anything else, and the charge and the test against
-// DISK_CACHE_FILL_BACKLOG are one interlocked add, since completions on
-// several processors could otherwise all pass the test before any added.
-//
-static VOID DiskCacheUnchargeFill(VOID)
-{
-    InterlockedAdd64(&DiskCache.FillBytes, -C_CAST(LONG64, DISK_CACHE_BLOCK_SIZE));
-}
-
-//
-// Ends a fill: its slot becomes servable if it was written and is freed if
-// not, and the copy goes. <= DISPATCH_LEVEL.
+// Ends a fill: the copy goes, and its slot becomes servable if it was
+// written and is freed if not. <= DISPATCH_LEVEL.
 //
 static VOID DiskCacheFillSettle(PDISK_CACHE_FILL Fill, BOOLEAN Written)
 {
-    BlorgDiskCacheIndexCommit(&DiskCache.Index, Fill->Slot, Written);
+    const ULONG slot = Fill->Slot;
 
     if (Written)
     {
@@ -488,13 +480,11 @@ static VOID DiskCacheFillSettle(PDISK_CACHE_FILL Fill, BOOLEAN Written)
         BLORGFS_STAT_INC(DiskCacheFillFailures);
     }
 
-    DiskCacheUnchargeFill();
-
     IoFreeMdl(Fill->Mdl);
     ExFreePool(Fill->Buffer);
     ExFreePool(Fill);
 
-    DiskCacheLeave();
+    BlorgDiskCacheIndexCommit(&DiskCache.Index, slot, Written);
 }
 
 static NTSTATUS DiskCacheFillDone(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
@@ -518,8 +508,8 @@ static NTSTATUS DiskCacheFillDone(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID C
 //
 // Issues the write of every queued fill, until the queue is empty, or
 // gives each up once the cache is off. Runs from a work item allocated by
-// whoever queued it, which it frees first, and counted in Busy from then
-// until it returns.
+// whoever queued it, which it frees first, and held for in the index from
+// then until it returns.
 //
 static VOID DiskCacheFillWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 {
@@ -545,20 +535,22 @@ static VOID DiskCacheFillWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 
         const ULONG64 diskOffset = C_CAST(ULONG64, fill->Slot) << DISK_CACHE_BLOCK_SHIFT;
 
-        if (!ReadNoFence(&DiskCache.Live) ||
+        if (!BlorgDiskCacheLive() ||
             !NT_SUCCESS(DiskCacheIssue(IRP_MJ_WRITE, fill->Mdl, DISK_CACHE_BLOCK_SIZE, diskOffset, DiskCacheFillDone, fill)))
         {
             DiskCacheFillSettle(fill, FALSE);
         }
     }
 
-    DiskCacheLeave();
+    BlorgDiskCacheIndexRelease(&DiskCache.Index);
 }
 
 //
 // Queues Fill for writing and starts the worker if it is not already
 // going. If no work item can be had for it, everything queued is given up
-// rather than left for a worker that may never come. <= DISPATCH_LEVEL.
+// rather than left for a worker that may never come. The hold for the worker
+// is taken while Fill is still pinned: until it runs, nothing else ends a
+// queued fill. <= DISPATCH_LEVEL.
 //
 static VOID DiskCacheQueueFill(PDISK_CACHE_FILL Fill)
 {
@@ -581,7 +573,7 @@ static VOID DiskCacheQueueFill(PDISK_CACHE_FILL Fill)
 
     if (workItem)
     {
-        InterlockedIncrement(&DiskCache.Busy);
+        BlorgDiskCacheIndexHold(&DiskCache.Index);
         IoQueueWorkItem(workItem, DiskCacheFillWorker, DelayedWorkQueue, workItem);
         return;
     }
@@ -734,7 +726,6 @@ NTSTATUS BlorgDiskCacheInitialize(const UNICODE_STRING* Path, ULONG SizeMb)
 {
     KeInitializeSpinLock(&DiskCache.FillLock);
     InitializeListHead(&DiskCache.Fills);
-    KeInitializeEvent(&DiskCache.Idle, NotificationEvent, FALSE);
 
     if (0 == SizeMb)
     {
@@ -808,8 +799,7 @@ NTSTATUS BlorgDiskCacheInitialize(const UNICODE_STRING* Path, ULONG SizeMb)
     }
 
     DiskCache.Device = IoGetRelatedDeviceObject(DiskCache.FileObject);
-    DiskCache.Busy = 1;
-    WriteRelease(&DiskCache.Live, 1);
+    BlorgDiskCacheIndexSetLive(&DiskCache.Index, TRUE);
 
     return STATUS_SUCCESS;
 }
@@ -821,10 +811,9 @@ VOID BlorgDiskCacheCleanup(VOID)
         return;
     }
 
-    WriteRelease(&DiskCache.Live, 0);
-    DiskCacheLeave();
+    BlorgDiskCacheIndexSetLive(&DiskCache.Index, FALSE);
 
-    KeWaitForSingleObject(&DiskCache.Idle, Executive, KernelMode, FALSE, NULL);
+    KeWaitForSingleObject(&DiskCache.Index.Idle, Executive, KernelMode, FALSE, NULL);
 
     ObDereferenceObject(DiskCache.FileObject);
     ZwClose(DiskCache.Handle);
@@ -886,7 +875,8 @@ VOID BlorgDiskCacheNoteFile(PNON_PAGED_NODE Node, const UNICODE_STRING* Path, UL
 // and is copied into the read's mapped pages on completion. If a part
 // cannot be started once some already are, the read cannot be handed back,
 // since those are writing into its buffer; it goes back through Completion
-// once they are done, to be fetched whole.
+// once they are done, to be fetched whole. A part that starts takes over one
+// of the holds the issuer has, and settles it when it is done.
 //
 static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* Path, ULONG64 Offset, ULONG64 At, ULONG Length, ULONG Slot)
 {
@@ -909,7 +899,6 @@ static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* P
         fetch->Offset = At;
         fetch->Length = Length;
 
-        InterlockedIncrement(&Read->Outstanding);
         BLORGFS_STAT_INC(FetchesIssued);
 
         status = BlorgHttpGetFile(Path, C_CAST(SIZE_T, At), Length, DiskCacheReadFetched, fetch);
@@ -920,7 +909,6 @@ static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* P
         }
 
         BLORGFS_STAT_INC(FetchesFailed);
-        InterlockedDecrement(&Read->Outstanding);
         return status;
     }
 
@@ -933,7 +921,6 @@ static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* P
     }
 
     IoBuildPartialMdl(source, mdl, va, Length);
-    InterlockedIncrement(&Read->Outstanding);
 
     const ULONG64 diskOffset = (C_CAST(ULONG64, Slot) << DISK_CACHE_BLOCK_SHIFT) + (At & (DISK_CACHE_BLOCK_SIZE - 1));
 
@@ -941,7 +928,6 @@ static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* P
 
     if (!NT_SUCCESS(status))
     {
-        InterlockedDecrement(&Read->Outstanding);
         IoFreeMdl(mdl);
     }
 
@@ -973,7 +959,7 @@ BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_ST
 
     *Fetches = 0;
 
-    if (!ReadNoFence(&DiskCache.Live) || !Irp->MdlAddress || 0 == Valid || Valid > Length ||
+    if (!BlorgDiskCacheLive() || !Irp->MdlAddress || 0 == Valid || Valid > Length ||
         Offset >= Key->Size || Valid > Key->Size - Offset)
     {
         return FALSE;
@@ -991,7 +977,7 @@ BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_ST
     const ULONG64 last = (Offset + span - 1) >> DISK_CACHE_BLOCK_SHIFT;
     const ULONG blocks = C_CAST(ULONG, last - first + 1);
 
-    if (blocks > DISK_CACHE_MAX_READ_BLOCKS || !DiskCacheEnter())
+    if (blocks > DISK_CACHE_MAX_READ_BLOCKS)
     {
         return FALSE;
     }
@@ -1000,7 +986,6 @@ BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_ST
 
     if (!read)
     {
-        DiskCacheLeave();
         return FALSE;
     }
 
@@ -1015,6 +1000,7 @@ BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_ST
         if (0 == allowed && held != blocks)
         {
             *Fetches = DiskCacheRunsToFetch(read->Slots, blocks);
+            BlorgDiskCacheIndexUnpin(&DiskCache.Index, read->Slots, blocks, FALSE);
         }
         else
         {
@@ -1024,22 +1010,29 @@ BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_ST
 
     if (0 == served)
     {
-        BlorgDiskCacheIndexUnpin(&DiskCache.Index, read->Slots, blocks, FALSE);
-
         ExFreePool(read);
-        DiskCacheLeave();
         return FALSE;
     }
 
     read->Irp = Irp;
     read->Completion = Completion;
     read->Key = key;
-    read->Outstanding = 1;
+
+    //
+    // One hold for every part there could be, and one more: the issuer gives
+    // a hold to each part it starts and drops what is left in one go, rather
+    // than counting each part up as it starts.
+    //
+    LONG holds = C_CAST(LONG, blocks) + 1;
+    read->Holds = holds;
+    KeInitializeSpinLock(&read->Lock);
+
     read->Status = STATUS_SUCCESS;
     read->Valid = Valid;
     read->SlotCount = blocks;
 
     ULONG issued = 0;
+    LONG refetch = 0;
 
     while (issued < span)
     {
@@ -1067,15 +1060,14 @@ BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_ST
                 BlorgDiskCacheIndexUnpin(&DiskCache.Index, read->Slots, blocks, FALSE);
 
                 ExFreePool(read);
-                DiskCacheLeave();
                 return FALSE;
             }
 
-            InterlockedOr(&read->Refetch, DISK_CACHE_READ_UNSTARTED);
+            refetch = DISK_CACHE_READ_UNSTARTED;
             break;
         }
 
-        read->Span += length;
+        holds--;
 
         if (DISK_CACHE_NO_SLOT != slot && issued < Valid)
         {
@@ -1092,14 +1084,14 @@ BOOLEAN BlorgDiskCacheRead(PIRP Irp, const DISK_CACHE_KEY* Key, const UNICODE_ST
 
     *Fetches = read->FetchCount;
 
-    DiskCacheReadSettle(read);
+    DiskCacheReadSettle(read, holds, STATUS_SUCCESS, refetch);
 
     return TRUE;
 }
 
 BOOLEAN BlorgDiskCacheLive(VOID)
 {
-    return 0 != ReadNoFence(&DiskCache.Live);
+    return 0 != ReadNoFence(&DiskCache.Index.Live);
 }
 
 //
@@ -1144,21 +1136,19 @@ static VOID DiskCacheFill(const DISK_CACHE_KEY* Key, const UCHAR* Source, ULONG6
             break;
         }
 
-        if (InterlockedAdd64(&DiskCache.FillBytes, DISK_CACHE_BLOCK_SIZE) > C_CAST(LONG64, DISK_CACHE_FILL_BACKLOG))
+        ULONG slot;
+        const DISK_CACHE_ADMIT admit = BlorgDiskCacheIndexReserve(&DiskCache.Index, &key, &slot);
+
+        if (DiskCacheOff == admit)
         {
-            DiskCacheUnchargeFill();
+            break;
+        }
+
+        if (DiskCacheBacklogged == admit)
+        {
             BLORGFS_STAT_ADD(DiskCacheDropped, DiskCacheBlocksLeft(key.Block, end, key.Size));
             break;
         }
-
-        if (!DiskCacheEnter())
-        {
-            DiskCacheUnchargeFill();
-            break;
-        }
-
-        ULONG slot;
-        const DISK_CACHE_ADMIT admit = BlorgDiskCacheIndexReserve(&DiskCache.Index, &key, &slot);
 
         if (DiskCacheReserved != admit)
         {
@@ -1171,8 +1161,6 @@ static VOID DiskCacheFill(const DISK_CACHE_KEY* Key, const UCHAR* Source, ULONG6
                 BLORGFS_STAT_INC(DiskCacheDropped);
             }
 
-            DiskCacheUnchargeFill();
-            DiskCacheLeave();
             continue;
         }
 
@@ -1192,10 +1180,8 @@ static VOID DiskCacheFill(const DISK_CACHE_KEY* Key, const UCHAR* Source, ULONG6
                 ExFreePool(fill);
             }
 
-            BlorgDiskCacheIndexCommit(&DiskCache.Index, slot, FALSE);
             BLORGFS_STAT_ADD(DiskCacheDropped, DiskCacheBlocksLeft(key.Block, end, key.Size));
-            DiskCacheUnchargeFill();
-            DiskCacheLeave();
+            BlorgDiskCacheIndexCommit(&DiskCache.Index, slot, FALSE);
             break;
         }
 

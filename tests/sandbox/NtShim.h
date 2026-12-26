@@ -574,6 +574,7 @@ PVOID MmGetSystemAddressForMdlSafe(PMDL Mdl, ULONG Priority);
 //
 #define MmGetMdlVirtualAddress(Mdl) ((Mdl)->Base)
 #define MmGetMdlByteOffset(Mdl) ((ULONG)((ULONG_PTR)(Mdl)->Base & (PAGE_SIZE - 1)))
+#define MmGetMdlByteCount(Mdl)  ((ULONG)(Mdl)->Length)
 
 //
 // Describes a slice of SourceMdl's pages without taking a second lock on

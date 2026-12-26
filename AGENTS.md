@@ -2001,8 +2001,10 @@ RAM.
   buffer can be changed by its own application mid-read. Copying from the
   MDL served wrong bytes to mapped readers; the guest's `mapped` step is
   the regression check.
-- **Teardown** clears `Live`, then waits for a busy count of reads, fills
-  and the fill worker to drain before closing the file (`BlorgDriverUnload`).
+- **Teardown** clears `Live` and waits for the index's last pin before
+  closing the file (`BlorgDriverUnload`). Every read and fill in flight pins
+  a slot and the fill worker is held for the same way, so the pins are the
+  count of work in flight and `Live` is decided under the same lock.
 
 ### Where it is tested
 

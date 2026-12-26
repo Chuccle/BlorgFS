@@ -77,9 +77,13 @@ VOID DiskCacheModelFailNext(UCHAR MajorFunction, NTSTATUS Status);
 //
 // While Hold is set, IRPs sent to the file are queued rather than
 // completed; DiskCacheModelCompleteHeld completes them in the order they
-// were sent and returns how many it completed.
+// were sent and returns how many it completed. DiskCacheModelCompleteOne
+// completes the oldest, so several threads can complete one each, and returns
+// FALSE if there is none.
 //
 VOID DiskCacheModelHold(BOOLEAN Hold);
+ULONG DiskCacheModelHeld(VOID);
+BOOLEAN DiskCacheModelCompleteOne(VOID);
 ULONG DiskCacheModelCompleteHeld(VOID);
 
 // IRPs of MajorFunction the file has been sent since the last reset.

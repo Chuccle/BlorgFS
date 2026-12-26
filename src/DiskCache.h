@@ -61,6 +61,13 @@
 #define DISK_CACHE_MAX_READ_BLOCKS 64
 
 //
+// Fetched blocks copied but not yet written, 32 MB of them, past which a
+// fetched block is not kept. A slow or busy disk then costs hit rate, not
+// memory.
+//
+#define DISK_CACHE_MAX_FILLS (32u << (20 - DISK_CACHE_BLOCK_SHIFT))
+
+//
 // Where the cache file lives unless the DiskCachePath registry value says
 // otherwise. ProgramData is on the system volume and always exists; the
 // BlorgFS directory under it is created with the file.
@@ -113,7 +120,15 @@ CHECK_PADDING_END(DISK_CACHE_SLOT, Reserved);
 // Which slot of the cache file holds which block (DiskCacheIndex.c). Slot i
 // is the file's bytes [i * DISK_CACHE_BLOCK_SIZE, (i + 1) * ...). Every
 // field is guarded by Lock, which is a spin lock because reads are served
-// and fills admitted from fetch completions at DISPATCH_LEVEL.
+// and fills admitted from fetch completions at DISPATCH_LEVEL. Live alone is
+// also read without it, to skip work that would be refused; whether the
+// cache is live is decided under it.
+//
+// Pins is the cache's work in flight, so teardown needs no count of its own:
+// each read pins the slots it is served from and each fill the slot it
+// writes, until the last thing it does with the cache. Lock is taken for
+// that anyway, which makes the count, and the test of Live that goes with
+// it, free of any interlocked operation.
 //
 typedef struct _DISK_CACHE_INDEX
 {
@@ -125,6 +140,11 @@ typedef struct _DISK_CACHE_INDEX
     ULONG HashMask;         // Heads are a power of two long
     ULONG Hand;             // Next slot the clock looks at for a victim
     ULONG GhostMask;        // Ghost sets are a power of two long
+    LONG Live;              // Nonzero while anything may be pinned or reserved
+    ULONG Pins;             // Every slot's pins, and one per BlorgDiskCacheIndexHold
+    ULONG Fills;            // Slots reserved and not yet committed, at most DISK_CACHE_MAX_FILLS
+    ULONG Reserved;         // explicit padding
+    KEVENT Idle;            // Set once the cache is not live and Pins is zero
 } DISK_CACHE_INDEX, * PDISK_CACHE_INDEX;
 
 CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Lock, Slots);
@@ -134,28 +154,48 @@ CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Ghosts, SlotCount);
 CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, SlotCount, HashMask);
 CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, HashMask, Hand);
 CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Hand, GhostMask);
-CHECK_PADDING_END(DISK_CACHE_INDEX, GhostMask);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, GhostMask, Live);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Live, Pins);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Pins, Fills);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Fills, Reserved);
+CHECK_PADDING_BETWEEN(DISK_CACHE_INDEX, Reserved, Idle);
+CHECK_PADDING_END(DISK_CACHE_INDEX, Idle);
 
 typedef enum _DISK_CACHE_ADMIT
 {
     DiskCacheReserved,    // A slot is reserved for the block: write it, then commit
     DiskCacheHeld,        // Already held or being filled; nothing to write
     DiskCacheFirstMiss,   // Not admitted until it is missed again
-    DiskCacheNoVictim     // Every slot in the clock's reach is pinned
+    DiskCacheNoVictim,    // Every slot in the clock's reach is pinned
+    DiskCacheBacklogged,  // DISK_CACHE_MAX_FILLS are waiting for their write
+    DiskCacheOff          // The cache is not live
 } DISK_CACHE_ADMIT;
 
 //
 // The index, which has no I/O of its own. Allocates the arrays for
 // SlotCount slots, or fails leaving Index empty; Cleanup frees them and
-// tolerates an empty index.
+// tolerates an empty index. Nothing is pinned or reserved until SetLive says
+// it may be, and nothing is again once it says not. Idle is set when what
+// was pinned by then has all been dropped; the arrays can go then, since a
+// caller that comes later is refused before it looks at them.
 //
 NTSTATUS BlorgDiskCacheIndexInitialize(PDISK_CACHE_INDEX Index, ULONG SlotCount);
+VOID BlorgDiskCacheIndexSetLive(PDISK_CACHE_INDEX Index, BOOLEAN Live);
 VOID BlorgDiskCacheIndexCleanup(PDISK_CACHE_INDEX Index);
+
+//
+// Counts work that has no slot of its own among the pins, and stops counting
+// it. Held only by a caller with something pinned already, so that teardown
+// cannot have finished; Live is not asked. <= DISPATCH_LEVEL.
+//
+VOID BlorgDiskCacheIndexHold(PDISK_CACHE_INDEX Index);
+VOID BlorgDiskCacheIndexRelease(PDISK_CACHE_INDEX Index);
 
 //
 // Pins every block Key names from Key->Block to LastBlock that is held,
 // writing its slot into Slots in order and DISK_CACHE_NO_SLOT for each one
-// that is not, and returns how many it pinned. A pinned slot is not reused
+// that is not, and returns how many it pinned. Zero, when the cache is not
+// live, leaves Slots as it was. A pinned slot is not reused
 // until unpinned, so its bytes stay Key's while a read is in flight against
 // them. Unpin drops the pin of every slot in Slots, skipping
 // DISK_CACHE_NO_SLOT, under one acquisition of the lock: a read unpins all
@@ -181,7 +221,8 @@ ULONG BlorgDiskCacheIndexPlanRead(PDISK_CACHE_INDEX Index, PULONG Slots, ULONG C
 //
 // Reserves a slot to fill with Key's block, pinned, unless the block is
 // already held, has not been missed before (second-miss admission: a block
-// read once costs no write), or no slot is free of pins. The fill ends with
+// read once costs no write), no slot is free of pins, or too many fills are
+// waiting for their write. The fill ends with
 // Commit, which makes the slot servable if Written and frees it otherwise,
 // and drops the pin. <= DISPATCH_LEVEL.
 //
