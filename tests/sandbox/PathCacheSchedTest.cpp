@@ -665,7 +665,8 @@ void ListingBudgetSetup(void* Parameter)
     ShimReset();
     BlorgPathCacheInit();
 
-    proof->Listing = BuildSyntheticListing(36000, 0, 250);
+    proof->Listing = BuildSyntheticListing(1, 0);
+    proof->Listing->Bytes = 20 * 1024 * 1024;
 
     KmSchedSpawn(ListingBudgetFirstThread, proof);
     KmSchedSpawn(ListingBudgetSecondThread, proof);
