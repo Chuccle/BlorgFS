@@ -1154,9 +1154,11 @@ dt nt!_VPB <vpb>                -> Flags 1 (VPB_MOUNTED), ReferenceCount 0
 x BlorgFS!HttpActiveRequests    -> 0n1     (standing reference, never released)
 ```
 
-Both drain gates still reading their initial standing reference of 1 proves
-`BlorgDriverUnload` **was never entered** — each drain releases that reference as
-its first action. That rules out the two unbounded `KeWaitForSingleObject`
+Both drain gates still reading their initial standing reference of 1 (they
+were then counts that started at 1; the request gate is now `HttpRequests`,
+whose `Open` says the same) proves `BlorgDriverUnload` **was never
+entered** — each drain releases that reference as its first action. That
+rules out the two unbounded `KeWaitForSingleObject`
 drains in `Client.c`, which is the intuitive suspect and the
 wrong ones.
 
