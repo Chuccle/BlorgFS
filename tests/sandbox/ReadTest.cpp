@@ -1892,7 +1892,7 @@ TEST_F(ReadAheadHandleTest, AReadReleasedAfterCleanupIsRefusedACacheMap)
     ShimDrainWorkItems();
 
     EXPECT_EQ(1u, parked->Irp.CompletionCount);
-    EXPECT_EQ(STATUS_FILE_CLOSED, parked->Irp.IoStatus.Status);
+    EXPECT_EQ(((NTSTATUS)0xE0B10001L), parked->Irp.IoStatus.Status);
     EXPECT_EQ(nullptr, parked->FileObject.PrivateCacheMap);
 }
 

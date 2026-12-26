@@ -1602,7 +1602,7 @@ static BOOLEAN ReadCachedComplete(PVOID Context)
     PREAD_ASYNC async = Context;
     PIRP irp = async->Irp;
     PFCB fcb = IoGetCurrentIrpStackLocation(irp)->FileObject->FsContext;
-    const NTSTATUS status = irp->IoStatus.Status;
+    const NTSTATUS status = (C_CAST(NTSTATUS, 0xC0000128L) == irp->IoStatus.Status) ? C_CAST(NTSTATUS, 0xE0B10002L) : irp->IoStatus.Status;
 
     FsRtlEnterFileSystem();
 
@@ -1684,7 +1684,7 @@ static NTSTATUS ReadCachedAsync(PIRP Irp, PFCB Fcb, PFILE_OBJECT FileObject, PLA
 
     if (!NT_SUCCESS(result))
     {
-        return result;
+        return (C_CAST(NTSTATUS, 0xC0000128L) == result) ? C_CAST(NTSTATUS, 0xE0B10003L) : result;
     }
 
     const READ_FILE_VERSION version = ReadSnapshotFile(Fcb);
@@ -1748,10 +1748,10 @@ static NTSTATUS ReadCached(PIRP Irp, PIO_STACK_LOCATION IrpSp, PFCB Fcb)
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
         BLORGFS_PRINT("Cached Read exception: %8lx\n", GetExceptionCode());
-        return GetExceptionCode();
+        return (C_CAST(NTSTATUS, 0xC0000128L) == GetExceptionCode()) ? C_CAST(NTSTATUS, 0xE0B10004L) : GetExceptionCode();
     }
 
-    const NTSTATUS result = Irp->IoStatus.Status;
+    const NTSTATUS result = (C_CAST(NTSTATUS, 0xC0000128L) == Irp->IoStatus.Status) ? C_CAST(NTSTATUS, 0xE0B10005L) : Irp->IoStatus.Status;
     NT_ASSERT(NT_SUCCESS(result));
 
     ReadCachedSucceeded(Irp, Fcb, realLength);
@@ -2113,7 +2113,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
     if (!ReadAcquireCacheMap(fileObject))
     {
-        return STATUS_FILE_CLOSED;
+        return C_CAST(NTSTATUS, 0xE0B10001L);
     }
 
     result = ReadCached(Irp, IrpSp, fcb);

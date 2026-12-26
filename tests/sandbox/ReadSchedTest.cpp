@@ -409,7 +409,7 @@ void CloseTeardown(void* Parameter)
             const NTSTATUS status = reads[i]->Irp.IoStatus.Status;
 
             proof->Wrong += 1 != reads[i]->Irp.CompletionCount ||
-                (STATUS_SUCCESS != status && STATUS_FILE_CLOSED != status);
+                (STATUS_SUCCESS != status && ((NTSTATUS)0xE0B10001L) != status);
         }
 
         served = (STATUS_SUCCESS == proof->Read.Irp.IoStatus.Status);
