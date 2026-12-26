@@ -81,7 +81,7 @@ jobs:
       run: nuget restore ${{ env.SOLUTION_NAME }} -PackagesDirectory ".\packages"
 
     - name: Build driver
-      run: msbuild ${{ env.SOLUTION_NAME }} /p:Configuration=${{ matrix.config }} /p:Platform=${{ matrix.platform }} /bl
+      run: msbuild ${{ env.SOLUTION_NAME }} /m /p:UseMultiToolTask=true /p:EnforceProcessCountAcrossBuilds=true /p:Configuration=${{ matrix.config }} /p:Platform=${{ matrix.platform }} /bl
 
     - name: Check driver signature
       if: matrix.config == 'Release'
