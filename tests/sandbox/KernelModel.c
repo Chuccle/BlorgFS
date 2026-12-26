@@ -601,6 +601,25 @@ void KmReleaseLockId(int Id)
     LeaveCriticalSection(&OrderCs);
 }
 
+void KmReleaseSpinLocksIn(const void* Block, size_t Size)
+{
+    if (!LockIdRecycling)
+    {
+        return;
+    }
+
+    const uintptr_t start = (uintptr_t)Block;
+    const long minted = (NextLockId < KM_MAX_LOCKS) ? NextLockId : KM_MAX_LOCKS - 1;
+
+    for (int id = 1; id <= minted; ++id)
+    {
+        if (SpinLocks[id] && (uintptr_t)SpinLocks[id] - start < Size)
+        {
+            KmReleaseLockId(id);
+        }
+    }
+}
+
 //
 // Re-initialising a lock keeps its id, with the edges and name the id had
 // cleared, whether or not ids are being recycled. The lock is the same

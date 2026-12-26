@@ -317,6 +317,31 @@ TEST_F(KernelModelTest, RecycledLockIdWithManyPartnersStartsWithNoOrderEdges)
 }
 
 //
+// A freed block's spin locks give their ids back wherever the next block
+// lands. The quarantine keeps this one's address from being used again.
+//
+TEST_F(KernelModelTest, FreeingABlockReleasesItsSpinLockIds)
+{
+    KmSetLockIdRecycling(1);
+
+    KSPIN_LOCK* first = (KSPIN_LOCK*)ExAllocatePoolZero(NonPagedPoolNx, sizeof(KSPIN_LOCK), 'kcoL');
+    KeInitializeSpinLock(first);
+    const int id = first->Id;
+
+    ExFreePool(first);
+
+    KSPIN_LOCK* second = (KSPIN_LOCK*)ExAllocatePoolZero(NonPagedPoolNx, sizeof(KSPIN_LOCK), 'kcoL');
+    KeInitializeSpinLock(second);
+
+    EXPECT_NE(first, second);
+    EXPECT_EQ(id, second->Id);
+
+    ExFreePool(second);
+
+    KmSetLockIdRecycling(0);
+}
+
+//
 // Re-initialising a lock keeps its id even with recycling off, and drops
 // the edges the id had. A fixture that re-initialises the path cache's 512
 // bucket locks per test otherwise mints 512 ids a test once an exploration

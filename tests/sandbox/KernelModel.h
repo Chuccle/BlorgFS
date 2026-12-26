@@ -205,6 +205,13 @@ int KmAllocateLockId(void);
 void KmReleaseLockId(int Id);
 
 //
+// The same for each spin lock in a block being freed. Nothing in the kernel
+// destroys a spin lock, so its id would otherwise come back only if the heap
+// handed the same address out again.
+//
+void KmReleaseSpinLocksIn(const void* Block, size_t Size);
+
+//
 // The id for a lock being initialised: Id itself, with its edges cleared,
 // when the lock is being re-initialised and already holds one, otherwise
 // a new one from KmAllocateLockId.

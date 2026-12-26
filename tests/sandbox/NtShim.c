@@ -328,6 +328,8 @@ VOID ExFreePool(PVOID P)
             "pool block overrun past %zu bytes (tag %.4s)", header->Size, (const char*)&header->Tag);
     }
 
+    KmReleaseSpinLocksIn(P, header->Size);
+
     memset(P, 0xDD, header->Size);
     header->FrontGuard = 0;
 
