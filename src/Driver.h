@@ -148,7 +148,6 @@ extern struct GLOBAL
     PSTR RemoteHostSniAnsi;
 
     CACHE_MANAGER_CALLBACKS CacheManagerCallbacks;
-    PVOID LazyWriteThread;
 
     ULONG ReadAheadGranularity;
 

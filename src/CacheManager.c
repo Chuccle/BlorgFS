@@ -10,12 +10,6 @@ BOOLEAN BlorgAcquireNodeForLazyWrite(PVOID Context, BOOLEAN Wait)
 
     NT_ASSERT(BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(Context));
     NT_ASSERT(NULL != PsGetCurrentThread());
-    NT_ASSERT(NULL == C_CAST(PFCB, Context)->LazyWriteThread);
-
-    C_CAST(PFCB, Context)->LazyWriteThread = PsGetCurrentThread();
-
-    InterlockedCompareExchangePointer(&global.LazyWriteThread, PsGetCurrentThread(), NULL);
-
     NT_ASSERT(NULL == IoGetTopLevelIrp());
 
     IoSetTopLevelIrp(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP));
@@ -28,9 +22,6 @@ VOID BlorgReleaseNodeFromLazyWrite(PVOID Context)
 {
     NT_ASSERT(BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(Context));
     NT_ASSERT(NULL != PsGetCurrentThread());
-    NT_ASSERT(PsGetCurrentThread() == C_CAST(PFCB, Context)->LazyWriteThread);
-
-    C_CAST(PFCB, Context)->LazyWriteThread = NULL;
 
     ExReleaseResourceLite(C_CAST(PFCB, Context)->Header.PagingIoResource);
 

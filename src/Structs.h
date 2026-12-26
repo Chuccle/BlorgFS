@@ -333,7 +333,6 @@ typedef struct _FCB BLORGFS_COMMON_CONTEXT_BASE
 {
     BLORGFS_COMMON_CONTEXT_MEMBER
     FILE_LOCK       FileLock;
-    PVOID           LazyWriteThread;
 
     PATH_CACHE_TICKET MetaTicket;
 
@@ -373,8 +372,7 @@ CHECK_PADDING_BETWEEN(FCB, LastModifiedTime, RefCount);
 CHECK_PADDING_BETWEEN(FCB, RefCount, OnReapList);
 CHECK_PADDING_BETWEEN(FCB, OnReapList, TableBucketIndex);
 CHECK_PADDING_BETWEEN(FCB, TableBucketIndex, FileLock);
-CHECK_PADDING_BETWEEN(FCB, FileLock, LazyWriteThread);
-CHECK_PADDING_BETWEEN(FCB, LazyWriteThread, MetaTicket);
+CHECK_PADDING_BETWEEN(FCB, FileLock, MetaTicket);
 CHECK_PADDING_BETWEEN(FCB, MetaTicket, Streams);
 CHECK_PADDING_BETWEEN(FCB, Streams, ReadAheadFetchedBytes);
 CHECK_PADDING_BETWEEN(FCB, ReadAheadFetchedBytes, ReadAheadConsumedBytes);
