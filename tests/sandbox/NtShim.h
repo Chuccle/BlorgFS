@@ -399,6 +399,7 @@ PVOID MmGetSystemAddressForMdlSafe(PMDL Mdl, ULONG Priority);
 
 #define MmGetMdlVirtualAddress(Mdl) ((Mdl)->Base)
 #define MmGetMdlByteOffset(Mdl) ((ULONG)((ULONG_PTR)(Mdl)->Base & (PAGE_SIZE - 1)))
+#define MmGetMdlByteCount(Mdl)  ((ULONG)(Mdl)->Length)
 
 VOID IoBuildPartialMdl(PMDL SourceMdl, PMDL TargetMdl, PVOID VirtualAddress, ULONG Length);
 
