@@ -475,6 +475,25 @@ void KmReleaseLockId(int Id)
     LeaveCriticalSection(&OrderCs);
 }
 
+void KmReleaseLocksIn(const void* Block, size_t Size)
+{
+    if (!LockIdRecycling)
+    {
+        return;
+    }
+
+    const uintptr_t start = (uintptr_t)Block;
+    const long minted = (NextLockId < KM_MAX_LOCKS) ? NextLockId : KM_MAX_LOCKS - 1;
+
+    for (int id = 1; id <= minted; ++id)
+    {
+        if (Locks[id] && (uintptr_t)Locks[id] - start < Size)
+        {
+            KmReleaseLockId(id);
+        }
+    }
+}
+
 int KmRenewLockId(const void* Lock, int Id)
 {
     if (Id <= 0)

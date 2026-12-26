@@ -250,6 +250,41 @@ TEST_F(KernelModelTest, RecycledLockIdWithManyPartnersStartsWithNoOrderEdges)
     KmSetLockIdRecycling(0);
 }
 
+TEST_F(KernelModelTest, FreeingABlockReleasesItsLockIds)
+{
+    KmSetLockIdRecycling(1);
+
+    KSPIN_LOCK* first = (KSPIN_LOCK*)ExAllocatePoolZero(NonPagedPoolNx, sizeof(KSPIN_LOCK), 'kcoL');
+    KeInitializeSpinLock(first);
+    const int id = first->Id;
+
+    ExFreePool(first);
+
+    KSPIN_LOCK* second = (KSPIN_LOCK*)ExAllocatePoolZero(NonPagedPoolNx, sizeof(KSPIN_LOCK), 'kcoL');
+    KeInitializeSpinLock(second);
+
+    EXPECT_NE(first, second);
+    EXPECT_EQ(id, second->Id);
+
+    ExFreePool(second);
+
+    EX_PUSH_LOCK* third = (EX_PUSH_LOCK*)ExAllocatePoolZero(PagedPool, sizeof(EX_PUSH_LOCK), 'kcoL');
+    ExInitializePushLock(third);
+
+    EXPECT_EQ(id, third->Id);
+
+    ExFreePool(third);
+
+    EX_PUSH_LOCK* fourth = (EX_PUSH_LOCK*)ExAllocatePoolZero(PagedPool, sizeof(EX_PUSH_LOCK), 'kcoL');
+    ExInitializePushLock(fourth);
+
+    EXPECT_EQ(id, fourth->Id);
+
+    ExFreePool(fourth);
+
+    KmSetLockIdRecycling(0);
+}
+
 TEST_F(KernelModelTest, ReinitialisingALockKeepsItsIdWithRecyclingOff)
 {
     KmSetLockIdRecycling(0);
