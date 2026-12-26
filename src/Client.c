@@ -29,34 +29,40 @@
 
 #define HTTP_CONNECT_ATTEMPTS 4u
 
-static volatile LONG HttpActiveRequests = 1;
-static KEVENT HttpDrainEvent;
+// Not EX_RUNDOWN_REF: its release is <= APC_LEVEL, and HttpFreeContext runs at
+// DISPATCH_LEVEL.
+static struct
+{
+    KSPIN_LOCK Lock;
+    ULONG Active;
+    BOOLEAN Open;
+} HttpRequests;
 
 static BOOLEAN HttpAcquireActive(VOID)
 {
-    LONG current = ReadNoFence(&HttpActiveRequests);
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&HttpRequests.Lock, &oldIrql);
 
-    while (0 != current)
+    const BOOLEAN open = HttpRequests.Open;
+
+    if (open)
     {
-        LONG previous = InterlockedCompareExchange(&HttpActiveRequests, current + 1, current);
-
-        if (previous == current)
-        {
-            return TRUE;
-        }
-
-        current = previous;
+        HttpRequests.Active++;
     }
 
-    return FALSE;
+    KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
+
+    return open;
 }
 
 static VOID HttpReleaseActive(VOID)
 {
-    if (0 == InterlockedDecrement(&HttpActiveRequests))
-    {
-        KeSetEvent(&HttpDrainEvent, IO_NO_INCREMENT, FALSE);
-    }
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&HttpRequests.Lock, &oldIrql);
+
+    HttpRequests.Active--;
+
+    KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
 }
 
 // Every sum with a length from the wire goes through this.
@@ -2681,16 +2687,32 @@ VOID BlorgFreeHttpAddrInfo(PADDRINFOEXW AddrInfo)
 
 NTSTATUS BlorgInitialiseHttpClient(VOID)
 {
-    KeInitializeEvent(&HttpDrainEvent, NotificationEvent, FALSE);
+    KeInitializeSpinLock(&HttpRequests.Lock);
+    HttpRequests.Active = 0;
+    HttpRequests.Open = TRUE;
 
     return BlorgInitialiseWskClient();
 }
 
+// Before the device objects go: a request in flight may still queue a work item
+// on one.
 VOID BlorgDrainHttpClient(VOID)
 {
-    HttpReleaseActive();
+    LARGE_INTEGER interval = { .QuadPart = -10LL * 10 * 1000 };
+    KIRQL oldIrql;
 
-    KeWaitForSingleObject(&HttpDrainEvent, Executive, KernelMode, FALSE, NULL);
+    KeAcquireSpinLock(&HttpRequests.Lock, &oldIrql);
+
+    HttpRequests.Open = FALSE;
+
+    while (0 != HttpRequests.Active)
+    {
+        KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
+        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        KeAcquireSpinLock(&HttpRequests.Lock, &oldIrql);
+    }
+
+    KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
 }
 
 VOID BlorgCleanupHttpClient(VOID)
