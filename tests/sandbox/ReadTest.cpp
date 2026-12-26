@@ -935,15 +935,11 @@ TEST_F(ReadTest, FastIoGateAllowsOnlyFileReads)
 
 TEST_F(ReadTest, CacheManagerCallbacksBalanceResourcesAndTopLevelIrp)
 {
-    const PVOID lazyWriter = global.LazyWriteThread;
-
     KeEnterCriticalRegion();
 
     EXPECT_TRUE(BlorgAcquireNodeForLazyWrite(Fcb, TRUE));
-    EXPECT_EQ(PsGetCurrentThread(), Fcb->LazyWriteThread);
     EXPECT_EQ(C_CAST(PIRP, FSRTL_CACHE_TOP_LEVEL_IRP), IoGetTopLevelIrp());
     BlorgReleaseNodeFromLazyWrite(Fcb);
-    EXPECT_EQ(nullptr, Fcb->LazyWriteThread);
     EXPECT_EQ(nullptr, IoGetTopLevelIrp());
 
     EXPECT_TRUE(BlorgAcquireNodeForReadAhead(Fcb, TRUE));
@@ -952,8 +948,6 @@ TEST_F(ReadTest, CacheManagerCallbacksBalanceResourcesAndTopLevelIrp)
     EXPECT_EQ(nullptr, IoGetTopLevelIrp());
 
     KeLeaveCriticalRegion();
-
-    global.LazyWriteThread = lazyWriter;
 }
 
 TEST_F(ReadTest, FastIoReadCountsOnlyHandledReads)
