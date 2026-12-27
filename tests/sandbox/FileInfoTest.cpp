@@ -1,15 +1,4 @@
-﻿//
-// Coverage for the real FileInfo.c and VolumeInfo.c: every FILE_XXX_INFORMATION
-// and FILE_FS_XXX_INFORMATION class the driver fills from the in-memory
-// FCB/DCB or reports statically, plus the dispatch-entry device-type
-// routing and buffer-size validation shared across them, and Security.c's
-// answer to a security query. Both files were
-// previously 0% -- unlike Create.c/Read.c, neither touches the network,
-// or the cache manager, so these tests build a bare FCB/DCB
-// and drive the real dispatch entry points directly.
-//
-
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 #include <cwchar>
 #include <memory>
@@ -40,13 +29,6 @@ protected:
         memset(&DiskDevice, 0, sizeof(DiskDevice));
         DiskDevice.DeviceType = FILE_DEVICE_DISK;
 
-        //
-        // Arbitrary and deliberately not any real FILE_* characteristic:
-        // VolumeInfoQuery copies this field through
-        // verbatim, so the assertion is a round trip, and a recognisable
-        // sentinel makes that intent obvious where a mirrored real
-        // constant would look like a second definition free to drift.
-        //
         DiskDevice.Characteristics = 0x5AA5;
         global.DiskDeviceObject = &DiskDevice;
 
@@ -87,12 +69,6 @@ protected:
         return name;
     }
 
-    //
-    // One real QUERY_INFORMATION/QUERY_VOLUME_INFORMATION IRP. SystemBuffer
-    // points straight at a caller-owned byte array (METHOD_BUFFERED-style,
-    // matching how the real I/O manager hands these down) rather than
-    // going through an MDL.
-    //
     struct QueryRequest
     {
         FILE_OBJECT FileObject;
@@ -100,13 +76,6 @@ protected:
         IRP Irp;
     };
 
-    //
-    // Heap-stable and owned by the fixture (never returned by value): the
-    // IRP and stack location self-reference &FileObject, and a struct
-    // holding pointers into its own members goes stale the moment it is
-    // copied -- NRVO eliding that copy is an optimisation the compiler is
-    // free to skip, not a guarantee, and this Debug build does skip it.
-    //
     QueryRequest* PrepareFileQuery(PVOID context, FILE_INFORMATION_CLASS infoClass,
         PVOID buffer, ULONG length)
     {
@@ -144,10 +113,6 @@ protected:
         return req;
     }
 
-    //
-    // IRP_MJ_QUERY_SECURITY is always neither I/O, so the descriptor goes
-    // to Irp->UserBuffer.
-    //
     QueryRequest* PrepareSecurityQuery(PVOID buffer, ULONG length)
     {
         Requests.push_back(std::make_unique<QueryRequest>());
@@ -172,10 +137,6 @@ protected:
     std::vector<std::unique_ptr<QueryRequest>> Requests;
     DEVICE_OBJECT DiskDevice{};
 };
-
-///////////////////////////////////////////////////////////////////////////
-// BlorgQueryInformation / FileInfoQuery
-///////////////////////////////////////////////////////////////////////////
 
 TEST_F(FileInfoTest, PositionInformationReportsCurrentByteOffset)
 {
@@ -257,11 +218,6 @@ TEST_F(FileInfoTest, StandardInformationReportsSizeAndDirectoryFlag)
     EXPECT_TRUE(dirBuffer.Directory);
 }
 
-//
-// The root is a directory of its own kind, and every other class tests for
-// "not a file" to say so. FileAllInformation already reports the root as a
-// directory, so a standard query answering otherwise contradicts it.
-//
 TEST_F(FileInfoTest, StandardInformationReportsTheRootAsADirectory)
 {
     PDCB root = nullptr;
@@ -306,19 +262,6 @@ TEST_F(FileInfoTest, NetworkOpenInformationReportsTimesAndSize)
     EXPECT_EQ((LONGLONG)kFileSize, buffer.EndOfFile.QuadPart);
 }
 
-//
-// The existing size assertions above cannot catch a class reading the wrong
-// field, because BlorgCreateFCB sets FileSize and AllocationSize equal, so
-// both answers look right. This one drives them apart first.
-//
-// FileNetworkOpenInformation filled EndOfFile from AllocationSize, so it
-// and FileStandardInformation could report a different end-of-file for the
-// same file the moment the two stopped agreeing -- and it is
-// FileNetworkOpenInformation that the loader and Explorer take as the fast
-// path, so it is the one whose answer gets acted on. Both classes are
-// queried here against the same FCB, and the assertion is that they agree
-// with each other and with FileSize.
-//
 TEST_F(FileInfoTest, EndOfFileComesFromFileSizeNotAllocationSize)
 {
     const LONGLONG allocation = (LONGLONG)kFileSize * 4;
@@ -358,12 +301,6 @@ TEST_F(FileInfoTest, AllInformationSucceedsWhenTheNameFits)
     EXPECT_EQ(0, memcmp(buffer->NameInformation.FileName, Fcb->FullPath.Buffer, Fcb->FullPath.Length));
 }
 
-//
-// A buffer that fits FILE_ALL_INFORMATION's fixed part but not the whole
-// name must still report the fixed fields and the true name length,
-// truncating only the copied name bytes -- the caller's contract for
-// BUFFER_OVERFLOW on a variable-length trailer.
-//
 TEST_F(FileInfoTest, AllInformationOverflowsWhenTheNameDoesNotFitButFillsTheFixedPart)
 {
     ULONG baseLength = FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName);
@@ -442,10 +379,6 @@ TEST_F(FileInfoTest, SetInformationIsAlwaysUnsupported)
         << "the volume is read-only -- SetInformation has no implemented branch";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// BlorgQueryVolumeInformation / VolumeInfoQuery
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(FileInfoTest, FsVolumeInformationReportsLabelAndSerial)
 {
     unsigned char storage[64] = {};
@@ -455,11 +388,6 @@ TEST_F(FileInfoTest, FsVolumeInformationReportsLabelAndSerial)
     ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
     EXPECT_EQ(0x12345678u, buffer->VolumeSerialNumber);
 
-    //
-    // The length is pinned before it is used as the memcmp bound: a driver
-    // that reported 0 (or a prefix) would otherwise make the name check
-    // compare nothing and pass regardless of what was written.
-    //
     ASSERT_EQ(sizeof(L"BLORGDRIVE") - sizeof(WCHAR), buffer->VolumeLabelLength);
     EXPECT_EQ(0, memcmp(buffer->VolumeLabel, L"BLORGDRIVE", buffer->VolumeLabelLength));
 }
@@ -512,24 +440,10 @@ TEST_F(FileInfoTest, FsAttributeInformationReportsReadOnlyAndName)
     ASSERT_EQ(STATUS_SUCCESS, BlorgQueryVolumeInformation(Volume, &req->Irp));
     EXPECT_TRUE(BooleanFlagOn(buffer->FileSystemAttributes, FILE_READ_ONLY_VOLUME));
 
-    //
-    // Pinned for the same reason as the volume label above: the length is
-    // driver-reported, so using it as the memcmp bound lets an empty name
-    // pass the comparison it exists to make.
-    //
     ASSERT_EQ(sizeof(L"BLORGFS") - sizeof(WCHAR), buffer->FileSystemNameLength);
     EXPECT_EQ(0, memcmp(buffer->FileSystemName, L"BLORGFS", buffer->FileSystemNameLength));
 }
 
-//
-// The volume must not claim a case sensitivity it does not have. Every name
-// comparison in this driver is case-insensitive, and
-// FileCaseSensitiveInformation (CaseSensitiveInformationReportsNoFlags,
-// above) already says so -- the attribute flag was the one place that said
-// otherwise, which left the two query classes contradicting each other. An
-// application that believes the flag and stops normalizing case gets silent
-// aliasing: two names it treats as distinct open the same file.
-//
 TEST_F(FileInfoTest, FsAttributeInformationDoesNotClaimCaseSensitiveSearch)
 {
     unsigned char storage[64] = {};
@@ -560,12 +474,6 @@ TEST_F(FileInfoTest, FsAttributeInformationTooSmallForNameOverflows)
 
 TEST_F(FileInfoTest, FsFullSizeInformationReportsZeroedCapacity)
 {
-    //
-    // Every field is poisoned before the call so a handler that leaves the
-    // buffer untouched -- or fills only part of it -- cannot pass under the
-    // zero-initialized default. The volume fronts a backend with no size
-    // concept, so "unknown" must be explicit zeros, not residue.
-    //
     FILE_FS_FULL_SIZE_INFORMATION buffer;
     memset(&buffer, 0xFF, sizeof(buffer));
     QueryRequest* req = PrepareVolumeQuery(FileFsFullSizeInformation, &buffer, sizeof(buffer));
@@ -635,10 +543,6 @@ TEST_F(FileInfoTest, SetVolumeInformationIsAlwaysUnsupported)
         << "the volume is read-only -- FILE_READ_ONLY_VOLUME is reported honestly";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// BlorgQuerySecurity / SecurityQueryVolume
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(FileInfoTest, SecurityQueryReturnsTheDescriptorItsBufferHolds)
 {
     unsigned char buffer[64] = {};
@@ -651,12 +555,6 @@ TEST_F(FileInfoTest, SecurityQueryReturnsTheDescriptorItsBufferHolds)
     ShimSetSecurityDescriptorLength(0);
 }
 
-//
-// A buffer too small for the descriptor is a warning carrying the length
-// needed, not an error: the I/O manager drops Information on an error, and
-// a caller sizing its buffer from the first query would have nothing to
-// retry with.
-//
 TEST_F(FileInfoTest, SecurityQueryTooSmallBufferReportsTheLengthNeeded)
 {
     unsigned char buffer[16] = {};
@@ -670,14 +568,6 @@ TEST_F(FileInfoTest, SecurityQueryTooSmallBufferReportsTheLengthNeeded)
     ShimSetSecurityDescriptorLength(0);
 }
 
-//
-// GetDiskFreeSpace and its callers take the cluster size as
-// SectorsPerAllocationUnit * BytesPerSector and divide by it. Every size
-// class reported both as zero, so a caller asking how many clusters a file
-// needs divided by zero. The zeroed-capacity tests above pin each field;
-// this one pins what a caller computes from each class, and that the
-// sector matches the one IOCTL_DISK_GET_DRIVE_GEOMETRY reports.
-//
 TEST_F(FileInfoTest, EverySizeClassReportsAPageSizedClusterOfDiskSectors)
 {
     FILE_FS_SIZE_INFORMATION size;
@@ -701,4 +591,4 @@ TEST_F(FileInfoTest, EverySizeClassReportsAPageSizedClusterOfDiskSectors)
     EXPECT_EQ(static_cast<ULONG>(PAGE_SIZE), fullSizeEx.SectorsPerAllocationUnit * fullSizeEx.BytesPerSector);
 }
 
-} // namespace
+}

@@ -1,46 +1,16 @@
-// Mutation fuzzer for the wire-data parsers in Tls.c -- these are the
-// functions that process bytes a malicious/compromised server controls,
-// so this is the actual attack surface, not the AEAD/HKDF math (which
-// only ever sees data this driver already trusts or has derived itself).
-// Seeds are real bytes captured from a live handshake (TlsHandshakeTest's
-// DumpSeed calls), mutated here rather than starting from synthetic
-// buffers -- a mutated-valid seed explores nearby malformed variants far
-// faster than a fuzzer stumbling onto validity from scratch.
-//
-// Built with /fsanitize=address (see TlsFuzzTest.vcxproj) specifically so
-// an out-of-bounds read that doesn't happen to crash (reads adjacent
-// heap data instead of unmapped memory) still gets caught -- that's the
-// class of bug a plain "did it crash" pass/fail check would miss
-// entirely, and it's exactly the class "never roll your own crypto" is
-// most worried about in hand-written parsers.
-
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include "..\..\src\Tls.h"
 
-// Resolves a path under <repo root>\tests\FuzzSeeds\, with repo root found
-// by walking up from this exe's own path until a directory containing
-// BlorgFS.sln turns up -- not any machine- or session-specific location,
-// and not a hardcoded directory-depth guess either: MSBuild's actual
-// output directory for a project built as part of the .sln (the normal
-// way to build this) is the solution root's x64\<Config>\, not a
-// project-nested TlsFuzzTest\x64\<Config>\, so a fixed "N components up"
-// count silently breaks depending on how the exe happened to be built.
-//
-// The seed corpus lives under tests\, next to the projects that consume
-// it. Resolving to <repo root>\FuzzSeeds instead pointed at a directory
-// that does not exist, every target silently skipped, and the suite
-// reported total success while fuzzing nothing -- which is why a missing
-// seed is now fatal (see LoadSeedOrDie) rather than a skip.
 static void GetFuzzSeedPath(char* outPath, size_t outSize, const char* name)
 {
     char dir[MAX_PATH];
     GetModuleFileNameA(NULL, dir, MAX_PATH);
 
     char* lastSlash = strrchr(dir, '\\');
-    if (lastSlash) *lastSlash = '\0'; // drop the exe filename itself
+    if (lastSlash) *lastSlash = '\0';
 
     for (int levels = 0; levels < 10; levels++)
     {
@@ -92,13 +62,6 @@ static unsigned char* LoadSeed(const char* name, unsigned long* lenOut)
     return buf;
 }
 
-//
-// A missing seed must be fatal rather than a silent skip. The banner at
-// the end of main claims every parser survived its iterations; a target
-// whose seed failed to load ran nothing at all, and an exe launched
-// outside the repo layout -- where GetFuzzSeedPath's walk finds no .sln --
-// would otherwise report total success while fuzzing nothing.
-//
 static unsigned char* LoadSeedOrDie(const char* name, unsigned long* lenOut)
 {
     unsigned char* seed = LoadSeed(name, lenOut);
@@ -112,11 +75,6 @@ static unsigned char* LoadSeedOrDie(const char* name, unsigned long* lenOut)
     return seed;
 }
 
-// A generous over-allocation for the mutated copy: several targets
-// (Certificate message parsing) legitimately grow the effective length
-// via a corrupted length FIELD even though the underlying buffer doesn't
-// grow -- callers pass the real (possibly truncated/extended) length
-// separately, this is just backing storage.
 #define FUZZ_BUF_CAP 4096
 
 typedef struct _FUZZ_RNG
@@ -126,42 +84,29 @@ typedef struct _FUZZ_RNG
 
 static unsigned int FuzzRand(FUZZ_RNG* Rng)
 {
-    // xorshift32 -- fast, deterministic given a seed, no CRT rand() state
-    // to worry about across threads (there's only one thread here, but
-    // this is simpler to reason about regardless).
     Rng->State ^= Rng->State << 13;
     Rng->State ^= Rng->State >> 17;
     Rng->State ^= Rng->State << 5;
     return Rng->State;
 }
 
-// Copies Seed into Buf (zero-padded/truncated to a randomized length
-// near the seed's own length) and flips a handful of random bytes --
-// this explores "almost valid" malformed inputs: truncated fields,
-// corrupted length bytes, flipped tag bytes, off-by-one boundaries.
 static unsigned long Mutate(FUZZ_RNG* Rng, const unsigned char* seed, unsigned long seedLen, unsigned char* buf)
 {
-    // Bias toward lengths near the real seed length (truncation and
-    // small extension are the most interesting cases for a TLV parser),
-    // but occasionally go wild to also exercise "wildly wrong length".
     unsigned long len;
     unsigned int roll = FuzzRand(Rng) % 100;
 
     if (roll < 60)
     {
-        // near seedLen: -8..+8
         int delta = C_CAST(int, FuzzRand(Rng) % 17) - 8;
         long candidate = C_CAST(long, seedLen) + delta;
         len = (candidate < 0) ? 0 : C_CAST(unsigned long, candidate);
     }
     else if (roll < 90)
     {
-        // small buffer: 0..seedLen
         len = FuzzRand(Rng) % (seedLen + 1);
     }
     else
     {
-        // wildly different: 0..FUZZ_BUF_CAP
         len = FuzzRand(Rng) % FUZZ_BUF_CAP;
     }
 
@@ -193,7 +138,6 @@ int main()
 
     FUZZ_RNG rng = { 0xC0FFEE01 };
 
-    // --- Target: BlorgTlsParseServerHello ---
     {
         unsigned long realLen;
         unsigned char* seed = LoadSeedOrDie("server_hello_body", &realLen);
@@ -207,9 +151,6 @@ int main()
             unsigned char randomOut[TLS_HANDSHAKE_RANDOM_LEN];
             unsigned char pubKeyOut[TLS_ECC_PUBKEY_LEN];
 
-            // Return value deliberately ignored -- fuzzing only cares
-            // whether the call corrupts memory or hangs, not whether
-            // it accepts or rejects a given mutation.
             BlorgTlsParseServerHello(buf, len, randomOut, pubKeyOut);
 
             if (0 == (i % 50000)) printf("  %lu iterations OK\n", i);
@@ -219,7 +160,6 @@ int main()
         delete[] seed;
     }
 
-    // --- Target: BlorgTlsParseCertificateMessage ---
     {
         unsigned long realLen;
         unsigned char* seed = LoadSeedOrDie("certificate_message_body", &realLen);
@@ -242,7 +182,6 @@ int main()
         delete[] seed;
     }
 
-    // --- Target: BlorgTlsExtractSpkiFromCertificate (fed the leaf DER directly) ---
     {
         unsigned long realLen;
         unsigned char* seed = LoadSeedOrDie("leaf_cert_der", &realLen);
@@ -265,7 +204,6 @@ int main()
         delete[] seed;
     }
 
-    // --- Target: BlorgTlsDecodeP256SubjectPublicKeyInfo ---
     {
         unsigned long realLen;
         unsigned char* seed = LoadSeedOrDie("spki_der", &realLen);
@@ -287,7 +225,6 @@ int main()
         delete[] seed;
     }
 
-    // --- Target: BlorgTlsParseCertificateVerifyMessage ---
     {
         unsigned long realLen;
         unsigned char* seed = LoadSeedOrDie("certificate_verify_message_body", &realLen);
@@ -309,9 +246,6 @@ int main()
         delete[] seed;
     }
 
-    // --- Target: BlorgTlsAeadDecrypt -- mutate ciphertext/tag (attacker-
-    // controlled wire data), key/iv/aad stay fixed at their real derived
-    // values (not attacker-controlled from the client's perspective). ---
     {
         unsigned long keyLen, ivLen, aadLen, ctLen, tagLen;
         unsigned char* key = LoadSeedOrDie("aead_key", &keyLen);
@@ -329,11 +263,6 @@ int main()
         {
             unsigned long ctLenMutated = Mutate(&rng, ciphertext, ctLen, ctBuf);
 
-            // Tag is fixed-size in the real protocol (TLS_TAG_LEN) --
-            // mutate its bytes but keep it at the correct length,
-            // since a caller in the real driver always slices
-            // exactly TLS_TAG_LEN bytes off a record regardless of
-            // what's in them.
             memcpy(tagBuf, tag, TLS_TAG_LEN);
             unsigned int numFlips = 1 + (FuzzRand(&rng) % 4);
             for (unsigned int f = 0; f < numFlips; f++)

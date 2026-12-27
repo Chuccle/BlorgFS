@@ -1,11 +1,5 @@
 #pragma once
 
-//
-// A Directory for "r.bin" with subdirectories a and b, answered with the
-// listings beneath it the way server-rs encodes them: a (a.bin, c), b
-// (b.bin), and a's c (c.bin), then a fourth that names descendant 5 as its
-// parent, which has not been decoded when it is reached.
-//
 static const char kSubtreeOutOfOrder[] =
     "\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x10\x00\x0c\x00"
     "\x08\x00\x04\x00\x0a\x00\x00\x00\x0c\x00\x00\x00\x28\x00\x00\x00"

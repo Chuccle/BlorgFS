@@ -1,21 +1,4 @@
-﻿//
-// Coverage for the real DevIoCtrl.c: the FSDO vendor IOCTLs (TLS pin
-// update, statistics query/reset) and the DDO's MOUNTDEV identity and
-// synthetic disk-geometry IOCTLs. Previously 0% -- and the only surface in
-// this driver that takes buffers straight from usermode, which is what
-// makes output-buffer bounds and input-length validation worth pinning
-// down here rather than inferring them from review.
-//
-// METHOD_BUFFERED throughout, so every handler reads and writes
-// Irp->AssociatedIrp.SystemBuffer, which the I/O manager sizes at
-// max(InputBufferLength, OutputBufferLength) and pre-fills with only the
-// first InputBufferLength bytes. The fixture models that faithfully --
-// including leaving the un-filled tail as garbage rather than zeroes,
-// since a test that zeroed it would hide exactly the class of bug that
-// reads past the caller's input.
-//
-
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 #include <memory>
 #include <vector>
@@ -35,25 +18,9 @@ extern "C" {
 namespace
 {
 
-//
-// IOCTL_BLORGFS_SET_TLS_PIN is defined inside DevIoCtrl.c rather than a
-// shared header (unlike the statistics pair in Statistics.h, which
-// PerfHarness also needs). Mirrored here deliberately, the same way
-// SocketKernelTest.cpp mirrors the socket timeouts: if the real
-// definition changes, this stops matching and the tests below start
-// exercising the default arm instead -- which the unknown-IOCTL test
-// would then contradict, rather than everything silently still passing.
-//
 #define BLORGFS_TEST_IOCTL_SET_TLS_PIN \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
-//
-// TlsPin.Lock is initialized by BlorgTlsHandshakeGlobalInit from DriverEntry,
-// which no sandbox target runs. Once per process, not per fixture: it
-// mints a lock identity, and re-initializing the same lock every SetUp
-// would both burn the model's fixed lock-id budget and look like a
-// double-init.
-//
 void EnsureTlsPinLockInitialized()
 {
     static bool initialized = false;
@@ -97,13 +64,6 @@ protected:
         std::vector<unsigned char> SystemBuffer;
     };
 
-    //
-    // Models the I/O manager's METHOD_BUFFERED allocation: one buffer of
-    // max(in, out) bytes, poisoned with 0xCD so anything the handler reads
-    // beyond InputBufferLength is visibly garbage rather than an
-    // accidentally-plausible zero -- the same reason NtShim.c poisons
-    // uninitialized pool.
-    //
     IoctlRequest* PrepareIoctl(PDEVICE_OBJECT device, ULONG code,
         ULONG inputLength, ULONG outputLength)
     {
@@ -133,14 +93,6 @@ protected:
     std::vector<std::unique_ptr<IoctlRequest>> Requests;
 };
 
-///////////////////////////////////////////////////////////////////////////
-// Statistics query: input-length validation
-///////////////////////////////////////////////////////////////////////////
-
-//
-// The normal call, matching PerfHarness: the same buffer in and out, with
-// Version/SizeOfStruct filled in by the caller as input.
-//
 TEST_F(DevIoCtrlTest, StatisticsQueryWithAMatchingRevisionSucceeds)
 {
     const ULONG size = (ULONG)sizeof(BLORGFS_STATISTICS_RESPONSE);
@@ -176,24 +128,6 @@ TEST_F(DevIoCtrlTest, StatisticsQueryWithATooSmallOutputBufferIsRejected)
     EXPECT_EQ(0u, req->Irp.IoStatus.Information);
 }
 
-//
-// A query-only call: an output buffer, no input. Legal at the Win32 layer
-// (DeviceIoControl takes nullptr/0 for the input side), and the obvious
-// way to call something named "query" -- but the handler reads Version and
-// SizeOfStruct, which are *input* fields, while validating only
-// OutputBufferLength. With no input supplied, those two reads land on the
-// part of the METHOD_BUFFERED system buffer the I/O manager never filled,
-// so the revision gate decides on uninitialized pool contents.
-//
-// Not a memory-safety bug -- OutputBufferLength was validated, so the
-// buffer really is that large -- and not a disclosure, since
-// BlorgStatisticsQuery zeroes the whole response before filling it. But
-// the outcome is whatever the pool happens to hold: usually a spurious
-// STATUS_REVISION_MISMATCH, occasionally a pass. What it must not be is
-// non-deterministic, so the contract is enforced explicitly: no input
-// means the caller's revision cannot be checked, which is
-// STATUS_INVALID_PARAMETER.
-//
 TEST_F(DevIoCtrlTest, StatisticsQueryWithNoInputIsRejectedDeterministically)
 {
     const ULONG size = (ULONG)sizeof(BLORGFS_STATISTICS_RESPONSE);
@@ -217,10 +151,6 @@ TEST_F(DevIoCtrlTest, StatisticsQueryWithATruncatedInputIsRejectedDeterministica
         << "an input too short to contain both gate fields must be rejected the same way";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// TLS pin update
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(DevIoCtrlTest, SetTlsPinAcceptsExactlyAHashLengthInput)
 {
     IoctlRequest* req = PrepareIoctl(Fsdo, BLORGFS_TEST_IOCTL_SET_TLS_PIN, TLS_HASH_LEN, 0);
@@ -241,19 +171,6 @@ TEST_F(DevIoCtrlTest, SetTlsPinRejectsAnyOtherInputLength)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// MOUNTDEV / geometry output-buffer bounds
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Every variable-length MOUNTDEV reply writes a fixed header, then copies
-// a name past it. Walking the output length across the whole boundary --
-// one byte at a time from nothing to comfortably past the exact fit --
-// is what proves the header write and the name copy are each guarded by
-// their own length check rather than by one that happens to cover both at
-// the sizes a real caller uses. The guarded pool (NtShim.c) turns any
-// overrun into a failure here rather than a corrupted heap later.
-//
 TEST_F(DevIoCtrlTest, MountdevQueryDeviceNameRespectsEveryOutputLength)
 {
     for (ULONG outLength = 0; outLength < 128; ++outLength)
@@ -366,10 +283,6 @@ TEST_F(DevIoCtrlTest, DiskGeometryIsSelfConsistentWithTheReportedExtent)
         << "the synthetic disk number must match between the two IOCTLs that report it";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Routing
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(DevIoCtrlTest, VolumeDeviceHasNoIoctlsOfItsOwn)
 {
     PDEVICE_OBJECT vdo = StructsModelCreateVolume();
@@ -383,17 +296,6 @@ TEST_F(DevIoCtrlTest, VolumeDeviceHasNoIoctlsOfItsOwn)
     StructsModelDestroyVolume(vdo);
 }
 
-//
-// The I/O manager routes an IOCTL by the device type baked into its
-// CTL_CODE: FILE_DEVICE_FILE_SYSTEM means IRP_MJ_FILE_SYSTEM_CONTROL,
-// anything else means IRP_MJ_DEVICE_CONTROL. Every vendor IOCTL here is
-// implemented under IRP_MJ_DEVICE_CONTROL, so declaring one with the
-// filesystem device type sends it to the FSCTL path instead and it comes
-// back STATUS_INVALID_DEVICE_REQUEST from usermode -- while every test in
-// this file still passes, since they all invoke BlorgDeviceControl
-// directly and never exercise the routing decision. Only asserting on the
-// device type catches it, which is why this test exists.
-//
 TEST_F(DevIoCtrlTest, VendorIoctlsAreNotRoutedAsFsctls)
 {
     const ULONG fileSystemType = C_CAST(ULONG, FILE_DEVICE_FILE_SYSTEM);
@@ -414,23 +316,6 @@ TEST_F(DevIoCtrlTest, UnknownIoctlIsRejectedOnBothDevices)
     EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, BlorgDeviceControl(Ddo, &ddoReq->Irp));
 }
 
-///////////////////////////////////////////////////////////////////////////
-// FSCTLs aimed at the control device
-///////////////////////////////////////////////////////////////////////////
-
-//
-// The control device (\.\BlorgFS) shares BlorgFileSystemControl's
-// IRP_MN_USER_FS_REQUEST arm with the volume, but a handle on it has no
-// node behind it: CreateFileSystem reports FILE_OPENED and leaves
-// FsContext NULL. The oplock FSCTLs read the node's type as their first
-// act, and every one of them is FILE_ANY_ACCESS, so a caller needs only
-// the GENERIC_READ the FSDO's SDDL grants World.
-//
-// Both shapes are covered because they fail differently: the legacy
-// codes go straight to a type check, while FSCTL_REQUEST_OPLOCK reads
-// the type and then its input buffer. Neither may dereference the node
-// before establishing there is one.
-//
 class ControlDeviceFsctlTest : public DevIoCtrlTest
 {
 protected:
@@ -442,10 +327,6 @@ protected:
         std::vector<unsigned char> SystemBuffer;
     };
 
-    //
-    // A handle on the control device, exactly as CreateFileSystem
-    // leaves one: no FsContext, no CCB.
-    //
     FsctlRequest* PrepareControlDeviceFsctl(ULONG code, ULONG inputLength, ULONG outputLength)
     {
         Fsctls.push_back(std::make_unique<FsctlRequest>());
@@ -509,19 +390,6 @@ TEST_F(ControlDeviceFsctlTest, UnifiedOplockRequestOnTheControlDeviceIsRejected)
     EXPECT_EQ(1u, req->Irp.CompletionCount);
 }
 
-//
-// The statistics FSCTLs are volume-wide and deliberately answered before
-// any node check, so they must keep reaching their handler on the same
-// nodeless handle -- proving the guard added for the oplock codes did not
-// sweep them up with it.
-//
-// The assertion is on what the status is NOT, because what it IS depends
-// on state this fixture does not own: BlorgStatisticsInitialize may or
-// may not have run (StatisticsTest.cpp owns that), so the filler can
-// legitimately answer STATUS_BUFFER_TOO_SMALL, STATUS_DEVICE_NOT_READY,
-// or success. What it must never answer is the dispatcher's
-// "no node behind this handle" rejection, which is the regression.
-//
 TEST_F(ControlDeviceFsctlTest, StatisticsFsctlStillReachesItsHandlerOnTheControlDevice)
 {
     FsctlRequest* req = PrepareControlDeviceFsctl(FSCTL_FILESYSTEM_GET_STATISTICS, 0, 4096);
@@ -532,24 +400,6 @@ TEST_F(ControlDeviceFsctlTest, StatisticsFsctlStillReachesItsHandlerOnTheControl
         << "a volume-wide query needs no node and must not be refused for lacking one";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Mount requests naming a device this driver does not own
-///////////////////////////////////////////////////////////////////////////
-
-//
-// IRP_MN_MOUNT_VOLUME is the one place a device object reaches this driver
-// that it did not create. Once IoRegisterFileSystem has run, the I/O
-// manager offers every arriving volume to every registered file system in
-// turn until one claims it, and Parameters.MountVolume.DeviceObject is
-// that volume's real storage device -- owned by volmgr, cdrom, a USB
-// stack, whatever. A USB stick or a disc going in is enough to send one.
-//
-// So the "is this mine?" test may not read that device's extension. It is
-// another driver's private memory: it can be NULL outright (IoCreateDevice
-// with DeviceExtensionSize 0), or shorter than the magic being read out of
-// it. Identity has to come from a pointer comparison against the device
-// this driver actually created.
-//
 class ForeignMountTest : public DevIoCtrlTest
 {
 protected:
@@ -583,13 +433,6 @@ protected:
     std::vector<std::unique_ptr<MountRequest>> Mounts;
 };
 
-//
-// The crashing shape: a device whose driver asked for no extension at all.
-// memset guarantees DeviceExtension is nullptr -- there is nothing
-// meaningful to assert about that here, since it is true by construction;
-// the property under test lives entirely in the status below, which says
-// the mount was declined without ever reading the extension.
-//
 TEST_F(ForeignMountTest, MountOfADeviceWithNoExtensionIsDeclined)
 {
     DEVICE_OBJECT foreign;
@@ -601,14 +444,6 @@ TEST_F(ForeignMountTest, MountOfADeviceWithNoExtensionIsDeclined)
         << "a volume this driver does not own must be declined without reading its extension";
 }
 
-//
-// The other half: a foreign device that DOES carry an extension must be
-// declined just the same. There is deliberately no value it could hold
-// that would change the answer -- ownership is decided before the
-// extension is ever looked at -- so this pins down that the check reads
-// nothing out of a device this driver did not create, rather than reading
-// it and happening not to match.
-//
 TEST_F(ForeignMountTest, MountOfADeviceCarryingAnExtensionIsStillDeclined)
 {
     ULONG64 foreignPrivateState[8];
@@ -624,16 +459,6 @@ TEST_F(ForeignMountTest, MountOfADeviceCarryingAnExtensionIsStillDeclined)
         << "a device this driver never created must not claim the volume, whatever its extension holds";
 }
 
-//
-// The positive control, and the reason the two above are not enough on
-// their own: a check that declined everything would satisfy both. The
-// device this driver did create must still get past the ownership test.
-//
-// Asserted as "not declined" rather than success because what follows the
-// check -- BlorgCreateVolumeDeviceObject against global.DriverObject --
-// is not something this fixture stands up. Reaching it at all is the
-// claim; the mount itself belongs to a target that models the volume.
-//
 TEST_F(ForeignMountTest, MountOfThisDriversOwnDiskDeviceIsAccepted)
 {
     PDEVICE_OBJECT savedDiskDeviceObject = global.DiskDeviceObject;
@@ -649,4 +474,4 @@ TEST_F(ForeignMountTest, MountOfThisDriversOwnDiskDeviceIsAccepted)
         << "the driver's own disk device must still be recognised as its own";
 }
 
-} // namespace
+}

@@ -1,21 +1,7 @@
-//
-// Implementation of the NT substitute declared in NtShim.h. Anything with
-// an IRQL contract routes through the model so the contract is checked
-// rather than documented.
-//
-
-//
-// This is scaffolding, not driver code: its atomics must not become
-// scheduling points (see NtShim.h).
-//
 #define BLORGFS_SHIM_INTERNAL
 
 #include "..\..\src\Driver.h"
 
-// Declared explicitly rather than relying on Driver.h's include order:
-// some harnesses (ClientFuzz) compile this file without the full driver
-// header chain, and an undeclared KmGetThreadScratch would be assumed
-// to return int -- truncating a pointer on x64.
 #include "KernelModel.h"
 #include "Scheduler.h"
 
@@ -34,10 +20,6 @@ VOID KeEnterCriticalRegion(VOID)
 
 VOID KeLeaveCriticalRegion(VOID) {}
 
-///////////////////////////////////////////////////////////////////////////
-// Pool
-///////////////////////////////////////////////////////////////////////////
-
 #define SHIM_POOL_GUARD 0xA5A5A5A5A5A5A5A5ULL
 
 typedef struct _SHIM_POOL_HEADER
@@ -54,13 +36,6 @@ static volatile LONG PoolAllocationCounter = 0;
 static PVOID WatchedBlock = NULL;
 static volatile LONG* WatchedFlag = NULL;
 
-//
-// Allocation and free reach shared state -- which address comes back,
-// the failure-injection count, the quarantine -- so for the partial-order
-// reduction every step that does either writes this token, and a free
-// also writes the block it gives up. The scheduler is told about each
-// block, so footprints can name memory in it the same way every replay.
-//
 static volatile LONG ShimHeapToken = 0;
 
 static VOID NoteHeapAllocation(PVOID Block, SIZE_T Size)
@@ -90,12 +65,6 @@ static VOID NoteFree(PVOID Block)
     }
 }
 
-//
-// A crashing sandbox binary must fail the run, not stop it. Without this
-// a fault raises Windows Error Reporting and the process sits on a modal
-// dialog until someone dismisses it -- which in a test loop means dozens
-// of dialogs and no results.
-//
 static void ShimSuppressCrashDialogs(void)
 {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
@@ -125,12 +94,6 @@ SIZE_T ShimPoolOutstanding(VOID)
 
 static PVOID ShimAllocate(POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag, BOOLEAN Zero)
 {
-    //
-    // Paged pool cannot be touched above APC_LEVEL, and allocating it at
-    // DISPATCH is the bug that produces a paged-memory bugcheck later,
-    // far from the cause. Checking at the allocation is what puts the
-    // diagnostic on the offending line.
-    //
     if (PagedPool == PoolType)
     {
         KmRequireIrqlAtMost(APC_LEVEL, "ExAllocatePool(PagedPool)");
@@ -172,18 +135,8 @@ static PVOID ShimAllocate(POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag, B
 
     unsigned char* body = (unsigned char*)(header + 1);
 
-    //
-    // Uninitialized pool is not zeroed in the kernel. Poisoning it makes
-    // code that accidentally relies on zeroing fail here rather than
-    // working by luck until a machine under memory pressure hands back a
-    // dirty page.
-    //
     memset(body, Zero ? 0 : 0xCD, NumberOfBytes);
 
-    //
-    // The tail guard is written unaligned on purpose -- it sits exactly at
-    // the end of the caller's block, so a one-byte overrun trips it.
-    //
     const ULONG64 backGuard = SHIM_POOL_GUARD;
     memcpy(body + NumberOfBytes, &backGuard, sizeof(backGuard));
 
@@ -202,33 +155,11 @@ PVOID ExAllocatePoolUninitialized(POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULON
     return ShimAllocate(PoolType, NumberOfBytes, Tag, FALSE);
 }
 
-//
-// Freed blocks are held poisoned rather than returned to the CRT, for a
-// bounded window.
-//
-// The point is diagnosis. A use-after-free on memory the CRT has taken
-// back faults, and a fault says only "something touched bad memory" from
-// a stack that has already left the interesting code. Keeping the block
-// mapped and full of 0xDD means the read returns a value instead, so the
-// test that asserts on that value reports what actually went wrong -- a
-// node used after it was freed -- at the line that used it.
-//
-// Bounded because an unbounded quarantine is a leak: systematic
-// exploration replays a body thousands of times and would hold every
-// block from every replay.
-//
 #define SHIM_QUARANTINE_DEPTH 512
 
 static SHIM_POOL_HEADER* volatile Quarantine[SHIM_QUARANTINE_DEPTH];
 static volatile LONG QuarantineNext = 0;
 
-//
-// Interlocked, because frees race. Claiming the slot with an atomic
-// increment and swapping the occupant out with an atomic exchange is what
-// stops two concurrent frees taking the same slot and both releasing the
-// block they evicted -- a double free, which corrupts the CRT heap and
-// surfaces as an intermittent crash somewhere else entirely.
-//
 static void QuarantineOrFree(SHIM_POOL_HEADER* Header)
 {
     const LONG slot =
@@ -243,13 +174,6 @@ static void QuarantineOrFree(SHIM_POOL_HEADER* Header)
     }
 }
 
-//
-// Both guards are checked on the way out, so an overrun or an underrun is
-// attributed to the block it corrupted rather than to whatever allocation
-// happens to fail next. The body is poisoned before the underlying free so
-// a read through a stale pointer sees an obviously wrong value instead of
-// the object that used to be there.
-//
 VOID ExFreePool(PVOID P)
 {
     if (!P)
@@ -308,13 +232,7 @@ VOID ExDeleteNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside)
     }
 }
 
-//
-// Deliberately NOT a free list: every entry is a fresh guarded allocation.
-// A real lookaside hands back recently-freed memory, which is precisely
-// how a use-after-free stays invisible -- the stale pointer still points
-// at a plausible object. Fresh blocks plus the guards turn that into an
-// immediate, attributable failure.
-//
+// Not a free list: reuse would hide a use after free.
 PVOID ExAllocateFromNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside)
 {
     PVOID entry = ExAllocatePoolUninitialized(NonPagedPoolNx, Lookaside->L.Size, Lookaside->L.Tag);
@@ -340,21 +258,12 @@ MM_SYSTEMSIZE MmQuerySystemSize(VOID)
     return ShimSystemSize;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Timers and DPCs
-///////////////////////////////////////////////////////////////////////////
-
 typedef struct _SHIM_DPC_BRIDGE
 {
     PKDEFERRED_ROUTINE Routine;
     PVOID Context;
 } SHIM_DPC_BRIDGE;
 
-//
-// KM_DPC carries a single void* context, but a KDEFERRED_ROUTINE wants
-// both its own context and the DPC pointer. The bridge is stored in the
-// KM_DPC's context slot and unpacked here.
-//
 static void ShimDpcTrampoline(KM_DPC* Dpc, void* Context, void* Arg1, void* Arg2)
 {
     SHIM_DPC_BRIDGE* bridge = (SHIM_DPC_BRIDGE*)Context;
@@ -387,10 +296,6 @@ BOOLEAN KeCancelTimer(PKTIMER Timer)
     return KmCancelTimer((KM_TIMER*)Timer);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Events
-///////////////////////////////////////////////////////////////////////////
-
 VOID KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State)
 {
     Event->Handle = CreateEventW(NULL, (NotificationEvent == Type), State, NULL);
@@ -412,12 +317,6 @@ VOID KeClearEvent(PKEVENT Event)
     ResetEvent(Event->Handle);
 }
 
-//
-// A real wait, because the drain paths under test are genuinely
-// cross-thread: the completion that satisfies the wait runs on the
-// transport thread. Waiting for real is what makes a quiescence test
-// mean something.
-//
 NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MODE Mode, BOOLEAN Alertable, PVOID Timeout)
 {
     (void)Reason;
@@ -429,11 +328,6 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MOD
 
     if (KmSchedActive())
     {
-        //
-        // A real wait would park the host thread with every modelled
-        // fiber on it: nothing could ever signal the event. No explored
-        // body waits today; fail loudly rather than hang if one appears.
-        //
         KmReportViolation(KmViolationLifetime,
             "KeWaitForSingleObject under systematic exploration");
         return STATUS_SUCCESS;
@@ -441,11 +335,6 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MOD
 
     PKEVENT event = (PKEVENT)Object;
 
-    //
-    // Bounded rather than INFINITE: a driver bug that never signals
-    // should fail the test with a diagnostic, not hang the suite until
-    // someone kills it.
-    //
     if (WAIT_OBJECT_0 != WaitForSingleObject(event->Handle, 30000))
     {
         KmReportViolation(KmViolationLifetime,
@@ -455,19 +344,11 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MOD
     return STATUS_SUCCESS;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// MDLs
-///////////////////////////////////////////////////////////////////////////
-
 static volatile LONG MdlMappingFailPending = 0;
 static volatile LONG WorkItemFailPending = 0;
 
 static volatile LONG ShimMdlAllocationFailPending;
 
-//
-// MDLs allocate independently of pool buffers. Exercise rollback after a
-// fill owns its slot and buffer but cannot allocate its final descriptor.
-//
 VOID ShimFailNextMdlAllocation(VOID)
 {
     InterlockedExchange(&ShimMdlAllocationFailPending, 1);
@@ -478,14 +359,6 @@ VOID ShimFailNextMdlMapping(VOID)
     InterlockedExchange(&MdlMappingFailPending, 1);
 }
 
-//
-// The Irp parameter is not decoration: the real IoAllocateMdl attaches the
-// MDL to Irp->MdlAddress, and BlorgLockUserBuffer depends on that -- it
-// never assigns MdlAddress itself, it only clears it on failure. A shim
-// that ignored Irp left MdlAddress NULL, so every posted read, write and
-// directory query in the sandbox ran the raw-user-pointer branch instead
-// of the locked one, and leaked the MDL it had just built.
-//
 PMDL IoAllocateMdl(PVOID Base, ULONG Length, BOOLEAN Secondary, BOOLEAN ChargeQuota, PVOID Irp)
 {
     (void)Secondary;
@@ -518,11 +391,6 @@ PMDL IoAllocateMdl(PVOID Base, ULONG Length, BOOLEAN Secondary, BOOLEAN ChargeQu
     return mdl;
 }
 
-//
-// Stands in for the MDL teardown IoCompleteRequest performs, for the tests
-// that drive a dispatch or post path directly and so never complete the
-// IRP they built.
-//
 VOID ShimReleaseIrpMdl(PIRP Irp)
 {
     if (!Irp || !Irp->MdlAddress)
@@ -569,11 +437,7 @@ VOID IoBuildPartialMdl(PMDL SourceMdl, PMDL TargetMdl, PVOID VirtualAddress, ULO
     TargetMdl->Base = VirtualAddress;
     TargetMdl->Length = length;
 
-    //
-    // Deliberately not marked Locked: a partial MDL borrows the source's
-    // page locks and must be freed with IoFreeMdl alone. Marking it would
-    // make the free look like a leak of a locked MDL.
-    //
+    // Not Locked: a partial MDL borrows the source's locks.
     TargetMdl->Locked = FALSE;
 }
 
@@ -636,10 +500,6 @@ PVOID MmGetSystemAddressForMdlSafe(PMDL Mdl, ULONG Priority)
 
     return Mdl ? Mdl->Base : NULL;
 }
-
-///////////////////////////////////////////////////////////////////////////
-// IRPs
-///////////////////////////////////////////////////////////////////////////
 
 PIRP IoAllocateIrp(CCHAR StackSize, BOOLEAN ChargeQuota)
 {
@@ -716,13 +576,6 @@ VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
     }
 }
 
-//
-// Cancelling an outstanding IRP is what a watchdog does; the transport
-// notices and completes it STATUS_CANCELLED. Cancelling an
-// already-completed one must be harmless -- the driver's timeout DPC can
-// legitimately race a real completion and lose, and the model has to let
-// that happen rather than making the race look like a bug.
-//
 BOOLEAN IoCancelIrp(PIRP Irp)
 {
     if (Irp->Freed)
@@ -736,28 +589,13 @@ BOOLEAN IoCancelIrp(PIRP Irp)
     return TRUE;
 }
 
-//
-// In the kernel this ORs SL_PENDING_RETURNED into the current stack
-// location. Here it just records the fact, so a test can assert that
-// every asynchronously-completed request was marked -- the contract whose
-// violation is invisible until a filter sits above the driver.
-//
 VOID IoMarkIrpPending(PIRP Irp)
 {
     Irp->PendingReturned = TRUE;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Rtl
-///////////////////////////////////////////////////////////////////////////
-
 BOOLEAN RtlEqualString(const STRING* String1, const STRING* String2, BOOLEAN CaseInSensitive)
 {
-    //
-    // The real one is documented PASSIVE_LEVEL only. Client.c has a local
-    // case-insensitive compare precisely because of that, so enforcing it
-    // here keeps anyone from "simplifying" that away.
-    //
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlEqualString");
 
     if (String1->Length != String2->Length)
@@ -853,12 +691,6 @@ NTSTATUS RtlStringCbLengthA(const char* Source, SIZE_T MaxLength, SIZE_T* Length
     return SUCCEEDED(StringCbLengthA(Source, MaxLength, Length)) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
-//
-// %wZ is kernel-only, so the format is rewritten as it is walked: each
-// %wZ consumes a PUNICODE_STRING and expands to its UTF-8 bytes. Client.c
-// builds every request line through this, so a wrong expansion here would
-// invalidate every request-shape assertion in the suite.
-//
 NTSTATUS RtlStringCbPrintfA(char* Destination, SIZE_T DestinationBytes, const char* Format, ...)
 {
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "RtlStringCbPrintfA(%wZ)");
@@ -981,18 +813,8 @@ VOID ShimReset(VOID)
     ShimUserAccessFaultAt(-1);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Work items
-///////////////////////////////////////////////////////////////////////////
-
 struct _IO_WORKITEM
 {
-    //
-    // The device object the item was allocated against. The kernel hands
-    // this back to the routine as its first argument, and BlorgFS's reap
-    // worker uses it to reach the volume extension -- so passing NULL here
-    // faults the worker on its first line.
-    //
     PDEVICE_OBJECT DeviceObject;
 
     PIO_WORKITEM_ROUTINE Routine;
@@ -1066,13 +888,7 @@ VOID IoFreeWorkItem(PIO_WORKITEM IoWorkItem)
     free(IoWorkItem);
 }
 
-//
-// The kernel does not dedup work items; queueing one twice before it runs
-// corrupts its list linkage. Drivers that need dedup do it themselves with
-// an interlocked flag, so the model reports a double queue rather than
-// silently tolerating it, which is what would let a broken dedup flag
-// pass.
-//
+// The kernel does not dedupe: queueing one twice corrupts its list.
 VOID IoQueueWorkItem(PIO_WORKITEM IoWorkItem, PIO_WORKITEM_ROUTINE Routine, WORK_QUEUE_TYPE QueueType, PVOID Context)
 {
     (void)QueueType;
@@ -1132,21 +948,12 @@ ULONG ShimPendingWorkItems(VOID)
     return count;
 }
 
-//
-// A work item runs at PASSIVE_LEVEL whatever IRQL queued it, and the
-// driver's entire bounce design depends on that. Forcing it here is what
-// makes a fetch issued from a work item legal and one issued from a
-// completion illegal, which is the distinction the pump exists to draw.
-//
 ULONG ShimDrainWorkItems(VOID)
 {
     ULONG ran = 0;
 
     for (;;)
     {
-        //
-        // A work item can yield, so each pop may start a step of its own.
-        //
         KmSchedNoteFootprint((const void*)&WorkItemHead, sizeof(WorkItemHead), 1);
 
         EnsureWorkItemCs();
@@ -1187,19 +994,6 @@ ULONG ShimDrainWorkItems(VOID)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Statistics
-///////////////////////////////////////////////////////////////////////////
-
-//
-// One block stands in for the per-processor table. The sandbox's threads
-// share it, which is exactly what the driver's per-CPU design avoids --
-// but the counters are advisory in both, and a torn count here would fail
-// no assertion that matters.
-//
-// The kernel's trace sink. Gated on ShimTraceEnabled so a passing run is
-// quiet and a failing one can be made loud without recompiling.
-//
 ULONG DbgPrintEx(ULONG ComponentId, ULONG Level, const char* Format, ...)
 {
     (void)ComponentId;
@@ -1218,10 +1012,6 @@ ULONG DbgPrintEx(ULONG ComponentId, ULONG Level, const char* Format, ...)
     return 0;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Test-built MDLs and the kernel stack budget
-///////////////////////////////////////////////////////////////////////////
-
 PMDL ShimCreateMdl(PVOID Base, SIZE_T Length)
 {
     PMDL mdl = (PMDL)calloc(1, sizeof(MDL));
@@ -1239,10 +1029,6 @@ VOID ShimFreeMdl(PMDL Mdl)
 {
     free(Mdl);
 }
-
-///////////////////////////////////////////////////////////////////////////
-// User-mode accessors
-///////////////////////////////////////////////////////////////////////////
 
 static volatile LONG UserAccessFaultIndex = -1;
 static volatile LONG UserAccessCounter = 0;
@@ -1303,12 +1089,6 @@ VOID ShimFailNextStackExpansion(VOID)
     StackExpansionFailPending = TRUE;
 }
 
-//
-// The contract says the callout has NOT run when expansion fails and HAS
-// run to completion when it succeeds. Client.c relies on both halves, so
-// the budget is raised for the duration and restored after rather than
-// this being a no-op wrapper that always runs the callout.
-//
 NTSTATUS KeExpandKernelStackAndCalloutEx(
     PEXPAND_STACK_CALLOUT Callout,
     PVOID Parameter,
@@ -1335,10 +1115,6 @@ NTSTATUS KeExpandKernelStackAndCalloutEx(
     return STATUS_SUCCESS;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Cancel-safe queue
-///////////////////////////////////////////////////////////////////////////
-
 NTSTATUS IoCsqInitialize(
     PIO_CSQ Csq,
     IO_CSQ_INSERT_IRP* CsqInsertIrp,
@@ -1358,16 +1134,6 @@ NTSTATUS IoCsqInitialize(
     return STATUS_SUCCESS;
 }
 
-//
-// The kernel marks the IRP pending here, inside the queue lock, before the
-// driver's insert callback runs. A driver that additionally calls
-// IoMarkIrpPending around this is double-marking -- which is why the model
-// does it rather than leaving it to the caller to imitate.
-//
-// DriverContext[3] is the queue's while the IRP is in it, as the kernel's
-// is: it holds the context, or the queue itself, and removal clears it.
-// Anything a driver keeps there is gone by the time a worker dequeues it.
-//
 VOID IoCsqInsertIrp(PIO_CSQ Csq, PIRP Irp, PIO_CSQ_IRP_CONTEXT Context)
 {
     KIRQL irql = 0;
@@ -1411,10 +1177,6 @@ POBJECT_TYPE* PsThreadType = &PsThreadTypeObject;
 static OBJECT_TYPE* IoFileObjectTypeObject = (OBJECT_TYPE*)&IoFileObjectTypeObject;
 POBJECT_TYPE* IoFileObjectType = &IoFileObjectTypeObject;
 
-//
-// A monotonic counter with a fixed frequency. Statistics.c divides by the
-// frequency, so it must never be zero.
-//
 static volatile LONG64 PerformanceTicks = 0;
 
 LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency)
@@ -1434,10 +1196,6 @@ VOID ShimAdvancePerformanceCounter(LONG64 Ticks)
     InterlockedExchangeAdd64(&PerformanceTicks, Ticks);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Thread identity and top-level IRP
-///////////////////////////////////////////////////////////////////////////
-
 PETHREAD PsGetCurrentThread(VOID)
 {
     return (PETHREAD)(ULONG_PTR)KmSchedThreadId();
@@ -1447,24 +1205,6 @@ PEPROCESS PsGetCurrentProcess(VOID)
 {
     return (PEPROCESS)(ULONG_PTR)GetCurrentProcessId();
 }
-
-//
-// Top-level IRP is per-thread in the kernel and must be per-thread here:
-// the recursion guards in Util.h and FspWorkQueue.h exist to tell a
-// re-entrant call apart from a fresh request, and a shared global would
-// make two sandbox threads see each other's re-entrancy.
-//
-//
-// volatile for the same reason as the model's ThreadStateSlot: the init
-// handshake below spins on this from other threads, its address never
-// escapes, and a release optimizer may hoist the load out of the loop.
-//
-//
-// The top-level IRP is per-thread in NT. It lives in the model's
-// per-modelled-thread scratch slot 0, which follows the active identity
-// scheme -- TLS for real threads, per-fiber slots under exploration,
-// where OS TLS would alias every fiber onto one value.
-//
 
 PIRP IoGetTopLevelIrp(VOID)
 {
@@ -1476,10 +1216,6 @@ VOID IoSetTopLevelIrp(PIRP Irp)
     KmSetThreadScratch(0, Irp);
 }
 
-//
-// No byte-range lock is ever held in the sandbox, so every fast check
-// succeeds. Modelling real ranges would be modelling FsRtl, not BlorgFS.
-//
 BOOLEAN FsRtlFastCheckLockForRead(
     PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
     ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId)
@@ -1498,11 +1234,6 @@ BOOLEAN FsRtlFastCheckLockForWrite(
     return TRUE;
 }
 
-//
-// The well-known SIDs the driver names, laid out as the kernel's are, so
-// the Win32 security calls DiskCacheModel.c builds on take them as real
-// ones. Room for two subauthorities, which BUILTIN\Administrators needs.
-//
 typedef struct _SHIM_SID
 {
     UCHAR Revision;

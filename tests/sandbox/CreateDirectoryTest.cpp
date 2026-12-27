@@ -1,50 +1,4 @@
-﻿//
-// Directory create/open coverage over the real Create.c:
-// CreateCheckDirectoryAccess, CreateOpenExistingDcb, CreateOpenRootDcb,
-// CreateBreakHandleOplockOnSharingViolation, CreateSplitPathLeaf and
-// CreateFindEntryByName -- none of which any other sandbox target drives.
-// DispatchTest/DispatchSchedTest/DispatchStressTest all open FILES through
-// BlorgCreate; a directory open takes a structurally different branch in
-// BlorgVolumeCreate (FILE_NON_DIRECTORY_FILE checks, CreateOpenExistingDcb's
-// CCB allocation, the root-path shortcut) that a file-only opener never
-// touches. The same plumbing drives the reopen of a resident file after the
-// server's copy changed (FcbReopenTest, at the end), the one file-open
-// branch those targets do not reach.
-//
-// CreateCheckFileAccess and CreateCheckDirectoryAccess are `static inline`
-// in Create.c, unreachable from any other translation unit -- the same
-// situation DispatchTest.cpp documents for CreateOpenExistingFcb. Matching
-// that file's approach, this drives them through real directory- and
-// file-open IRPs rather than declaring them extern, which would test a copy
-// of the mask rather than the mask the driver actually applies.
-//
-// The volume is read-only, so both checks apply a single read-only mask;
-// the bit-by-bit tests below cover the file and the directory mask.
-//
-// Most cold paths here resolve through a fresh listing of the parent in
-// the listing cache, which is exactly how a warm directory's children
-// resolve once DirCtrlComplete has published its listing. That path
-// exercises CreateSplitPathLeaf and both of CreateFindEntryByName's loops
-// for free. FcbReopenTest drives the re-drive that consumes what
-// CreateComplete stashes directly, and CreateNetworkTest, at the end, the
-// lookup itself: a real HTTP round trip through Client.c and the
-// SandboxSocket peer into CreateComplete, what it remembers, and which pass
-// counts the create.
-//
-// DispatchSandbox.vcxproj lists this TU BEFORE DispatchSchedTest.cpp, not
-// alphabetically or by habit: KmExploreInterleavings (Scheduler.c) turns
-// lock-id recycling OFF for the rest of the process once its 3432-schedule
-// exploration finishes (deliberately -- recycling is only sound
-// single-threaded, and DispatchStressTest/this file both use real
-// threads/repeated real ERESOURCEs). Every ERESOURCE these fixtures create
-// afterward would burn a fresh, never-reclaimed id out of KM_MAX_LOCKS
-// (2048), and running after DispatchSchedTest was enough to exhaust that
-// budget mid-suite. Running first avoids it; it does not fix the
-// underlying one-way recycling switch, which is Scheduler.c's concern, not
-// this file's.
-//
-
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 #include <cstdio>
 #include <cwchar>
@@ -56,9 +10,6 @@ extern "C" {
 
 NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject);
 
-// Not declared in any header -- FspWorkQueue.c's only other caller is
-// PsCreateSystemThread, which is a no-op in this sandbox. ReadTest.cpp runs
-// it the same way, on a thread of its own.
 VOID BlorgFspDispatch(PVOID StartContext);
 }
 
@@ -79,11 +30,6 @@ protected:
 
         global.VolumeDeviceObject = Volume;
 
-        //
-        // CreateOpenExistingDcb/CreateOpenRootDcb wire FileObject->Vpb from
-        // global.DiskDeviceObject on every successful open; without it
-        // they dereference a null Vpb pointer.
-        //
         memset(&DiskDevice, 0, sizeof(DiskDevice));
         memset(&DiskVpb, 0, sizeof(DiskVpb));
         DiskDevice.Vpb = &DiskVpb;
@@ -104,45 +50,12 @@ protected:
 
     void TearDown() override
     {
-        //
-        // Unlike NodeTableTest.cpp (which this fixture's FreeTree()
-        // otherwise mirrors), these tests drive real BlorgClose calls, and
-        // a close on an idle node defers its free to the reap worker's
-        // queued IO_WORKITEM (BlorgNodeDeferReap) rather than freeing it
-        // inline. Draining that queue here, before BlorgNodeTableTeardown
-        // clears the per-node OnReapList claims, keeps FreeTree()'s walk
-        // and the worker from both being live over the same tree --
-        // exactly the ordering DispatchStressTest/DispatchSchedTest use
-        // after their own closes.
-        //
         ShimDrainWorkItems();
 
         BlorgNodeTableTeardown();
 
         FreeTree();
 
-        //
-        // PathCacheTest.cpp registers a ::testing::Environment that calls
-        // BlorgPathCacheInit() once for the whole process -- gtest runs a
-        // registered Environment's SetUp/TearDown regardless of
-        // --gtest_filter, so PathCache.Ready is TRUE here whether or not
-        // PathCacheTest.cpp's own tests are selected. The listing-hit
-        // tests below genuinely call BlorgPathCacheInsertExists/InsertNotFound
-        // (Create.c), which is real cache state, not scaffolding -- and it
-        // outlives this fixture's own tree, since PathCache is a
-        // process-global structure this test doesn't otherwise touch.
-        // Sweeping it here is what a real invalidation (rename/delete)
-        // would eventually do to the same entries, and it is what keeps
-        // one test's cache entries from being live at another test's
-        // quiescence check.
-        //
-        // "\media" rather than the root: every path any test here inserts
-        // lives under it, so it is the tightest sweep that covers them.
-        // The root would work too -- PathCacheIsUnder handles a Dir that
-        // ends in its own separator (see PathCache.c) -- but sweeping the
-        // whole cache from a fixture that only owns one subtree would
-        // quietly evict another fixture's entries.
-        //
         UNICODE_STRING mediaSubtree = Path(L"\\media");
         BlorgPathCacheInvalidatePrefix(&mediaSubtree);
 
@@ -151,12 +64,6 @@ protected:
         KmAssertQuiescent("CreateDirectoryTest teardown");
     }
 
-    //
-    // Leaf-first teardown of whatever a test built, mirroring
-    // NodeTableTest.cpp -- it bypasses the reap protocol entirely rather
-    // than requiring every test to close everything it opened through the
-    // real dispatch path first.
-    //
     void FreeTree()
     {
         while (!IsListEmpty(&Root->ChildrenList))
@@ -179,11 +86,6 @@ protected:
         Vcb = nullptr;
     }
 
-    //
-    // A node built and published the way a completed cold open leaves one
-    // (see BlorgInsertByPath/BlorgNodeTablePublish in Create.c), a file
-    // stamped as just read so the warm path trusts it (CreateFcbIsCurrent).
-    //
     PCOMMON_CONTEXT MakePublishedNode(const wchar_t* path, BOOLEAN IsDirectory)
     {
         DIRECTORY_ENTRY_METADATA meta = {};
@@ -208,14 +110,6 @@ protected:
         return node;
     }
 
-    //
-    // Publishes a synthetic listing of Dir with one file and one
-    // subdirectory entry into the listing cache, the way DirCtrlComplete
-    // would have -- so BlorgVolumeCreate's listing-hit branch (CreateFindEntryByName,
-    // reached without any network round trip) can be driven directly. The
-    // layout arithmetic lives in ListingBuilder.h, shared with
-    // DirCtrlTest.cpp rather than copied.
-    //
     static void PublishListing(const wchar_t* dir, const wchar_t* fileName, const wchar_t* subdirName)
     {
         UNICODE_STRING dirName = Path(dir);
@@ -247,12 +141,6 @@ protected:
         IRP CloseIrp;
     };
 
-    //
-    // One real CREATE IRP the way the I/O manager builds one, plus the
-    // matching CLEANUP/CLOSE IRPs on the same file object -- the kernel
-    // never reuses one IRP across the three (see DispatchSchedTest.cpp),
-    // so building all three up front avoids that class of test bug.
-    //
     void PrepareOpener(CreateOpener* opener, const UNICODE_STRING& path,
         ACCESS_MASK desiredAccess, USHORT shareAccess, ULONG extraOptions)
     {
@@ -297,10 +185,6 @@ protected:
     VPB DiskVpb{};
 };
 
-///////////////////////////////////////////////////////////////////////////
-// CreateCheckDirectoryAccess / CreateOpenExistingDcb
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(CreateDirectoryTest, OpenExistingDcbSucceedsWithReadOnlyAccessMask)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\media", TRUE);
@@ -321,16 +205,6 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbSucceedsWithReadOnlyAccessMask)
     CloseOpener(&opener);
 }
 
-//
-// The entire reason CreateCheckDirectoryAccess exists separately from
-// CreateCheckFileAccess: a directory's read-only mask additionally permits
-// FILE_ADD_SUBDIRECTORY/FILE_ADD_FILE/FILE_DELETE_CHILD, because adding or
-// removing a child is a normal directory operation, not a data write. The
-// same bits against a FILE must still be denied -- proving the allowance
-// is specific to directories, not a general relaxation that would let a
-// "read-only" file handle claim child-mutation rights it makes no sense
-// for a file to have.
-//
 TEST_F(CreateDirectoryTest, DirectoryReadOnlyMaskAllowsChildMutationBitsThatFileMaskDenies)
 {
     PCOMMON_CONTEXT dir = MakePublishedNode(L"\\media", TRUE);
@@ -360,18 +234,6 @@ TEST_F(CreateDirectoryTest, DirectoryReadOnlyMaskAllowsChildMutationBitsThatFile
     EXPECT_EQ(nullptr, fileOpener.FileObject.FsContext);
 }
 
-//
-// MAXIMUM_ALLOWED means "grant whatever I am entitled to", and what the
-// caller is entitled to has already been settled by the time this check
-// runs -- the devices are FILE_DEVICE_SECURE_OPEN, so the I/O manager
-// resolved the bit against the device security descriptor and set the
-// handle's granted access from it. Denying it here turned a read handle
-// the caller was entitled to into ACCESS_DENIED, which is what every
-// application that opens with MAXIMUM_ALLOWED out of habit was getting.
-//
-// Files and directories both, since the two masks are maintained
-// separately and an omission in one is invisible from the other.
-//
 TEST_F(CreateDirectoryTest, MaximumAllowedIsInsideTheReadOnlyMask)
 {
     PCOMMON_CONTEXT dir = MakePublishedNode(L"\\media", TRUE);
@@ -398,21 +260,6 @@ TEST_F(CreateDirectoryTest, MaximumAllowedIsInsideTheReadOnlyMask)
     CloseOpener(&fileOpener);
 }
 
-//
-// The access-mask policy stated once, as a set, and checked one bit at a
-// time through a real open.
-//
-// Both predicates are "reject if any bit falls outside the permitted set",
-// which is monotone in bits: if every single-bit mask is decided correctly
-// then every combination is too. So driving all 32 bits pins the whole
-// policy, and it pins it against the mask below rather than against
-// whatever the code currently happens to do -- which is what makes it
-// useful either as a regression test or as an equivalence check when the
-// two predicates are restructured.
-//
-// The file and directory sets differ by exactly the three child-mutation
-// bits, and that difference is the only reason two predicates exist.
-//
 TEST_F(CreateDirectoryTest, ReadOnlyAccessMaskIsDecidedBitByBit)
 {
     const ACCESS_MASK permittedOnAFile =
@@ -479,16 +326,6 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbDeniesAccessOutsideReadOnlyMask)
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, node);
 
-    //
-    // GENERIC_WRITE, not one of the FILE_WRITE_DATA/FILE_APPEND_DATA bits:
-    // every low FILE_* bit CreateCheckDirectoryAccess's read-only mask omits for
-    // files (WRITE_DATA=0x2, APPEND_DATA=0x4) aliases a directory-specific
-    // bit the SAME mask explicitly allows (ADD_FILE=0x2, ADD_SUBDIRECTORY
-    // =0x4 -- see the test above), so those bits cannot demonstrate a
-    // directory-mask rejection at all. GENERIC_WRITE is outside the
-    // read-only mask AND the full mask, so it actually exercises the
-    // rejection this test is named for.
-    //
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\media"), GENERIC_WRITE, kShareAll, 0);
 
@@ -500,10 +337,6 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbDeniesAccessOutsideReadOnlyMask)
     EXPECT_EQ(0, ReadNoFence64(&node->RefCount))
         << "CreateCheckDirectoryAccess must reject before CreateOpenExistingDcb takes a reference";
 }
-
-///////////////////////////////////////////////////////////////////////////
-// CreateOpenRootDcb
-///////////////////////////////////////////////////////////////////////////
 
 TEST_F(CreateDirectoryTest, OpenRootDcbSucceedsWithReadOnlyAccessMask)
 {
@@ -522,8 +355,6 @@ TEST_F(CreateDirectoryTest, OpenRootDcbSucceedsWithReadOnlyAccessMask)
 
 TEST_F(CreateDirectoryTest, OpenRootDcbDeniesAccessOutsideReadOnlyMask)
 {
-    // See the comment in OpenExistingDcbDeniesAccessOutsideReadOnlyMask
-    // for why GENERIC_WRITE rather than a FILE_* data/append bit.
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\"), GENERIC_WRITE, kShareAll, 0);
 
@@ -534,18 +365,6 @@ TEST_F(CreateDirectoryTest, OpenRootDcbDeniesAccessOutsideReadOnlyMask)
     EXPECT_EQ(0, ReadNoFence64(&Root->RefCount));
 }
 
-///////////////////////////////////////////////////////////////////////////
-// CreateBreakHandleOplockOnSharingViolation
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A second, incompatible directory open must see the FIRST opener's
-// sharing violation come back out, not something the oplock break
-// invented or swallowed. FsRtlOplockBreakH is stubbed to always return
-// STATUS_SUCCESS in this model (DispatchModel.c), which is the "no handle
-// oplock to break" case -- exactly the branch that returns ShareStatus
-// unchanged rather than the break's own status.
-//
 TEST_F(CreateDirectoryTest, SharingViolationOnDirectoryOpenTriggersOplockBreakAndPreservesStatus)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\media\\locked", TRUE);
@@ -573,13 +392,6 @@ TEST_F(CreateDirectoryTest, SharingViolationOnDirectoryOpenTriggersOplockBreakAn
     CloseOpener(&first);
 }
 
-//
-// FILE_COMPLETE_IF_OPLOCKED means the caller explicitly asked not to
-// trigger a break, so CreateBreakHandleOplockOnSharingViolation must take its
-// early-return branch and hand the sharing violation straight back
-// without calling FsRtlOplockBreakH at all -- the other half of that
-// function's one `if`, not exercised by the unconditional-break test above.
-//
 TEST_F(CreateDirectoryTest, SharingViolationWithCompleteIfOplockedSkipsTheOplockBreak)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\media\\locked", TRUE);
@@ -600,16 +412,6 @@ TEST_F(CreateDirectoryTest, SharingViolationWithCompleteIfOplockedSkipsTheOplock
     CloseOpener(&first);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// CreateSplitPathLeaf / CreateFindEntryByName, via a cached parent listing
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A directory neither in the node table nor the path cache, but present in
-// its parent's already-cached listing, is exactly how a warm directory's
-// children resolve day to day -- and it reaches CreateSplitPathLeaf and
-// CreateFindEntryByName's subdirectory loop without a network round trip.
-//
 TEST_F(CreateDirectoryTest, NewSubdirectoryResolvedThroughCachedParentListingIsOpenedAndPublished)
 {
     PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
@@ -628,10 +430,6 @@ TEST_F(CreateDirectoryTest, NewSubdirectoryResolvedThroughCachedParentListingIsO
 
     CloseOpener(&dirOpener);
 
-    //
-    // Same listing, the file half -- CreateFindEntryByName's OTHER loop
-    // (FileCount, checked before SubDirCount).
-    //
     CreateOpener fileOpener;
     PrepareOpener(&fileOpener, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
     BlorgCreate(Volume, &fileOpener.CreateIrp);
@@ -659,11 +457,6 @@ TEST_F(CreateDirectoryTest, LeafNotInCachedParentListingReturnsObjectNameNotFoun
            "without falling through to a network lookup";
 }
 
-//
-// An open answered from a cached listing caches its answer as old as the
-// fetch behind the listing, not as the open: it goes when the listing
-// would have, rather than a lifetime after the listing's last use.
-//
 TEST_F(CreateDirectoryTest, EntrySeededFromACachedListingIsAsOldAsTheListing)
 {
     constexpr ULONG64 kSecond = 10ULL * 1000ULL * 1000ULL;
@@ -687,29 +480,6 @@ TEST_F(CreateDirectoryTest, EntrySeededFromACachedListingIsAsOldAsTheListing)
         << "the listing was fetched five seconds ago, past the four the cache trusts";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Relative opens -- RelatedFileObject path concatenation
-///////////////////////////////////////////////////////////////////////////
-
-//
-// An open with OBJECT_ATTRIBUTES.RootDirectory set (openat-style: a
-// directory handle plus a leaf name) is the one shape where
-// BlorgVolumeCreate has to build the full path itself rather than take
-// FileObject->FileName as-is. Nothing else in the suite drives it, so the
-// concatenation had never run against a parent deeper than the root.
-//
-// Two claims here, and the memory-safety one is why this test exists at
-// all: the joined path must be assembled inside the block that was
-// allocated for it, and it must come out as parent + '\' + leaf. The shim
-// pool's tail guard is what makes the first claim an assertion rather than
-// a hope -- a write past the block trips it on free, whatever the
-// allocator would have done with those bytes in the kernel.
-//
-// A parent of "\\media" is deliberately deeper than the root: a root-
-// relative open (parent name "\", two bytes) is the one length where a
-// byte-vs-WCHAR mixup in the destination offset lands in the right place
-// by coincidence, so testing only that would prove nothing.
-//
 TEST_F(CreateDirectoryTest, RelativeOpenBuildsJoinedPathWithinItsAllocation)
 {
     PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
@@ -739,14 +509,6 @@ TEST_F(CreateDirectoryTest, RelativeOpenBuildsJoinedPathWithinItsAllocation)
     CloseOpener(&parentOpener);
 }
 
-//
-// The root-relative case, which is the common one in practice and the one
-// length the joining arithmetic gets right by accident. It is here for the
-// separator rather than the bounds: the parent's name is already "\\", so
-// appending another one would send "\\\\clip.bin" to the backend and to
-// the node table -- a path that matches nothing the absolute open
-// produces.
-//
 TEST_F(CreateDirectoryTest, RootRelativeOpenDoesNotDoubleTheSeparator)
 {
     PCOMMON_CONTEXT leaf = MakePublishedNode(L"\\clip.bin", FALSE);
@@ -772,15 +534,6 @@ TEST_F(CreateDirectoryTest, RootRelativeOpenDoesNotDoubleTheSeparator)
     CloseOpener(&rootOpener);
 }
 
-//
-// The tests above resolve on the warm path, which looks the joined path up
-// in the node table and never walks the tree. A relative open that misses
-// there walks it, and the walk takes a full path: started from the parent
-// instead of the root, "\\media\\clip.bin" goes looking for a child named
-// "media" under \media. An extracted archive is exactly that shape, and
-// here the walk would land on \media\media\clip.bin and hand its FCB to an
-// open of \media\clip.bin.
-//
 TEST_F(CreateDirectoryTest, ColdRelativeOpenWalksFromTheRootNotTheParent)
 {
     PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
@@ -822,12 +575,6 @@ TEST_F(CreateDirectoryTest, ColdRelativeOpenWalksFromTheRootNotTheParent)
     CloseOpener(&parentOpener);
 }
 
-//
-// A relative open's own file object names only its leaf, so a relative open
-// against it cannot take the parent half from there: "movies" joined with
-// "clip.bin" is a path with no leading separator, which no node, path
-// cache entry or listing is keyed by.
-//
 TEST_F(CreateDirectoryTest, RelativeOpenAgainstARelativelyOpenedDirectoryUsesItsFullPath)
 {
     ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
@@ -866,26 +613,6 @@ TEST_F(CreateDirectoryTest, RelativeOpenAgainstARelativelyOpenedDirectoryUsesIts
     CloseOpener(&mediaOpener);
 }
 
-//
-// A relative open that resolves nowhere locally has to go out to the
-// network, and the first pass runs on the caller's thread rather than an
-// FSP worker, so it reposts itself and returns. That repost is the one
-// exit in BlorgVolumeCreate that leaves the joined path behind: every
-// other early return frees it, and the second pass builds its own copy
-// from the file object, so the first pass's buffer has no owner left.
-//
-// The absolute-open form of the same miss allocates nothing (the path is
-// FileObject->FileName, borrowed), which is why only the relative form
-// can show this. The pool delta across the call is the assertion -- this
-// branch allocates nothing else, so a failed repost must leave the count
-// exactly where it started.
-//
-// STATUS_DEVICE_REMOVED rather than STATUS_PENDING is BlorgFsdPostRequest's
-// ThreadsActive gate: DispatchSandbox never starts the real FSP workers
-// (see ReadTest.cpp's CachedReadMissWithWaitReachesFsdPostRequest). The
-// gate fires before the queue insert, so the IRP is still ours and the
-// leak is attributable to this call and nothing else.
-//
 TEST_F(CreateDirectoryTest, RelativeOpenThatRepostsToTheFspFreesItsJoinedPath)
 {
     PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
@@ -914,25 +641,6 @@ TEST_F(CreateDirectoryTest, RelativeOpenThatRepostsToTheFspFreesItsJoinedPath)
     CloseOpener(&parentOpener);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// BlorgInsertByPath -- a resident file standing where a directory is expected
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Only DCB carries a ChildrenList; in FCB that offset is the start of
-// FILE_LOCK. So descending into a resident FILE as though it were the
-// next directory does not fail cleanly -- it walks a list head made of
-// whatever FsRtlInitializeFileLock left there and dereferences the
-// result. BlorgSearchByPath rejects this shape; BlorgInsertByPath is the other half
-// of the same walk and has to reject it too.
-//
-// Driven through BlorgInsertByPath directly, the way MakePublishedNode does:
-// reaching it through a real create means the backend has to claim the
-// path exists, and the point here is the tree walk, not the round trip
-// that authorises it. In production that authorisation is ordinary -- a
-// path that was a file when its FCB was created and is a directory by the
-// time a child is opened, with the stale FCB still resident.
-//
 TEST_F(CreateDirectoryTest, InsertByPathRejectsAFileStandingInForADirectory)
 {
     PCOMMON_CONTEXT dir = MakePublishedNode(L"\\media", TRUE);
@@ -954,10 +662,6 @@ TEST_F(CreateDirectoryTest, InsertByPathRejectsAFileStandingInForADirectory)
         << "a file cannot be an intermediate path component";
     EXPECT_EQ(nullptr, inserted);
 
-    //
-    // The rejection must leave the tree exactly as it was: the file keeps
-    // its place under \media, and nothing was grafted underneath it.
-    //
     UNICODE_STRING filePath = Path(L"\\media\\clip.bin");
     EXPECT_EQ(file, BlorgSearchByPath(Root, &filePath));
 
@@ -965,12 +669,6 @@ TEST_F(CreateDirectoryTest, InsertByPathRejectsAFileStandingInForADirectory)
     EXPECT_EQ(dir, BlorgSearchByPath(Root, &mediaPath));
 }
 
-//
-// The terminal-component case, which is NOT the one above: a walk whose
-// last component is an existing file is the ordinary "already resident"
-// result, and must keep reporting that rather than being swept up by the
-// intermediate-component rejection.
-//
 TEST_F(CreateDirectoryTest, InsertByPathTreatsAnExistingFileLeafAsAlreadyPresent)
 {
     ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
@@ -991,19 +689,6 @@ TEST_F(CreateDirectoryTest, InsertByPathTreatsAnExistingFileLeafAsAlreadyPresent
 
 TEST_F(CreateDirectoryTest, FailedColdOpenDefersItsInsertedNodeForReap)
 {
-    //
-    // Targets the SearchByPath-hit failure arm specifically: the node
-    // already sits in the tree (pre-inserted here, unpublished, no
-    // handles), the open resolves to it, and the access check rejects.
-    // Its only route out of the tree is BlorgVolumeCreate's own idle-test
-    // defer -- nothing will ever close it. The freshly-inserted sibling
-    // arm frees inline and is deliberately NOT the shape under test.
-    //
-    // Probe is the tree itself: a cold SearchByPath under the VCB resource
-    // finds a stranded node and misses a reaped one, whatever the
-    // lookaside lists are caching. Deterministic, which is what makes this
-    // a mutation target rather than an argument.
-    //
     DIRECTORY_ENTRY_METADATA meta = {};
     meta.Size = 1024;
 
@@ -1028,12 +713,6 @@ TEST_F(CreateDirectoryTest, FailedColdOpenDefersItsInsertedNodeForReap)
 
     ShimDrainWorkItems();
 
-    //
-    // The open's path-cache entry and the root's listing are both cache
-    // state this test created (production frees them via TTL or
-    // invalidation), so drop them before teardown's quiescence floor;
-    // invalidating a path also drops its parent's listing.
-    //
     UNICODE_STRING clipSeed = Path(L"\\clip.bin");
     BlorgPathCacheInvalidate(&clipSeed);
 
@@ -1045,17 +724,6 @@ TEST_F(CreateDirectoryTest, FailedColdOpenDefersItsInsertedNodeForReap)
         << "the resolved node was never reaped after its open failed";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Reopening a resident file -- CreateFcbIsCurrent / CreateFcbRefresh
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A file read and closed stays resident while Cc holds its file object:
-// cleaned up, its close still owed. These drive the next open of it after
-// the server's copy changed, which is what the warm path used to answer
-// with the old size. The change arrives the way the change feed delivers
-// one: the path is invalidated, then the path cache learns the new answer.
-//
 class FcbReopenTest : public CreateDirectoryTest
 {
 protected:
@@ -1089,11 +757,6 @@ protected:
         BlorgPathCacheInsertExists(&path, &meta, nullptr);
     }
 
-    //
-    // The pass CreateComplete re-queues once the network answered: the
-    // result stashed on the IRP the way it leaves it, consumed at the top
-    // of BlorgVolumeCreate on the FSP thread.
-    //
     NTSTATUS Redrive(CreateOpener* opener, const wchar_t* path, const PATH_CACHE_TICKET& ticket, BOOLEAN noStore)
     {
         PCREATE_NET_RESULT stash = C_CAST(PCREATE_NET_RESULT,
@@ -1111,11 +774,6 @@ protected:
         return BlorgVolumeCreate(&opener->CreateIrp, &opener->CreateStack, Volume);
     }
 
-    //
-    // Runs one FSP worker on a thread of its own until every opener's
-    // create has completed, then stops the queue and waits for it to exit.
-    // The queue must already be running.
-    //
     static void RunFspWorkerUntilCompleted(std::initializer_list<CreateOpener*> openers)
     {
         HANDLE worker = CreateThread(NULL, 0, [](LPVOID) -> DWORD { BlorgFspDispatch(NULL); return 0; }, NULL, 0, NULL);
@@ -1166,11 +824,6 @@ TEST_F(FcbReopenTest, ReopenAfterTheServerChangedTheFileTakesTheNewSize)
     BlorgClose(Volume, &first.CloseIrp);
 }
 
-//
-// The stamp is as old as the read behind the path-cache entry that answered
-// the open, not as the open: an FCB refreshed from an entry near the end of
-// its lifetime is trusted only for what is left of it.
-//
 TEST_F(FcbReopenTest, RefreshFromTheCacheIsStampedWithTheEntrysAge)
 {
     constexpr ULONG64 kSecond = 10ULL * 1000ULL * 1000ULL;
@@ -1196,11 +849,6 @@ TEST_F(FcbReopenTest, RefreshFromTheCacheIsStampedWithTheEntrysAge)
     BlorgClose(Volume, &first.CloseIrp);
 }
 
-//
-// A file first resolved from the network is stamped with the ticket its
-// lookup was issued under, so its next reopen inside the lifetime is
-// answered warm. An answer the server marked no-store vouches for nothing.
-//
 TEST_F(FcbReopenTest, FileResolvedFromTheNetworkIsStampedWithItsRead)
 {
     constexpr ULONG64 kSecond = 10ULL * 1000ULL * 1000ULL;
@@ -1326,13 +974,6 @@ TEST_F(FcbReopenTest, ReopenOfAnUnchangedFileIsAnsweredWarm)
     BlorgClose(Volume, &first.CloseIrp);
 }
 
-//
-// A user-mapped view outlives its handle and keeps the old pages, which
-// is when the purge fails. The FCB then keeps its old copy whole rather
-// than taking a size its cached pages disagree with. Opens until the next
-// reported change do not retry the purge, and the first after it, with
-// the view gone, takes the new size.
-//
 TEST_F(FcbReopenTest, PurgeRefusedKeepsTheOldCopyUntilTheNextOpen)
 {
     CreateOpener first;
@@ -1370,15 +1011,6 @@ TEST_F(FcbReopenTest, PurgeRefusedKeepsTheOldCopyUntilTheNextOpen)
     BlorgClose(Volume, &first.CloseIrp);
 }
 
-//
-// Every file handle has a CCB of its own. Cc keeps the read-ahead granule
-// per file object, and the cached read path keeps what it told Cc on the
-// handle's CCB (ReadAdaptGranularity, Read.c); a file open used to leave
-// FsContext2 NULL, and the granule lived on the FCB, where one handle's
-// first read reset another's. An open the share check refuses frees the
-// CCB it was given, and each close frees its handle's, which the volume's
-// CCB lookaside list checks at teardown.
-//
 TEST_F(FcbReopenTest, EachFileHandleHasACcbOfItsOwn)
 {
     CreateOpener first;
@@ -1410,16 +1042,6 @@ TEST_F(FcbReopenTest, EachFileHandleHasACcbOfItsOwn)
     CloseOpener(&first);
 }
 
-//
-// An exclusive oplock (batch, filter, level 1 or RWH) is granted only to
-// the sole open handle, so the count handed to FsRtl must be the handles
-// not yet cleaned up, as fastfat's UncleanCount is. It used to be
-// RefCount, which drops at close: the file object Cc keeps for its cache
-// map is cleaned up when its handle closes but closed only when Cc lets it
-// go, so after one cached read the next opener counted two and its batch
-// oplock was refused. Here the first handle is cleaned up and its close
-// held back, as Cc holds it.
-//
 TEST_F(FcbReopenTest, AnExclusiveOplockCountsHandlesNotYetCleanedUp)
 {
     CreateOpener first;
@@ -1456,17 +1078,6 @@ TEST_F(FcbReopenTest, AnExclusiveOplockCountsHandlesNotYetCleanedUp)
     BlorgClose(Volume, &first.CloseIrp);
 }
 
-//
-// A create that misses outside the FSP posts itself, and the worker looks
-// the path up again. Both passes used to count the lookup, so a posted miss
-// counted two MetaDataReads and two PathCacheMisses, and neither pass
-// counted the create: BlorgCreate counted only what the FSD pass finished,
-// and the worker completed the rest uncounted. The parent's listing is
-// published between the post and the worker's pass, so the worker answers
-// both opens from it, one found and one not, and the FSD pass is the one
-// that posted them. A third open of the name the worker learned is gone is
-// a path-cache hit the FSD pass finishes itself.
-//
 TEST_F(FcbReopenTest, ACreatePostedToTheFspIsCountedOnceByThePassThatFinishesIt)
 {
     ASSERT_EQ(STATUS_SUCCESS, BlorgCreateWorkQueue());
@@ -1516,19 +1127,6 @@ TEST_F(FcbReopenTest, ACreatePostedToTheFspIsCountedOnceByThePassThatFinishesIt)
     CloseOpener(&found);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// CreateFindEntryByName -- the listing's name index
-///////////////////////////////////////////////////////////////////////////
-
-//
-// An open that misses the path cache finds its name in the parent's cached
-// listing through the listing's name index (BlorgFindDirectoryEntry), as
-// the linear scan it replaced did: the first entry of that name in any
-// case, files before subdirectories. Two files and a subdirectory share
-// one name but for case here, so an index chained in the wrong order, or
-// one that let a later entry shadow an earlier, opens the other file or
-// the directory.
-//
 TEST_F(CreateDirectoryTest, AnOpenThroughAListingTakesTheFirstEntryOfItsNameFilesFirst)
 {
     ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
@@ -1552,12 +1150,6 @@ TEST_F(CreateDirectoryTest, AnOpenThroughAListingTakesTheFirstEntryOfItsNameFile
     CloseOpener(&opener);
 }
 
-//
-// A large directory, where the index has thousands of chains: a file deep
-// in it, in another case, opens with its own entry's size; the first
-// subdirectory, the entry right after the last file, opens as a directory;
-// and a name one past the last file is not found, without a request.
-//
 TEST_F(CreateDirectoryTest, AnOpenInALargeListingFindsItsOwnEntry)
 {
     ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
@@ -1594,32 +1186,12 @@ TEST_F(CreateDirectoryTest, AnOpenInALargeListingFindsItsOwnEntry)
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, missing.CreateIrp.IoStatus.Status);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// The cold network open -- CreateComplete
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A DirectoryEntryMetadata for a 4096-byte file, the bytes ClientTest.cpp's
-// kFileInfo holds.
-//
 static const char kCreateFileInfo[] =
     "\x14\x00\x00\x00\x00\x00\x00\x00\x0c\x00\x24\x00\x1c\x00\x14\x00"
     "\x0c\x00\x04\x00\x0c\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00"
     "\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"
     "\x00\x10\x00\x00\x00\x00\x00\x00";
 
-//
-// A path that neither the node table, the path cache nor a cached listing
-// answers is looked up on the server. The pass that sends it, driven here
-// the way the worker that dequeued it runs it, issues the lookup and pends;
-// CreateComplete memoizes the answer and either fails the IRP or re-queues
-// it with the result stashed on it, and the FSP worker's second pass opens
-// from the stash. The lookup is the real Client.c request against the peer
-// scripted through SandboxSocket.h, so the answer comes back through the
-// chain a server's does. A create CreateComplete fails, or whose re-queue
-// is refused, is completed there, which neither BlorgCreate nor the worker
-// sees, so it counts the create itself.
-//
 class CreateNetworkTest : public FcbReopenTest
 {
 protected:
@@ -1644,11 +1216,6 @@ protected:
         FcbReopenTest::TearDown();
     }
 
-    //
-    // The script refers to the response until the test drains, so both
-    // live on the fixture. A stalled peer accepts the request and answers
-    // only once SandboxResumeStalled lets it.
-    //
     void Respond(const char* statusAndHeaders, const char* body, SIZE_T length, BOOLEAN stall = FALSE)
     {
         Response = std::string(statusAndHeaders) + "Content-Length: " + std::to_string(length) +
@@ -1671,10 +1238,6 @@ protected:
         QueueRunning = TRUE;
     }
 
-    //
-    // A work item can issue more I/O, so this runs until neither side has
-    // anything left, as ClientTest.cpp's does.
-    //
     void Drain()
     {
         do
@@ -1692,10 +1255,6 @@ protected:
         return BlorgVolumeCreate(&opener->CreateIrp, &opener->CreateStack, Volume);
     }
 
-    //
-    // Lets one worker take the re-queued IRP, then stops the queue once it
-    // has completed it.
-    //
     void RunRequeuedPass(CreateOpener* opener)
     {
         RunFspWorkerUntilCompleted({ opener });
@@ -1743,10 +1302,6 @@ TEST_F(CreateNetworkTest, ACreateTheNetworkLookupFailsIsCountedOnce)
     EXPECT_EQ(missesBefore + 1, Stats->PathCacheMisses);
 }
 
-//
-// The FSP queue is not started here, so CreateComplete's re-queue of a
-// found file is refused, which is what a volume tearing down does to it.
-//
 TEST_F(CreateNetworkTest, ACreateWhoseRequeueIsRefusedIsCountedOnce)
 {
     Respond("HTTP/1.1 200 OK\r\n", kCreateFileInfo, sizeof(kCreateFileInfo) - 1);
@@ -1765,13 +1320,6 @@ TEST_F(CreateNetworkTest, ACreateWhoseRequeueIsRefusedIsCountedOnce)
     EXPECT_EQ(successesBefore, Stats->SuccessfulCreates);
 }
 
-//
-// The whole cold open: one lookup, the answer remembered, the IRP handed
-// back to the queue carrying it rather than completed, and a second pass
-// that opens from what it carries instead of asking again. The file is
-// stamped with the lookup's ticket, so its next open inside the lifetime
-// is answered warm.
-//
 TEST_F(CreateNetworkTest, FoundOnTheServerOpensFromTheStashedAnswer)
 {
     Respond("HTTP/1.1 200 OK\r\n", kCreateFileInfo, sizeof(kCreateFileInfo) - 1);
@@ -1813,10 +1361,6 @@ TEST_F(CreateNetworkTest, FoundOnTheServerOpensFromTheStashedAnswer)
     CloseOpener(&opener);
 }
 
-//
-// A 404 is a definitive answer: the open fails with it, and the next open
-// of the same path is answered from the path cache without a lookup.
-//
 TEST_F(CreateNetworkTest, NotFoundOnTheServerFailsTheOpenAndIsRemembered)
 {
     Respond("HTTP/1.1 404 Not Found\r\n", "", 0);
@@ -1842,12 +1386,6 @@ TEST_F(CreateNetworkTest, NotFoundOnTheServerFailsTheOpenAndIsRemembered)
         << "a remembered not-found must answer the next open without a lookup";
 }
 
-//
-// A file created on the server while the lookup was in flight arrives as
-// an invalidation of its path. The 404 the server answered before that
-// still fails this open, but must not be remembered: cached, it would
-// hide the new file from every open until the entry expired.
-//
 TEST_F(CreateNetworkTest, NotFoundOvertakenByAnInvalidationIsNotRemembered)
 {
     Respond("HTTP/1.1 404 Not Found\r\n", "", 0, TRUE);
@@ -1874,11 +1412,6 @@ TEST_F(CreateNetworkTest, NotFoundOvertakenByAnInvalidationIsNotRemembered)
         << "a not-found read before the invalidation was cached after it";
 }
 
-//
-// Only a 404 says the file is not there. A server error says nothing about
-// it, and remembering one as not-found would fail every open of a file
-// that exists until the entry expired.
-//
 TEST_F(CreateNetworkTest, ServerErrorFailsTheOpenAndIsNotRemembered)
 {
     Respond("HTTP/1.1 503 Service Unavailable\r\n", "", 0);
@@ -1896,11 +1429,6 @@ TEST_F(CreateNetworkTest, ServerErrorFailsTheOpenAndIsNotRemembered)
     EXPECT_EQ(PathCacheMiss, Cached(L"\\media\\busy.bin", &cached));
 }
 
-//
-// An answer the server marked no-store still opens the file, but the path
-// cache does not keep it and the FCB is not stamped with it, so the next
-// open asks again.
-//
 TEST_F(CreateNetworkTest, NoStoreAnswerOpensTheFileButVouchesForNothing)
 {
     Respond("HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n", kCreateFileInfo, sizeof(kCreateFileInfo) - 1);
@@ -1932,11 +1460,6 @@ TEST_F(CreateNetworkTest, NoStoreAnswerOpensTheFileButVouchesForNothing)
     CloseOpener(&opener);
 }
 
-//
-// A lookup that fails before it is issued never reaches CreateComplete, so
-// the pass that tried it owns its context and returns the failure for the
-// worker loop to complete the IRP with.
-//
 TEST_F(CreateNetworkTest, LookupThatFailsToIssueReturnsItsStatusAndFreesItsContext)
 {
     const SIZE_T poolBefore = ShimPoolOutstanding();
@@ -1958,4 +1481,4 @@ TEST_F(CreateNetworkTest, LookupThatFailsToIssueReturnsItsStatusAndFreesItsConte
     EXPECT_EQ(PathCacheMiss, Cached(L"\\media\\never.bin", &cached));
 }
 
-} // namespace
+}

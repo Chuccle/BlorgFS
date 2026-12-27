@@ -1,8 +1,3 @@
-//
-// Run the actual Parameters parser over query replies. DriverEntry cannot
-// be linked into DispatchSandbox; testing copied parsing rules would miss
-// malformed lengths and arithmetic wrap in the shipping implementation.
-//
 #include <gtest/gtest.h>
 #include <string>
 

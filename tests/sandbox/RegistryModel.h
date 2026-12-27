@@ -1,9 +1,5 @@
 #pragma once
 
-//
-// Scripted Parameters values for the real Registry.c. The query returns
-// the NT header/data layout, including controllable malformed lengths.
-//
 typedef enum _KEY_VALUE_INFORMATION_CLASS
 {
     KeyValuePartialInformation = 2

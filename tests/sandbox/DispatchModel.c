@@ -1,38 +1,7 @@
-﻿//
-// The kernel surface the IRP dispatch translation units call out to.
-//
-// Everything here is modelled only as far as a dispatch test can observe
-// it. That is a deliberate line, and it is worth being explicit about
-// where it falls: these are Cc, FsRtl, Ob, Se and the share-access
-// package -- Windows components with their own state machines and their
-// own tests. Reimplementing them would mean this sandbox tests Microsoft's
-// code rather than BlorgFS's, and any divergence between the
-// reimplementation and the real thing would show up as a passing test
-// against a driver that breaks on a real machine.
-//
-// What IS real is the dispatch logic under test: which status a handler
-// returns for a given IRP, which information class it fills, how it
-// validates lengths, what it does when a node is missing. Those are
-// BlorgFS's decisions, and they run here unmodified.
-//
-// Share access is the one place with actual behaviour, because
-// IoCheckShareAccess deciding yes or no is exactly what the create path
-// branches on -- a stub that always granted access would make every
-// sharing test vacuous.
-//
-
-//
-// This is scaffolding, not driver code: its atomics must not become
-// scheduling points (see NtShim.h).
-//
-#define BLORGFS_SHIM_INTERNAL
+﻿#define BLORGFS_SHIM_INTERNAL
 
 #include "..\..\src\Driver.h"
 #include "Scheduler.h"
-
-///////////////////////////////////////////////////////////////////////////
-// Cache manager
-///////////////////////////////////////////////////////////////////////////
 
 VOID CcInitializeCacheMap(PFILE_OBJECT F, PCC_FILE_SIZES S, BOOLEAN P, PCACHE_MANAGER_CALLBACKS C, PVOID Ctx)
 {
@@ -45,11 +14,6 @@ BOOLEAN CcUninitializeCacheMap(PFILE_OBJECT F, PLARGE_INTEGER T, PVOID E)
     return TRUE;
 }
 
-//
-// Cc keeps the read-ahead granule in each file object's private cache map,
-// which the model does not have, so what the driver last told it is kept
-// here instead, for the first eight file objects a test reads through.
-//
 #define SHIM_READ_AHEAD_FILES 8
 
 static struct
@@ -98,11 +62,6 @@ LONG ShimReadAheadGranularitySets(VOID)
     return InterlockedCompareExchange(&ShimReadAheadGranularitySetCount, 0, 0);
 }
 
-//
-// A purge fails in the kernel while a mapped view or an image section
-// still holds the pages, and CreateFcbRefresh's answer to that -- keep the
-// old copy -- is otherwise unreachable here.
-//
 static volatile LONG CachePurges = 0;
 static volatile LONG CachePurgeRefused = 0;
 
@@ -132,31 +91,10 @@ BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS Sections, MMFLUSH_TYPE Flus
 }
 VOID CcSetAdditionalCacheAttributes(PFILE_OBJECT F, BOOLEAN NoRa, BOOLEAN NoWb) { (void)F; (void)NoRa; (void)NoWb; }
 
-//
-// A cache miss at PASSIVE with Wait=FALSE is what Cc uses to tell the
-// caller "this would block, come back on a thread that can wait" -- Read.c
-// answers by reposting to the FSP worker pool, which is the entire reason
-// that pool exists (see FspWorkQueue.c's header comment). An always-TRUE
-// stub makes that branch structurally unreachable: no dispatch test could
-// ever exercise it, whatever it wrote, because the driver would never see
-// the FALSE that triggers it. ShimForceNextCcCopyReadMiss makes it
-// reachable on demand instead of leaving it permanently dead. It answers
-// the next Wait=TRUE copy, the one a synchronous file object's read makes,
-// since that is the call a test can drive without a worker thread.
-//
 static volatile LONG CcCopyReadForceMiss = 0;
 
-//
-// The byte count the next successful copy reports. Nothing is copied: the
-// model holds no file data, and the tests that set it check only what the
-// driver does with the count.
-//
 static volatile LONG CcCopyReadInformation = 0;
 
-//
-// How long each successful copy takes, in performance-counter ticks: the
-// time a reader spends waiting inside the cache rather than between reads.
-//
 static volatile LONG64 CcCopyReadTicks = 0;
 
 VOID ShimSetCcCopyReadTicks(LONG64 Ticks)
@@ -194,14 +132,6 @@ BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PVOID
     return TRUE;
 }
 
-//
-// FsRtlCopyRead is the real fast-I/O read helper, which takes the FCB
-// resource and calls CcCopyRead. The driver wraps it only to time the
-// wait, so the model reproduces the part the wrapper depends on -- the
-// TRUE/FALSE contract -- and routes the copy through the same
-// CcCopyReadEx stub above so ShimForceNextCcCopyReadMiss still steers
-// both paths from one place.
-//
 BOOLEAN FsRtlCopyRead(
     PFILE_OBJECT FileObject,
     PLARGE_INTEGER FileOffset,
@@ -243,16 +173,6 @@ VOID CcFlushCache(PVOID S, PLARGE_INTEGER O, ULONG L, PIO_STATUS_BLOCK St)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Share access
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Real, because the create path's answer depends on it. The counting is
-// the documented algorithm: a request is refused when it wants an access
-// an existing opener did not share, or shares less than an existing
-// opener already holds.
-//
 VOID IoSetShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 {
     (void)FileObject;
@@ -308,19 +228,6 @@ VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// FsRtl
-///////////////////////////////////////////////////////////////////////////
-
-//
-// STATUS_PENDING here means the oplock package took ownership of the IRP
-// and will re-drive the caller from BlorgOplockComplete -- the single most
-// dangerous status this file returns, per Create.c's own comment above
-// CreateOpenExistingFcb. An always-SUCCESS stub makes every oplock-pending path
-// in Create.c (three call sites) and Read.c permanently unreachable: not
-// merely untested today, but incapable of ever being tested against this
-// stub. ShimForceNextOplockCheck makes the branch reachable.
-//
 static volatile LONG OplockForcedStatus = STATUS_SUCCESS;
 
 VOID ShimForceNextOplockCheck(NTSTATUS Status)
@@ -335,11 +242,6 @@ NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, PVOID W, PVOID P)
 }
 
 BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK O) { (void)O; return TRUE; }
-//
-// Every request is a shared one unless a test asks for the next to be
-// exclusive (batch, filter, level 1, or RWH), the only kind whose grant
-// depends on how many handles are open.
-//
 static volatile LONG OplockNextExclusive = 0;
 
 VOID ShimForceNextOplockRequestExclusive(VOID)
@@ -377,12 +279,6 @@ VOID FsRtlNotifyFullChangeDirectory(
     (void)Filter; (void)Irp; (void)Cb; (void)Sub;
 }
 
-//
-// Reports are recorded rather than matched against registered IRPs: which
-// directory a change lands in is decided by the name and offset the driver
-// passes, and that is what the change feed's tests assert on. Reports past
-// the array's end are counted but not kept.
-//
 #define SHIM_NOTIFY_REPORTS_KEPT 64u
 
 static SHIM_NOTIFY_REPORT ShimNotifyReports[SHIM_NOTIFY_REPORTS_KEPT];
@@ -418,12 +314,6 @@ const SHIM_NOTIFY_REPORT* ShimNotifyReport(ULONG Index)
 
 VOID ShimNotifyReportsReset(VOID) { ShimNotifyReportsCount = 0; }
 
-//
-// Name matching is real: BlorgFS passes the caller's wildcard straight
-// through, so a directory query test that could not distinguish "*.mkv"
-// from "*" would not be testing the filter at all. This handles the
-// wildcards the driver can actually receive.
-//
 BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name, BOOLEAN IgnoreCase, PWCH Upcase)
 {
     (void)Upcase;
@@ -482,10 +372,6 @@ BOOLEAN FsRtlAreNamesEqual(PCUNICODE_STRING A, PCUNICODE_STRING B, BOOLEAN Ignor
     return RtlEqualUnicodeString(A, B, IgnoreCase);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// I/O, objects and the rest
-///////////////////////////////////////////////////////////////////////////
-
 BOOLEAN IoIsOperationSynchronous(PIRP Irp)
 {
     return (BOOLEAN)(Irp->Flags & IRP_SYNCHRONOUS_API);
@@ -510,13 +396,6 @@ NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT D, PDEVICE_OBJECT* V)
 
 BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE R) { return (BOOLEAN)(R->ExclusiveOwner == KmSchedThreadId()); }
 
-//
-// Exclusive becomes shared with no window between, as in the kernel. Under
-// the scheduler the shared holders it lets in are real, so a path that
-// converts and then still needs the resource exclusive fails the check
-// above. Outside it the SRW lock cannot convert, and the resource stays
-// exclusive, which only serialises.
-//
 VOID ExConvertExclusiveToSharedLite(PERESOURCE R)
 {
     if (!KmSchedActive())
@@ -537,23 +416,11 @@ NTSTATUS ObReferenceObjectByHandle(HANDLE H, ACCESS_MASK A, POBJECT_TYPE T, KPRO
 {
     (void)A; (void)M; (void)I;
 
-    //
-    // A file handle is its file object's address (DiskCacheModel.c);
-    // anything else has no object behind it.
-    //
     if (O)
     {
         *O = (T == *IoFileObjectType) ? (PVOID)H : NULL;
     }
 
-    //
-    // A NULL handle must fail, matching real Windows -- callers (e.g.
-    // FspWorkQueue.c's FspStopWorkQueueThreads, when PsCreateSystemThread's
-    // own no-op stub leaves ThreadHandle[i] NULL) rely on the failure to
-    // skip a wait on an object that was never created. An unconditional
-    // success here previously produced a NULL PVOID* that
-    // KeWaitForSingleObject then dereferenced.
-    //
     if (!H)
     {
         return STATUS_INVALID_HANDLE;
@@ -589,12 +456,6 @@ ULONG KeGetCurrentProcessorIndex(VOID) { return 0; }
 ULONG KeQueryActiveProcessorCountEx(USHORT G) { (void)G; return 1; }
 ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return 1; }
 
-//
-// KeQueryPerformanceCounter's backing counter ticks once per call, not
-// with wall-clock time, so a TTL measured in seconds of real interrupt
-// time is unreachable by simply calling it in a loop. ShimAdvanceInterruptTime
-// lets a test jump the clock directly instead.
-//
 static volatile LONG64 InterruptTimeOffset = 0;
 
 ULONG64 KeQueryInterruptTime(VOID)
@@ -607,19 +468,6 @@ VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns)
     InterlockedExchangeAdd64(&InterruptTimeOffset, (LONG64)Ticks100ns);
 }
 
-//
-// A real wait, same rationale as KeWaitForSingleObject's (NtShim.c): the
-// signal that satisfies FspWorkQueue.c's BlorgFspDispatch loop -- work posted,
-// or shutdown requested -- comes from a genuinely different thread, so a
-// stub that does not actually block cannot distinguish "no work yet" from
-// "terminating" and cannot be driven by a real producer/consumer test.
-// Object[] entries are PKEVENT, the same struct KeInitializeEvent/
-// KeSetEvent use, so this waits on their real Win32 handles directly.
-//
-// Bounded rather than INFINITE for the same reason KeWaitForSingleObject
-// is: a driver bug that never signals should fail the test with a
-// diagnostic, not hang the suite.
-//
 NTSTATUS KeWaitForMultipleObjects(
     ULONG Count, PVOID Object[], WAIT_TYPE Type, KWAIT_REASON Reason,
     KPROCESSOR_MODE Mode, BOOLEAN Alertable, PLARGE_INTEGER Timeout, PVOID WaitBlock)
@@ -630,11 +478,6 @@ NTSTATUS KeWaitForMultipleObjects(
 
     if (KmSchedActive())
     {
-        //
-        // Same hazard as KeWaitForSingleObject under the executor: a
-        // real wait parks the only host thread. Fail loudly rather than
-        // hang.
-        //
         KmReportViolation(KmViolationLifetime,
             "KeWaitForMultipleObjects under systematic exploration");
         return STATUS_TIMEOUT;
@@ -662,10 +505,6 @@ NTSTATUS KeWaitForMultipleObjects(
 }
 
 VOID KdBreakPoint(VOID) { }
-
-///////////////////////////////////////////////////////////////////////////
-// Rtl
-///////////////////////////////////////////////////////////////////////////
 
 VOID RtlInitUnicodeString(PUNICODE_STRING Destination, PCWSTR Source)
 {
@@ -784,11 +623,6 @@ NTSTATUS RtlAbsoluteToSelfRelativeSD(PVOID A, PVOID S, PULONG L)
     return STATUS_SUCCESS;
 }
 
-//
-// The length of the descriptor SeQuerySecurityDescriptorInfo reports, so a
-// test can ask with a buffer too small for it. Zero, the default, fits any
-// buffer.
-//
 static ULONG SecurityDescriptorLength = 0;
 
 VOID ShimSetSecurityDescriptorLength(ULONG Length)

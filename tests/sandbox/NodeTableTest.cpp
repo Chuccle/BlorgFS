@@ -1,25 +1,3 @@
-//
-// Kernel-behaviour tests for the real Structs.c: FCB/DCB lifetime.
-//
-// The node table is the driver's answer to "how does a warm open find an
-// existing node without taking a global lock, while a close somewhere
-// else may be freeing it". The answer is a pin taken under the owning
-// bucket's push lock, and a deferred-reap worker that is the single freer
-// of published nodes. Its central claim:
-//
-//   A node returned by BlorgNodeTableLookupPin is never freed while the
-//   caller holds the pin.
-//
-// That is a claim about interleavings, so it is tested with real threads
-// against the real code, with the model watching for lock-order
-// inversions, push locks taken outside a critical region, paged
-// allocation above APC_LEVEL, pool corruption and leaks throughout.
-//
-// Every fixture asserts quiescence on teardown: a node that survives
-// teardown is one the reap worker never freed, which at unload time is a
-// leaked paged allocation.
-//
-
 #include <gtest/gtest.h>
 
 #include <climits>
@@ -46,26 +24,12 @@ protected:
 
         ASSERT_EQ(STATUS_SUCCESS, BlorgNodeTableInit(Volume));
 
-        //
-        // Nodes are built through BlorgInsertByPath from a root DCB, which is
-        // the only way the driver ever builds one. Constructing an FCB
-        // directly and freeing it would exercise a shape the driver never
-        // produces -- BlorgFreeFileContext unlinks Links unconditionally
-        // because every real node was linked into its parent's
-        // ChildrenList on the way in, and a hand-made node would fail
-        // there for reasons that say nothing about the node table.
-        //
         UNICODE_STRING rootName = Path(L"\\");
 
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateDCB(&Root, (CSHORT)BLORGFS_ROOT_DCB_SIGNATURE, &rootName, Volume));
         ASSERT_NE(nullptr, Root);
 
-        //
-        // The reap worker takes the VCB resource exclusive for its whole
-        // pass, so the volume needs a VCB for the same reason the driver's
-        // mount path builds one (Driver.c).
-        //
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateFCB(&Vcb, (CSHORT)BLORGFS_VCB_SIGNATURE, nullptr, Volume, 0));
         ASSERT_NE(nullptr, Vcb);
@@ -85,11 +49,6 @@ protected:
         KmAssertQuiescent("NodeTableTest teardown");
     }
 
-    //
-    // Leaf-first teardown of whatever the test left behind, mirroring
-    // Driver.c's DriverFreeFileContextTree -- which is static there, so it is
-    // not one of the translation units under test.
-    //
     void FreeTree()
     {
         while (!IsListEmpty(&Root->ChildrenList))
@@ -112,9 +71,6 @@ protected:
         Vcb = nullptr;
     }
 
-    //
-    // A node built and published the way a completed cold open leaves one.
-    //
     PCOMMON_CONTEXT MakePublishedNode(const wchar_t* path, BOOLEAN IsDirectory = FALSE)
     {
         DIRECTORY_ENTRY_METADATA meta = {};
@@ -148,15 +104,6 @@ protected:
     PFCB Vcb = nullptr;
 };
 
-///////////////////////////////////////////////////////////////////////////
-// Publish and lookup
-///////////////////////////////////////////////////////////////////////////
-
-//
-// An unpublished node must not be findable. Publication is what makes a
-// node visible to the lock-free open path, and a node visible before it
-// is fully built is the classic cold-open race.
-//
 TEST_F(NodeTableTest, UnpublishedNodeIsNotFound)
 {
     DIRECTORY_ENTRY_METADATA meta = {};
@@ -188,12 +135,6 @@ TEST_F(NodeTableTest, PublishedNodeIsFoundAndPinned)
     BlorgNodeUnpin(found);
 }
 
-//
-// Lookup is case-insensitive, and the hash must agree with the compare.
-// If they disagreed, a node would be published into one bucket and
-// searched for in another -- a miss that looks like a cold open every
-// time, silently doubling backend traffic rather than failing outright.
-//
 TEST_F(NodeTableTest, LookupIsCaseInsensitiveAndHashAgreesWithCompare)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\Media\\Big.MKV");
@@ -218,16 +159,6 @@ TEST_F(NodeTableTest, MissReturnsNull)
     EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&other));
 }
 
-///////////////////////////////////////////////////////////////////////////
-// The pin protocol
-///////////////////////////////////////////////////////////////////////////
-
-//
-// The central claim, single-threaded first: a pinned node survives every
-// reap opportunity. The reap worker revalidates both counts under the
-// bucket lock, so a nonzero pin must block the free -- and the model's
-// guarded pool would report the use-after-free if it did not.
-//
 TEST_F(NodeTableTest, PinnedNodeSurvivesReap)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
@@ -238,17 +169,9 @@ TEST_F(NodeTableTest, PinnedNodeSurvivesReap)
     PCOMMON_CONTEXT pinned = BlorgNodeTableLookupPin(&name);
     ASSERT_NE(nullptr, pinned);
 
-    //
-    // Drive every reap path there is while the pin is held.
-    //
     BlorgNodeDeferReap(pinned);
     ShimDrainWorkItems();
 
-    //
-    // Still ours: reading through the pointer must be safe. The guarded
-    // pool turns a premature free into an immediate, attributable abort
-    // rather than a silent read of poisoned memory.
-    //
     EXPECT_EQ(1, pinned->PinCount);
     EXPECT_EQ(node, pinned);
 
@@ -256,11 +179,6 @@ TEST_F(NodeTableTest, PinnedNodeSurvivesReap)
     ShimDrainWorkItems();
 }
 
-//
-// Dropping the last pin on an idle node is what queues it for the worker.
-// Without that, a node whose closer's reap attempt lost to this very pin
-// would be stranded published forever -- reachable, never freed.
-//
 TEST_F(NodeTableTest, LastUnpinOfAnIdleNodeQueuesTheReap)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
@@ -281,10 +199,6 @@ TEST_F(NodeTableTest, LastUnpinOfAnIdleNodeQueuesTheReap)
         << "an idle node should have been reaped once its last pin dropped";
 }
 
-//
-// A node with an open handle is not idle, so a reap must leave it alone
-// however many times it is attempted.
-//
 TEST_F(NodeTableTest, ReferencedNodeIsNotReaped)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
@@ -306,11 +220,6 @@ TEST_F(NodeTableTest, ReferencedNodeIsNotReaped)
     ShimDrainWorkItems();
 }
 
-//
-// The deferral claim is a one-shot interlocked gate, so a node cannot be
-// pushed onto the reap list twice -- which would corrupt the singly
-// linked list it is threaded on.
-//
 TEST_F(NodeTableTest, RepeatedDeferralDoesNotDoubleQueue)
 {
     PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
@@ -327,27 +236,6 @@ TEST_F(NodeTableTest, RepeatedDeferralDoesNotDoubleQueue)
     EXPECT_EQ(nullptr, BlorgNodeTableLookupPin(&name));
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Concurrency -- the claim that matters
-///////////////////////////////////////////////////////////////////////////
-
-//
-// The contended-node stress. Three roles, matching what the driver
-// actually permits to run at once:
-//
-//   readers    BlorgNodeTableLookupPin / touch / BlorgNodeUnpin, taking
-//              only the bucket lock shared -- the lock-free warm-open path
-//   publisher  cold open: VCB resource exclusive, BlorgInsertByPath, publish
-//   reaper     drains the work queue, so NodeReapWorker runs and takes the
-//              VCB resource and the bucket lock exclusive
-//
-// Readers therefore race the reap worker on the bucket lock with the node
-// at RefCount 0 -- genuinely reap-eligible while being pinned. An earlier
-// version of this test held a handle reference for the whole run, which
-// made the node permanently ineligible: it passed against a build whose
-// worker did not revalidate PinCount at all. Hence ObservedReaps below --
-// a test that never saw a node freed has not tested this.
-//
 namespace
 {
     struct ContendedState
@@ -362,20 +250,6 @@ namespace
         volatile long Hits;
         volatile long ObservedReaps;
 
-        //
-        // Set by the test to park the readers briefly. A node is only
-        // reap-eligible while nothing holds a pin, and readers spinning
-        // LookupPin/Unpin keep one held essentially always -- on a machine
-        // with fewer cores than threads the gap never opens at all, so the
-        // reap this test needs to race never happens and the coverage
-        // assertion below fails however long the run is given.
-        //
-        // Parking them makes that window occur on purpose rather than by
-        // luck. It does not weaken the race: the reap work item runs as the
-        // readers resume, which is exactly the overlap being tested, and
-        // the use-after-free claim itself is enforced continuously by the
-        // guarded pool and the PinCount check in the reader.
-        //
         volatile long Quiet;
     };
 
@@ -388,11 +262,6 @@ namespace
         return name;
     }
 
-    //
-    // Pin, read through the pin, drop it. If a node could be freed while
-    // pinned, the read is where it shows: the guarded pool's poison is not
-    // a plausible PinCount.
-    //
     void ContendedReader(void* Parameter)
     {
         ContendedState* state = (ContendedState*)Parameter;
@@ -432,12 +301,6 @@ namespace
         }
     }
 
-    //
-    // Cold open. The driver creates nodes under the VCB resource
-    // exclusive, the same resource NodeReapWorker takes, so creation and
-    // reaping are mutually exclusive by construction. Doing it any other
-    // way here would test an interleaving the driver never allows.
-    //
     void ContendedPublisher(void* Parameter)
     {
         ContendedState* state = (ContendedState*)Parameter;
@@ -467,11 +330,6 @@ namespace
                 {
                     BlorgNodeTablePublish(node);
 
-                    //
-                    // Finding it absent means the previous incarnation was
-                    // reaped, which is the event this test needs to have
-                    // happened at all.
-                    //
                     InterlockedIncrement(&state->ObservedReaps);
                 }
             }
@@ -526,17 +384,6 @@ TEST_F(NodeTableTest, ConcurrentLookupPinAndReapNeverUseAfterFree)
     KM_THREAD* publisher = KmStartThread(ContendedPublisher, &state);
     KM_THREAD* reaper = KmStartThread(ContendedReaper, &state);
 
-    //
-    // Alternate loud and quiet phases until the window this test exists to
-    // cover has been exercised, rather than running for a fixed slice and
-    // hoping. Loud is the contention itself; quiet lets the node fall out
-    // of pin so the reap can actually happen, which is what the readers
-    // then race on the way back in.
-    //
-    // The deadline is a backstop: if reaps still never occur, the coverage
-    // assertion below fails, which is the correct outcome and the entire
-    // point of having it.
-    //
     const DWORD deadlineMs = 10000;
     const DWORD startedAt = GetTickCount();
 
@@ -568,32 +415,12 @@ TEST_F(NodeTableTest, ConcurrentLookupPinAndReapNeverUseAfterFree)
 
     ShimDrainWorkItems();
 
-    //
-    // Coverage assertions, not behaviour ones. The behaviour claim -- no
-    // node is freed while pinned -- is enforced by the guarded pool and
-    // the PinCount check inside the reader. These two exist so a test that
-    // stopped exercising the window fails loudly instead of passing
-    // vacuously, which is exactly what the previous version did.
-    //
     EXPECT_GT(state.Hits, 0) << "no lookup ever hit -- readers exercised nothing";
     EXPECT_GT(state.ObservedReaps, 0)
         << "no node was ever reaped during the run -- readers never raced the "
            "reap worker, so this test proves nothing about the pin protocol";
 }
 
-//
-// Distinct paths hash to different buckets, so this exercises the sharding
-// itself: several threads publishing and reaping unrelated nodes at once.
-// A bucket-index bug (hashing on one thing, indexing on another) shows up
-// as a node that cannot be found from the thread that did not create it.
-//
-//
-// Distinct paths hash to different buckets, so this exercises the sharding
-// itself: several threads publishing, finding and reaping unrelated nodes
-// at once. A bucket-index bug -- hashing on one thing and indexing on
-// another, or a reap that unlinks from the wrong bucket -- shows up as a
-// node its own publisher cannot find.
-//
 static const int kShardThreads = 4;
 static const int kShardNodesPerThread = 40;
 
@@ -668,17 +495,6 @@ TEST_F(NodeTableTest, ConcurrentDistinctNodesAcrossBuckets)
            "published it -- hash and bucket index disagree";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Teardown
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Teardown must drain whatever is left. A node still published at unload
-// is a leaked paged allocation, and the reap worker's own work item is
-// freed by teardown -- so a kick that slipped past the shutdown latch
-// would touch freed memory. The fixture's quiescence assertion covers
-// both.
-//
 TEST_F(NodeTableTest, TeardownDrainsPublishedNodes)
 {
     for (int i = 0; i < 16; ++i)
@@ -689,25 +505,8 @@ TEST_F(NodeTableTest, TeardownDrainsPublishedNodes)
     }
 
     EXPECT_GT(ShimPoolOutstanding(), 0u);
-
-    // TearDown calls BlorgNodeTableTeardown and then asserts quiescence.
 }
 
-//
-// The unload race, realized deterministically. Teardown runs to completion
-// -- latch set, queue drained, work item FREED -- and only then does the
-// last handle on an idle node drop, deferring it and kicking the worker.
-// The kick must refuse: queuing here is IoQueueWorkItem on freed memory.
-//
-// On current hardware the sequential form below passes because x86-TSO
-// (and the SC scheduler) never let a plain load skip an already-committed
-// store -- which is precisely the point. The bare-latch read this refusal
-// historically rested on has no ordering edge of its own; on weakly
-// ordered ARM64 it can miss teardown's store and queue anyway. Removing
-// the refusal makes THIS test fail on TODAY's machine, which is what makes
-// it a mutation target rather than a tautology: whatever guarantees the
-// refusal must keep guaranteeing it here.
-//
 TEST_F(NodeTableTest, TeardownCompletedBeforeALateKickRefusesToQueueTheFreedWorkItem)
 {
     DIRECTORY_ENTRY_METADATA meta = {};
@@ -722,11 +521,6 @@ TEST_F(NodeTableTest, TeardownCompletedBeforeALateKickRefusesToQueueTheFreedWork
 
     BlorgNodeTablePublish(node);
 
-    //
-    // Simulate the one open handle whose close is about to happen: the
-    // node is published, idle except for this reference, and its drop will
-    // run the idle test and kick.
-    //
     InterlockedIncrement64(&node->RefCount);
 
     BlorgNodeTableTeardown();
@@ -734,41 +528,12 @@ TEST_F(NodeTableTest, TeardownCompletedBeforeALateKickRefusesToQueueTheFreedWork
     EXPECT_EQ(0, KmObjectsLive(KmObjectWorkItem))
         << "teardown must have freed the reap work item";
 
-    //
-    // The late kick: final dereference, after teardown completed.
-    //
     BlorgNodeDereference(node);
 
     EXPECT_EQ(0, KmObjectsLive(KmObjectWorkItem))
         << "a kick after teardown completed queued the freed work item";
-
-    //
-    // The deferred node stays claimed on the reap list -- teardown already
-    // ran, so nothing will drain it -- but FreeTree below frees it through
-    // the tree, and the next fixture's BlorgNodeTableInit resets the list
-    // head. Nothing else to observe here; the work-item count above is the
-    // assertion that matters.
-    //
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Child index
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A cold open resolves each component of its path through the child
-// index rather than walking the parent's ChildrenList. Two files of one
-// name under different parents are placed in one chain on purpose: the
-// index is keyed by parent and name, and a lookup that matched on the name
-// alone would hand one parent's child to the other. The head of the chain
-// is then freed, so the child behind it must survive the unlink. A lookup
-// that misses every chain cannot tell any of this apart, so the parents
-// are made one at a time until two of them put the leaf name in one
-// bucket. The name alone cannot be searched for: the multiplicative hash
-// spreads nearby parent addresses apart for every name, so two sibling
-// directories never share a bucket for one leaf. Among more parents than
-// there are buckets two must share one, which bounds the loop.
-//
 TEST_F(NodeTableTest, ChildrenSharingAChainAreFoundUnderTheirOwnParent)
 {
     DIRECTORY_ENTRY_METADATA dirMeta = {};
@@ -842,13 +607,6 @@ TEST_F(NodeTableTest, ChildrenSharingAChainAreFoundUnderTheirOwnParent)
         << "unlinking the head of a chain lost the child behind it";
 }
 
-//
-// A freed node leaves the child index with it: the index outlives every
-// node in it, and a chain still naming a freed node would hand a later
-// open whatever reuses that memory. Covers a file and the directory it
-// was in, which are unlinked along separate paths of
-// BlorgFreeFileContext.
-//
 TEST_F(NodeTableTest, AFreedChildLeavesTheChildIndex)
 {
     DIRECTORY_ENTRY_METADATA meta = {};
@@ -881,4 +639,4 @@ TEST_F(NodeTableTest, AFreedChildLeavesTheChildIndex)
     EXPECT_EQ(again, BlorgSearchByPath(Root, &filePath));
 }
 
-} // namespace
+}

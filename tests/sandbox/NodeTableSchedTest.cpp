@@ -1,25 +1,3 @@
-//
-// Exhaustive interleaving proof of the node table's pin protocol, on the
-// real Structs.c.
-//
-// The claim, from Structs.h, that every warm open depends on:
-//
-//   A node handed back by BlorgNodeTableLookupPin is not freed while the
-//   caller still holds that pin.
-//
-// This is the third attempt at that claim and the first that establishes
-// it. The stress test in NodeTableTest.cpp samples interleavings, and an
-// earlier version of it passed against a driver whose reap worker did not
-// check PinCount at all. CBMC could not be made to check anything here:
-// its concurrency encoding refuses programs with shared pointer-typed
-// variables, and LIST_ENTRY.Flink is one.
-//
-// The scheduler runs the same real functions concretely but decides every
-// context switch itself, replaying the body once per distinct schedule.
-// When it reports that the space is exhausted, no interleaving of these
-// threads exists in which the assertions below fail.
-//
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -32,11 +10,6 @@ extern "C" {
 namespace
 {
 
-//
-// Shared observable state. PinHeld is raised strictly between the lookup
-// returning a node and the matching unpin -- exactly the window the
-// invariant is about.
-//
 struct PinProof
 {
     PDEVICE_OBJECT Volume;
@@ -55,10 +28,6 @@ struct PinProof
     volatile long LeftBehind;
     volatile long PoolAtSetup;
 
-    //
-    // The counters as Setup found them, so Teardown can tell what this one
-    // run did.
-    //
     long PinsBefore;
     long RetiresBefore;
     long ViolationsBefore;
@@ -73,10 +42,6 @@ UNICODE_STRING MakePath(const wchar_t* text)
     return name;
 }
 
-//
-// The same exploration with partial-order reduction on. On a space the
-// full search exhausts, both must report the same set of outcomes.
-//
 static KM_SCHED_RESULT ExploreReduced(
     KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context, int MaxSchedules)
 {
@@ -89,12 +54,6 @@ static KM_SCHED_RESULT ExploreReduced(
     return result;
 }
 
-//
-// The shard of the full search this process runs, from KM_SCHED_SHARD
-// ("index/count"), which verify.yml sets to split the long proofs between
-// runners. Unset or empty, the whole search runs. Returns the shard count, or 0 for
-// a value that does not parse.
-//
 static int ShardFromEnvironment()
 {
     const char* shard = getenv("KM_SCHED_SHARD");
@@ -112,12 +71,6 @@ static int ShardFromEnvironment()
     return count;
 }
 
-//
-// The reduction's gate on real driver code. Every outcome the full search
-// reached, or this shard of it, must be one the reduced search reaches.
-// The converse holds by construction, since each reduced run is also a run
-// of the full search, so an unsharded search must match it exactly.
-//
 static void ExpectReductionReachesFullOutcomes(
     KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context,
     const KM_SCHED_RESULT& Full, int Shards)
@@ -158,11 +111,6 @@ static void ExpectReductionReachesFullOutcomes(
         result.Schedules, result.Pruned, result.Outcomes, Full.Outcomes);
 }
 
-//
-// The warm-open path. Callers of BlorgNodeTableLookupPin go on to read the
-// node's size, share access and oplock through the returned pointer, so it
-// must stay valid until the pin is dropped.
-//
 void PinningThread(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
@@ -177,15 +125,6 @@ void PinningThread(void* Parameter)
     InterlockedIncrement(&proof->PinsObserved);
     InterlockedExchange(&proof->PinHeld, 1);
 
-    //
-    // Each check below is followed by a bail-out rather than a continue.
-    // Once the node has been freed under us, going on to read it or to
-    // unpin it walks a poisoned TableBucketIndex into the bucket array and
-    // crashes -- which is a detection, but a crash reports "something
-    // touched bad memory" and takes the whole exploration down with it,
-    // losing the schedule count. Recording the violation and stopping
-    // keeps the failure attributable.
-    //
     if (ReadNoFence(&proof->Freed))
     {
         InterlockedIncrement(&proof->Violations);
@@ -193,10 +132,6 @@ void PinningThread(void* Parameter)
         return;
     }
 
-    //
-    // Read through the pin. A freed node reads back the guarded pool's
-    // poison, 0xDDDDDDDD, which is negative.
-    //
     KmSchedNoteFootprint(&found->PinCount, sizeof(found->PinCount), 0);
 
     if (found->PinCount <= 0)
@@ -220,13 +155,6 @@ void PinningThread(void* Parameter)
     BlorgNodeUnpin(found);
 }
 
-//
-// The close path: drop the node to the reap queue and let the worker run.
-// This is the shipping route -- BlorgNodeDeferReap plus NodeReapWorker,
-// both real -- rather than a test-only entry point into the retire gate,
-// which would have meant exporting a static and verifying a door the
-// driver does not have.
-//
 void RetiringThread(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
@@ -246,12 +174,6 @@ void RetiringThread(void* Parameter)
     }
 }
 
-//
-// One replay. Everything the schedule can touch is built here and torn
-// down in PinProofTeardown, so every interleaving runs against the same
-// starting state -- otherwise the second replay is a different program
-// from the first and the search means nothing.
-//
 void PinProofSetup(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
@@ -282,10 +204,6 @@ void PinProofSetup(void* Parameter)
     KmSchedSpawn(RetiringThread, proof);
 }
 
-//
-// What one run ended in: which of the two threads got through, whether the
-// node was freed, and, when it was not, the counts it was left with.
-//
 unsigned __int64 PinOutcome(const PinProof* proof)
 {
     unsigned __int64 outcome =
@@ -305,11 +223,6 @@ unsigned __int64 PinOutcome(const PinProof* proof)
     return outcome;
 }
 
-//
-// A schedule in which the reap declined leaves the node published and
-// alive. It has to go before the next replay, or the table accumulates one
-// node per interleaving and the pool never balances.
-//
 void PinProofTeardown(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
@@ -328,24 +241,10 @@ void PinProofTeardown(void* Parameter)
         BlorgNodeDeferReap(proof->Node);
     }
 
-    //
-    // Drain unconditionally, and to empty. A schedule can finish with a
-    // reap still queued -- the pinning thread's unpin defers one and
-    // nothing has run the worker yet -- and the work queue is global shim
-    // state, so anything left behind is inherited by the next replay.
-    // That makes the next run a different program from this one, which the
-    // explorer detects as replay divergence rather than as the leak it is.
-    //
     while (ShimDrainWorkItems() > 0)
     {
     }
 
-    //
-    // A replay must hand the next one an empty table. A node still findable
-    // here means the reap declined and the node stayed linked, so the next
-    // replay's lookup walks a longer chain -- a different program, which
-    // the explorer sees as replay divergence.
-    //
     PCOMMON_CONTEXT stale = BlorgNodeTableLookupPin(&proof->Path);
 
     if (stale)
@@ -357,13 +256,6 @@ void PinProofTeardown(void* Parameter)
     proof->Node = nullptr;
 }
 
-//
-// The synchronous retire. A create that fails part-way walks back up its
-// path freeing each directory it left empty (BlorgReapEmptyAncestorDcbs),
-// under the VCB resource exclusive and without the reap queue, so what
-// keeps it off a pinned directory is NodeTableTryRetire's own count check
-// rather than the worker's.
-//
 void AncestorRetiringThread(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
@@ -387,10 +279,6 @@ void AncestorRetiringThread(void* Parameter)
     }
 }
 
-//
-// PinProofSetup with an empty directory in place of the file, which is the
-// only kind of node the ancestor walk retires.
-//
 void DirectoryPinProofSetup(void* Parameter)
 {
     PinProof* proof = (PinProof*)Parameter;
@@ -473,12 +361,6 @@ protected:
     PFCB Vcb = nullptr;
 };
 
-//
-// The proof. A published node with no handles and no pins is idle, and so
-// eligible for retirement the moment nothing holds it -- the only state in
-// which the race is reachable at all. Holding a handle reference here is
-// exactly the mistake that made the earlier stress test vacuous.
-//
 TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
 {
     const wchar_t* path = L"\\media\\contended.bin";
@@ -489,55 +371,6 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
     proof.Vcb = Vcb;
     proof.Path = MakePath(path);
 
-    //
-    // Lock granularity, deliberately: threads interleave at push-lock
-    // acquire/release and explicit yields, not at every interlocked op.
-    // This is the space the full search can still exhaust, which makes it
-    // the space the partial-order reduction is checked against below.
-    // NoAtomicInterleavingRetiresAPinnedNode covers atomic granularity.
-    //
-    //
-    // 100000, not 20000: raised 2026-08-20 when making ERESOURCE
-    // cooperative under exploration (needed for the dispatch proof)
-    // revealed that NodeReapWorker's real VCB-resource acquisition -- which
-    // this proof's RetiringThread reaches via BlorgNodeDeferReap +
-    // ShimDrainWorkItems -- had never actually been a scheduling point
-    // before. It silently used the OS-blocking SRWLOCK path even under
-    // exploration, worked only because it happened to be uncontended in
-    // this 2-thread scenario, and so contributed zero interleavings. The
-    // true lock-granularity space is larger than the 7535 first reported;
-    // this is the scheduler becoming more correct; the cap follows.
-    //
-    // Corrected again 2026-08-24, in the other direction: 53676 down to
-    // 26718. The model's ERESOURCE acquire claimed the resource on the
-    // strength of its wait having returned, without re-testing, so two
-    // threads could leave the wait both believing they held it
-    // (NtShimSync.c). Roughly half the schedules counted here were reached
-    // only through that, and the kernel cannot produce them. Nothing valid
-    // was lost -- the re-test blocks a thread only when the resource is
-    // genuinely held, which is what the kernel does -- so this is a smaller
-    // but honest space. The cap stays where it is; it is a safety net.
-//
-// Corrected a third time, 2026-08-24, upward: 26718 to 41330 here,
-// 55890 to 149769 for the revival proof. The claim-carrying wait API
-// (Scheduler.h) moved the acquire's claim from after the wait's final
-// yield to before it, under the baton. One consequence is that a
-// contender meeting a just-claimed lock now genuinely BLOCKS, and every
-// block and resume is a recorded scheduling point -- where the old shape
-// let it sail through the still-unclaimed window without waiting. The
-// larger space is the honest cost of mutual exclusion made visible;
-// both proofs remain exhaustive under their caps with zero divergence,
-// deadlock and violation, and SchedulerAudit pins the underlying
-// invariants directly.
-//
-// Corrected a fourth time, 2026-10-08: 41330 to 4,531,882 here,
-// 149769 to 25,847,776 for the revival proof. Both spaces had outgrown
-// their caps, and a run that hit the cap printed a note and passed. With
-// the lock-id release made proportional to its own edges the full spaces
-// finish (82 s and about 25 min in Release), so the caps leave headroom
-// and hitting one is a failure again. verify.yml splits both between
-// runners with KM_SCHED_SHARD; the caps are per shard.
-    //
     const int shards = ShardFromEnvironment();
     ASSERT_NE(0, shards) << "KM_SCHED_SHARD is not index/count";
 
@@ -549,10 +382,6 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving exists in which a pinned node was retired";
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
-    // assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
 
     EXPECT_EQ(0, result.Truncated)
@@ -568,12 +397,6 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
 
     EXPECT_EQ(0, proof.Violations);
 
-    //
-    // Coverage, not behaviour. If the lookup never succeeded or the retire
-    // never fired, every schedule was trivial and the run says nothing --
-    // which is precisely how the earlier stress test passed a broken
-    // driver.
-    //
     EXPECT_GT(proof.PinsObserved, 0) << "no schedule ever pinned the node";
     EXPECT_GT(proof.RetiresObserved, 0) << "no schedule ever retired the node";
 
@@ -581,25 +404,6 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
         << "replays left nodes in the table; the next replay is a different program";
 }
 
-//
-// Revival: the second way a node is lifted off zero, and the one with no
-// pin anywhere in it.
-//
-// The proof above covers the warm path, where BlorgNodeTableLookupPin
-// hands back a pinned node and the pin is what the worker checks. The cold
-// path does not go through the table at all. BlorgVolumeCreate takes the
-// VCB resource exclusive, finds a node with BlorgSearchByPath, and opens
-// it -- and if that node is idle, the open is what takes RefCount from 0
-// to 1 (Create.c, the firstOpen tests). Nothing holds a pin at any point.
-//
-// So a different thing has to be doing the work here, and the claim is
-// that it is the VCB resource: NodeReapWorker acquires it before it
-// touches any node and holds it across every free in the batch, so a
-// reviver holding it exclusive cannot be racing a free. That is an
-// argument about a lock the worker takes for an unrelated reason
-// (batching), which makes it exactly the kind of load-bearing-by-accident
-// invariant worth machine-checking rather than re-reading.
-//
 struct RevivalProof
 {
     PDEVICE_OBJECT Volume;
@@ -624,11 +428,6 @@ struct RevivalProof
     long ViolationsBefore;
 };
 
-//
-// The cold-open path, reduced to the part that touches lifetime. Same
-// bail-out-on-detection discipline as PinningThread: once the node is
-// gone, reading it walks poison and takes the exploration down with it.
-//
 void RevivingThread(void* Parameter)
 {
     RevivalProof* proof = (RevivalProof*)Parameter;
@@ -653,12 +452,6 @@ void RevivingThread(void* Parameter)
         return;
     }
 
-    //
-    // Coverage, not behaviour: a schedule that revives a node the worker
-    // has not been told about yet proves nothing about the hand-off. The
-    // case this test exists for is the one where the claim is already
-    // taken and the worker is on its way.
-    //
     if (ReadNoFence(&found->OnReapList))
     {
         InterlockedIncrement(&proof->RevivedWhileQueued);
@@ -682,10 +475,6 @@ void RevivingThread(void* Parameter)
         return;
     }
 
-    //
-    // Read through the reference. A freed node reads back the guarded
-    // pool's poison, which is negative.
-    //
     KmSchedNoteFootprint(&found->RefCount, sizeof(found->RefCount), 0);
 
     if (found->RefCount <= 0)
@@ -719,21 +508,6 @@ void RevivalRetiringThread(void* Parameter)
     }
 }
 
-//
-// Unlike the pin proof above, this one builds its own volume, root and VCB
-// every replay instead of borrowing the fixture's.
-//
-// It has to, because it is the first node-table proof in which a spawned
-// thread takes the VCB resource. An ERESOURCE carries lock identity in the
-// kernel model, and a replay that ends with any residue on a resource
-// shared across replays hands the next replay a different program: the
-// reviver blocks at its first acquire where the recorded schedule says it
-// should have proceeded, and the explorer reports that -- correctly -- as
-// replay divergence rather than as the state leak it is. The pin proof
-// never noticed because nothing on its pinning side touched the resource
-// at all. This is the same per-replay ownership DispatchSchedTest uses,
-// and for the same reason.
-//
 void RevivalProofSetup(void* Parameter)
 {
     RevivalProof* proof = (RevivalProof*)Parameter;
@@ -827,15 +601,6 @@ void RevivalProofTeardown(void* Parameter)
     {
     }
 
-    //
-    // Asked of the tree rather than of the table, deliberately. The pin
-    // proof asks BlorgNodeTableLookupPin because its table outlives every
-    // replay and a node left in a bucket changes the next replay's program.
-    // This one builds a fresh table per replay, so the same question --
-    // did every schedule end with the node actually reaped -- is the tree's
-    // to answer, and asking it here avoids a lookup into a table that is
-    // about to be torn down anyway.
-    //
     if (proof->Root && !IsListEmpty(&proof->Root->ChildrenList))
     {
         InterlockedIncrement(&proof->LeftBehind);
@@ -843,11 +608,6 @@ void RevivalProofTeardown(void* Parameter)
 
     BlorgNodeTableTeardown();
 
-    //
-    // A schedule that declined the reap leaves the node linked under Root,
-    // and freeing Root with a child still on it would take the exploration
-    // down before LeftBehind could report it.
-    //
     if (proof->Root)
     {
         while (!IsListEmpty(&proof->Root->ChildrenList))
@@ -906,10 +666,6 @@ TEST_F(NodeTableRevivalSchedTest, NoInterleavingFreesARevivedNode)
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving exists in which a revived node was freed under its opener";
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
-    // assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
 
     EXPECT_EQ(0, result.Truncated)
@@ -927,11 +683,6 @@ TEST_F(NodeTableRevivalSchedTest, NoInterleavingFreesARevivedNode)
     EXPECT_GT(proof.RevivalsObserved, 0) << "no schedule ever revived the node";
     EXPECT_GT(proof.RetiresObserved, 0) << "no schedule ever retired the node";
 
-    //
-    // Without this the run is vacuous in the exact way this project has
-    // been caught by twice: every schedule could have revived a node the
-    // reap worker had never been told about, which is not the race.
-    //
     EXPECT_GT(proof.RevivedWhileQueued, 0)
         << "no schedule revived a node that was already claimed for reap";
 
@@ -939,28 +690,6 @@ TEST_F(NodeTableRevivalSchedTest, NoInterleavingFreesARevivedNode)
         << "replays left nodes in the table; the next replay is a different program";
 }
 
-//
-// Atomic-granularity proofs.
-//
-// What they add over those proofs is scheduling points at every
-// interlocked operation, not just around locks. That is strictly stronger
-// -- it is the granularity at which a protocol's own counters can be
-// observed mid-update -- and for the revival path it is the granularity
-// that matters, because the thing being revived is an InterlockedIncrement64
-// on a counter the worker reads to decide whether to free.
-//
-// The full atomic space does not finish: the pin body ran 140 million
-// schedules in an hour without exhausting it. These run with
-// partial-order reduction, which explores one order of each run of
-// independent steps and exhausts both spaces in a few thousand runs. The
-// lock-granularity proofs above are where that reduction is checked
-// against the full search.
-//
-// Scheduler.h records that atomic granularity on the node-table proof
-// reported replay divergence at depth 17, and that it had not been tracked
-// down. These runs are what re-tests that claim now that the model's
-// ERESOURCE no longer hands two threads the same exclusive hold.
-//
 TEST_F(NodeTableSchedTest, NoAtomicInterleavingRetiresAPinnedNode)
 {
     const wchar_t* path = L"\\media\\contended.bin";
@@ -985,10 +714,6 @@ TEST_F(NodeTableSchedTest, NoAtomicInterleavingRetiresAPinnedNode)
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving exists in which a pinned node was retired";
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
-    // assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ(0, proof.LeftBehind) << "replays left nodes in the table";
     EXPECT_EQ((long)0, KmSchedRaceCount()) << "the race detector fired on the pin body";
@@ -1005,12 +730,6 @@ TEST_F(NodeTableSchedTest, NoAtomicInterleavingRetiresAPinnedNode)
         proof.PinsObserved, proof.RetiresObserved);
 }
 
-//
-// The pin proof against the synchronous retire path instead of the reap
-// worker: a directory pinned by a warm open while a failed create's
-// ancestor walk tries to free it. Lock granularity with the full search,
-// checked against the reduction, then atomic granularity reduced.
-//
 TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedDirectory)
 {
     PinProof proof = {};
@@ -1025,10 +744,6 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedDirectory)
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving exists in which a pinned directory was retired";
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
-    // assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ(0, result.Truncated) << "a schedule hit the depth cap";
     EXPECT_LT(result.Schedules, 1000000)
@@ -1066,16 +781,6 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedDirectory)
         atomic.Schedules, atomic.Pruned, atomic.MaxDepth, proof.PinsObserved, proof.RetiresObserved);
 }
 
-//
-// The last unpin and the last close race to notice the node is idle. Each
-// drops its own count and reads the other's, under the bucket lock shared,
-// which orders neither against the other: the shape of store buffering.
-// What keeps both from reading the other's count from before its drop is
-// the full barrier of the interlocked drop, and nothing else. Lose it and
-// in some execution neither defers the node, which then stays idle and
-// published with nothing left to reap it. Atomic granularity under weak
-// memory, the full search checked against the reduction.
-//
 struct DropProof
 {
     PDEVICE_OBJECT Volume;
@@ -1097,9 +802,6 @@ void ClosingThread(void* Parameter)
     BlorgNodeDereference(((DropProof*)Parameter)->Node);
 }
 
-//
-// A node opened once and pinned once, both through the driver.
-//
 void DropProofSetup(void* Parameter)
 {
     DropProof* proof = (DropProof*)Parameter;
@@ -1135,11 +837,6 @@ void DropProofSetup(void* Parameter)
     KmSchedSpawn(ClosingThread, proof);
 }
 
-//
-// Runs the reap worker for whatever the two queued. A node it did not
-// free was never deferred: count it, and reap it here so the next replay
-// starts from an empty table.
-//
 void DropProofTeardown(void* Parameter)
 {
     DropProof* proof = (DropProof*)Parameter;
@@ -1200,10 +897,6 @@ TEST_F(NodeTableSchedTest, NoInterleavingStrandsAnIdleNode)
         << "an execution left the node idle and unreaped: each dropper read the other's "
            "count from before its drop";
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
-    // assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ((long)0, KmSchedRaceCount()) << "the race detector fired on the drop body";
     EXPECT_EQ(0, result.Truncated) << "a schedule hit the depth cap";
@@ -1214,13 +907,6 @@ TEST_F(NodeTableSchedTest, NoInterleavingStrandsAnIdleNode)
     printf("[  sched   ] drop proof: %d runs, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
-//
-// Positive control for the happens-before race detector. Two threads
-// increment a plain long with no lock and no interlocked op, registering
-// the accesses manually; the detector must flag the overlap. Without
-// this test, silence elsewhere proves nothing -- a detector that never
-// fires is indistinguishable from one that never works.
-//
 namespace {
 
 struct RaceControlProof
@@ -1251,7 +937,7 @@ void RaceControlTeardown(void* Parameter)
     (void)Parameter;
 }
 
-}  // namespace
+}
 
 TEST(SchedulerAudit, RaceDetectorFlagsUnsynchronizedAccess)
 {
@@ -1271,15 +957,6 @@ TEST(SchedulerAudit, RaceDetectorFlagsUnsynchronizedAccess)
         << "the detector fired but the model did not record the violation";
 }
 
-//
-// A random sample through the atomic-granularity space of the pin body.
-// NoAtomicInterleavingRetiresAPinnedNode enumerates that space with the
-// partial-order reduction on; this one samples it with the reduction off,
-// and a few seconds of breadth catches gross granularity regressions -- a
-// shim atomic silently ceasing to be a scheduling point, say -- without
-// paying for enumeration. Seeded, so a failure reproduces exactly; on a
-// hit, raise the count and re-run before believing the seed was lucky.
-//
 TEST_F(NodeTableSchedTest, RandomAtomicPinSmoke)
 {
     const wchar_t* path = L"\\media\\contended.bin";
@@ -1302,10 +979,6 @@ TEST_F(NodeTableSchedTest, RandomAtomicPinSmoke)
     EXPECT_EQ(0, proof.Violations)
         << "a sampled interleaving retired a pinned node";
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so
-    // any assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a sampled schedule deadlocked;";
     EXPECT_EQ((long)0, KmSchedRaceCount())
         << "the race detector fired on the pin body";
@@ -1341,10 +1014,6 @@ TEST_F(NodeTableRevivalSchedTest, NoAtomicInterleavingFreesARevivedNode)
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving exists in which a revived node was freed under its opener";
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
-    // assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
     EXPECT_EQ(0, proof.LeftBehind) << "replays left nodes linked under the root";
     EXPECT_EQ((long)0, KmSchedRaceCount()) << "the race detector fired on the revival body";
@@ -1362,33 +1031,6 @@ TEST_F(NodeTableRevivalSchedTest, NoAtomicInterleavingFreesARevivedNode)
         result.Schedules, result.Pruned, result.MaxDepth, proof.RevivalsObserved,
         proof.RevivedWhileQueued, proof.RetiresObserved);
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Scheduler audit repros. Two minimal bodies that isolate defects in the
-// scheduler/shim machinery itself, away from the node table whose proofs
-// normally exercise it. Each is small enough to explore exhaustively in
-// well under a second, so a failure is attributable to a specific
-// interleaving rather than to a soak sample.
-//
-// Both defects below were proven against the code as it stood; both are
-// predicate test and THEN yields the baton once more before returning, so
-// a caller that claimed without re-testing -- KmAcquireLock was the only
-// one -- has a scheduling point sitting between its last check and its
-// claim. Two threads could both pass the check while the lock was free and
-// both claim afterwards. This is the same promotion-is-not-running class
-// as the ERESOURCE defect, surviving in the one primitive whose caller
-// was not given an outer re-test loop.
-//
-// Repro 2 defends unwind liveness: when a schedule deadlocked, every parked
-// thread was woken with Current == -1 and KmSchedWaitUntil returned early.
-// A shim whose acquire looped on the predicate re-tested, found it false,
-// and waited again -- forever, because nothing would ever run. RunOnce's
-// five-second join expires, the handle is closed on a live thread, and
-// the zombie keeps driving scheduler state into the next replay. The
-// assertion is wall-clock: a correct unwind lets eight all-deadlock
-// replays finish in milliseconds; the defect costs at least five seconds
-// per deadlocked schedule and usually diverges outright.
-///////////////////////////////////////////////////////////////////////////
 
 struct SpinGrantAudit
 {
@@ -1414,14 +1056,6 @@ void SpinGrantThread(void* Parameter)
         seen = ReadNoFence(&audit->MaxHolders);
     }
 
-    //
-    // Bail without releasing once the invariant is broken, in EITHER
-    // direction. A second claim overwrites ExclusiveOwner, so the FIRST
-    // holder's release would fail the model's owner check and abort the
-    // process -- which reports "something aborted" rather than "two
-    // threads held the lock". Recording here and refusing every further
-    // release keeps the failure attributable to the acquisition itself.
-    //
     if (ReadNoFence(&audit->MaxHolders) > 1)
     {
         InterlockedIncrement(&audit->DoubleGrants);
@@ -1434,11 +1068,6 @@ void SpinGrantThread(void* Parameter)
 
     if (audit->Lock.OwnerThread != KmSchedThreadId())
     {
-        //
-        // Our grant was stolen while we yielded: the concurrent-holders
-        // count above caught it, and releasing now would be the model's
-        // abort, not ours to make.
-        //
         InterlockedIncrement(&audit->DoubleGrants);
         return;
     }
@@ -1482,22 +1111,13 @@ void UnwindHolderAndVanish(void* Parameter)
 
     ExAcquireResourceExclusiveLite(&audit->Resource, TRUE);
 
-    //
-    // Deliberately never releases. The resource ends up exclusively held
-    // by a thread that has finished -- the exact "held by nobody" state
-    // the original double-grant left behind, and the shape the soak
-    // reported ("thread 1 waiting=eresource exclusive", partner Done).
-    //
+    // Never released, on purpose.
 }
 
 void UnwindWaiter(void* Parameter)
 {
     UnwindAudit* audit = (UnwindAudit*)Parameter;
 
-    //
-    // Unreachable in any correct world: the only possible owner has
-    // finished, so the predicate can never hold again.
-    //
     ExAcquireResourceExclusiveLite(&audit->Resource, TRUE);
 }
 
@@ -1534,12 +1154,6 @@ TEST(SchedulerAudit, DeadlockedScheduleUnwindsPromptly)
         result.Schedules, result.Deadlocks, elapsedMs);
 }
 
-//
-// One injected work-item failure and two threads allocating: which one
-// fails depends on the order, so the failure's consumption is a shared
-// access. Unreported, the reduced search treats the two allocations as
-// independent and reports a sleeping step that changed under it.
-//
 struct WorkItemFailureAudit
 {
     PIO_WORKITEM Items[2];
@@ -1587,19 +1201,6 @@ TEST(SchedulerAudit, AnInjectedWorkItemFailureOrdersTheAllocators)
     EXPECT_EQ(full.Outcomes, reduced.Outcomes);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Regression: a wait issued from SETUP or TEARDOWN -- on the exploring
-// fiber itself -- used to spin forever when its predicate could not hold,
-// because HandOff cannot park the explorer and no worker runs between two
-// predicate tests. A replay that ends holding state (the
-// UnwindHolderAndVanish shape above) plus a teardown that touches that
-// state hung the whole suite silently instead of reporting. The scheduler
-// now reports a violation and grants under the baton, exactly as the
-// abandoned drain does. This test pins BOTH halves: the run must finish
-// promptly AND the violation must be recorded. On the unfixed scheduler
-// this test does not fail -- it hangs, which is the defect.
-///////////////////////////////////////////////////////////////////////////
-
 struct LeakAudit
 {
     volatile long Grant;
@@ -1622,11 +1223,7 @@ static void LeakHolderAndVanish(void* Parameter)
     KmSchedWaitUntilClaim(LeakFreePredicate, audit, LeakTakeClaim, audit,
         "leak-audit grant");
 
-    //
-    // Deliberately never released: the replay ends cleanly -- every thread
-    // Done, nobody Blocked, so no deadlock is detected and Abandoned stays
-    // clear -- with the grant still held.
-    //
+    // Never released, on purpose.
 }
 
 static void LeakSetup(void* Parameter)
@@ -1654,11 +1251,6 @@ TEST(SchedulerAudit, TeardownWaitOnAReplayLeftHoldFailsLoudly)
 
     KmExpectViolation(KmViolationLifetime);
 
-    //
-    // One schedule is the point: exactly one teardown wait, so exactly one
-    // expected violation is consumed. More replays would fire the guard a
-    // second time with the expectation already taken, aborting the process.
-    //
     KmExploreInterleavings(LeakSetup, LeakWaitingTeardown, &audit, 1);
 
     ULONGLONG elapsedMs = GetTickCount64() - started;
@@ -1672,14 +1264,6 @@ TEST(SchedulerAudit, TeardownWaitOnAReplayLeftHoldFailsLoudly)
            "completed -- replay-left-behind state went unreported";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Regression: an unmatched SHARED release used to decrement SchedState
-// blind, driving it negative. Every later sharable waiter then blocked
-// against a count no release would ever bring back to zero -- a spurious
-// deadlock attributed to the driver when the bug is the unmatched release.
-// Both primitives now reject the release at the offending call.
-///////////////////////////////////////////////////////////////////////////
-
 static EX_PUSH_LOCK UnmatchedPushLock;
 static ERESOURCE UnmatchedResource;
 
@@ -1687,10 +1271,6 @@ static void UnmatchedPushReleaseSetup(void* Parameter)
 {
     (void)Parameter;
 
-    //
-    // Runs on the exploring fiber with the exploration active, so this
-    // takes the modelled counter path rather than the SRWLOCK path.
-    //
     ExReleasePushLockShared(&UnmatchedPushLock);
 }
 
@@ -1731,18 +1311,6 @@ TEST(SchedulerAudit, UnmatchedSharedResourceReleaseIsRejected)
         << "the rejected release still drove the shared count off zero";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Regression: KmAcquireLockShared took its CRITICAL_SECTION even under
-// systematic exploration. One reader yielding while holding it parked the
-// host thread on the second reader's enter -- an instant, silent hang.
-// The shared path now goes through the same claim-under-the-baton
-// machinery as every other primitive, so readers genuinely interleave and
-// genuinely share. This pins both: the exploration must exhaust (no hang,
-// no deadlock) and some schedule must observe both readers inside at once
-// -- which the old serialising CS path could never produce even when it
-// did not hang.
-///////////////////////////////////////////////////////////////////////////
-
 struct SharedLockAudit
 {
     KM_LOCK Lock;
@@ -1766,12 +1334,6 @@ static void SharedReader(void* Parameter)
         seen = ReadNoFence(&audit->MaxHolders);
     }
 
-    //
-    // Still holding across this yield. Under the old CRITICAL_SECTION
-    // path this is where the second reader's acquire wedged the host
-    // thread; under the cooperative path it is a scheduling point the
-    // explorer can use to run the second reader into the lock.
-    //
     KmSchedYield();
 
     InterlockedDecrement(&audit->Holders);
@@ -1808,29 +1370,6 @@ TEST(SchedulerAudit, SharedAcquiresInterleaveCooperatively)
         << "no schedule ever held the lock by both readers at once -- the "
            "cooperative shared path is serialising, not sharing";
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Regression: replay divergence was checked against the runnable COUNT
-// alone. Two replays whose per-thread states differ at a recorded depth
-// pass that check whenever the runnable sets happen to agree in size --
-// and they also pass a runnable-SET check when the difference is between
-// Done and Blocked, because a finished thread appears in neither set.
-// The explorer now compares every thread's full scheduler state at each
-// recorded depth.
-//
-// The body below crosses, on every second replay, which of two movers
-// opens which of two gates. What differs between variants is WHICH worker
-// each promotion wakes -- the same leak shape as a state leak that
-// redirects which thread proceeds. Some schedules make that difference
-// count-visible (a worker that proceeds in one variant and blocks in the
-// other changes the next point's runnable count), and the count-only
-// check catches those; but many divergences here are equal-count
-// identity swaps -- the diagnostics show "2 runnable, state 0x0024,
-// expected 0x0021" -- which only the full state-vector comparison sees.
-// Alternating the pairing per replay guarantees some replay always walks
-// a prefix recorded under the opposite pairing, whichever subtree the
-// depth-first search is in.
-///////////////////////////////////////////////////////////////////////////
 
 struct DivergenceAudit
 {
@@ -1874,12 +1413,6 @@ static void MoverZero(void* Parameter)
 {
     DivergenceAudit* audit = (DivergenceAudit*)Parameter;
 
-    //
-    // Straight pairing opens this mover's own gate; crossed pairing opens
-    // the other worker's. Either way exactly one gate opens here, so the
-    // runnable COUNT after this point is identical across variants -- only
-    // the identity of the promoted worker differs.
-    //
     volatile long* gate = audit->Crossed ? &audit->GateForOne : &audit->GateForZero;
 
     InterlockedExchange(gate, 1);
@@ -1932,20 +1465,6 @@ TEST(SchedulerAudit, ReplayDivergenceInThreadStateIsCaught)
     EXPECT_LT(result.Schedules, 5000)
         << "hit the schedule cap before exhausting the space";
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Under atomic yields, every unlocked shared access is a scheduling point:
-// the interlocked operations, and the ReadNoFence family the driver uses
-// to read what they write.
-//
-// Two droppers each decrement their own counter and read the other's --
-// the shape of BlorgNodeUnpin racing BlorgNodeDereference over a node's
-// PinCount and RefCount. When the read is not a scheduling point, each
-// drop runs together with its read and the schedule in which both see the
-// other at zero is never explored. When an operation is not a scheduling
-// point, a two-thread body using only that operation has exactly the two
-// schedules that pick which thread starts.
-///////////////////////////////////////////////////////////////////////////
 
 struct UnlockedReadAudit
 {
@@ -2127,16 +1646,6 @@ TEST(SchedulerAudit, EveryUnlockedSharedAccessIsASchedulingPoint)
     KmSchedSetAtomicYields(0);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// A queued writer holds back new readers. In the kernel, an exclusive
-// acquirer waiting on a shared-held push lock makes every later shared
-// acquire wait too, so a reader that re-takes the lock shared while a
-// writer is queued deadlocks against it. An ERESOURCE grants the re-take,
-// because the reader already owns the resource. The model has to make
-// both calls the way the kernel does, or that whole class of deadlock is
-// invisible to every proof.
-///////////////////////////////////////////////////////////////////////////
-
 struct QueuedWriterAudit
 {
     EX_PUSH_LOCK PushLock;
@@ -2219,12 +1728,6 @@ TEST(SchedulerAudit, QueuedWriterDoesNotHoldBackAnEresourceOwner)
         << "hit the schedule cap -- the space was sampled, not exhausted";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// An acquire that may not wait fails when the resource is unavailable,
-// and the driver posts the request instead. The model used to block
-// regardless, so only the waiting path was ever explored.
-///////////////////////////////////////////////////////////////////////////
-
 struct NoWaitAudit
 {
     ERESOURCE Resource;
@@ -2282,16 +1785,6 @@ TEST(SchedulerAudit, AcquireThatMayNotWaitFailsWhileHeld)
     EXPECT_GT(audit.Granted, 0) << "no schedule granted the acquire while it was free";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Partial-order reduction. A reduced exploration skips orders of steps
-// that touch nothing in common, so it must reach exactly the outcomes the
-// full one does -- the same final states, the same deadlocks -- in fewer
-// schedules. Each body here is explored both ways and the outcome sets
-// compared; the bodies are the shapes a reduction gets wrong when its
-// footprints are: a lost update through unlocked accesses, a deadlock
-// that needs one particular order, and steps that are truly independent.
-///////////////////////////////////////////////////////////////////////////
-
 struct LostUpdateAudit
 {
     volatile long Counter;
@@ -2342,12 +1835,6 @@ TEST(SchedulerAudit, ReductionReachesEveryOutcomeOfALostUpdate)
     EXPECT_LT(reduced.Schedules, full.Schedules);
 }
 
-//
-// Sharding: the shards' runs together must be the unsharded search's, no
-// run lost and none counted twice. Two threads of four unlocked
-// increments run deeper than the shard depth, so runs are dealt out by
-// their prefix rather than one by one.
-//
 static void RepeatedIncrementer(void* Parameter)
 {
     for (int i = 0; i < 4; ++i)
@@ -2417,15 +1904,6 @@ TEST(SchedulerAudit, ShardsTogetherRunTheWholeSearch)
         << "the shards reached a different set of outcomes";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Weak memory. The classic litmus shapes, each explored with and without
-// the reduction, across the orderings: what relaxed accesses may return,
-// and what release, acquire, an acquire or release read-modify-write, a
-// full fence, or the coherence of one location rule out. Outcome counts
-// pin the allowed sets: each shape has exactly one outcome that only an
-// unordered pair reaches.
-///////////////////////////////////////////////////////////////////////////
-
 struct LitmusAudit
 {
     KM_SCHED_BODY Left;
@@ -2481,12 +1959,6 @@ static int LitmusOutcomes(KM_SCHED_BODY Left, KM_SCHED_BODY Right, int Weak)
     return full.Outcomes;
 }
 
-//
-// Load buffering: each thread reads one location and then writes the
-// other. Both reads can see 1 only if a write takes effect before the read
-// ahead of it in its own thread, which no choice among writes already made
-// can produce.
-//
 static void IndependentLoadStoreX(void* Parameter)
 {
     LitmusAudit* audit = C_CAST(LitmusAudit*, Parameter);
@@ -2508,11 +1980,6 @@ static void LoadBufferingTeardown(void* Parameter)
     LitmusTeardown(Parameter);
 }
 
-//
-// Each outcome sets bit Seen0 + 2 * Seen1, so the full and the reduced
-// search are each checked for exactly the expected outcomes, not only for
-// how many there were.
-//
 static void LoadBufferingOutcomes(int Weak, unsigned int Expected)
 {
     static LitmusAudit audit;
@@ -2549,10 +2016,6 @@ TEST(SchedulerAudit, WeakMemoryReordersExplicitIndependentLoadStorePairs)
     LoadBufferingOutcomes(1, 0xF);
 }
 
-//
-// A null or overlapping pair is not independent: it is reported, and
-// neither location is touched, outside a search as well.
-//
 TEST(SchedulerAudit, IndependentPairsRejectNullAndOverlappingLocations)
 {
     volatile long value = 0;
@@ -2587,10 +2050,6 @@ TEST(SchedulerAudit, OrderedLoadStoreOperationsDoNotUseTheIndependentPairModel)
     EXPECT_EQ(3, LitmusOutcomes(OrderedLoadStoreX, OrderedLoadStoreY, 1));
 }
 
-//
-// Store buffering: each thread writes one location and reads the other.
-// Only a full fence between the two keeps both reads from missing.
-//
 static void StoreReleaseLoadY(void* Parameter)
 {
     LitmusAudit* audit = (LitmusAudit*)Parameter;
@@ -2683,11 +2142,6 @@ TEST(SchedulerAudit, WeakMemoryKeepsFencedStoresOrdered)
         << "two full fences let both loads miss";
 }
 
-//
-// Message passing: one thread writes data then a flag, the other reads
-// the flag then the data. Seeing the flag without the data needs the
-// writer or the reader to leave its pair unordered.
-//
 static void PublishDataThenFlag(void* Parameter)
 {
     LitmusAudit* audit = (LitmusAudit*)Parameter;
@@ -2893,23 +2347,10 @@ TEST(SchedulerAudit, ReductionRunsIndependentStepsInOneOrder)
     EXPECT_EQ(1, full.Outcomes);
     EXPECT_EQ(full.OutcomeDigest, reduced.OutcomeDigest);
 
-    //
-    // Three threads touching only their own counter commute everywhere:
-    // one order is explored, and every other run stops at its first
-    // branch.
-    //
     EXPECT_EQ(1, reduced.Schedules - reduced.Pruned)
         << "the reduction explored more than one order of steps that commute";
 }
 
-//
-// The reduction's own check on its footprints. The writer changes a flag
-// without recording it, and the flag decides what the reader's next step
-// touches. The reduction takes the two first steps as independent and
-// puts the reader to sleep across the write; when a pruned run later
-// resumes the reader, its step no longer matches the footprint it was
-// put to sleep with, which is what an unrecorded shared access looks like.
-//
 struct UnrecordedWriteAudit
 {
     long Flag;
@@ -2954,11 +2395,6 @@ TEST(SchedulerAudit, ReductionReportsAnUnrecordedSharedWrite)
         << "a step whose footprint changed under an unrecorded write went unreported";
 }
 
-//
-// A pool block freed by one thread and read by another. The quarantine
-// keeps the memory mapped, so the read itself returns poison rather than
-// faulting; the scheduler is what has to notice it.
-//
 struct FreedBlockAudit
 {
     volatile long* Block;
@@ -2996,4 +2432,4 @@ TEST(SchedulerAudit, ReadOfAFreedPoolBlockIsReported)
         << "a read of a freed pool block went unreported";
 }
 
-} // namespace
+}

@@ -1,7 +1,3 @@
-// VolumeTester.cpp : smoke checks that a mounted BlorgFS volume answers
-// the standard volume-information surfaces. Exit code is 0 only when every
-// probe succeeded, so it can gate a script.
-//
 #include <Windows.h>
 #include <stdio.h>
 
@@ -21,11 +17,6 @@ static int PrintVolumeInformation(
     printf("%s: File System Flags: %lu\n", label, fileSystemFlags);
     printf("%s: File System Name: %ws\n", label, fileSystemName);
 
-    //
-    // A volume whose filesystem name is empty or not ours is answering, but
-    // not with anything this driver wrote -- worth failing on rather than
-    // printing and passing.
-    //
     if (0 == fileSystemName[0])
     {
         printf("%s: FAILED -- empty filesystem name\n", label);
@@ -52,7 +43,6 @@ static int OpenVolume(void)
 		DWORD error = GetLastError();
 		printf("OpenVolume: Failed to open volume. Error code: %lu\n", error);
 
-		// Common error codes:
 		if (error == ERROR_ACCESS_DENIED)
 		{
 			printf("OpenVolume: Admin privileges required!\n");
@@ -120,7 +110,6 @@ static int OpenMainRootDirectory(void)
 
 	return PrintVolumeInformation("OpenMainRootDirectory", volumeName, serialNumber, maxComponentLength, fileSystemFlags, fileSystemName);
 }
-
 
 int main()
 {

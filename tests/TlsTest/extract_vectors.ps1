@@ -1,8 +1,5 @@
 $ErrorActionPreference = "Stop"
 
-# $PSScriptRoot is this script's own directory -- keeps the whole thing
-# portable regardless of who checks it out or where, rather than a path
-# specific to one machine/session.
 $rfcPath = Join-Path $PSScriptRoot "testdata\rfc8448.txt"
 $lines = Get-Content -Path $rfcPath -Encoding UTF8
 
@@ -84,8 +81,6 @@ Write-Host "ALL LENGTHS OK"
 
 New-Item -ItemType Directory -Force -Path $PSScriptRoot | Out-Null
 
-# snake_case -> PascalCase struct field names (namespaced via the Rfc8448
-# struct rather than a pile of g_-prefixed globals, per project convention).
 $fieldNames = [ordered]@{
     "client_hello_196"         = "ClientHello196"
     "server_hello_90"          = "ServerHello90"

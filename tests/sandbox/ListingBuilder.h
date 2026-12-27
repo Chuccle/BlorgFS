@@ -1,32 +1,11 @@
 ﻿#pragma once
 
-//
-// One place that builds a synthetic DIRECTORY_INFO the way DirCtrlComplete
-// would have cached one, for the tests that need a warm directory without a
-// network round trip (CreateDirectoryTest.cpp's listing-hit branch,
-// DirCtrlTest.cpp's enumeration).
-//
-// Shared rather than copied per fixture because this encodes the listing's
-// layout: the block comes from BlorgAllocateDirectoryInfo, the names are
-// laid out from NamesOffset on, and BlorgIndexDirectoryInfo chains them, as
-// Client.c's HttpDecodeListing does. Two hand-maintained copies of that is
-// exactly the drift this avoids: a layout change would fix one caller and
-// quietly leave the other building a structure the driver reads
-// differently. The entries themselves are filled through the real
-// BlorgGetFileEntry/BlorgGetSubDirEntry accessors for the same reason.
-//
-
 #include "..\..\src\Driver.h"
 
 #include <cwchar>
 #include <string>
 #include <vector>
 
-//
-// Files and SubDirs under the names given, files sized 1000+N. The result
-// carries one reference, as a deserialized listing does; the caller drops it
-// with BlorgReleaseDirectoryInfo once whatever it published into holds its own.
-//
 inline PDIRECTORY_INFO BuildListing(const std::vector<std::wstring>& Files, const std::vector<std::wstring>& SubDirs)
 {
     SIZE_T nameBytes = 0;
@@ -76,12 +55,6 @@ inline PDIRECTORY_INFO BuildListing(const std::vector<std::wstring>& Files, cons
     return info;
 }
 
-//
-// Counted entries named "file<N>.bin" and "dir<N>". Pad lengthens every
-// name to that many characters with leading 'x's, for the tests that need a
-// listing of a given size in bytes rather than in entries: at 250 an entry
-// takes about 570 bytes.
-//
 inline PDIRECTORY_INFO BuildSyntheticListing(int FileCount, int SubDirCount, size_t Pad = 0)
 {
     std::vector<std::wstring> files;
@@ -102,10 +75,6 @@ inline PDIRECTORY_INFO BuildSyntheticListing(int FileCount, int SubDirCount, siz
     return BuildListing(files, subDirs);
 }
 
-//
-// One file and one subdirectory under caller-chosen names, for tests that
-// assert on specific names rather than on counts.
-//
 inline PDIRECTORY_INFO BuildSyntheticListingNamed(const wchar_t* FileName, const wchar_t* SubDirName)
 {
     PDIRECTORY_INFO info = BuildListing({ FileName }, { SubDirName });

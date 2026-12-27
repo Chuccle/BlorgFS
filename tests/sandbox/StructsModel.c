@@ -1,19 +1,3 @@
-//
-// The FsRtl surface Structs.c calls out to, plus the volume scaffolding a
-// node table needs to exist at all.
-//
-// Everything here is deliberately inert. The node table's lifetime
-// protocol does not read inside an oplock or a byte-range lock -- it
-// manipulates counts, list linkage and push locks -- so modelling those
-// with real behaviour would add surface without adding a single assertion
-// the tests could make. What is real is anything the protocol touches,
-// and that all lives in NtShim/NtShimSync.
-//
-
-//
-// This is scaffolding, not driver code: its atomics must not become
-// scheduling points (see NtShim.h).
-//
 #define BLORGFS_SHIM_INTERNAL
 
 #include "..\..\src\Driver.h"
@@ -58,13 +42,6 @@ VOID FsRtlUninitializeOplock(POPLOCK Oplock)
     (void)Oplock;
 }
 
-//
-// Splits "a\b\c" into "a" and "b\c", the way the real one does. This is
-// not inert: BlorgInsertByPath walks a path component by component to build
-// the DCB chain, so getting the split wrong would build a different tree
-// than the driver does and every structural assertion would be measuring
-// the wrong thing.
-//
 NTSTATUS FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING FirstName, PUNICODE_STRING RemainingName)
 {
     FirstName->Length = 0;
@@ -111,31 +88,8 @@ NTSTATUS FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING FirstName, PUNICO
     return STATUS_SUCCESS;
 }
 
-//
-// Driver.h declares the driver-wide global as extern; Driver.c defines it,
-// and Driver.c is not one of the translation units under test. One
-// definition here serves every sandbox target, and it is the driver's own
-// struct rather than a stand-in, so a field added to it appears here too.
-//
 struct GLOBAL global;
 
-///////////////////////////////////////////////////////////////////////////
-// Volume scaffolding
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A device object is opaque to the driver except through
-// BlorgGetVolumeDeviceExtension, so the model allocates one whose extension is
-// a real BLORGFS_VDO_DEVICE_EXTENSION with real lookaside lists -- the
-// nodes under test come out of those, and their accounting is what proves
-// a reap actually freed something.
-//
-//
-// A device object and the extension it points at. BlorgGetVolumeDeviceExtension
-// reads DeviceObject->DeviceExtension, so the extension has to hang off
-// the object rather than be overlaid on it -- overlaying reads the
-// extension's first eight bytes as the pointer and faults on first use.
-//
 typedef struct _MODEL_DEVICE_OBJECT
 {
     DEVICE_OBJECT Object;

@@ -1,48 +1,16 @@
-//
-// Push locks, resources, lookaside lists and the Unicode helpers the node
-// table needs. Split out of NtShim.c to keep that file about the core
-// NT surface and this one about the synchronisation the FCB/DCB lifetime
-// design rests on.
-//
-// The push lock is the interesting one. The node table takes it *shared*
-// for a lookup and pins under it, and *exclusive* to publish or retire,
-// and the whole no-use-after-free argument is that a retire cannot miss a
-// pin because both touch the same lock. Modelling shared and exclusive
-// as genuinely different -- rather than making everything exclusive --
-// is what lets that argument be tested rather than assumed away.
-//
-
-//
-// This is scaffolding, not driver code: its atomics must not become
-// scheduling points (see NtShim.h).
-//
 #define BLORGFS_SHIM_INTERNAL
 
 #include "..\..\src\Driver.h"
 #include "Scheduler.h"
 
-///////////////////////////////////////////////////////////////////////////
-// Push locks
-///////////////////////////////////////////////////////////////////////////
-
 static void EnsurePushLockInitialized(PEX_PUSH_LOCK Lock)
 {
     if (!Lock->Initialized)
     {
-        //
-        // The driver always calls ExInitializePushLock first; this is
-        // only a guard against a zeroed lock reaching an acquire, which
-        // would otherwise deadlock confusingly rather than fail loudly.
-        //
         KmReportViolation(KmViolationLockOwner, "push lock used before ExInitializePushLock");
     }
 }
 
-//
-// Re-initialising keeps the previous identity (KmRenewLockId). Node table
-// fixtures re-init all 256 buckets per test, and without this each run
-// mints 256 fresh ids until the model's lock table is full.
-//
 VOID ExInitializePushLock(PEX_PUSH_LOCK Lock)
 {
     KmSchedNoteFootprint(Lock, 1, 1);
@@ -57,40 +25,12 @@ VOID ExInitializePushLock(PEX_PUSH_LOCK Lock)
     Lock->Name = "push-lock";
 }
 
-//
-// Push locks are APC_LEVEL-or-below. The IRQL half of that contract is
-// checked on every acquire; the critical-region half is NOT tracked --
-// KeEnterCriticalRegion records nothing, so a push lock taken outside
-// FsRtlEnterFileSystem is invisible here. That is a stated boundary: the
-// dispatch paths all enter the file system first, and tracking the
-// region would flag every sandbox body that calls into the table
-// directly rather than through a dispatch entry.
-//
-//
-// Under systematic exploration a push lock is a counter rather than an
-// SRWLOCK: 0 free, -1 held exclusive, n > 0 for n shared holders. It has
-// to be, because only one thread runs at a time -- an OS-blocking acquire
-// would park the caller where nothing could ever wake it, since the thread
-// holding the lock is suspended and only the scheduler can resume it.
-//
-// Reader/writer semantics are preserved deliberately. The node table's
-// whole design is that lookups take the bucket shared and only retirement
-// takes it exclusive; collapsing that to a mutex would explore a smaller,
-// better-behaved program than the one that ships.
-//
 static int PushLockFreePredicate(void* Context)
 {
     return ((PEX_PUSH_LOCK)Context)->SchedState == 0;
 }
 
-//
-// A shared acquire waits for an exclusive holder, and also for an
-// exclusive acquirer already waiting: a push lock does not let new readers
-// overtake a queued writer. Granting them would hide every deadlock in
-// which a reader re-takes a lock, or waits on a thread that will, while a
-// writer is queued on it -- the kernel blocks that reader and the model
-// must too.
-//
+// A push lock lets no new reader overtake a waiting writer.
 static int PushLockSharablePredicate(void* Context)
 {
     const PEX_PUSH_LOCK lock = (PEX_PUSH_LOCK)Context;
@@ -98,17 +38,6 @@ static int PushLockSharablePredicate(void* Context)
     return lock->SchedState >= 0 && 0 == lock->SchedExclusiveWaiters;
 }
 
-//
-// Both claims run inside KmSchedWaitUntilClaim while the caller still
-// holds the baton, immediately after the predicate that justified them.
-// That adjacency is the whole mutual-exclusion argument: no scheduling
-// point exists between test and claim, so nothing can invalidate the test
-// in between. An earlier repair reached the same guarantee with re-test
-// loops at each call site, which was correct but made lock safety a
-// per-caller convention -- and one caller (the spin lock) did not follow
-// it, and double-granted. Claiming through the scheduler makes the
-// guarantee structural instead.
-//
 static void PushLockExclusiveClaim(void* Context)
 {
     PEX_PUSH_LOCK lock = (PEX_PUSH_LOCK)Context;
@@ -151,10 +80,6 @@ VOID ExAcquirePushLockExclusive(PEX_PUSH_LOCK Lock)
 
     if (KmSchedActive())
     {
-        //
-        // Tested under the same baton as the wait's own first test, so a
-        // writer counts itself as waiting exactly when it is about to.
-        //
         if (PushLockFreePredicate(Lock))
         {
             KmSchedWaitUntilClaim(PushLockFreePredicate, Lock,
@@ -208,13 +133,6 @@ VOID ExAcquirePushLockShared(PEX_PUSH_LOCK Lock)
 
     if (KmSchedActive())
     {
-        //
-        // Same claim-under-the-baton as the exclusive path. A shared count
-        // taken on top of an exclusive hold is the node table's worst
-        // case: lookups take the bucket shared and only retirement takes
-        // it exclusive, so this is exactly the pairing the table's whole
-        // design rests on.
-        //
         KmSchedWaitUntilClaim(PushLockSharablePredicate, Lock,
             PushLockSharedClaim, Lock, "push lock shared");
         return;
@@ -227,12 +145,6 @@ VOID ExReleasePushLockShared(PEX_PUSH_LOCK Lock)
 {
     if (KmSchedActive())
     {
-        //
-        // An unmatched shared release drives SchedState negative, which
-        // makes the sharable predicate permanently false and surfaces
-        // later as a spurious deadlock attributed to the wrong cause.
-        // Rejecting it here puts the diagnostic on the offending call.
-        //
         if (Lock->SchedState <= 0)
         {
             KmReportViolation(KmViolationLockOwner,
@@ -251,10 +163,6 @@ VOID ExReleasePushLockShared(PEX_PUSH_LOCK Lock)
 
     KmNoteLockRelease(Lock->Id);
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Resources
-///////////////////////////////////////////////////////////////////////////
 
 NTSTATUS ExInitializeResourceLite(PERESOURCE Resource)
 {
@@ -276,11 +184,7 @@ static int EresourceFreePredicate(void* Context)
     return ((PERESOURCE)Context)->SchedState == 0;
 }
 
-//
-// The same queued-writer rule as the push lock's, with the ERESOURCE
-// exception: a thread that already holds the resource is granted another
-// shared hold however many writers wait, so it takes the plain predicate.
-//
+// A thread that already holds it is let past a waiting writer.
 static int EresourceSharablePredicate(void* Context)
 {
     return ((PERESOURCE)Context)->SchedState >= 0;
@@ -293,22 +197,6 @@ static int EresourceSharableBehindWaitersPredicate(void* Context)
     return resource->SchedState >= 0 && 0 == resource->SchedExclusiveWaiters;
 }
 
-//
-// Both claims run inside KmSchedWaitUntilClaim while the caller still
-// holds the baton, immediately after the predicate that justified them.
-//
-// This is the site of the original double-grant: the acquire used to
-// claim on the strength of its wait having returned. KmSchedWaitUntil
-// returned once RefreshRunnable had marked the thread runnable -- which
-// happens the moment the predicate holds, not when the thread is next
-// scheduled -- so anything runnable in between could re-acquire and leave
-// two threads believing they held the resource. Releases then disagreed
-// with ExclusiveOwner, SchedState settled on a value no release would
-// return to zero, and every later exclusive waiter blocked against a
-// resource nobody owned: a deadlock in a thread whose partner had already
-// finished. A re-test loop at this call site fixed it locally; claiming
-// under the baton fixes it for every primitive at once.
-//
 static void EresourceExclusiveClaim(void* Context)
 {
     PERESOURCE resource = (PERESOURCE)Context;
@@ -368,11 +256,6 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 
     if (KmSchedActive())
     {
-        //
-        // A caller that cannot wait gets FALSE, and the driver takes its
-        // other path (posting the request). Waiting regardless would only
-        // ever explore the path that blocks.
-        //
         KmSchedNoteFootprint(Resource, 1, 0);
 
         if (!Wait && !EresourceFreePredicate(Resource))
@@ -421,10 +304,6 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
 
     if (KmSchedActive())
     {
-        //
-        // Decided before KmNoteLockAcquire records this hold, or every
-        // caller would appear to hold the resource already.
-        //
         const KM_SCHED_PREDICATE sharable = KmHoldsLock(Resource->Id)
             ? EresourceSharablePredicate
             : EresourceSharableBehindWaitersPredicate;
@@ -438,11 +317,6 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
 
         KmNoteLockAcquire(Resource->Id, "eresource");
 
-        //
-        // Same claim-under-the-baton as the exclusive path: an exclusive
-        // acquirer running between this wait returning and the count below
-        // would corrupt the state both sides release against.
-        //
         KmSchedWaitUntilClaim(sharable, Resource,
             EresourceSharedClaim, Resource, "eresource shared");
 
@@ -475,12 +349,6 @@ VOID ExReleaseResourceLite(PERESOURCE Resource)
 
     if (KmSchedActive())
     {
-        //
-        // Same unmatched-release guard as ExReleasePushLockShared: a
-        // blind decrement below zero wedges every later sharable waiter,
-        // and the failure must be attributed to this call, not to a
-        // mystery deadlock several schedules later.
-        //
         if (!wasExclusive && Resource->SchedState <= 0)
         {
             KmReportViolation(KmViolationLockOwner,
@@ -512,11 +380,6 @@ VOID ExInitializeFastMutex(PFAST_MUTEX Mutex)
     InitializeSRWLock(&Mutex->Lock);
 }
 
-//
-// FsRtlEnterFileSystem disables normal kernel APCs; the model treats it
-// as entering a critical region, which is what makes a push lock taken
-// inside one legal.
-//
 VOID FsRtlEnterFileSystem(VOID)
 {
     KeEnterCriticalRegion();
@@ -526,10 +389,6 @@ VOID FsRtlExitFileSystem(VOID)
 {
     KeLeaveCriticalRegion();
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Paged lookaside lists
-///////////////////////////////////////////////////////////////////////////
 
 VOID ExInitializePagedLookasideList(PPAGED_LOOKASIDE_LIST Lookaside, PVOID Allocate, PVOID Free, ULONG Flags, SIZE_T Size, ULONG Tag, USHORT Depth)
 {
@@ -541,13 +400,6 @@ VOID ExDeletePagedLookasideList(PPAGED_LOOKASIDE_LIST Lookaside)
     ExDeleteNPagedLookasideList(Lookaside);
 }
 
-//
-// Paged, so allocation and free are APC_LEVEL-or-below. FCB and DCB nodes
-// come from these lists, which is precisely why the reap list is guarded
-// by a push lock rather than a spin lock -- a spin lock would raise to
-// DISPATCH and fault on the paged link fields. Enforcing the IRQL here is
-// what would catch that regression.
-//
 PVOID ExAllocateFromPagedLookasideList(PPAGED_LOOKASIDE_LIST Lookaside)
 {
     KmRequireIrqlAtMost(APC_LEVEL, "ExAllocateFromPagedLookasideList");
@@ -571,10 +423,6 @@ VOID ExFreeToPagedLookasideList(PPAGED_LOOKASIDE_LIST Lookaside, PVOID Entry)
     ExFreePool(Entry);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Unicode
-///////////////////////////////////////////////////////////////////////////
-
 WCHAR RtlUpcaseUnicodeChar(WCHAR Source)
 {
     if (Source >= L'a' && Source <= L'z')
@@ -585,18 +433,6 @@ WCHAR RtlUpcaseUnicodeChar(WCHAR Source)
     return Source;
 }
 
-//
-// The driver hashes case-insensitively and falls back to its own loop if
-// this fails. Equal strings must hash equally under the same case folding
-// the comparison uses: a hash that disagreed with the compare would put a
-// node in a bucket where lookup never finds it, so the two are kept
-// deliberately consistent.
-//
-// The algorithm is the kernel's default, x65599, rather than any decent
-// hash, because its distribution is what BlorgHashPath has to repair: with
-// a gentler stand-in here, a test of how paths spread across buckets
-// passes against a hash the real driver never sees.
-//
 NTSTATUS RtlHashUnicodeString(const UNICODE_STRING* String, BOOLEAN CaseInSensitive, ULONG Algorithm, PULONG Value)
 {
     (void)Algorithm;
@@ -664,25 +500,6 @@ VOID RtlFreeUnicodeString(PUNICODE_STRING String)
     String->MaximumLength = 0;
 }
 
-//
-// The reap teardown poll sleeps between checks. In the model the other
-// thread is a real OS thread, so yielding is both sufficient and what
-// keeps a teardown poll from spinning a core.
-//
-//
-// Sleeping is precisely when the system's worker threads get to run, so
-// this drains pending work items before yielding. Without it a driver
-// loop that waits for a work item to finish -- BlorgNodeTableTeardown
-// polls NodeReap.Queued exactly that way -- spins forever here while the
-// work that would clear its condition sits queued behind it.
-//
-// The item runs on the waiting thread rather than a system worker
-// thread. Both are PASSIVE_LEVEL, so IRQL and lock-order accounting are
-// unaffected; the one thing it cannot model is a waiter that holds a lock
-// the worker needs, which in the kernel would proceed and here would
-// self-deadlock. No BlorgFS wait does that -- teardown holds nothing when
-// it polls.
-//
 NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval)
 {
     (void)WaitMode;
@@ -697,12 +514,6 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLA
 
     if (KmSchedActive())
     {
-        //
-        // A delay is precisely when the kernel may run anyone, so under
-        // the executor it is a scheduling point: hand another modelled
-        // thread the baton. Virtual time makes the duration irrelevant,
-        // and the drain above already ran whatever the waiter needed.
-        //
         (void)milliseconds;
         KmSchedYield();
         return STATUS_SUCCESS;

@@ -1,39 +1,4 @@
-﻿//
-// Fuzz driver for the HTTP client's response-parsing surface.
-//
-// The client reads bytes it does not control: a status line, headers, a
-// Content-Length it does arithmetic on, and a body it sizes buffers
-// from. Every one of those is reachable by a peer, so the interesting
-// question is not "does it work against our server" but "what does it do
-// against any byte string at all".
-//
-// The input is used two ways, because the shape of the delivery matters
-// as much as the bytes. The first byte selects a chunking pattern -- one
-// blob, byte at a time, or pseudo-random splits -- and the rest is the
-// response. Splitting the same bytes differently drives completely
-// different paths through the header reassembly and the body loop, and a
-// single-blob-only fuzzer would never reach them.
-//
-// Builds either as a libFuzzer target (define BLORGFS_LIBFUZZER and use
-// a clang-cl toolchain) or, by default, as a standalone runner that
-// replays a corpus directory and does bounded random mutation. The
-// standalone mode exists so the sandbox is usable with the MSVC toolchain
-// the rest of this repo builds under, rather than being gated on a
-// second compiler.
-//
-// A finding here is anything that trips the sandbox's own guards: a pool
-// overrun or double free (SandboxDriver.c fences every allocation), a
-// leaked allocation, a completion callback that fires twice or never, or
-// an outright crash. The client is allowed to reject any input it likes
-// -- rejection is correct behaviour, not a finding.
-//
-
-//
-// C linkage, matching ClientTest.cpp: this header now pulls in the
-// driver's own Driver.h/Socket.h rather than declaring its own copies, and
-// those declare C functions.
-//
-extern "C" {
+﻿extern "C" {
 #include "SandboxSocket.h"
 }
 
@@ -55,17 +20,6 @@ namespace
         CompletionStatus = Status;
     }
 
-    //
-    // The directory listing is the one response body the driver PARSES
-    // rather than copies: it is a flatbuffer, decoded in kernel mode,
-    // carrying server-supplied names, sizes and entry counts. Every other
-    // fuzzed surface here is header reassembly.
-    //
-    // Freeing what arrives matters as much as surviving it -- a listing
-    // leaked on a malformed input would show up as an outstanding pool
-    // allocation at the end of the iteration, which is the check that makes
-    // this worth running.
-    //
     void OnDirInfo(NTSTATUS Status, PDIRECTORY_INFO DirInfo, PVOID CallerContext)
     {
         (void)CallerContext;
@@ -79,20 +33,11 @@ namespace
         }
     }
 
-    //
-    // At most this many chunks per input. A cap keeps one pathological
-    // input from spending the whole fuzzing budget building a script.
-    //
     const size_t kMaxSteps = 64;
 
     SANDBOX_STEP Steps[kMaxSteps];
 }
 
-//
-// One fuzz iteration: build a delivery script from Data, run a ranged
-// read against it, and assert only the contract -- exactly one outcome,
-// and nothing leaked. Everything else is the client's business.
-//
 extern "C" int BlorgFuzzOnce(const unsigned char* Data, size_t Size)
 {
     if (Size < 2)
@@ -117,29 +62,21 @@ extern "C" int BlorgFuzzOnce(const unsigned char* Data, size_t Size)
         {
             case 0:
             {
-                // One blob: the common case, headers and body together.
                 take = bodySize - offset;
                 break;
             }
             case 1:
             {
-                // A byte at a time: maximum reassembly pressure.
                 take = 1;
                 break;
             }
             case 2:
             {
-                // Fixed small chunks straddling the header/body boundary.
                 take = 7;
                 break;
             }
             default:
             {
-                //
-                // Pseudo-random splits derived from the data itself, so
-                // the split pattern is part of the reproducible input
-                // rather than of the runner's RNG state.
-                //
                 take = 1 + (body[offset] % 29);
                 break;
             }
@@ -155,12 +92,6 @@ extern "C" int BlorgFuzzOnce(const unsigned char* Data, size_t Size)
         Steps[stepCount].Length = take;
         Steps[stepCount].Status = STATUS_SUCCESS;
 
-        //
-        // The high bits of the mode byte decide whether completions run
-        // inline or deferred, which is what varies synchronous-chain
-        // depth -- and with it, whether the stack-expansion path is
-        // reached.
-        //
         Steps[stepCount].Inline = ((chunkMode & 0x80) == 0) ? TRUE : FALSE;
 
         offset += take;
@@ -175,10 +106,6 @@ extern "C" int BlorgFuzzOnce(const unsigned char* Data, size_t Size)
 
     SandboxSetPeerScript(Steps, stepCount);
 
-    //
-    // A squeezed stack budget so the expansion path is on the table for
-    // every input rather than only the longest ones.
-    //
     ShimSetRemainingStack(4096);
 
     unsigned char target[512];
@@ -194,17 +121,6 @@ extern "C" int BlorgFuzzOnce(const unsigned char* Data, size_t Size)
     pathString.Length = (USHORT)(wcslen(path) * sizeof(wchar_t));
     pathString.MaximumLength = pathString.Length;
 
-    //
-    // Bit 2 of the mode byte picks the operation. The ranged read exercises
-    // header parsing and body reassembly; the directory listing additionally
-    // runs the flatbuffer through flatcc's verifier and then through
-    // HttpDeserializeDirectoryInfo, which is the only kernel-mode parser in
-    // this driver fed straight from network bytes. Fuzzing only the read
-    // left that parser -- and every entry count, name conversion and
-    // allocation size derived from it -- with no malformed-input coverage
-    // at all. The listing asks for its subtree, so the listings beneath it
-    // are decoded too.
-    //
     const bool fuzzDirectoryListing = (chunkMode & 0x04) != 0;
 
     NTSTATUS status = fuzzDirectoryListing
@@ -247,13 +163,6 @@ extern "C" int LLVMFuzzerTestOneInput(const unsigned char* Data, size_t Size)
 
 namespace
 {
-    //
-    // Seeds chosen to put the fuzzer near the interesting boundaries
-    // rather than making it discover HTTP from scratch: a well-formed
-    // response, ones with the length fields at their limits, the shapes
-    // the scenario suite showed matter, and a listing with one listing
-    // beneath it, a subtree answer's smallest shape.
-    //
     struct Seed
     {
         const char* Data;
@@ -300,12 +209,6 @@ namespace
         return RandomState >> 8;
     }
 
-    //
-    // Byte-level mutation only. A structure-aware mutator would produce
-    // better-formed inputs, but the point of this pass is the malformed
-    // ones -- and picohttpparser plus the length arithmetic is exactly
-    // where a stray byte matters.
-    //
     void Mutate(unsigned char* Buffer, size_t* Size, size_t Capacity)
     {
         const unsigned int operations = 1 + (NextRandom() % 4);
@@ -379,10 +282,6 @@ int main(int argc, char** argv)
             size = capacity - 1;
         }
 
-        //
-        // Byte 0 is the delivery mode, so the fuzzer explores chunking
-        // patterns alongside content.
-        //
         buffer[0] = (unsigned char)(NextRandom() & 0xFF);
         memcpy(buffer + 1, seed.Data, size);
 

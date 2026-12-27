@@ -1,25 +1,5 @@
 ﻿#pragma once
 
-//
-// The FsRtl / MM surface Structs.h and the dispatch paths need.
-//
-// These are the ONLY driver-visible types the sandbox declares for
-// itself. Everything else -- FCB, DCB, COMMON_CONTEXT, DIRECTORY_INFO,
-// READ_STREAM_TRACKER, the padding assertions, READ_AHEAD_GRANULARITY --
-// comes from the driver's own headers, because a second copy of any of
-// them is a copy that can drift.
-//
-// These few cannot come from the driver: they belong to the kernel, and
-// substituting them is the whole point. They are opaque by design.
-// Nothing in the lifetime or dispatch logic reads inside an OPLOCK or a
-// FILE_LOCK, so their contents change nothing a test observes -- but
-// their SIZES matter, because Structs.h asserts field adjacency through
-// them, and those assertions are compiled here too (PADDING_CHECKS). Each
-// therefore matches its kernel counterpart's exact size -- SHARE_ACCESS is
-// 28 bytes, not a tidy 32, and rounding it up silently shifts every
-// COMMON_CONTEXT field after it until the padding chain fails.
-//
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -43,11 +23,6 @@ typedef enum _MMFLUSH_TYPE
 #define CcIsFileCached(FO) (((FO)->SectionObjectPointer != NULL) && \
     (((PSECTION_OBJECT_POINTERS)(FO)->SectionObjectPointer)->SharedCacheMap != NULL))
 
-//
-// FSRTL_ADVANCED_FCB_HEADER.IsFastIoPossible takes one of these; the
-// driver assigns FastIoIsQuestionable so Cc routes fast I/O through
-// BlorgFastIoCheckIfPossible rather than short-circuiting it.
-//
 typedef enum _FAST_IO_POSSIBLE
 {
     FastIoIsNotPossible = 0,
@@ -70,11 +45,6 @@ typedef struct _SHARE_ACCESS
     ULONG SharedDelete;
 } SHARE_ACCESS, * PSHARE_ACCESS;
 
-//
-// Only the members the driver touches, ordered so Structs.h's
-// CHECK_PADDING chain through COMMON_CONTEXT holds. Oplock is embedded
-// here because that is where the driver reads it from (Header.Oplock).
-//
 typedef struct _FSRTL_ADVANCED_FCB_HEADER
 {
     CSHORT NodeTypeCode;
@@ -106,21 +76,6 @@ VOID FsRtlUninitializeFileLock(PFILE_LOCK FileLock);
 VOID FsRtlInitializeOplock(POPLOCK Oplock);
 VOID FsRtlUninitializeOplock(POPLOCK Oplock);
 
-//
-// Byte-range lock fast checks. No lock is ever held in the sandbox, so
-// both succeed: modelling real ranges would be modelling FsRtl rather
-// than BlorgFS.
-//
-//
-// An oplock may only be granted when no byte-range lock conflicts. No lock
-// is ever taken in the sandbox, so this always agrees.
-//
-//
-// The oplock package's FSCTL entry point. Inert here: BlorgFS's oplock
-// tests live in the kernel, and modelling FsRtl's own state machine would
-// be testing FsRtl rather than the driver. What the driver does decide is
-// the open count it hands over, which ShimLastOplockOpenCount reports.
-//
 NTSTATUS FsRtlOplockFsctrl(POPLOCK Oplock, PIRP Irp, ULONG OpenCount);
 ULONG ShimLastOplockOpenCount(VOID);
 
@@ -136,12 +91,6 @@ BOOLEAN FsRtlFastCheckLockForWrite(
 
 NTSTATUS FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING FirstName, PUNICODE_STRING RemainingName);
 
-//
-// A volume device object whose extension carries real lookaside lists, so
-// nodes under test come from the same allocator the driver uses and their
-// accounting proves a reap actually freed something. Defined in
-// StructsModel.c; declared here because it needs no driver types.
-//
 struct _DEVICE_OBJECT;
 
 struct _DEVICE_OBJECT* StructsModelCreateVolume(VOID);

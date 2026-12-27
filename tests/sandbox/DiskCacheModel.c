@@ -1,25 +1,3 @@
-//
-// The file system under the disk cache's file: see DiskCacheModel.h.
-//
-// One volume, one file on it and the directory it is in. The file's handle
-// is the address of its FILE_OBJECT, which is what ObReferenceObjectByHandle
-// hands back for a file handle (DispatchModel.c). Its bytes live in CRT
-// memory rather than pool: they belong to another file system, and the
-// driver's pool accounting must not see them.
-//
-// IoCallDriver checks what any file system would refuse of a handle
-// opened FILE_NO_INTERMEDIATE_BUFFERING -- an offset or length that is not
-// sector aligned, or an MDL that does not describe Length bytes -- and
-// that an IRP sent down carries the non-cached flag and a completion
-// routine that takes it back. It reports a violation rather than failing
-// the IRP, since a real file system would fail it in a way the cache reads
-// as its file being lost, and the test would pass for the wrong reason.
-//
-
-//
-// This is scaffolding, not driver code: its atomics must not become
-// scheduling points (see NtShim.h).
-//
 #define BLORGFS_SHIM_INTERNAL
 
 #include "..\..\src\Driver.h"
@@ -148,10 +126,6 @@ NTSTATUS ZwWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER 
     return STATUS_SUCCESS;
 }
 
-//
-// A self-relative descriptor naming Model.Owner, built by the Win32 calls
-// RtlGetOwnerSecurityDescriptor then reads it back with.
-//
 NTSTATUS ZwQuerySecurityObject(HANDLE Handle, SECURITY_INFORMATION SecurityInformation,
     PSECURITY_DESCRIPTOR SecurityDescriptor, ULONG Length, PULONG LengthNeeded)
 {
@@ -217,10 +191,6 @@ PIO_STACK_LOCATION IoGetNextIrpStackLocation(PIRP Irp)
     return Irp->StackLocation;
 }
 
-//
-// Does what Irp asks of the file and hands it back to its completion
-// routine at DISPATCH_LEVEL, which must keep it.
-//
 static VOID DiskCacheModelComplete(PIRP Irp)
 {
     PIO_STACK_LOCATION irpSp = Irp->StackLocation;

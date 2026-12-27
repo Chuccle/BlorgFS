@@ -1,20 +1,5 @@
 ﻿#pragma once
 
-//
-// File and volume information classes, the FSCTL codes, and the oplock
-// request buffers.
-//
-// These are pure layout. Every one is a structure the driver fills and
-// hands back to a caller that parses it by offset -- Explorer, fsutil, the
-// loader -- so the only thing that matters is that the field order and
-// sizes match ntifs.h exactly. A wrong offset here would not fail a build;
-// it would make a dispatch test agree with a driver that returns garbage,
-// which is worse than having no test.
-//
-// Only the classes BlorgFS actually implements are declared. The real
-// FILE_INFORMATION_CLASS runs to about seventy values.
-//
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -74,10 +59,6 @@ typedef struct _REQUEST_OPLOCK_OUTPUT_BUFFER
     USHORT ShareMode;
 } REQUEST_OPLOCK_OUTPUT_BUFFER, * PREQUEST_OPLOCK_OUTPUT_BUFFER;
 
-///////////////////////////////////////////////////////////////////////////
-// Create options and dispositions
-///////////////////////////////////////////////////////////////////////////
-
 #define FILE_SUPERSEDE                  0x00000000
 #define FILE_OPEN                       0x00000001
 #define FILE_CREATE                     0x00000002
@@ -107,10 +88,6 @@ typedef struct _REQUEST_OPLOCK_OUTPUT_BUFFER
 #ifndef STATUS_UNRECOGNIZED_VOLUME
 #define STATUS_UNRECOGNIZED_VOLUME      ((NTSTATUS)0xC000014FL)
 #endif
-
-///////////////////////////////////////////////////////////////////////////
-// File information classes
-///////////////////////////////////////////////////////////////////////////
 
 typedef enum _FILE_INFORMATION_CLASS
 {
@@ -236,10 +213,6 @@ typedef struct _FILE_ATTRIBUTE_TAG_INFORMATION
     ULONG ReparseTag;
 } FILE_ATTRIBUTE_TAG_INFORMATION, * PFILE_ATTRIBUTE_TAG_INFORMATION;
 
-///////////////////////////////////////////////////////////////////////////
-// Directory enumeration classes
-///////////////////////////////////////////////////////////////////////////
-
 typedef struct _FILE_DIRECTORY_INFORMATION
 {
     ULONG NextEntryOffset;
@@ -333,10 +306,6 @@ typedef struct _FILE_NAMES_INFORMATION
     WCHAR FileName[1];
 } FILE_NAMES_INFORMATION, * PFILE_NAMES_INFORMATION;
 
-///////////////////////////////////////////////////////////////////////////
-// Volume information classes
-///////////////////////////////////////////////////////////////////////////
-
 typedef enum _FS_INFORMATION_CLASS
 {
     FileFsVolumeInformation = 1,
@@ -414,10 +383,6 @@ typedef struct _CC_FILE_SIZES
     LARGE_INTEGER FileSize;
     LARGE_INTEGER ValidDataLength;
 } CC_FILE_SIZES, * PCC_FILE_SIZES;
-
-///////////////////////////////////////////////////////////////////////////
-// Security
-///////////////////////////////////////////////////////////////////////////
 
 typedef struct _SE_EXPORTS
 {

@@ -1,26 +1,3 @@
-//
-// Exhaustive interleaving proof of the socket watchdog's ownership
-// protocol, on the real Socket.c.
-//
-// The claim, stated in Socket.h:
-//
-//   RefCount starts at 2 -- the completion routine and the timeout DPC,
-//   each releasing one reference at most once. Whichever side drives it to
-//   zero owns the free.
-//
-// This is the most dangerous race in the driver. Both sides can run at
-// once, both believe they might be last, and the loser must not touch the
-// context again. Get it wrong in one direction and the context leaks; get
-// it wrong in the other and it is freed twice, which in the kernel is a
-// bugcheck on someone else's memory.
-//
-// SocketKernelTest already covers this with two hand-picked orderings --
-// completion-then-expiry and expiry-then-completion. Those are the two
-// interleavings someone thought of. This explores all of them, including
-// the ones interleaved partway through each side's own work, which is
-// where a two-step protocol like disarm-then-release actually breaks.
-//
-
 #include <gtest/gtest.h>
 
 extern "C" {
@@ -70,11 +47,6 @@ WSK_MODEL_BEHAVIOUR Behaviour(WSK_MODEL_COMPLETION completion, NTSTATUS status, 
     return b;
 }
 
-//
-// The timer side: pushing the virtual clock past the deadline fires the
-// timer, which queues the DPC, which cancels the IRP and releases its
-// reference.
-//
 void ExpiryThread(void* Parameter)
 {
     WatchdogProof* proof = (WatchdogProof*)Parameter;
@@ -84,10 +56,6 @@ void ExpiryThread(void* Parameter)
     InterlockedIncrement(&proof->TimerFired);
 }
 
-//
-// The transport side: the real completion lands, disarms the watchdog and
-// releases its own reference.
-//
 void CompletionThread(void* Parameter)
 {
     WatchdogProof* proof = (WatchdogProof*)Parameter;
@@ -123,12 +91,6 @@ void WatchdogSetup(void* Parameter)
 
     PKSOCKET socket = nullptr;
 
-    //
-    // Acquiring a socket inline keeps the setup out of the schedule: the
-    // race under proof is between the watchdog and the completion, and
-    // making connection establishment concurrent too would multiply the
-    // state space without adding anything to the claim.
-    //
     struct Acquire
     {
         static void Routine(NTSTATUS Status, PKSOCKET Socket, BOOLEAN Reused, PVOID Context)
@@ -166,10 +128,6 @@ void WatchdogTeardown(void* Parameter)
 {
     WatchdogProof* proof = (WatchdogProof*)Parameter;
 
-    //
-    // Anything the transport still had queued behind the cancel. If the
-    // cancel produced a second delivery this is where it appears.
-    //
     WskModelPumpCancellations();
 
     if (proof->Socket)
@@ -197,14 +155,6 @@ protected:
     }
 };
 
-//
-// Every interleaving of the expiring watchdog and the landing completion.
-// The properties are per-schedule and enforced inside the run rather than
-// after it: exactly one completion reaches the caller, and the context is
-// freed exactly once -- the latter by ASan and the model's object
-// accounting, which fail the run at the moment of the second free rather
-// than reporting a count at the end.
-//
 TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
 {
     static WatchdogProof proof;
@@ -212,12 +162,6 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
     proof = {};
     Proof = &proof;
 
-    //
-    // Required here: this protocol has no locks. Its entire arbitration is
-    // the two sides racing one InterlockedDecrement, so without a
-    // scheduling point at the atomic the explorer finds exactly the two
-    // whole-thread orderings SocketKernelTest already covers by hand.
-    //
     KmSchedSetAtomicYields(1);
 
     KM_SCHED_RESULT result =
@@ -225,10 +169,6 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
 
     KmSchedSetAtomicYields(0);
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
-    // assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
 
     EXPECT_EQ(0, result.Truncated)
@@ -237,10 +177,6 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
     EXPECT_LT(result.Schedules, 20000)
         << "hit the schedule cap -- sampled, not exhausted";
 
-    //
-    // Coverage. If the receive never went pending, or one of the two racing
-    // sides never ran, the schedules were trivial and prove nothing.
-    //
     EXPECT_GT(proof.Issued, 0) << "no schedule ever issued the receive";
     EXPECT_GT(proof.TimerFired, 0) << "the watchdog never expired";
     EXPECT_GT(proof.DeferredReleased, 0) << "the completion never landed";
@@ -249,4 +185,4 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
         result.Schedules, result.MaxDepth, proof.Completions);
 }
 
-} // namespace
+}
