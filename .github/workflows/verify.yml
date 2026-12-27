@@ -57,42 +57,19 @@ jobs:
 
   interleavings:
     runs-on: windows-latest
-    name: ${{ matrix.shard.name }}
+    name: ${{ matrix.suite.name }}
     timeout-minutes: 30
 
     strategy:
       fail-fast: false
       matrix:
-        shard:
-          - { name: 'Revival proof 1/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '0/16' }
-          - { name: 'Revival proof 2/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '1/16' }
-          - { name: 'Revival proof 3/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '2/16' }
-          - { name: 'Revival proof 4/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '3/16' }
-          - { name: 'Revival proof 5/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '4/16' }
-          - { name: 'Revival proof 6/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '5/16' }
-          - { name: 'Revival proof 7/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '6/16' }
-          - { name: 'Revival proof 8/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '7/16' }
-          - { name: 'Revival proof 9/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '8/16' }
-          - { name: 'Revival proof 10/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '9/16' }
-          - { name: 'Revival proof 11/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '10/16' }
-          - { name: 'Revival proof 12/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '11/16' }
-          - { name: 'Revival proof 13/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '12/16' }
-          - { name: 'Revival proof 14/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '13/16' }
-          - { name: 'Revival proof 15/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '14/16' }
-          - { name: 'Revival proof 16/16', project: NodeTableSandbox, filter: 'NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode', split: '15/16' }
-          - { name: 'Pin proof 1/4', project: NodeTableSandbox, filter: 'NodeTableSchedTest.NoInterleavingRetiresAPinnedNode', split: '0/4' }
-          - { name: 'Pin proof 2/4', project: NodeTableSandbox, filter: 'NodeTableSchedTest.NoInterleavingRetiresAPinnedNode', split: '1/4' }
-          - { name: 'Pin proof 3/4', project: NodeTableSandbox, filter: 'NodeTableSchedTest.NoInterleavingRetiresAPinnedNode', split: '2/4' }
-          - { name: 'Pin proof 4/4', project: NodeTableSandbox, filter: 'NodeTableSchedTest.NoInterleavingRetiresAPinnedNode', split: '3/4' }
+        suite:
           - name: Node table proofs
             project: NodeTableSandbox
-            filter: '*SchedTest.*:*StressTest.*-NodeTableRevivalSchedTest.NoInterleavingFreesARevivedNode:NodeTableSchedTest.NoInterleavingRetiresAPinnedNode'
+            filter: '*SchedTest.*:*StressTest.*'
           - name: Dispatch proofs
             project: DispatchSandbox
-            filter: '*SchedTest.*:*StressTest.*-PathCacheSchedTest.NoInterleavingOfPublishesInTwoBucketsOverrunsTheListingBudget'
-          - name: Listing budget proof
-            project: DispatchSandbox
-            filter: 'PathCacheSchedTest.NoInterleavingOfPublishesInTwoBucketsOverrunsTheListingBudget'
+            filter: '*SchedTest.*:*StressTest.*'
           - name: Socket proofs
             project: SocketSandbox
             filter: '*SchedTest.*:*StressTest.*'
@@ -111,28 +88,26 @@ jobs:
       - name: Generate the FlatBuffers reader
         uses: ./.github/actions/flatbuffer-reader
 
-      - name: Build ${{ matrix.shard.project }}
+      - name: Build ${{ matrix.suite.project }}
         shell: pwsh
         run: |
-          msbuild 'tests\sandbox\${{ matrix.shard.project }}.vcxproj' /p:Configuration=Release /p:Platform=x64 /m /v:minimal
-          if ($LASTEXITCODE -ne 0) { throw "${{ matrix.shard.project }} failed to build" }
-          "SUITE=$(Resolve-Path 'tests\sandbox\x64\Release\${{ matrix.shard.project }}.exe' -ErrorAction Stop)" >> $env:GITHUB_ENV
+          msbuild 'tests\sandbox\${{ matrix.suite.project }}.vcxproj' /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+          if ($LASTEXITCODE -ne 0) { throw "${{ matrix.suite.project }} failed to build" }
+          "SUITE=$(Resolve-Path 'tests\sandbox\x64\Release\${{ matrix.suite.project }}.exe' -ErrorAction Stop)" >> $env:GITHUB_ENV
 
       - name: Run interleaving proofs
-        if: matrix.shard.filter
+        if: matrix.suite.filter
         shell: pwsh
-        env:
-          KM_SCHED_SHARD: ${{ matrix.shard.split }}
         run: |
           $ErrorActionPreference = 'Stop'
-          & $env:SUITE '--gtest_filter=${{ matrix.shard.filter }}' | Tee-Object -Variable log
+          & $env:SUITE '--gtest_filter=${{ matrix.suite.filter }}' | Tee-Object -Variable log
           if ($LASTEXITCODE -ne 0) { throw "interleaving proofs failed with exit code $LASTEXITCODE" }
 
           # gtest passes a filter that matches nothing.
           if (-not ($log -match '^\[       OK \]')) { throw "no proof matched the filter" }
 
       - name: Run the full fuzz corpus
-        if: matrix.shard.project == 'ClientFuzz'
+        if: matrix.suite.project == 'ClientFuzz'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
