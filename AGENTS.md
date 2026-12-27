@@ -412,8 +412,8 @@ powershell -File tools/Invoke-BlorgChecks.ps1 -Tier Fast
 
 [README.md](README.md#building-and-testing) has the table of tiers and what
 each needs. `Fast` leaves out the exhaustive interleaving explorations
-(`*SchedTest.*`) and most of the fuzz corpus, which take
-minutes; `-Tier Proof` runs exactly those, so run it too before landing
+(`*SchedTest.*`), which need programs of their own, and most of the fuzz
+corpus; `-Tier Proof` runs exactly those, so run it too before landing
 anything that touches node lifetime, dispatch, the path cache, the socket
 watchdog or the HTTP parser.
 
@@ -425,14 +425,14 @@ backstop. It is not a substitute for running `Fast` yourself.)
 **Everything under `tests/` and `tools/` is run by something:** a tier, a
 workflow, `tools/blorg`, or a command this file documents. Delete what is not;
 git keeps it. The suites and their arguments are listed once, in
-`Invoke-BlorgChecks.ps1`; `build.yml` runs the same tier on its own build with
-`-SkipBuild`. It used to keep a list of its own, which passed `ClientFuzz.exe`
-the gtest filter as its iteration count, so the gate fuzzed 0 times and
-passed. `ClientFuzz` now refuses that.
+`Invoke-BlorgChecks.ps1`; `build.yml` runs the Fast and Proof tiers on its own
+build with `-SkipBuild`. It used to keep a list of its own, which passed
+`ClientFuzz.exe` the gtest filter as its iteration count, so the gate fuzzed 0
+times and passed. `ClientFuzz` now refuses that.
 
 Two things run outside the tiers: `TlsHandshakeTest` needs a live
-`openssl s_server`, which `build.yml` starts, and `Test-BlorgCorrectness.ps1`
-needs a mounted volume, which the guest run has.
+`openssl s_server`, which `build.yml` starts nightly and on demand, and
+`Test-BlorgCorrectness.ps1` needs a mounted volume, which the guest run has.
 
 ### Where builds land, and why it matters
 
@@ -613,14 +613,17 @@ Four workflows, split by what a failure should cost you.
 
 | Workflow | Runs on | What it does |
 |---|---|---|
-| `build.yml` | push and PR to master, `v*` tags, on demand | Both configurations, Fast tier, the package, then the package in the Windows test guest. The merge gate. |
+| `build.yml` | push and PR to master, `v*` tags, 03:00 UTC daily, on demand | Both configurations, the Fast and Proof tiers, the package. The merge gate. Daily and on demand, also the handshake against `openssl s_server` and the package in the Windows test guest. |
 | `guest.yml` | called by `build.yml`, or on demand | The Windows test guest; see [The guest in CI](#the-guest-in-ci). |
-| `verify.yml` | 03:00 UTC daily, or on demand | CBMC proofs and extended fuzz/interleaving runs. |
+| `verify.yml` | 03:00 UTC daily, or on demand | CBMC proofs. |
 | `codeql.yml` | Saturdays 23:41 UTC, on demand, and on any PR touching its own config | CodeQL with the pinned Microsoft driver query packs. |
 
-The daily and weekly ones are deliberately not gates: a CBMC regression or
+The daily and weekly runs are deliberately not gates: a CBMC regression or
 a new CodeQL finding is worth waking up to, not worth blocking a merge that
-PREfast and the Fast tier already cleared.
+PREfast and the Fast and Proof tiers already cleared. The guest and the live
+handshake depend on a real system's timing and state, so they are not gates
+either. A push, a PR and a release tag skip them: dispatch `build.yml` on the
+commit first when a change or a release needs them.
 
 The three that compile the driver's sources take the flatcc build and the
 generated reader from one composite action,
@@ -849,10 +852,9 @@ inbox drivers for both.
 ### The guest in CI
 
 `guest.yml` runs the same commands on a GitHub Linux runner. `build.yml`
-calls it alongside its build jobs, so every push and PR is tested in the
-guest: the guest boots while the driver builds, then waits for the `Package`
-job and tests that package (`blorg guest test --booted`). It caches the
-golden image keyed by `tools/blorg guest image-key` (a hash of the image's
+calls it alongside its build jobs, nightly and when dispatched: the guest
+boots while the driver builds, then waits for the `Package` job and tests
+that package (`blorg guest test --booted`). It caches the golden image keyed by `tools/blorg guest image-key` (a hash of the image's
 own inputs, so a change to the tests reuses it) and the calendar quarter (so
 the evaluation never expires under a cached image); a miss costs one
 unattended install in that run. Each run also exercises every guest channel
