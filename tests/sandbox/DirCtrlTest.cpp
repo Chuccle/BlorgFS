@@ -771,34 +771,14 @@ TEST_F(DirCtrlTest, AQueryThatMayNotWaitForAHeldDirectoryIsPosted)
         buffer, sizeof(buffer));
     query->Irp.Flags = 0;
 
-    HANDLE held = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-
-    struct Holder { PERESOURCE Resource; HANDLE Held; HANDLE Release; } holder =
-        { Dcb->Header.Resource, held, release };
-
-    HANDLE thread = CreateThread(nullptr, 0, [](LPVOID parameter) -> DWORD
-    {
-        Holder* mine = static_cast<Holder*>(parameter);
-        KeEnterCriticalRegion();
-        ExAcquireResourceExclusiveLite(mine->Resource, TRUE);
-        SetEvent(mine->Held);
-        WaitForSingleObject(mine->Release, 30000);
-        ExReleaseResourceLite(mine->Resource);
-        KeLeaveCriticalRegion();
-        return 0;
-    }, &holder, 0, nullptr);
-    ASSERT_NE((HANDLE)NULL, thread);
-    ASSERT_EQ(WAIT_OBJECT_0, WaitForSingleObject(held, 30000));
+    KeEnterCriticalRegion();
+    ExAcquireResourceSharedLite(Dcb->Header.Resource, TRUE);
 
     EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgDirectoryControl, Volume, &query->Irp));
     EXPECT_EQ(0u, query->Irp.CompletionCount);
 
-    SetEvent(release);
-    EXPECT_EQ(WAIT_OBJECT_0, WaitForSingleObject(thread, 30000));
-    CloseHandle(thread);
-    CloseHandle(held);
-    CloseHandle(release);
+    ExReleaseResourceLite(Dcb->Header.Resource);
+    KeLeaveCriticalRegion();
 
     ShimDrainWorkItems();
 

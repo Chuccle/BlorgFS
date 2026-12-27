@@ -539,6 +539,7 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLA
 {
     (void)WaitMode;
     (void)Alertable;
+    (void)Interval;
 
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeDelayExecutionThread");
 
@@ -548,12 +549,7 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLA
         return STATUS_SUCCESS;
     }
 
-    ShimDrainWorkItems();
-
-    LONGLONG hundredNs = Interval ? -Interval->QuadPart : 0;
-    DWORD milliseconds = (DWORD)(hundredNs / 10000);
-
-    Sleep(milliseconds ? milliseconds : 1);
+    ShimRunWhileWaiting("KeDelayExecutionThread");
 
     return STATUS_SUCCESS;
 }

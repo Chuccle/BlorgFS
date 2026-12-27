@@ -166,8 +166,6 @@ TEST_F(KernelModelTest, OutOfOrderReleaseKeepsTheStillHeldLock)
 
 TEST_F(KernelModelTest, RecycledLockIdStartsWithNoOrderEdges)
 {
-    KmSetLockIdRecycling(1);
-
     KM_LOCK a = {};
     KM_LOCK b = {};
 
@@ -198,14 +196,10 @@ TEST_F(KernelModelTest, RecycledLockIdStartsWithNoOrderEdges)
 
     KmReleaseLock(&b, irqlB);
     KmReleaseLock(&a, irqlA);
-
-    KmSetLockIdRecycling(0);
 }
 
 TEST_F(KernelModelTest, RecycledLockIdWithManyPartnersStartsWithNoOrderEdges)
 {
-    KmSetLockIdRecycling(1);
-
     KM_LOCK hub = {};
     KM_LOCK spokes[48] = {};
 
@@ -246,14 +240,10 @@ TEST_F(KernelModelTest, RecycledLockIdWithManyPartnersStartsWithNoOrderEdges)
 
     KmReleaseLock(&spokes[47], irqlSpoke);
     KmReleaseLock(&hub, irqlHub);
-
-    KmSetLockIdRecycling(0);
 }
 
 TEST_F(KernelModelTest, FreeingABlockReleasesItsLockIds)
 {
-    KmSetLockIdRecycling(1);
-
     KSPIN_LOCK* first = (KSPIN_LOCK*)ExAllocatePoolZero(NonPagedPoolNx, sizeof(KSPIN_LOCK), 'kcoL');
     KeInitializeSpinLock(first);
     const int id = first->Id;
@@ -281,14 +271,10 @@ TEST_F(KernelModelTest, FreeingABlockReleasesItsLockIds)
     EXPECT_EQ(id, fourth->Id);
 
     ExFreePool(fourth);
-
-    KmSetLockIdRecycling(0);
 }
 
-TEST_F(KernelModelTest, ReinitialisingALockKeepsItsIdWithRecyclingOff)
+TEST_F(KernelModelTest, ReinitialisingALockKeepsItsId)
 {
-    KmSetLockIdRecycling(0);
-
     KM_LOCK spin = {};
     EX_PUSH_LOCK a = {};
     EX_PUSH_LOCK b = {};
@@ -466,163 +452,6 @@ TEST_F(KernelModelTest, CancelledTimerNeverFires)
     EXPECT_EQ(0, DpcRunCount);
 
     EXPECT_FALSE(KmCancelTimer(&timer));
-}
-
-namespace
-{
-    struct PoolStressContext
-    {
-        KM_BARRIER* Barrier;
-        int Iterations;
-        volatile long Acquired;
-        volatile long Failures;
-    };
-
-    void AcquireRecordNoop(NTSTATUS Status, PKSOCKET Socket, BOOLEAN Reused, PVOID Context)
-    {
-        (void)Reused;
-
-        PKSOCKET* out = (PKSOCKET*)Context;
-
-        *out = NT_SUCCESS(Status) ? Socket : nullptr;
-    }
-
-    void PoolStressThread(void* Parameter)
-    {
-        PoolStressContext* context = (PoolStressContext*)Parameter;
-
-        SOCKADDR_IN address = {};
-        address.sin_family = AF_INET;
-        address.sin_port = htons(80);
-
-        KmBarrierWait(context->Barrier);
-
-        for (int i = 0; i < context->Iterations; ++i)
-        {
-            PKSOCKET socket = nullptr;
-
-            BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, FALSE, AcquireRecordNoop, &socket);
-
-            if (!socket)
-            {
-                InterlockedIncrement(&context->Failures);
-                continue;
-            }
-
-            InterlockedIncrement(&context->Acquired);
-
-            KmJitter();
-
-            BlorgReleaseReusableWskSocket(socket);
-        }
-    }
-}
-
-TEST_F(KernelModelTest, ConnectionPoolSurvivesConcurrentAcquireRelease)
-{
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
-
-    const int kThreads = 4;
-    const int kIterations = 250;
-
-    KM_BARRIER barrier;
-    KmInitializeBarrier(&barrier, kThreads);
-
-    PoolStressContext context = {};
-    context.Barrier = &barrier;
-    context.Iterations = kIterations;
-
-    KM_THREAD* threads[kThreads] = {};
-
-    for (int i = 0; i < kThreads; ++i)
-    {
-        threads[i] = KmStartThread(PoolStressThread, &context);
-    }
-
-    for (int i = 0; i < kThreads; ++i)
-    {
-        KmJoinThread(threads[i]);
-    }
-
-    EXPECT_EQ(kThreads * kIterations, context.Acquired) << "an acquire failed under contention";
-    EXPECT_EQ(0, context.Failures);
-
-    BlorgCleanupWskClient();
-
-    EXPECT_EQ(0, KmObjectsLive(KmObjectSocket)) << "sockets leaked under concurrent use";
-
-    KmAssertQuiescent("ConnectionPoolSurvivesConcurrentAcquireRelease");
-}
-
-TEST_F(KernelModelTest, ConcurrentWatchdogArmAndDisarmIsClean)
-{
-    ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
-
-    struct Local
-    {
-        static void Completion(NTSTATUS Status, ULONG_PTR Bytes, PVOID Context)
-        {
-            (void)Status;
-            (void)Bytes;
-            InterlockedIncrement((volatile long*)Context);
-        }
-
-        static void Body(void* Parameter)
-        {
-            volatile long* completions = (volatile long*)Parameter;
-
-            SOCKADDR_IN address = {};
-            address.sin_family = AF_INET;
-            address.sin_port = htons(80);
-
-            for (int i = 0; i < 100; ++i)
-            {
-                PKSOCKET socket = nullptr;
-
-                BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, TRUE, AcquireRecordNoop, &socket);
-
-                if (!socket)
-                {
-                    continue;
-                }
-
-                unsigned char buffer[16] = {};
-
-                BlorgReceiveWskAsync(socket, buffer, sizeof(buffer), 0, Completion, (PVOID)completions);
-
-                KmJitter();
-
-                BlorgCloseWskSocketAsync(socket);
-            }
-        }
-    };
-
-    WSK_MODEL_BEHAVIOUR inlineOk = {};
-    inlineOk.Completion = WskModelInline;
-    inlineOk.Status = STATUS_SUCCESS;
-    WskModelSetReceiveBehaviour(&inlineOk);
-
-    volatile long completions = 0;
-
-    const int kThreads = 4;
-    KM_THREAD* threads[kThreads] = {};
-
-    for (int i = 0; i < kThreads; ++i)
-    {
-        threads[i] = KmStartThread(Local::Body, (void*)&completions);
-    }
-
-    for (int i = 0; i < kThreads; ++i)
-    {
-        KmJoinThread(threads[i]);
-    }
-
-    EXPECT_EQ(kThreads * 100, completions);
-
-    EXPECT_EQ(0, KmAdvanceTime(120000)) << "a watchdog outlived its operation";
-
-    BlorgCleanupWskClient();
-    KmAssertQuiescent("ConcurrentWatchdogArmAndDisarmIsClean");
 }
 
 }

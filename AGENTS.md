@@ -412,7 +412,7 @@ powershell -File tools/Invoke-BlorgChecks.ps1 -Tier Fast
 
 [README.md](README.md#building-and-testing) has the table of tiers and what
 each needs. `Fast` leaves out the exhaustive interleaving explorations
-(`*SchedTest.*`, `*StressTest.*`) and most of the fuzz corpus, which take
+(`*SchedTest.*`) and most of the fuzz corpus, which take
 minutes; `-Tier Proof` runs exactly those, so run it too before landing
 anything that touches node lifetime, dispatch, the path cache, the socket
 watchdog or the HTTP parser.

@@ -180,7 +180,6 @@ static unsigned char LockPartnerOverflow[KM_MAX_LOCKS];
 
 static int FreeLockIds[KM_MAX_LOCKS];
 static int FreeLockIdCount = 0;
-static int LockIdRecycling = 1;
 
 static CRITICAL_SECTION OrderCs;
 static long OrderCsInit = 0;
@@ -197,14 +196,6 @@ static void KmEnsureOrderCs(void)
     {
         Sleep(0);
     }
-}
-
-void KmSetLockIdRecycling(int Enabled)
-{
-    KmEnsureOrderCs();
-    EnterCriticalSection(&OrderCs);
-    LockIdRecycling = Enabled;
-    LeaveCriticalSection(&OrderCs);
 }
 
 static void KmAddLockPartner(int Id, int Partner)
@@ -452,7 +443,7 @@ void KmNoteLockRelease(int Id)
 
 void KmReleaseLockId(int Id)
 {
-    if (!LockIdRecycling || Id <= 0 || Id >= KM_MAX_LOCKS)
+    if (Id <= 0 || Id >= KM_MAX_LOCKS)
     {
         return;
     }
@@ -477,11 +468,6 @@ void KmReleaseLockId(int Id)
 
 void KmReleaseLocksIn(const void* Block, size_t Size)
 {
-    if (!LockIdRecycling)
-    {
-        return;
-    }
-
     const uintptr_t start = (uintptr_t)Block;
     const long minted = (NextLockId < KM_MAX_LOCKS) ? NextLockId : KM_MAX_LOCKS - 1;
 
@@ -1026,97 +1012,6 @@ void KmAbsorbBaseline(void)
     {
         ObjectFloor[i] = ObjectCounts[i];
     }
-}
-
-struct _KM_THREAD
-{
-    HANDLE Handle;
-    PKM_THREAD_ROUTINE Routine;
-    void* Context;
-};
-
-static DWORD WINAPI KmThreadTrampoline(LPVOID Parameter)
-{
-    KM_THREAD* thread = (KM_THREAD*)Parameter;
-
-    KmThreadState()->Irql = KM_PASSIVE_LEVEL;
-
-    thread->Routine(thread->Context);
-
-    return 0;
-}
-
-KM_THREAD* KmStartThread(PKM_THREAD_ROUTINE Routine, void* Context)
-{
-    if (KmSchedActive())
-    {
-        KmReportViolation(KmViolationLifetime,
-            "KmStartThread under systematic exploration -- use KmSchedSpawn");
-        return NULL;
-    }
-
-    KM_THREAD* thread = (KM_THREAD*)calloc(1, sizeof(KM_THREAD));
-
-    thread->Routine = Routine;
-    thread->Context = Context;
-    thread->Handle = CreateThread(NULL, 0, KmThreadTrampoline, thread, 0, NULL);
-
-    return thread;
-}
-
-void KmJoinThread(KM_THREAD* Thread)
-{
-    if (!Thread)
-    {
-        return;
-    }
-
-    if (KmSchedActive())
-    {
-        KmReportViolation(KmViolationLifetime,
-            "KmJoinThread under systematic exploration");
-        return;
-    }
-
-    WaitForSingleObject(Thread->Handle, INFINITE);
-    CloseHandle(Thread->Handle);
-    free(Thread);
-}
-
-void KmInitializeBarrier(KM_BARRIER* Barrier, long Target)
-{
-    Barrier->Count = 0;
-    Barrier->Target = Target;
-}
-
-void KmBarrierWait(KM_BARRIER* Barrier)
-{
-    KmSchedNoteFootprint(&Barrier->Count, sizeof(Barrier->Count), 1);
-    InterlockedIncrement(&Barrier->Count);
-
-    while (Barrier->Count < Barrier->Target)
-    {
-        if (KmSchedActive())
-        {
-            KmSchedYield();
-            KmSchedNoteFootprint(&Barrier->Count, sizeof(Barrier->Count), 0);
-        }
-        else
-        {
-            YieldProcessor();
-        }
-    }
-}
-
-void KmJitter(void)
-{
-    if (KmSchedActive())
-    {
-        KmSchedYield();
-        return;
-    }
-
-    SwitchToThread();
 }
 
 void KmReset(void)

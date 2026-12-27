@@ -1111,23 +1111,24 @@ TEST_F(DiskCacheTest, CleanupWaitsForFillsInFlight)
     BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &second, kBlock, kBlock);
     BlorgDiskCacheAdmit(Fcb->NonPaged->DiskCacheFile, &second, kBlock, kBlock);
 
-    HANDLE cleaner = CreateThread(NULL, 0, [](LPVOID) -> DWORD { BlorgDiskCacheCleanup(); return 0; }, NULL, 0, NULL);
-    ASSERT_NE((HANDLE)NULL, cleaner);
+    static ULONG waits;
+    static ULONG writes;
+    waits = 0;
 
-    EXPECT_EQ((DWORD)WAIT_TIMEOUT, WaitForSingleObject(cleaner, 200))
-        << "cleanup closed the cache file with fills still counted";
+    ShimSetWaitRoutine([]() -> BOOLEAN
+    {
+        waits++;
+        writes = DiskCacheModelIrps(IRP_MJ_WRITE);
+        DiskCacheModelHold(FALSE);
+        DiskCacheModelCompleteHeld();
+        return 1 == waits;
+    });
 
-    ShimDrainWorkItems();
+    BlorgDiskCacheCleanup();
+    ShimSetWaitRoutine(nullptr);
 
-    EXPECT_EQ((DWORD)WAIT_TIMEOUT, WaitForSingleObject(cleaner, 200))
-        << "cleanup closed the cache file under a write still in flight";
-    EXPECT_EQ(1u, DiskCacheModelIrps(IRP_MJ_WRITE)) << "a fill queued before cleanup was written after it";
-
-    DiskCacheModelHold(FALSE);
-    DiskCacheModelCompleteHeld();
-
-    EXPECT_EQ((DWORD)WAIT_OBJECT_0, WaitForSingleObject(cleaner, 30000));
-    CloseHandle(cleaner);
+    EXPECT_EQ(1u, waits) << "cleanup closed the cache file under a write still in flight";
+    EXPECT_EQ(1u, writes) << "a fill queued before cleanup was written after it";
 
     EXPECT_FALSE(BlorgDiskCacheLive());
     EXPECT_EQ(1u, Totals().DiskCacheFills);

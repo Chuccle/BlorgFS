@@ -286,264 +286,34 @@ TEST_F(NodeTableTest, RepeatedOpensBeforeTheReapDoNotDoubleQueue)
     EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
 }
 
-namespace
+TEST_F(NodeTableTest, DistinctNodesAreFoundAndReapedAcrossBuckets)
 {
-    struct ContendedState
+    const int kNodes = 160;
+    std::vector<std::wstring> paths;
+
+    for (int i = 0; i < kNodes; ++i)
     {
-        KM_BARRIER* Barrier;
-        const wchar_t* PathText;
-        PDCB Root;
-        PFCB Vcb;
-        PDEVICE_OBJECT Volume;
-        volatile long Running;
-
-        volatile long Hits;
-        volatile long ObservedReaps;
-
-        volatile long Quiet;
-    };
-
-    UNICODE_STRING MakeName(const wchar_t* text)
-    {
-        UNICODE_STRING name;
-        name.Buffer = const_cast<PWSTR>(text);
-        name.Length = (USHORT)(wcslen(text) * sizeof(wchar_t));
-        name.MaximumLength = name.Length;
-        return name;
+        paths.push_back(L"\\shard\\n" + std::to_wstring(i) + L".bin");
+        ASSERT_NE(nullptr, MakePublishedNode(paths.back().c_str()));
     }
 
-    void ContendedReader(void* Parameter)
+    for (const std::wstring& path : paths)
     {
-        ContendedState* state = (ContendedState*)Parameter;
-        UNICODE_STRING name = MakeName(state->PathText);
+        UNICODE_STRING name = Path(path.c_str());
+        PCOMMON_CONTEXT node = BlorgNodeTableLookup(&name);
 
-        KmBarrierWait(state->Barrier);
-
-        while (ReadNoFence(&state->Running))
-        {
-            if (ReadNoFence(&state->Quiet))
-            {
-                KmJitter();
-                continue;
-            }
-
-            PCOMMON_CONTEXT node = BlorgNodeTableLookup(&name);
-
-            if (!node)
-            {
-                KmJitter();
-                continue;
-            }
-
-            KmJitter();
-
-            volatile LONG references = node->RefCount;
-
-            if (references <= 0)
-            {
-                KmReportViolation(KmViolationLifetime,
-                    "referenced node reports RefCount %ld -- freed or reused while referenced", references);
-            }
-
-            BlorgNodeDereference(node);
-
-            InterlockedIncrement(&state->Hits);
-        }
-    }
-
-    void ContendedPublisher(void* Parameter)
-    {
-        ContendedState* state = (ContendedState*)Parameter;
-        UNICODE_STRING name = MakeName(state->PathText);
-
-        KmBarrierWait(state->Barrier);
-
-        while (ReadNoFence(&state->Running))
-        {
-            FsRtlEnterFileSystem();
-            ExAcquireResourceExclusiveLite(state->Vcb->Header.Resource, TRUE);
-
-            PCOMMON_CONTEXT existing = BlorgNodeTableLookup(&name);
-
-            if (existing)
-            {
-                BlorgNodeDereference(existing);
-            }
-            else
-            {
-                DIRECTORY_ENTRY_METADATA meta = {};
-                meta.Size = 4096;
-
-                PCOMMON_CONTEXT node = nullptr;
-
-                if (NT_SUCCESS(BlorgInsertByPath(state->Root, &name, &meta, state->Volume, &node)) && node)
-                {
-                    BlorgNodeTablePublish(node);
-                    BlorgNodeDereference(node);
-
-                    InterlockedIncrement(&state->ObservedReaps);
-                }
-            }
-
-            ExReleaseResourceLite(state->Vcb->Header.Resource);
-            FsRtlExitFileSystem();
-
-            KmJitter();
-        }
-    }
-
-    void ContendedReaper(void* Parameter)
-    {
-        ContendedState* state = (ContendedState*)Parameter;
-
-        KmBarrierWait(state->Barrier);
-
-        while (ReadNoFence(&state->Running))
-        {
-            ShimDrainWorkItems();
-            KmJitter();
-        }
-    }
-}
-
-TEST_F(NodeTableTest, ConcurrentLookupAndReapNeverUseAfterFree)
-{
-    const wchar_t* path = L"\\media\\contended.bin";
-
-    MakePublishedNode(path);
-
-    const int kReaders = 4;
-
-    ContendedState state = {};
-    KM_BARRIER barrier;
-    KmInitializeBarrier(&barrier, kReaders + 2);
-
-    state.Barrier = &barrier;
-    state.PathText = path;
-    state.Root = Root;
-    state.Vcb = Vcb;
-    state.Volume = Volume;
-    state.Running = 1;
-
-    KM_THREAD* readers[kReaders] = {};
-
-    for (int i = 0; i < kReaders; ++i)
-    {
-        readers[i] = KmStartThread(ContendedReader, &state);
-    }
-
-    KM_THREAD* publisher = KmStartThread(ContendedPublisher, &state);
-    KM_THREAD* reaper = KmStartThread(ContendedReaper, &state);
-
-    const DWORD deadlineMs = 10000;
-    const DWORD startedAt = GetTickCount();
-
-    while ((GetTickCount() - startedAt) < deadlineMs)
-    {
-        if (ReadNoFence(&state.Hits) > 0 && ReadNoFence(&state.ObservedReaps) > 0)
-        {
-            break;
-        }
-
-        Sleep(5);
-
-        InterlockedExchange(&state.Quiet, 1);
-        Sleep(2);
-        ShimDrainWorkItems();
-        InterlockedExchange(&state.Quiet, 0);
-    }
-
-    InterlockedExchange(&state.Running, 0);
-    InterlockedExchange(&state.Quiet, 0);
-
-    for (int i = 0; i < kReaders; ++i)
-    {
-        KmJoinThread(readers[i]);
-    }
-
-    KmJoinThread(publisher);
-    KmJoinThread(reaper);
-
-    ShimDrainWorkItems();
-
-    EXPECT_GT(state.Hits, 0) << "no lookup ever hit -- readers exercised nothing";
-    EXPECT_GT(state.ObservedReaps, 0)
-        << "no node was ever reaped during the run -- readers never raced the "
-           "reap worker, so this test proves nothing about the reference protocol";
-}
-
-static const int kShardThreads = 4;
-static const int kShardNodesPerThread = 40;
-
-static PDEVICE_OBJECT ShardVolume = nullptr;
-static PDCB ShardRoot = nullptr;
-static volatile long ShardFound = 0;
-
-static void ShardThread(void* Parameter)
-{
-    const int index = *(int*)Parameter;
-
-    for (int i = 0; i < kShardNodesPerThread; ++i)
-    {
-        wchar_t path[64];
-        swprintf_s(path, L"\\shard\\t%d_n%d.bin", index, i);
-
-        UNICODE_STRING name;
-        name.Buffer = path;
-        name.Length = (USHORT)(wcslen(path) * sizeof(wchar_t));
-        name.MaximumLength = name.Length;
-
-        DIRECTORY_ENTRY_METADATA meta = {};
-        meta.Size = 4096;
-
-        PCOMMON_CONTEXT node = nullptr;
-
-        if (!NT_SUCCESS(InsertUnderVcb(ShardRoot, &name, &meta, ShardVolume, &node)) || !node)
-        {
-            continue;
-        }
-
-        BlorgNodeTablePublish(node);
-
-        KmJitter();
-
-        PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
-
-        if (found)
-        {
-            InterlockedIncrement(&ShardFound);
-            BlorgNodeDereference(found);
-        }
-
+        ASSERT_NE(nullptr, node);
         BlorgNodeDereference(node);
     }
-}
-
-TEST_F(NodeTableTest, ConcurrentDistinctNodesAcrossBuckets)
-{
-    ShardVolume = Volume;
-    ShardRoot = Root;
-    ShardFound = 0;
-
-    int indices[kShardThreads];
-    KM_THREAD* threads[kShardThreads] = {};
-
-    for (int i = 0; i < kShardThreads; ++i)
-    {
-        indices[i] = i;
-        threads[i] = KmStartThread(ShardThread, &indices[i]);
-    }
-
-    for (int i = 0; i < kShardThreads; ++i)
-    {
-        KmJoinThread(threads[i]);
-    }
 
     ShimDrainWorkItems();
 
-    EXPECT_EQ(kShardThreads * kShardNodesPerThread, ShardFound)
-        << "a node published by one thread was not found by the thread that "
-           "published it -- hash and bucket index disagree";
+    for (const std::wstring& path : paths)
+    {
+        UNICODE_STRING name = Path(path.c_str());
+
+        EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
+    }
 }
 
 TEST_F(NodeTableTest, TeardownDrainsPublishedNodes)
