@@ -92,13 +92,7 @@ function Get-Num {
 
     if (-not $Map.ContainsKey($Key)) { return $null }
 
-    #
-    # Invariant culture explicitly: PerfHarness prints %.4f under the C
-    # locale, i.e. always dot decimals. TryParse without a culture uses the
-    # caller's regional settings, where '.' can be a group separator -- on
-    # such a machine "1183.4521" parses as ~11.8 million and every delta
-    # becomes fiction.
-    #
+    # Invariant culture: the harness always prints a decimal point.
     $parsed = 0.0
     if ([double]::TryParse($Map[$Key], [System.Globalization.NumberStyles]::Float,
             [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) { return $parsed }
@@ -112,16 +106,6 @@ $cur = Read-Metrics -Path $Current
 
 Write-Host "workload: $($cur['Workload'])" -ForegroundColor Cyan
 
-# ---------------------------------------------------------------- invariants
-
-#
-# Every inline paging read either issues at least one direct fetch or is
-# served wholly from the disk cache (a read served partly from it fetches
-# the blocks it lacks), so ReadsPagingInline can never exceed FetchesIssued
-# plus DiskCacheHits. The reverse is allowed: posted non-paging reads issue
-# fetches too. A report from before the disk cache has no DiskCacheHits,
-# which counts as zero.
-#
 $paging = Get-Num $cur 'ReadsPagingInline'
 $issuedForPaging = Get-Num $cur 'FetchesIssued'
 $diskHits = Get-Num $cur 'DiskCacheHits'
@@ -136,20 +120,10 @@ if ($null -ne $paging -and $null -ne $issuedForPaging) {
     }
 }
 
-#
-# Direct fetches are issued once and must terminate exactly once. A
-# shortfall means a fetch is still outstanding or was lost; the harness
-# samples after the workload has drained, so a small positive shortfall is
-# reported rather than failed only when the in-flight gauge explains it.
-#
 $issued = Get-Num $cur 'FetchesIssued'
 $completed = Get-Num $cur 'FetchesCompleted'
 $failed = Get-Num $cur 'FetchesFailed'
 if ($null -ne $issued -and $null -ne $completed -and $null -ne $failed) {
-    #
-    # One issuer since the prefetch ring was removed, so the accounting is
-    # a straight comparison.
-    #
     $totalIssued = $issued
     $totalDone = $completed + $failed
 
@@ -164,11 +138,6 @@ if ($null -ne $issued -and $null -ne $completed -and $null -ne $failed) {
     }
 }
 
-#
-# Counters that are correctness signals rather than performance ones.
-# Any nonzero value is worth surfacing even without a baseline: these
-# describe work that failed or had to be redone.
-#
 $errorCounters = @(
     'FetchesFailed',
     'DirInfoFailures',
@@ -186,13 +155,6 @@ foreach ($name in $errorCounters) {
     }
 }
 
-#
-# Keys every report must carry. The regression loops below skip a metric
-# whose key is absent on either side, so a counter renamed or dropped on
-# the harness side would otherwise quietly shrink what gets compared and
-# still end in "All checks passed". A missing key is a schema break and
-# fails here instead.
-#
 $requiredKeys = @(
     'Workload',
     'ThroughputMBs', 'OpensPerSec',
@@ -210,8 +172,6 @@ if ($missingCurrent) {
     }
 }
 
-# ---------------------------------------------------------------- regressions
-
 if (-not $Baseline) {
     Write-Host "`n(no baseline given -- invariant checks only)" -ForegroundColor Yellow
 }
@@ -222,11 +182,6 @@ else {
         $failures.Add("baseline is for workload '$($base['Workload'])' but current is '$($cur['Workload'])' -- not comparable")
     }
 
-    #
-    # Same schema demand on the baseline: an old-format file would
-    # otherwise silently drop its half of each comparison. Regenerate it
-    # deliberately rather than comparing against a shrinking key set.
-    #
     $missingBase = $requiredKeys | Where-Object { -not $base.ContainsKey($_) }
 
     if ($missingBase) {
@@ -235,7 +190,6 @@ else {
         }
     }
 
-    # Higher is better, expressed as a percentage of the baseline.
     foreach ($metric in @('ThroughputMBs', 'OpensPerSec')) {
         $b = Get-Num $base $metric
         $c = Get-Num $cur $metric
@@ -252,7 +206,6 @@ else {
         }
     }
 
-    # Higher is better, already a percentage -- compared in points.
     foreach ($metric in @('ConnectionReuseRate', 'PathCacheHitRate')) {
         $b = Get-Num $base $metric
         $c = Get-Num $cur $metric
@@ -269,7 +222,6 @@ else {
         }
     }
 
-    # Lower is better, compared as a multiplier.
     foreach ($metric in @('FetchLatencyP50Us', 'FetchLatencyP99Us', 'FetchLatencyMeanUs', 'HandshakeLatencyMeanUs')) {
         $b = Get-Num $base $metric
         $c = Get-Num $cur $metric
@@ -286,12 +238,6 @@ else {
         }
     }
 
-    #
-    # Error counters get no tolerance at all against a baseline. A run that
-    # newly fails fetches or newly times out sockets has changed behaviour,
-    # and calling that "within noise" is how a real defect gets averaged
-    # away into a throughput number that still looks fine.
-    #
     foreach ($name in $errorCounters) {
         $b = Get-Num $base $name
         $c = Get-Num $cur $name
@@ -303,8 +249,6 @@ else {
         }
     }
 }
-
-# ---------------------------------------------------------------- report
 
 if ($notes.Count -gt 0) {
     Write-Host "`n--- observations ---"

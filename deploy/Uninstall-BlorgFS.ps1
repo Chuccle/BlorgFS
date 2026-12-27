@@ -6,10 +6,10 @@
 .DESCRIPTION
     Reverses Install-BlorgFS.ps1's service registration: sc stop/delete plus
     explicit removal of the copied System32\drivers\BlorgFS.sys. BlorgFS.inf
-    deliberately has no [DefaultUninstall] section (see its header comment --
+    deliberately has no [DefaultUninstall] section:
     the platform only derives uninstall for driver-store installs via
     DiUninstallDriver/pnputil, and InstallHinfSection with a section name the
-    INF doesn't contain is a silent no-op), so the INF plays no part here.
+    INF doesn't contain is a silent no-op, so the INF plays no part here.
     Leaves test-signing mode and the trusted cert alone by default (harmless to
     leave enabled between iterations, and other test-signed drivers on the same
     dev VM may depend on it) -- pass -DisableTestSigning / -RemoveCert to also
@@ -44,9 +44,6 @@ sc.exe delete $ServiceName | Out-Null
 $driverFile = Join-Path $env:windir "System32\drivers\$ServiceName.sys"
 if (Test-Path $driverFile) {
     Write-Step "Removing $driverFile"
-    # sc delete only marks the service for deletion if a stop is still pending;
-    # the file itself can lag a moment behind the stop, hence the retry rather
-    # than a single attempt.
     $deadline = (Get-Date).AddSeconds(10)
     while ((Get-Date) -lt $deadline) {
         try {

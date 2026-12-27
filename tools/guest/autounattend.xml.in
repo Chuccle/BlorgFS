@@ -1,20 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Unattended install for the BlorgFS test guest. blorg guest image substitutes
-  the @...@ placeholders and puts the result at the root of the config ISO,
-  where Windows Setup finds it on its own.
-
-  Shape of the install, and why:
-    - Legacy BIOS + MBR, one partition. QEMU's default SeaBIOS has no Secure
-      Boot, and Secure Boot is what blocks `bcdedit /set testsigning on`.
-      It also lets setup boot from the CD without the "press any key"
-      prompt, which only appears once the disk is bootable.
-    - The disk is SATA (AHCI) and the NIC e1000e, both inbox in Windows, so
-      setup needs no injected virtio drivers.
-    - One auto-logon runs Invoke-BlorgGuest.ps1 -Step Image from the config ISO, which
-      does the rest and powers the machine off. That power-off is the signal
-      blorg guest image waits for.
--->
 <unattend xmlns="urn:schemas-microsoft-com:unattend"
           xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">
@@ -112,14 +96,6 @@
         <SkipUserOOBE>true</SkipUserOOBE>
       </OOBE>
       <FirstLogonCommands>
-        <!--
-          The config ISO's drive letter depends on how many CD drives setup
-          enumerated first, so look for the script rather than assume one.
-          Its transcript lands in C:\blorgfs-image.log, which blorg guest
-          image reads through the QEMU guest agent once that is installed;
-          before then a screenshot is how a stuck build is diagnosed, so the
-          script also echoes each step to the console.
-        -->
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
           <Description>Configure the golden image</Description>

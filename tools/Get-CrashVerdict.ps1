@@ -66,12 +66,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-#
-# cdb lives in one of three places depending on how the machine got it:
-# the local cache this script's companions populate, a full SDK install,
-# or the Store WinDbg package. The package's own copy cannot be executed
-# in place (WindowsApps denies it), which is why the cache exists.
-#
 function Get-Cdb {
     $candidates = @(
         (Join-Path $env:LOCALAPPDATA 'BlorgFS\dbg\cdb.exe'),
@@ -83,11 +77,7 @@ function Get-Cdb {
         if (Test-Path $c) { return $c }
     }
 
-    #
-    # Last resort: copy it out of the Store package. Executing from
-    # WindowsApps is denied, but reading is not, so a one-time copy into
-    # the cache turns an unusable install into a usable one.
-    #
+    # WindowsApps denies running it there, but not reading it.
     $pkg = Get-AppxPackage -Name 'Microsoft.WinDbg' -ErrorAction SilentlyContinue
 
     if ($pkg) {
@@ -125,34 +115,16 @@ $env:_NT_SYMBOL_PATH = if ($SymbolServer) {
     "cache*$symbolCache"
 }
 if ($SymbolDir) {
-    #
-    # Build artifacts keep their x64\Release\ layout: use wherever the PDB
-    # is.
-    #
     $pdb = Get-ChildItem $SymbolDir -Recurse -Filter "$DriverName.pdb" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($pdb) { $env:_NT_SYMBOL_PATH = "$($pdb.DirectoryName);$env:_NT_SYMBOL_PATH" }
     else { Write-Warning "no $DriverName.pdb under $SymbolDir" }
 }
 
-#
-# !analyze -v is the workhorse; .lastevent and k give the fault and the
-# stack even when analyze cannot classify it. !verifier only means
-# anything on a kernel dump with Verifier enabled, and prints a harmless
-# error otherwise -- cheaper than detecting the dump type first.
-#
 $commands = '.lastevent; !analyze -v; k; !verifier 3; q'
 
 Write-Host "Triaging $DumpPath" -ForegroundColor Cyan
 
-#
-# 2>&1 under $ErrorActionPreference='Stop' turns cdb's routine stderr
-# chatter -- symbol-load lines above all -- into a terminating
-# NativeCommandError mid-pipeline, so whether triage survives depends on
-# whether the debugger happened to mutter. Invoke-BlorgProofs.ps1 dodges
-# the same trap by not redirecting; here stderr carries part of the
-# analysis, so the preference is relaxed for the duration of the call and
-# restored afterwards.
-#
+# Under Stop, 2>&1 turns cdb's stderr into a terminating error.
 $previousEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 
@@ -179,10 +151,6 @@ function Find-First {
 
 $bugcheck = Find-First 'BugCheck\s+([0-9A-Fa-f]+)'
 
-#
-# A minidump's !analyze names it BUGCHECK_CODE; only a full dump's banner
-# says "BugCheck".
-#
 if (-not $bugcheck) { $bugcheck = Find-First '^BUGCHECK_CODE:\s*([0-9A-Fa-f]+)' }
 $analysisName = Find-First 'MODULE_NAME:\s*(\S+)'
 $faultModule = Find-First 'FAULTING_MODULE:\s*\S+\s+(\S+)'
@@ -190,19 +158,6 @@ $failureBucket = Find-First 'FAILURE_BUCKET_ID:\s*(\S+)'
 $exceptionCode = Find-First 'ExceptionCode:\s*([0-9A-Fa-fx]+)'
 $lastEvent = Find-First 'Last event:\s*(.+)$'
 
-#
-# Whether our driver appears on the captured stack. The single most
-# actionable bit: a bugcheck naming BlorgFS is ours to fix now; one that
-# does not is either unrelated or a corruption whose culprit is
-# elsewhere, and those want completely different next moves.
-#
-# Matched module-qualified (BlorgFS! / BlorgFS.sys / BlorgFS+) against the
-# stack region only -- NOT as a bare substring of the whole output. A
-# plain match reports a hit on any dump stored under a path containing
-# the driver's name, which is every dump this project produces. A gate
-# that says "your driver crashed" because of a directory name is worse
-# than no gate.
-#
 $stackStart = -1
 $stackEnd = $lines.Length
 
@@ -221,21 +176,12 @@ $modulePattern = '(?i)\b' + [regex]::Escape($DriverName) + '\s*(!|\.sys|\+0x)'
 
 $driverOnStack = ($stackText -match $modulePattern)
 
-#
-# The analyze block names the module independently of the stack, so a
-# frame the stack walk missed still counts.
-#
 if (-not $driverOnStack) {
     $driverOnStack = ($analysisName -match '(?i)^' + [regex]::Escape($DriverName)) -or
                      ($faultModule -match '(?i)^' + [regex]::Escape($DriverName))
 }
 
-#
-# Only a positive statement from the debugger counts. Matching the string
-# "!verifier" would match this script's own command echo, which is how a
-# check ends up reporting Verifier active on a machine that never enabled
-# it.
-#
+# Not a match on "!verifier": this script's own command echo has it.
 $verifierFlagged = ($output -match 'Verifier is enabled' -or
                     $output -match 'Driver Verifier is enabled' -or
                     $output -match 'VERIFIER_ENABLED')
@@ -257,12 +203,6 @@ $report = [ordered]@{
 $body = ($report.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`n"
 Set-Content -Encoding utf8 -Path $ReportPath -Value $body
 
-#
-# The raw debugger output is kept next to the verdict. The parsed fields
-# are for automation; when they are not enough, the thing a human or an
-# agent actually needs is the full !analyze, and regenerating it means
-# finding the dump again.
-#
 $logPath = [System.IO.Path]::ChangeExtension($DumpPath, '.analyze.txt')
 Set-Content -Encoding utf8 -Path $logPath -Value $output
 
@@ -271,12 +211,6 @@ foreach ($kv in $report.GetEnumerator()) {
     Write-Host ("  {0,-17} {1}" -f $kv.Key, $kv.Value)
 }
 
-#
-# The parts of !analyze -v worth reading first, and the stack: enough to
-# start on a crash without opening the full analysis. Under GitHub Actions
-# it is also a check annotation, readable through the API where logs and
-# artifacts may not be.
-#
 if ($bugcheck) {
     $sections = 'BUGCHECK_CODE', 'BUGCHECK_P1', 'BUGCHECK_P2', 'BUGCHECK_P3', 'BUGCHECK_P4',
                 'READ_ADDRESS', 'WRITE_ADDRESS', 'CURRENT_IRQL', 'FAULTING_IP', 'IMAGE_NAME',
@@ -314,14 +248,6 @@ if ($bugcheck) {
     exit 1
 }
 
-#
-# Fail closed on broken triage, which is reached only when nothing above
-# matched: an unreadable dump, a wrong dump type or a cdb that died yields
-# empty fields, and calling that "no bugcheck" would let whoever consumes
-# this verdict close the loop on a crashed machine believing none
-# happened. Real debugger output always carries its banner and a prompt,
-# so their absence means the analysis never actually ran.
-#
 $looksLikeDebuggerOutput = ($output -match '(?i)Microsoft \(R\) Windows Debugger') -or ($output -match '\b\d+:\d+>')
 
 if (-not $looksLikeDebuggerOutput -or

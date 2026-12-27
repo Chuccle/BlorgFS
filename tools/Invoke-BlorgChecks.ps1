@@ -120,13 +120,6 @@ function Add-Result {
     $results.Add([pscustomobject]@{ Name = $Name; Status = $Status; Detail = $Detail })
 }
 
-#
-# The 64-bit MSBuild specifically, and deploy/Deploy-ToVM.ps1 needs the same
-# answer -- see tools\Get-BlorgMSBuild.ps1 for why the 32-bit one silently
-# loses the static analysis this tier exists to run. One locator rather than
-# two, because the two had drifted: this one had a list, the deploy script
-# trusted PATH and simply failed outside a Developer PowerShell.
-#
 $msbuild = & (Join-Path $PSScriptRoot "Get-BlorgMSBuild.ps1")
 
 function Invoke-Build {
@@ -139,15 +132,8 @@ function Invoke-Build {
     $errors = $output | Select-String -Pattern ': error' | ForEach-Object { $_.Line.Trim() }
     $warnings = $output | Select-String -Pattern ': warning' | ForEach-Object { $_.Line.Trim() }
 
-    #
-    # BlorgFS.inf leaves DriverVer empty, so stampinf fills it from the
-    # local clock while inf2cat validates against UTC. Between local
-    # midnight and the UTC offset they disagree and catalog generation
-    # fails on a tree that compiled and linked perfectly. Calling that a
-    # build failure would train everyone to ignore a red result, and
-    # silently swallowing it would hide a genuine packaging break -- so it
-    # gets its own status.
-    #
+    # stampinf dates by local time and inf2cat checks against UTC, so this
+    # fails for a while after local midnight.
     $postdated = $output | Select-String -Pattern 'postdated DriverVer'
 
     if ($postdated) {
@@ -175,12 +161,6 @@ function Invoke-Build {
     return $true
 }
 
-#
-# Tracks which builds failed, so a test is never run against the binary a
-# previous build left behind. A PASS line next to a failed build claims
-# the code works when what actually ran was last build's exe -- the most
-# dangerous thing a gate can say.
-#
 $script:FailedBuilds = @{}
 
 function Invoke-TestExe {
@@ -191,36 +171,17 @@ function Invoke-TestExe {
         return $true
     }
 
-    #
-    # Newest hit across BOTH build roots, not the first enumeration hit:
-    # a solution build writes to the repo root while a project-by-project
-    # build writes under tests\<project>, both roots persist, and they can
-    # hold binaries of different ages (README, "Build output lands in two
-    # different places"). Enumeration order is directory order, so taking
-    # the first hit has already run one stale exe past this gate.
-    #
     $exe = Get-ChildItem $repoRoot -Filter $Pattern -Recurse -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -match [regex]::Escape("x64\$Configuration") } |
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1
 
     if (-not $exe) {
-        #
-        # Not SKIP: we only get here when the corresponding build PASSED,
-        # so a missing binary means it landed somewhere this glob cannot
-        # see -- exactly the state a green result must never paper over.
-        #
         Add-Result $Label 'FAIL' "$Pattern not found under any x64\$Configuration root despite a successful build"
         return $false
     }
 
-    #
-    # System.Diagnostics.Process directly rather than Start-Process:
-    # Start-Process -PassThru hands back an object whose ExitCode stays
-    # empty, so `-ne 0` is true for a process that exited 0 and every
-    # passing test reads as a failure. That is the worst possible failure
-    # mode for a gate -- it cries wolf until it gets ignored.
-    #
+    # Not Start-Process: its ExitCode stays empty.
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exe.FullName
     if ($Arguments) { $psi.Arguments = $Arguments }
@@ -267,31 +228,13 @@ function Invoke-TestExe {
     return $true
 }
 
-# ------------------------------------------------------------------- Fast
-
 $ok = $true
 
 $runsBuild = -not $CoverageOnly -and $Tier -in @('Build', 'Fast', 'Proof', 'All')
 $runsTests = -not $CoverageOnly -and $Tier -in @('Fast', 'All')
 
-#
-# The exhaustive interleaving explorations and the fuzzers are verification
-# runs, not regression tests, and they do not belong in the loop a person
-# runs after every edit. Measured: the whole test set took 608 seconds, of
-# which 546 was one sandbox and 518 was a single exhaustive proof. What is
-# left after excluding them is around a second, which is the difference
-# between a gate that gets run and one that gets skipped.
-#
-# Nothing is deleted. -Tier Proof runs exactly what Fast excludes, so the
-# proofs stay one command away and CI can run both.
-#
 $runsProofs = -not $CoverageOnly -and $Tier -in @('Proof', 'All')
 
-#
-# gtest filter applied in Fast. *SchedTest.* is every systematic
-# interleaving exploration; they exhaust schedule spaces in the tens of
-# thousands and are what the Proof tier exists for.
-#
 $FastFilter = '--gtest_filter=-*SchedTest.*:*StressTest.*'
 
 if ($runsBuild) {
@@ -314,96 +257,23 @@ if ($runsBuild) {
         $ok = (Invoke-Build $p[0] $p[1]) -and $ok
     }
 
-    #
-    # TlsTest checks the key schedule and AEAD against the RFC 8448
-    # vectors, so it is the direct regression test for anything touching
-    # Tls.c. TlsFuzzTest replays the seed corpus. TlsHandshakeTest is
-    # deliberately NOT run here: it drives a real handshake against a live
-    # openssl s_server, which makes it an integration test, not a gate.
-    #
     if ($runsTests) {
         $ok = (Invoke-TestExe 'TlsTest.exe' 'test:rfc8448' 300 '' 'build:TlsTest') -and $ok
         $ok = (Invoke-TestExe 'TlsFuzzTest.exe' 'test:tlsfuzz' 300 '' 'build:TlsFuzzTest') -and $ok
 
-        #
-        # The HTTP client compiled into usermode (sandbox\SandboxDriver.h).
-        # The scenario suite covers the shapes a well-behaved server never
-        # produces; the fuzzer covers the ones nobody thought of. Both
-        # report through the sandbox's own guards -- a pool overrun, a
-        # leak, or a completion callback firing twice is a failure even if
-        # the client returned a plausible status.
-        #
         $ok = (Invoke-TestExe 'ClientSandbox.exe' 'test:client-scenarios' 300 '' 'build:ClientSandbox') -and $ok
         $ok = (Invoke-TestExe 'ClientFuzz.exe' 'test:client-fuzz' 60 "200 $FastFilter" 'build:ClientFuzz') -and $ok
 
-        #
-        # The real Socket.c against the kernel rule model (gtest). Covers
-        # what only an executable model can: a watchdog firing on a peer
-        # that never answers, a timeout DPC racing a real completion for
-        # the same context, inline completions nesting at DISPATCH, the
-        # pool under concurrent acquire/release, and -- in the same binary
-        # -- the negative controls proving each of those rules is actually
-        # enforced rather than merely documented.
-        #
         $ok = (Invoke-TestExe 'SocketSandbox.exe' 'test:kernel-socket' 120 $FastFilter 'build:SocketSandbox') -and $ok
 
-        #
-
-        #
-        # FCB/DCB lifetime: the claim that a node handed back by
-        # BlorgNodeTableLookupPin is never freed while pinned. Driven with
-        # real threads pinning and unpinning while the reap worker runs
-        # underneath, so a premature free lands on the guarded pool rather
-        # than on a corrupted list days later.
-        #
-        # The budget is generous because the revival proof inside is a
-        # full exhaustive exploration (~150k replays, several minutes):
-        # its schedule space grew when lock claims moved under the baton
-        # and contenders started genuinely blocking. A timeout here means
-        # the machine slowed or the space exploded, not a test failure.
-        #
         $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'test:kernel-nodetable' 120 $FastFilter 'build:NodeTableSandbox') -and $ok
 
-        #
-        # Every remaining driver translation unit -- all of IRP dispatch,
-        # the FSP work queue, the path cache, the statistics counters --
-        # compiled and linked against the kernel model. Building it is
-        # itself the check today: a dispatch handler that stops compiling
-        # here has drifted from the shim, and a test cannot be written for
-        # a file that does not build.
-        #
         $ok = (Invoke-TestExe 'DispatchSandbox.exe' 'test:kernel-dispatch' 120 $FastFilter 'build:DispatchSandbox') -and $ok
 
-        #
-        # The real TlsHandshake.c against the same model, with a fake TLS
-        # 1.3 server (TlsHandshakeKernelTest.cpp) standing in for
-        # openssl s_server: it reads the driver's actual ClientHello back
-        # off the wire (WskModelLastSendBytes) and answers with a
-        # self-consistent ServerHello and encrypted flight built from the
-        # same crypto primitives Tls.c uses, so this needs no live peer
-        # and no network. Covers the handshake state machine end to end,
-        # prioritising BlorgTlsCheckPin -- the actual security boundary against
-        # a MITM'd certificate -- plus several malformed-flight shapes
-        # TlsHandshakeTest.cpp's live-server integration test can't easily
-        # produce on demand.
-        #
         $ok = (Invoke-TestExe 'TlsHandshakeSandbox.exe' 'test:kernel-tlshandshake' 300 '' 'build:TlsHandshakeSandbox') -and $ok
     }
 }
 
-# ------------------------------------------------------------------ Proof
-
-#
-# Exactly what Fast excludes, so the two together are the old Fast and
-# nothing has stopped being checked -- it has stopped being checked on
-# every edit.
-#
-# These are the systematic interleaving explorations and the fuzzer. They
-# exhaust schedule spaces rather than sampling them, which is what makes
-# them proofs and also what makes them minutes rather than milliseconds.
-# Run before landing anything that touches node lifetime, dispatch, the
-# path cache, the socket watchdog, or the HTTP response parser.
-#
 if ($runsProofs) {
     Write-Host "==> Proof tier (exhaustive; minutes, not seconds)" -ForegroundColor Cyan
 
@@ -412,25 +282,11 @@ if ($runsProofs) {
     $ok = (Invoke-TestExe 'SocketSandbox.exe'   'proof:socket'    300  $proofFilter 'build:SocketSandbox') -and $ok
     $ok = (Invoke-TestExe 'DispatchSandbox.exe' 'proof:dispatch'  600  $proofFilter 'build:DispatchSandbox') -and $ok
 
-    #
-    # The long one: the revival proof alone exhausts ~56k schedules and
-    # takes several minutes, and it grew when lock claims moved under the
-    # baton and contenders began genuinely blocking. A timeout here means
-    # the machine slowed or the space exploded, not a test failure.
-    #
     $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'proof:nodetable' 1800 $proofFilter 'build:NodeTableSandbox') -and $ok
 
-    #
-    # The full corpus rather than the 500-iteration smoke Fast runs.
-    #
     $ok = (Invoke-TestExe 'ClientFuzz.exe' 'proof:client-fuzz' 900 '50000' 'build:ClientFuzz') -and $ok
 }
 
-#
-# Coverage runs the scheduling suites in processes of their own, as the
-# Fast and Proof tiers do. Driver.c is linked into none of these binaries,
-# and the node-table explorations are left to the Proof tier.
-#
 if ($CoverageOnly) {
     foreach ($test in @(
         @('TlsTest.exe', 'coverage:tls', 300, ''),
@@ -467,8 +323,6 @@ if ($CoverageOnly) {
     }
 }
 
-# ------------------------------------------------------------------- Perf
-
 if ($Tier -eq 'Perf' -or $Tier -eq 'All') {
     Write-Host "==> Perf tier (drive ${PerfDrive}:)" -ForegroundColor Cyan
 
@@ -500,13 +354,6 @@ if ($Tier -eq 'Perf' -or $Tier -eq 'All') {
         foreach ($w in $workloads) {
             $reportPath = Join-Path $runDirectory "$($w.Name).txt"
 
-            #
-            # Delete the previous run's report BEFORE running, not after
-            # failing to find one: a harness that crashes or loses the
-            # volume mid-run exits without writing anything, and Test-Path
-            # below would otherwise present the last session's numbers as
-            # this run's and compare them against the baseline.
-            #
             Remove-Item $reportPath -Force -ErrorAction SilentlyContinue
 
             $harnessArgs = $w.Args + @('--report', $reportPath)
@@ -528,13 +375,6 @@ if ($Tier -eq 'Perf' -or $Tier -eq 'All') {
             $baselinePath = Join-Path $BaselineDirectory "$($w.Name).txt"
 
             if ($UpdateBaseline) {
-                #
-                # An accepted baseline must clear the invariant checks even
-                # so: a run with unbalanced fetch accounting or failed
-                # fetches is not a number worth measuring regressions
-                # against, and accepting it silently poisons every later
-                # comparison. Compare with no -Baseline runs invariants only.
-                #
                 & (Join-Path $PSScriptRoot 'Compare-BlorgMetrics.ps1') -Current $reportPath
 
                 if ($LASTEXITCODE -ne 0) {
@@ -564,8 +404,6 @@ if ($Tier -eq 'Perf' -or $Tier -eq 'All') {
         }
     }
 }
-
-# ----------------------------------------------------------------- summary
 
 Write-Host "`n===== BlorgFS checks =====" -ForegroundColor Cyan
 

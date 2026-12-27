@@ -3,15 +3,9 @@ name: Build BlorgFS
 on:
   push:
     branches: [ master ]
-    # A v* tag builds the same package and publishes it as a release; the
-    # tag must match VERSION (checked in the package job).
     tags: [ 'v*' ]
   pull_request:
     branches: [ master ]
-  # Dispatchable so other tooling builds the package through this workflow
-  # rather than a copy of it. Dispatch with the BlorgFS ref to build (the
-  # API's own `ref`); server-rs always comes from that ref's pin. Pass a
-  # unique `correlation_id` to find the run again: it goes in the run name.
   workflow_dispatch:
     inputs:
       correlation_id:
@@ -26,11 +20,8 @@ on:
 
 run-name: ${{ github.event_name == 'workflow_dispatch' && format('Build BlorgFS {0} {1}', github.ref_name, inputs.correlation_id) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 
-# A newer push to a pull request supersedes the run in flight on it: nobody
-# reads the older commit's verdict, and its guest would run to the end. Only
-# pull requests share a group; every other run (master, a tag, a dispatch)
-# gets its own, because a group also drops a queued run for a newer one and
-# a release or master run must never be dropped.
+# Only pull requests share a group: a group drops queued runs, and a master or
+# release run must never be dropped.
 concurrency:
   group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -65,9 +56,6 @@ jobs:
         token: ${{ steps.is_dependabot.outputs.is_dependabot == 'true' && secrets.GH_DEPENDABOT_PAT || secrets.GH_PAT }}
         submodules: recursive
 
-    # The handshake test's openssl takes over a minute to install. Start it
-    # now, in its own console, so it installs while the driver builds
-    # rather than after.
     - name: Start installing openssl
       if: matrix.config == 'Release'
       shell: pwsh
@@ -99,16 +87,6 @@ jobs:
       shell: pwsh
       run: choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
 
-    # pwsh, not cmd: a multi-line `shell: cmd` step reports only the LAST
-    # command's exit code, so `cd ..\..\..` at the end returned 0 and hid a
-    # failed cmake configure entirely. The build then died three steps later
-    # on a missing generated header, which points nowhere near the cause.
-    #
-    # No -G: the generator was pinned to "Visual Studio 17 2022" and the
-    # windows-latest image moved to Visual Studio 18, so cmake reported
-    # "could not find any instance of Visual Studio" and (because of the
-    # above) nothing noticed. Letting cmake pick the newest installed
-    # generator is what makes this survive the next image bump too.
     - name: Build flatcc compiler
       if: steps.cache_flatcc.outputs.cache-hit != 'true'
       shell: pwsh
@@ -117,9 +95,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path third_party\flatcc\build\MSVC | Out-Null
           Push-Location third_party\flatcc\build\MSVC
           try {
-            # Quoted: unquoted, PowerShell hands cmake a truncated "3" and it
-            # rejects the value outright. The flag itself is needed because
-            # flatcc's cmake_minimum_required predates what CMake 4 accepts.
             cmake '-DCMAKE_POLICY_VERSION_MINIMUM=3.5' ..\..
             if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit code $LASTEXITCODE" }
 
@@ -129,10 +104,6 @@ jobs:
             Pop-Location
           }
 
-    # Both inputs are hard requirements -- Client.c includes the generated
-    # reader unconditionally. This previously echoed "skipping" and exited 0
-    # when either was missing, which converted a clear "flatcc did not build"
-    # into an unrelated-looking C1083 in the compile step.
     - name: Create generated flatbuffer files
       shell: pwsh
       run: |
@@ -165,11 +136,8 @@ jobs:
       run: nuget restore ${{ env.SOLUTION_NAME }} -PackagesDirectory ".\packages"
 
     - name: Build driver
-      run: msbuild ${{ env.SOLUTION_NAME }} /p:Configuration=${{ matrix.config }} /p:Platform=${{ matrix.platform }} /bl # /bl creates msbuild.binlog
+      run: msbuild ${{ env.SOLUTION_NAME }} /p:Configuration=${{ matrix.config }} /p:Platform=${{ matrix.platform }} /bl
 
-    # The only packaging check that needs Windows: Authenticode can only be
-    # read here. The install fails inside the guest, far from the cause, if
-    # the binaries were signed by anything but the shipped certificate.
     - name: Check driver signature
       if: matrix.config == 'Release'
       shell: pwsh
@@ -186,36 +154,11 @@ jobs:
           Write-Host "OK: $signed signed by $($cert.Subject)"
         }
 
-    # The sandbox suites compile the real driver sources against a kernel
-    # model and are where most of this project's coverage actually lives --
-    # IRQL and lock-order rules, the node-table pin protocol and its
-    # interleavings, dispatch and IOCTL routing, client scenarios and
-    # fuzzing. CI built them and then never ran them, so a
-    # green tick meant only that they compiled.
-    #
-    # Run the binaries directly rather than tools\Invoke-BlorgChecks.ps1
-    # -Tier Fast: the tier would rebuild everything the msbuild step above
-    # just produced. Keep this list AND the filter below in step with that
-    # script's Fast tier.
-    #
-    # The filter is the same one Fast applies locally. *SchedTest.* is the
-    # systematic interleaving explorations and *StressTest.* the threaded
-    # sampling runs; together they were 546 of the 608 seconds this step
-    # used to take, and a single exhaustive proof was 518 of those. They are
-    # verification runs rather than regression tests, so they belong in
-    # verify.yml's nightly Proof job, which runs exactly what this excludes.
-    # Dropping them from here without adding them there would have quietly
-    # stopped running them.
     - name: Run sandbox test suites
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
 
-        # Located by search, not by a fixed path. A solution build drops these
-        # in the repo-root $(Platform)\$(Configuration), while building the
-        # projects individually (which is what tools\Invoke-BlorgChecks.ps1
-        # does locally) puts them under tests\sandbox\. Hardcoding either one
-        # works in exactly one of those two places.
         $searchRoots = @(
           "${{ matrix.platform }}\${{ matrix.config }}",
           "tests\sandbox\${{ matrix.platform }}\${{ matrix.config }}"
@@ -283,25 +226,15 @@ jobs:
         path: ${{ runner.temp }}/blorg-coverage
         if-no-files-found: error
 
-    # Only run once (Release leg) since it needs openssl installed and a live
-    # s_server -- TlsTest/TlsFuzzTest above already run for every matrix leg.
     - name: Run TLS handshake test against openssl s_server
       if: matrix.config == 'Release'
       shell: pwsh
       run: |
-        # Started in the background at the top of the job; a plain install
-        # if that did not finish (a no-op if it did).
         if ($env:OPENSSL_INSTALL_PID) { Wait-Process -Id $env:OPENSSL_INSTALL_PID -ErrorAction SilentlyContinue }
         choco install openssl -y --no-progress | Out-Null
 
-        # The runner image ships its own openssl.exe earlier on PATH than
-        # anything Chocolatey adds, so Get-Command (and any hardcoded guess
-        # like "OpenSSL-Win64") can silently resolve to that pre-existing,
-        # unpinned build instead of the one Chocolatey just installed. Its
-        # own install script (chtof/chocolatey-packages) locates the real
-        # install dir the same way -- via the uninstall registry entry --
-        # since the installer's target path isn't fixed across versions.
-        # Mirror that lookup instead of guessing a path.
+        # Not Get-Command: the runner ships another openssl.exe earlier on
+        # PATH.
         $installLocation = Get-ItemProperty -Path @(
           "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
           "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
@@ -321,31 +254,8 @@ jobs:
         & $opensslExe ecparam -name prime256v1 -genkey -noout -out tls-test-certs\key.pem
         & $opensslExe req -new -x509 -key tls-test-certs\key.pem -out tls-test-certs\cert.pem -days 1 -subj "/CN=blorgfs-ci"
 
-        # -quiet previously hid the server's view of the handshake, so a
-        # prior failure ("SSL_write:bad length") gave no way to tell what
-        # ClientHello the server thought it received. Trade -quiet for
-        # -msg/-debug/-state and capture stdout+stderr to a file (rather
-        # than letting it interleave with the test's own async console
-        # output) so a future failure is actually diagnosable.
-        # No -naccept: we already tear the process down explicitly below
-        # via Stop-Process, so there's no need for openssl's own
-        # accept-count limit, and an unbounded accept loop is one less
-        # variable while diagnosing the real issue below.
-        #
-        # Root cause of every prior failure: -NoNewWindow makes s_server
-        # inherit THIS PowerShell process's console instead of getting its
-        # own. Console control events (Ctrl+C/Break, and things the runner
-        # sends as part of normal step supervision) are broadcast to every
-        # process sharing a console, not just the one they're meant for.
-        # openssl's accept loop has its own handler for exactly this, and
-        # "shutdown accept socket" (seen in every failing run) is the exact
-        # string it prints from that signal-triggered graceful-shutdown
-        # path in do_accept() -- explaining ACCEPT immediately followed by
-        # DONE, zero SSL_accept() calls, and zero -msg/-debug/-state trace
-        # regardless of -naccept, address family, or ClientHello content:
-        # the loop was told to stop before it ever serviced a client.
-        # Giving it its own (hidden) window/console isolates it from that.
-        # "-4"/explicit loopback stays as harmless hardening, not the fix.
+        # A console of its own: control events reach every process sharing one,
+        # and s_server stops on them.
         $serverLog = "tls-test-certs\s_server.log"
         $server = Start-Process -FilePath $opensslExe -ArgumentList @(
           "s_server", "-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256", "-groups", "P-256",
@@ -353,10 +263,6 @@ jobs:
           "-accept", "127.0.0.1:14448", "-4", "-msg", "-debug", "-state"
         ) -PassThru -WindowStyle Hidden -RedirectStandardOutput $serverLog -RedirectStandardError "$serverLog.err"
 
-        # Poll the listen state instead of sleeping a fixed 2s: a slow runner
-        # otherwise surfaces as a connection-refused flake in the client test.
-        # Get-NetTCPConnection (not a probe connect) so the readiness check
-        # itself doesn't consume an accept / pollute the -msg trace.
         $listenDeadline = (Get-Date).AddSeconds(15)
         $listening = $false
         while ((Get-Date) -lt $listenDeadline) {
@@ -387,8 +293,6 @@ jobs:
           Get-Content "$serverLog.err" -ErrorAction SilentlyContinue | Write-Host
         }
 
-    # BlorgFS/ is the staged driver package (stamped INF + catalog); the
-    # package job below needs it, since only that INF matches the catalog.
     - name: Upload build artifacts
       uses: actions/upload-artifact@v7
       with:
@@ -401,13 +305,6 @@ jobs:
           ${{ github.workspace }}/msbuild.binlog
         if-no-files-found: warn
 
-  # The combined package: this driver plus the server-rs commit pinned at
-  # third_party/server-rs, versioned together. Everything but the driver
-  # build runs on Linux through tools/blorg, so a package built by hand
-  # (blorg pins / server / package) is built exactly as CI builds it.
-  #
-  # Pins first: a schema skew between the two fails in seconds, before the
-  # server build or the Windows jobs have finished.
   server:
     runs-on: ubuntu-latest
     name: Pins and server-rs
@@ -424,7 +321,6 @@ jobs:
       with:
         token: ${{ steps.is_dependabot.outputs.is_dependabot == 'true' && secrets.GH_DEPENDABOT_PAT || secrets.GH_PAT }}
 
-    # Only server-rs and its own submodules (schemas, flatbuffers).
     - name: Check out the pinned server-rs
       run: git submodule update --init --recursive third_party/server-rs
 
@@ -432,14 +328,9 @@ jobs:
       id: pins
       run: echo "server_rs=$(git rev-parse HEAD:third_party/server-rs)" >> "$GITHUB_OUTPUT" && tools/blorg pins
 
-    # The toolchain rust-toolchain.toml pins, not the runner's.
     - name: Install the pinned Rust toolchain
       run: rustup toolchain install --no-self-update
 
-    # Keyed by the server-rs pin and the toolchain. An unchanged pair
-    # restores the built binaries (blorg keeps them in its cache) and the
-    # build below is a copy; anything else needs cargo, restored from the
-    # previous key so just what changed recompiles.
     - name: Cache server-rs binaries
       id: server_cache
       uses: actions/cache@v5
@@ -464,8 +355,6 @@ jobs:
       if: steps.server_cache.outputs.cache-hit != 'true'
       run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-mingw-w64-x86-64
 
-    # Static musl for Linux, where the backend runs; mingw for Windows (it
-    # links only system DLLs, so it needs nothing installed beside it).
     - name: Build server-rs
       run: tools/blorg server --out "$RUNNER_TEMP/server-bin"
 
@@ -480,7 +369,6 @@ jobs:
     needs: [build, server]
     runs-on: ubuntu-latest
     name: Package
-    # contents: write is only exercised on a v* tag, to publish the release.
     permissions:
       contents: write
       actions: read
@@ -498,7 +386,6 @@ jobs:
     - name: Check out the pinned server-rs
       run: git submodule update --init third_party/server-rs
 
-    # Restores x64/Release/... exactly as the build job left it.
     - name: Download driver build
       uses: actions/download-artifact@v8
       with:
@@ -525,8 +412,6 @@ jobs:
         echo "version=$version" >> "$GITHUB_OUTPUT"
         cat package/manifest.json
 
-    # Stable name on purpose: the Windows test guest pulls this artifact by
-    # name. The version lives in manifest.json, not in the artifact name.
     - name: Upload package
       uses: actions/upload-artifact@v7
       with:
@@ -534,7 +419,7 @@ jobs:
         path: package/
         if-no-files-found: error
 
-    # zip from Linux, unlike the artifact, keeps the Linux server executable.
+    # Zipped here: the artifact drops the Linux server's execute bit.
     - name: Publish release
       if: startsWith(github.ref, 'refs/tags/v')
       env:
@@ -547,10 +432,6 @@ jobs:
           --title "blorg $GITHUB_REF_NAME" \
           --notes "Test-signed driver, and server-rs for Linux and Windows, built together. See manifest.json for the exact commits."
 
-  # The packaged driver in a real Windows kernel, against the packaged Linux
-  # server. Part of every build so a broken driver/server pairing fails here.
-  # No `needs`: it starts with the build and boots the guest meanwhile, then
-  # waits for the package job.
   guest:
     uses: ./.github/workflows/guest.yml
     with:

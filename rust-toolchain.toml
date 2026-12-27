@@ -1,6 +1,3 @@
-# The Rust toolchain that builds the pinned server-rs, in CI and by hand:
-# rustup picks it up anywhere under this checkout, third_party/server-rs
-# included.
 [toolchain]
 channel = "1.99.0"
 profile = "minimal"

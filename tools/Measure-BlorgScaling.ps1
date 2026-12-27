@@ -72,12 +72,6 @@ function Invoke-Guest([string[]]$CommandArgs) {
     & $vmrun @auth @CommandArgs 2>&1
 }
 
-#
-# For commands whose failure must stop the sweep rather than degrade it:
-# a vmrun call that silently failed used to surface as a missing row or a
-# NaN column, and the sweep still ended in success. Measurement tooling
-# that drops points quietly produces confident nonsense.
-#
 function Invoke-GuestStrict([string[]]$CommandArgs) {
     $out = Invoke-Guest $CommandArgs
 
@@ -94,34 +88,11 @@ function Invoke-GuestPowerShell([string]$Command) {
         '-NoProfile', '-Command', $Command) | Out-Null
 }
 
-#
-# A guest reboot, not a service restart, and not just a counter reset.
-#
-# PerfHarness resets the statistics at the start of every workload, but the
-# chunk pool and the rings still attached to cached FCBs are live driver state
-# that a statistics reset does not touch -- so without a real reset each run
-# inherits the previous run's warmed pool and its still-open files, and every
-# number after the first measures that inheritance rather than the
-# configuration under test.
-#
-# `sc stop` cannot provide that reset: it wedges in STOP_PENDING because
-# nothing dismounts a self-mounted volume, and the service then cannot be
-# started again without a reboot (see AGENTS.md, "Debugging the VM"). Rebooting is
-# slower but it is the only reset that actually works, and a sweep that
-# silently measured a wedged driver would be worse than a slow one.
-#
 function Reset-Driver {
     Invoke-GuestPowerShell 'shutdown /r /t 0'
 
     Start-Sleep -Seconds 20
 
-    #
-    # The probe itself is allowed to fail while the guest boots -- that is
-    # what the loop is for. What is not allowed is falling through the loop
-    # without ever seeing the guest again and measuring against a machine
-    # that is down, which is what the previous version did: ~170 seconds of
-    # polite retries, then business as usual.
-    #
     $ready = $false
 
     for ($i = 0; $i -lt 30; $i++) {
@@ -134,7 +105,6 @@ function Reset-Driver {
         throw "guest did not become reachable within the reboot window -- refusing to measure against a VM that may be down"
     }
 
-    # Demand-start: the driver does not come up by itself after a reboot.
     Invoke-GuestPowerShell 'sc.exe start BlorgFS *> $null; Start-Sleep -Seconds 4'
 }
 
@@ -148,12 +118,7 @@ foreach ($count in $StreamCounts) {
     $guestOut = "$GuestDeployDir\scaling-$count.txt"
     $harness = "$GuestDeployDir\PerfHarness.exe"
 
-    #
-    # Trailing backslash stripped before the argument crosses into a native
-    # command line: Windows treats a backslash before a closing quote as an
-    # escape, so a bare drive root would arrive mangled and shift every
-    # argument after it.
-    #
+    # A backslash before the closing quote would escape it.
     $mediaArg = $MediaDirectory.TrimEnd('\')
     if ($mediaArg -match '^[A-Za-z]:$') { $mediaArg = "$mediaArg\." }
 
@@ -187,12 +152,6 @@ foreach ($count in $StreamCounts) {
         Misses    = Field 'miss\s+(\d+)'
     }
 
-    #
-    # A NaN here means the harness produced no such line -- it failed, or
-    # its output drifted from what this script parses. Either way the row
-    # would silently poison the efficiency column from inside an
-    # apparently-successful sweep.
-    #
     foreach ($field in 'Aggregate', 'Fairness', 'P50ms', 'P95ms', 'P99ms', 'MaxMs') {
         if ([double]::IsNaN($row.$field)) {
             throw "PerfHarness output for $count stream(s) is missing '$field' (saved at $localOut)"
@@ -204,16 +163,6 @@ foreach ($count in $StreamCounts) {
 
 if (-not $rows) { throw 'no runs produced results.' }
 
-#
-# Scaling efficiency against the single-stream result: 1.0 means aggregate
-# throughput grew linearly with stream count, which is the ideal this workload
-# is measured against. Anything well below it is contention, starvation or
-# serialisation, and the counters beside it say which.
-#
-# The anchor is explicitly the Streams==1 row, never "whatever survived
-# first": anchoring at rows[0] made every efficiency value relative to an
-# arbitrary stream count whenever the 1-stream run was the one that failed.
-#
 $singleRow = $rows | Where-Object { $_.Streams -eq 1 } | Select-Object -First 1
 
 if (-not $singleRow) {
