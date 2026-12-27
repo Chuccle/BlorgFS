@@ -63,7 +63,6 @@ typedef struct _REQUEST_OPLOCK_OUTPUT_BUFFER
 
 #define FILE_COMPLETE_IF_OPLOCKED       0x00000100
 
-#define FO_FILE_FAST_IO_READ            0x00080000
 #define VPB_MOUNTED                     0x00000001
 
 #define DOS_STAR                        (L'<')

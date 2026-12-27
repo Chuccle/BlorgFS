@@ -314,8 +314,6 @@ TEST_F(ReadTest, PagingReadIssuesADirectFetchInline)
     EXPECT_EQ(length, req->Irp.IoStatus.Information);
     EXPECT_EQ(0, memcmp(buffer, "WXYZ", length))
         << "the fetched body must land in the caller's MDL";
-
-    EXPECT_FALSE(BooleanFlagOn(req->FileObject.Flags, FO_FILE_FAST_IO_READ));
 }
 
 TEST_F(ReadTest, FailedDirectFetchCompletesTheIrpWithAFailureStatus)
@@ -339,7 +337,7 @@ TEST_F(ReadTest, FailedDirectFetchCompletesTheIrpWithAFailureStatus)
         << "a failed fetch must not report a byte count";
 }
 
-TEST_F(ReadTest, NonPagingDirectFetchAdvancesFileOffsetAndSetsFastIoOnCompletion)
+TEST_F(ReadTest, NonPagingDirectFetchAdvancesFileOffsetAndLeavesTheFlagsAlone)
 {
     static const SANDBOX_STEP script[] =
     {
@@ -357,7 +355,7 @@ TEST_F(ReadTest, NonPagingDirectFetchAdvancesFileOffsetAndSetsFastIoOnCompletion
 
     EXPECT_EQ(STATUS_SUCCESS, req->Irp.IoStatus.Status);
     EXPECT_EQ((LONGLONG)length, req->FileObject.CurrentByteOffset.QuadPart);
-    EXPECT_TRUE(BooleanFlagOn(req->FileObject.Flags, FO_FILE_FAST_IO_READ));
+    EXPECT_EQ((ULONG)FO_SYNCHRONOUS_IO, req->FileObject.Flags);
 }
 
 TEST_F(ReadTest, CachedReadSucceedsThroughCcCopyReadEx)
