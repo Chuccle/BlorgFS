@@ -282,8 +282,8 @@ static VOID DriverDeleteFileSystemDeviceObject(PDEVICE_OBJECT FileSystemDeviceOb
     }
 }
 
-// The drains come first, while the device object exists. The address goes
-// before WSK, the host strings after.
+// The drains come first, while the device object exists. The host strings go
+// after WSK.
 static VOID DriverTeardown(VOID)
 {
     BlorgDrainHttpClient();
@@ -302,12 +302,6 @@ static VOID DriverTeardown(VOID)
         ObDereferenceObject(global.DiskDeviceObject);
         IoDeleteDevice(global.DiskDeviceObject);
         global.DiskDeviceObject = NULL;
-    }
-
-    if (global.RemoteAddressInfo)
-    {
-        BlorgFreeWskAddrInfo(global.RemoteAddressInfo);
-        global.RemoteAddressInfo = NULL;
     }
 
     BlorgCleanupWskClient();
@@ -443,7 +437,7 @@ static NTSTATUS DriverConfigure(PUNICODE_STRING RegistryPath, PUNICODE_STRING Di
 
     ADDRINFOEXW hints = { .ai_flags = AI_CANONNAME, .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
 
-    NTSTATUS result = BlorgGetWskAddrInfo(&hostString, &portString, &hints, &global.RemoteAddressInfo);
+    NTSTATUS result = BlorgResolveWskAddress(&hostString, &portString, &hints, &global.RemoteAddress);
 
     if (!NT_SUCCESS(result))
     {
@@ -584,7 +578,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     BlorgDiskCacheInitialize(&diskCachePath, global.DiskCacheMb);
 
     BlorgPrewarmSocketPool(
-        C_CAST(const SOCKADDR*, global.RemoteAddressInfo->ai_addr),
+        C_CAST(const SOCKADDR*, &global.RemoteAddress),
         BLORGFS_SOCKET_PREWARM_COUNT);
 
     UNICODE_STRING diskDeviceName = RTL_CONSTANT_STRING(BLORGFS_DDO_STRING);

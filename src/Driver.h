@@ -133,7 +133,7 @@ extern struct GLOBAL
     PDEVICE_OBJECT DiskDeviceObject;
 
     PDEVICE_OBJECT VolumeDeviceObject;
-    PADDRINFOEXW   RemoteAddressInfo;
+    SOCKADDR_STORAGE RemoteAddress;
     PSTR RemoteHostAnsi;
 
     PSTR RemoteHostSniAnsi;
