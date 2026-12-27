@@ -1,7 +1,5 @@
 ﻿#include "Driver.h"
 
-//  IRP_MJ_SHUTDOWN handling. Currently a stub for all device types.
-
 NTSTATUS BlorgShutdown(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);

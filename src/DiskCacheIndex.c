@@ -1,42 +1,8 @@
 ﻿#include "Driver.h"
 
-//
-// The disk cache's index: which slot of the cache file holds which block,
-// which slot to give up for the next one, and which blocks of a partly held
-// read to fetch rather than serve. No I/O; DiskCache.c does that, and the
-// sandbox drives this directly.
-//
-// A slot is found by hashing its key into a chain. Every state change
-// happens under the one spin lock, held for a chain walk or a short clock
-// sweep at most, because reads pin from the paging path and fills are
-// admitted from fetch completions at DISPATCH_LEVEL.
-//
-// Replacement is a clock over the slots: the hand passes over a slot that
-// was served since it last came by, clearing the mark, and takes the first
-// that was not. A pinned slot is never taken, which is what makes it safe
-// to read from or write to the cache file without holding the lock: the
-// bytes behind a pinned slot are its key's until the pin is dropped. A
-// newly filled slot starts unmarked, so a block read once more after it was
-// written survives a pass and one never read again does not. The hand looks
-// at DISK_CACHE_CLOCK_REACH slots at most for one victim, so the time the
-// lock is held does not grow with the cache; when every slot in that reach
-// was marked, it takes the first unpinned one, marked or not.
-//
-// Admission waits for a block's second miss. The first only records the
-// block's tag in a small set-associative ghost table, newest first, oldest
-// falling out; the block is written when it is fetched again while its tag
-// is still there. A file read once, which is most of what a copy or a scan
-// touches, then costs the disk nothing, and it cannot push out what is read
-// repeatedly.
-//
-
 #define DISK_CACHE_INDEX_TAG 'iDPB'
 #define DISK_CACHE_GOLDEN    0x9E3779B97F4A7C15ull
 
-//
-// Mixes every field of Key, so the high half picks a chain and the low half
-// a ghost set independently of it.
-//
 static ULONG64 DiskCacheIndexMix(const DISK_CACHE_KEY* Key)
 {
     ULONG64 hash = Key->File[0];
@@ -54,7 +20,6 @@ static PULONG DiskCacheIndexHead(PDISK_CACHE_INDEX Index, ULONG64 Mix)
     return &Index->Heads[C_CAST(ULONG, Mix >> 32) & Index->HashMask];
 }
 
-// The slot holding or filling Key, or DISK_CACHE_NO_SLOT. Under Lock.
 static ULONG DiskCacheIndexFind(PDISK_CACHE_INDEX Index, const DISK_CACHE_KEY* Key, ULONG64 Mix)
 {
     for (ULONG slot = *DiskCacheIndexHead(Index, Mix); DISK_CACHE_NO_SLOT != slot; slot = Index->Slots[slot].Next)
@@ -68,7 +33,6 @@ static ULONG DiskCacheIndexFind(PDISK_CACHE_INDEX Index, const DISK_CACHE_KEY* K
     return DISK_CACHE_NO_SLOT;
 }
 
-// Takes Slot out of its key's chain. Under Lock, and only for a slot in one.
 static VOID DiskCacheIndexUnlink(PDISK_CACHE_INDEX Index, ULONG Slot)
 {
     PULONG link = DiskCacheIndexHead(Index, DiskCacheIndexMix(&Index->Slots[Slot].Key));
@@ -83,13 +47,6 @@ static VOID DiskCacheIndexUnlink(PDISK_CACHE_INDEX Index, ULONG Slot)
     Index->Slots[Slot].Next = DISK_CACHE_NO_SLOT;
 }
 
-//
-// The next slot the clock gives up: the first unpinned slot that is free
-// or was not served since the hand last passed it, within
-// DISK_CACHE_CLOCK_REACH slots of the hand, or else the first unpinned slot
-// the hand passed on the way, its mark already cleared. Fails only when
-// every slot in reach is pinned. Under Lock.
-//
 static ULONG DiskCacheIndexVictim(PDISK_CACHE_INDEX Index)
 {
     ULONG fallback = DISK_CACHE_NO_SLOT;

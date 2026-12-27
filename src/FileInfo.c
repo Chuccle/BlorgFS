@@ -1,32 +1,5 @@
 ﻿#include "Driver.h"
 
-//
-//  IRP_MJ_QUERY_INFORMATION / IRP_MJ_SET_INFORMATION handling. Query side
-//  fills the supported FILE_XXX_INFORMATION classes from the in-memory
-//  FCB/DCB; set side is currently unimplemented for all device types.
-//
-
-//
-// Handles IRP_MJ_QUERY_INFORMATION for the volume device, filling the
-// supported FILE_XXX_INFORMATION classes from the in-memory FCB/DCB.
-// FilePositionInformation in particular must be implemented -- Windows'
-// GetVolumeInformation crashes without it.
-//
-// Every class that reports an end-of-file reports Header.FileSize, and
-// every class that reports an allocation size reports
-// Header.AllocationSize. FileNetworkOpenInformation used to fill both from
-// AllocationSize, so it and FileStandardInformation could answer the same
-// question about the same file differently. That was invisible only
-// because BlorgCreateFCB sets the two equal today -- it is not a property
-// anything enforces, and the moment they diverge the disagreement lands on
-// FileNetworkOpenInformation, which is the fast path the loader and
-// Explorer take.
-//
-// A name that does not fit is truncated, as FileAllInformation does: the
-// I/O manager copies back only Information bytes on BUFFER_OVERFLOW, so
-// FileNameLength has to carry the full length inside them for a caller
-// to size its retry.
-//
 static NTSTATUS FileInfoQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     FILE_INFORMATION_CLASS fileInfoClass = IrpSp->Parameters.QueryFile.FileInformationClass;
@@ -272,12 +245,6 @@ static NTSTATUS FileInfoQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     return result;
 }
 
-//
-// IRP_MJ_QUERY_INFORMATION dispatch entry point: routes to
-// FileInfoQuery for the volume device, is a no-op (leaves
-// STATUS_INVALID_DEVICE_REQUEST) for the disk/FSDO devices, and always
-// completes the IRP synchronously.
-//
 NTSTATUS BlorgQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
@@ -308,12 +275,6 @@ NTSTATUS BlorgQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     return result;
 }
 
-//
-// IRP_MJ_SET_INFORMATION dispatch entry point: stubbed out for every
-// device type (every branch is a no-op), so this always completes with
-// STATUS_INVALID_DEVICE_REQUEST -- the volume is read-only, so file-info
-// mutation is not supported.
-//
 NTSTATUS BlorgSetInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);

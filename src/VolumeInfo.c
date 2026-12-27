@@ -1,31 +1,5 @@
 ﻿#include "Driver.h"
 
-//
-// FILE_FS_XXX_INFORMATION query/set handlers
-// (IRP_MJ_QUERY/SET_VOLUME_INFORMATION). Reports static
-// volume/device/attribute info; size classes report zeroed (unknown)
-// capacity in allocation units, but a non-zero sector and cluster size
-// (Driver.h), since GetDiskFreeSpace callers divide by the cluster size.
-// Volume is read-only, so set-volume-information is a no-op stub.
-//
-// FileFsAttributeInformation deliberately does NOT advertise
-// FILE_CASE_SENSITIVE_SEARCH. Every name comparison this driver makes is
-// case-insensitive -- RtlEqualUnicodeString(CaseInSensitive = TRUE) in
-// Create.c, PathCache.c and Structs.c, over hashes built from upcased
-// characters -- so advertising the flag was a claim the volume could not
-// keep, and it contradicted FileCaseSensitiveInformation in FileInfo.c,
-// which already reports no flags at all. An application that trusts the
-// advertisement and stops normalizing case gets aliasing it did not ask
-// for: two names it believes are distinct resolve to the same file. Games
-// in particular assume the Windows default, so the safe direction here is
-// also the truthful one.
-//
-// A label or file system name that does not fit is truncated, and its
-// length field still reports the whole: the I/O manager copies back only
-// Information bytes on BUFFER_OVERFLOW, so that is how a caller learns
-// the size to retry with.
-//
-
 static NTSTATUS VolumeInfoQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     FS_INFORMATION_CLASS fsInformationClass = IrpSp->Parameters.QueryVolume.FsInformationClass;
@@ -181,12 +155,6 @@ static NTSTATUS VolumeInfoQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     return result;
 }
 
-//
-// IRP_MJ_QUERY_VOLUME_INFORMATION dispatch entry point: routes to the
-// per-device-type handler based on the device extension magic, completing
-// the IRP unconditionally (disk/FSDO device types currently have no
-// query handler and fall through to STATUS_INVALID_DEVICE_REQUEST).
-//
 NTSTATUS BlorgQueryVolumeInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
@@ -217,12 +185,6 @@ NTSTATUS BlorgQueryVolumeInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     return result;
 }
 
-//
-// IRP_MJ_SET_VOLUME_INFORMATION dispatch entry point. All device types are
-// currently unimplemented stubs -- the volume is read-only (see
-// FILE_READ_ONLY_VOLUME in VolumeInfoQuery), so this
-// always completes with STATUS_INVALID_DEVICE_REQUEST.
-//
 NTSTATUS BlorgSetVolumeInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);

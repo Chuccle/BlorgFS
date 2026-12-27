@@ -1,16 +1,5 @@
 ﻿#include "Driver.h"
 
-//
-// IRP_MJ_QUERY_EA / IRP_MJ_SET_EA dispatch. BlorgFS has no extended
-// attribute store, so both handlers just report/reject accordingly per
-// device type.
-//
-
-//
-// Reports "no EAs" for a volume file rather than a hard error: some
-// callers (e.g. the image loader activating an executable) query EAs as
-// part of open, and a hard failure there aborts the open entirely.
-//
 NTSTATUS BlorgQueryEa(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
@@ -41,7 +30,6 @@ NTSTATUS BlorgQueryEa(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     return result;
 }
 
-// No device type supports setting EAs; always rejected.
 NTSTATUS BlorgSetEa(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);

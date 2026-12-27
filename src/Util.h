@@ -1,11 +1,5 @@
 ﻿#pragma once
 
-//
-// Small shared helpers used across dispatch routines: pool
-// realloc-with-copy, IRP user-buffer locking, IRP context flag access,
-// request completion, and top-level IRP tracking.
-//
-
 inline
 __drv_allocatesMem(Mem)
 _When_((PoolType& PagedPool) != 0, _IRQL_requires_max_(APC_LEVEL))
@@ -44,16 +38,6 @@ _When_((PoolType& NonPagedPoolMustSucceed) != 0,
     return newBuffer;
 }
 
-//
-// Builds and probes/locks an MDL for the IRP's user buffer if one isn't
-// already present, returning the outcome so callers can refuse to post a
-// request whose buffer could not be locked (posting it would later have a
-// worker thread dereference a raw user VA in the wrong process context).
-// A zero-length buffer or an MDL that already exists is success with
-// nothing to do; IoAllocateMdl failure is STATUS_INSUFFICIENT_RESOURCES;
-// a probe fault propagates its exception code (e.g. STATUS_ACCESS_VIOLATION)
-// after tearing the half-built MDL back down.
-//
 inline NTSTATUS BlorgLockUserBuffer(PIRP Irp, LOCK_OPERATION Operation, ULONG BufferLength)
 {
     if (Irp->MdlAddress || 0 == BufferLength)
@@ -84,14 +68,6 @@ inline NTSTATUS BlorgLockUserBuffer(PIRP Irp, LOCK_OPERATION Operation, ULONG Bu
     return STATUS_SUCCESS;
 }
 
-//
-// Irp->Tail.Overlay.DriverContext[0] carries the per-request context
-// flags (IRP_CONTEXT_FLAG_*) as a raw PVOID -- setting one requires the
-// same read-as-ULONG_PTR / SetFlag / write-back-as-PVOID dance at every
-// call site (Create.c, DirCtrl.c), since DriverContext[0] can't be
-// SetFlag'd directly (wrong type/width). Small enough to inline, shared
-// so the cast dance exists in exactly one place.
-//
 inline VOID BlorgSetIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
 {
     ULONG_PTR flags = C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]);
@@ -99,14 +75,6 @@ inline VOID BlorgSetIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
     Irp->Tail.Overlay.DriverContext[0] = C_CAST(PVOID, flags);
 }
 
-//
-// Counterpart to BlorgSetIrpContextFlag, for flags that must be single-shot
-// across FSP re-drives of the same IRP: a flag whose payload is consumed
-// on one pass (e.g. IRP_CONTEXT_FLAG_NET_DONE and its DriverContext[1]
-// stash, BlorgVolumeCreate) is cleared at consumption so a later re-drive
-// of the IRP -- an oplock break re-queues it through BlorgOplockComplete --
-// cannot act on the flag with the payload already gone.
-//
 inline VOID BlorgClearIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
 {
     ULONG_PTR flags = C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]);
@@ -114,11 +82,6 @@ inline VOID BlorgClearIrpContextFlag(PIRP Irp, ULONG_PTR Flag)
     Irp->Tail.Overlay.DriverContext[0] = C_CAST(PVOID, flags);
 }
 
-//
-// Completes Irp with Status, if there is one. On an error status for an
-// input operation Information is zeroed first, since IopCompleteRequest
-// would otherwise copy that many bytes to the caller's buffer.
-//
 inline VOID BlorgCompleteRequest(
     _In_opt_ PIRP Irp,
     NTSTATUS Status,
@@ -139,11 +102,6 @@ inline VOID BlorgCompleteRequest(
     }
 }
 
-//
-// Makes Irp the top-level IRP if there is none and returns TRUE, which
-// means no file system resources are held above this request and a
-// verify or pop-up is safe; returns FALSE otherwise.
-//
 inline BOOLEAN BlorgIsIrpTopLevel(PIRP Irp)
 {
     if (!IoGetTopLevelIrp())

@@ -1,72 +1,19 @@
 ﻿#include "Driver.h"
 
-//
-// Implements the statistics block declared in Statistics.h: the
-// per-processor counter table, the latency/gauge helpers the
-// instrumentation sites call, and the two output formats -- the standard
-// FILESYSTEM_STATISTICS/FAT_STATISTICS shape for the documented FSCTLs,
-// and the summed BLORGFS_STATISTICS_RESPONSE for the vendor IOCTL.
-//
-// See Statistics.h for the design: why storage is per-processor and
-// non-interlocked, why in-flight depth is derived rather than gauged, and
-// why the FAT type is the honest one to report.
-//
-
 #define STATISTICS_TAG 'tSPB'
 
 PBLORGFS_STATISTICS BlorgStatisticsTable = NULL;
 
-//
-// The raw allocation behind BlorgStatisticsTable. Kept separately because
-// the table pointer is aligned forward off this block, and ExFreePool must
-// be handed back exactly what ExAllocatePool returned.
-//
 static PVOID StatisticsTableAllocation = NULL;
 ULONG BlorgStatisticsEntryStride = 0;
 ULONG BlorgStatisticsProcessorCount = 0;
 
-//
-// QPC frequency, captured once at init. QueryPerformanceCounter's
-// frequency is fixed for the life of the boot, so re-reading it per
-// sample would buy nothing and cost a call on the fetch completion path.
-//
 static LONG64 StatisticsQpcFrequency = 0;
 
-//
-// QPC stamp of the last reset. Reported to the harness so a rate is
-// computed over the window the driver actually observed.
-//
 static LONG64 StatisticsEpochQpc = 0;
 
-//
-// The outlier threshold, converted to QPC ticks once at init.
-//
-// Every file-read completion asks "was this one slow?", and the answer has
-// to cost a comparison. Converting the elapsed span to microseconds first
-// would put a 64-bit multiply and divide on the completion path for the
-// 99.7% of fetches that are not outliers, to compute a number those
-// fetches then discard. Comparing raw ticks moves the arithmetic to the
-// fetches that are actually being recorded.
-//
 static LONG64 StatisticsSlowFetchThresholdQpc = 0;
 
-//
-// Byte offset of processor Index's entry. The table is one flat
-// allocation strided by BlorgStatisticsEntryStride rather than an array
-// of BLORGFS_STATISTICS, because the stride is rounded up to a 64-byte
-// multiple (the FILESYSTEM_STATISTICS contract, and the property that
-// keeps two processors' counters off one cache line) and so is not
-// sizeof(BLORGFS_STATISTICS).
-//
-// A 64-byte stride only delivers that second property if the base is
-// itself 64-byte aligned. ExAllocatePool guarantees only
-// MEMORY_ALLOCATION_ALIGNMENT (16 on x64), so from a 16-aligned base every
-// entry boundary lands mid-cache-line and two adjacent processors share
-// one -- exactly the false sharing the stride exists to prevent, on the
-// hottest write in the driver. Hence the over-allocate-and-align below:
-// StatisticsTableAllocation owns the raw block for the free,
-// BlorgStatisticsTable is the aligned view everything else uses.
-//
 static PBLORGFS_STATISTICS StatisticsEntry(ULONG Index)
 {
     return C_CAST(PBLORGFS_STATISTICS,
@@ -95,20 +42,6 @@ PBLORGFS_STATISTICS BlorgStatisticsForCurrentProcessor(VOID)
     return StatisticsEntry(index);
 }
 
-//
-// Fetches in flight, derived from the monotone counters rather than kept
-// in a gauge.
-//
-// Issue raises FetchesIssued and completion raises FetchesCompleted or
-// FetchesFailed, so the difference of the sums is the live depth wherever
-// the two halves landed -- which is what makes a per-processor
-// arrangement work here at all, and why the shared interlocked word this
-// replaces was never necessary.
-//
-// Summing every processor is a reader's cost. The only writer-side caller
-// is the outlier record, which by construction runs a handful of times per
-// measurement window.
-//
 LONG64 BlorgStatisticsFetchesActive(VOID)
 {
     ULONG64 issued = 0;
@@ -125,10 +58,6 @@ LONG64 BlorgStatisticsFetchesActive(VOID)
     return (issued > settled) ? C_CAST(LONG64, issued - settled) : 0;
 }
 
-//
-// QPC ticks to microseconds. Returns zero for a negative or unmeasurable
-// span rather than wrapping it into an enormous unsigned one.
-//
 static ULONG64 StatisticsQpcToMicroseconds(LONG64 ElapsedQpc)
 {
     if (ElapsedQpc < 0 || 0 == StatisticsQpcFrequency)
@@ -139,19 +68,6 @@ static ULONG64 StatisticsQpcToMicroseconds(LONG64 ElapsedQpc)
     return (C_CAST(ULONG64, ElapsedQpc) * 1000000ULL) / C_CAST(ULONG64, StatisticsQpcFrequency);
 }
 
-//
-// Bucket index for a microsecond latency: 0 for anything under 1 us,
-// otherwise one past the position of the value's highest set bit, so
-// bucket i holds [2^(i-1), 2^i). Saturates at the last bucket rather
-// than wrapping, which is what makes the top bucket mean "at least this
-// slow" -- the shape the tail question is actually asking about.
-//
-// One bit scan rather than a shift loop: the bucket is one past the
-// position of the highest set bit, which is what BitScanReverse64 returns
-// directly. The loop this replaced ran up to 27 iterations, and this sits
-// on the fast-I/O read path where a cache hit costs 16 us -- past some
-// point the measurement distorts what it measures.
-//
 static ULONG StatisticsLatencyBucket(ULONG64 Microseconds)
 {
     ULONG highestBit;
@@ -194,13 +110,6 @@ VOID BlorgStatisticsRecordLatency(
     }
 }
 
-//
-// Sized for the maximum processor count rather than the active one so a
-// processor hot-added after load indexes a block that already exists;
-// KeGetCurrentProcessorIndex on such a processor would otherwise run off
-// the end of an active-count-sized table. NonPagedPoolNx because the read
-// and WSK completion paths touch these at DISPATCH_LEVEL.
-//
 NTSTATUS BlorgStatisticsInitialize(VOID)
 {
     ULONG entrySize = C_CAST(ULONG, sizeof(BLORGFS_STATISTICS));
@@ -252,33 +161,10 @@ VOID BlorgStatisticsCleanup(VOID)
     BlorgStatisticsProcessorCount = 0;
 }
 
-//
-// Adds every ULONG64 field of one entry into Out. Done as a field-count
-// loop over the struct rather than member by member because
-// BLORGFS_STATISTICS is, by construction, nothing but ULONG64 counters --
-// so a new counter is summed correctly the moment it is declared, with no
-// second place to remember to update. The static assert is what keeps
-// that assumption honest if the struct ever gains a field of another
-// type.
-//
+// Nothing but ULONG64 fields.
 C_ASSERT(0 == (sizeof(BLORGFS_STATISTICS) % sizeof(ULONG64)));
 
-//
-// The fields whose per-processor values must be reduced with max rather
-// than added.
-//
-// Summing every ULONG64 in the block is right for counters and wrong for
-// maxima, and the wrongness is invisible: adding two processors' worst
-// fetches reports a latency no fetch ever had, in a field whose entire
-// purpose is to name the worst real one. On this two-processor guest it
-// roughly doubled the reported tail, and a driver-versus-usermode
-// comparison was drawn against it before the per-fetch outlier records
-// showed no fetch anywhere near the figure.
-//
-// Listed by offset rather than accumulated field by field so the counter
-// path stays one loop, with a compile-time check below that the list has
-// not drifted from the struct.
-//
+// Maxima: summing them would report a latency nothing had.
 static const SIZE_T StatisticsMaxFields[] =
 {
     FIELD_OFFSET(BLORGFS_STATISTICS, FetchLatencyMaxUs),
@@ -311,17 +197,6 @@ static BOOLEAN StatisticsFieldIsMax(SIZE_T ByteOffset)
     return FALSE;
 }
 
-//
-// Merges one processor's block into the running total, field by field as
-// ULONG64 lanes: counters sum, and the *MaxUs fields reduce with max
-// because summing two processors' worst fetches describes a latency no
-// fetch ever had.
-//
-// The walk stops before the outlier ring. Everything above it is a counter
-// or a maximum and merges arithmetically; the ring is per-processor
-// diagnostic state, and summing a record's fields across processors would
-// produce a fetch that never happened.
-//
 static VOID StatisticsAccumulate(PBLORGFS_STATISTICS Out, const BLORGFS_STATISTICS* Entry)
 {
     ULONG64* out = C_CAST(ULONG64*, Out);
@@ -342,24 +217,6 @@ static VOID StatisticsAccumulate(PBLORGFS_STATISTICS Out, const BLORGFS_STATISTI
     }
 }
 
-//
-// Counters are read without any lock against the CPUs still updating
-// them: a rate taken over a window of thousands of operations does not
-// need the fields to be mutually instantaneous, and a lock here would
-// cost every counter site more than the precision is worth.
-//
-// The outlier ring is the exception, because a torn record is a fabricated
-// one rather than a stale one. Each slot's sequence is read, the record
-// copied, and the sequence read again: the owning processor can wrap onto
-// that slot mid-copy and leave a record half one fetch and half another, so
-// a sequence that moved means the copy is discarded. A missing tail sample
-// is worth more than an invented one.
-//
-// Surviving records are insertion-sorted by completion stamp, oldest first,
-// capped at the response's size. Per-processor sequence numbers order one
-// processor's records and say nothing about another's, so the stamp is the
-// only thing that puts a merged tail back into the order it happened.
-//
 VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
 {
     RtlZeroMemory(Out, sizeof(*Out));
@@ -442,13 +299,6 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
     }
 }
 
-//
-// FetchesActive is deliberately NOT zeroed: it is a gauge, and a reset
-// that cleared it would make the driver report fewer in-flight fetches
-// than there are, permanently, once the outstanding ones complete and
-// decrement. Only the peak -- a window-scoped high-water mark -- is
-// restarted, from the current depth.
-//
 VOID BlorgStatisticsReset(VOID)
 {
     for (ULONG i = 0; i < BlorgStatisticsProcessorCount; ++i)
@@ -459,25 +309,6 @@ VOID BlorgStatisticsReset(VOID)
     StatisticsEpochQpc = BlorgStatisticsNow();
 }
 
-//
-// Files one outlier into the shared ring.
-//
-// The slots live in the calling processor's own block, so the claim on the
-// sequence is a plain increment: no other processor can be handing out this
-// slot, and nothing here needs a locked read-modify-write at any IRQL. The
-// ring wraps by design -- with a 250 ms threshold the fetches that reach
-// here are rare, and when they are not, the most recent are more useful
-// than the first few of a flood.
-//
-// Sequence is written last, and with a release rather than a plain store:
-// the writer is this processor but the reader is whichever one serves the
-// query, and on a weakly ordered machine a plain store could advertise the
-// slot as filled before the fields it describes are visible. A
-// store-release is not a locked operation -- nothing on x64, one STLR on
-// ARM64. The reader still has to tolerate a slot being overwritten
-// underneath it, which BlorgStatisticsQuery does by re-reading the
-// sequence; that is the only part of this that has to be exact.
-//
 VOID BlorgStatisticsRecordSlowFetch(
     LONG64 TotalQpc,
     LONG64 AcquireQpc,
@@ -520,13 +351,6 @@ VOID BlorgStatisticsRecordSlowFetch(
     WriteRelease64(C_CAST(LONG64 volatile*, &slot->Sequence), C_CAST(LONG64, sequence));
 }
 
-//
-// Clamps a ULONG64 counter down to the ULONG field the non-extended
-// FILESYSTEM_STATISTICS carries. Saturating rather than truncating: a
-// wrapped byte count reads as a plausible small number and silently lies,
-// where a pegged MAXULONG is visibly "this counter is too small for this
-// workload" and points the caller at the _EX variant.
-//
 static ULONG StatisticsClampToUlong(ULONG64 Value)
 {
     return (Value > MAXULONG) ? MAXULONG : C_CAST(ULONG, Value);
@@ -545,17 +369,6 @@ static VOID StatisticsFillFat(PFAT_STATISTICS Fat, const BLORGFS_STATISTICS* Ent
     Fat->NonCachedDiskWrites = StatisticsClampToUlong(Entry->NonCachedDiskWrites);
 }
 
-//
-// One output entry per processor, each the common header followed by
-// FAT_STATISTICS and padded out to SizeOfCompleteStructure, which the
-// contract requires to be a multiple of 64. The caller's buffer is
-// filled entry by entry and stops at whatever it can hold, because these
-// FSCTLs are documented to be callable with a short buffer to discover
-// the size -- hence STATUS_BUFFER_OVERFLOW plus a byte count rather than
-// a hard failure. Only whole entries are written: a consumer strides by
-// SizeOfCompleteStructure, so handing it a torn final entry would have it
-// read a half-populated one as real.
-//
 NTSTATUS BlorgStatisticsFillFsctlBuffer(
     PVOID OutputBuffer,
     ULONG OutputBufferLength,

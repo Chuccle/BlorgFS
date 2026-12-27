@@ -1,11 +1,5 @@
 ﻿#include "Driver.h"
 
-//
-//  Global security descriptor setup/teardown, and IRP_MJ_QUERY_SECURITY /
-//  IRP_MJ_SET_SECURITY handling. All files/directories share one
-//  self-relative SD; set-security is unimplemented.
-//
-
 NTSTATUS BlorgInitializeSecurityDescriptor(VOID)
 {
     SECURITY_DESCRIPTOR absolute;
@@ -61,10 +55,6 @@ NTSTATUS BlorgInitializeSecurityDescriptor(VOID)
     return STATUS_SUCCESS;
 }
 
-//
-// Frees the shared self-relative security descriptor, if allocated. Called
-// at driver unload.
-//
 VOID BlorgFreeSecurityDescriptor(VOID)
 {
     if (global.FileSecurityDescriptor)
@@ -74,18 +64,8 @@ VOID BlorgFreeSecurityDescriptor(VOID)
     }
 }
 
-//
-// Volume IRP_MJ_QUERY_SECURITY handler: returns the requested components of
-// the single shared security descriptor into the IRP's user buffer via
-// SeQuerySecurityDescriptorInfo, guarded by SEH since the buffer is
-// user-supplied.
-//
-// A buffer too small for them is answered with the warning
-// STATUS_BUFFER_OVERFLOW and the length needed, as fastfat does. The I/O
-// manager passes Information back for a warning but not for the error
-// SeQuerySecurityDescriptorInfo returns, so NtQuerySecurityObject's
-// caller would otherwise never learn the length to retry with.
-//
+// A warning, not an error: the I/O manager passes the needed length back only
+// for one.
 static NTSTATUS SecurityQueryVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     SECURITY_INFORMATION securityInformation = IrpSp->Parameters.QuerySecurity.SecurityInformation;
@@ -117,11 +97,6 @@ static NTSTATUS SecurityQueryVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     return status;
 }
 
-//
-// IRP_MJ_QUERY_SECURITY dispatch entry point: routes to
-// SecurityQueryVolume for the volume device object and completes the
-// IRP with the result (disk/FS-control device objects are unimplemented).
-//
 NTSTATUS BlorgQuerySecurity(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
@@ -150,10 +125,6 @@ NTSTATUS BlorgQuerySecurity(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     return result;
 }
 
-//
-// IRP_MJ_SET_SECURITY dispatch entry point: unimplemented for every device
-// object type, always completes with STATUS_INVALID_DEVICE_REQUEST.
-//
 NTSTATUS BlorgSetSecurity(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);

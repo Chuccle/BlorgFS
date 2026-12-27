@@ -1,26 +1,5 @@
 ﻿#include "Driver.h"
 
-//
-//  IRP_MJ_CLEANUP handling: removes share access, finishes pending directory
-//  notify IRPs for the handle, and settles oplock state before the handle's
-//  final close.
-//
-
-//
-// Completes any NOTIFY_CHANGE_DIRECTORY IRPs this handle left pending in the
-// notify package (see BlorgVolumeDirectoryControl) -- keyed on the CCB we
-// registered with, so it is a no-op and safe to call unconditionally for
-// handles that never registered a watch (e.g. plain files). Also coordinates
-// cleanup with the oplock state under the node resource (as fastfat holds
-// the FCB here): a cleanup always proceeds immediately (NULL callbacks,
-// never pends), releasing any oplock this handle held and advancing a break
-// that was waiting on this handle to close, then refreshes Fast I/O.
-// For files, every byte-range lock the closing handle still holds is
-// released first (FsRtlFastUnlockAll, the fastfat cleanup order) -- a
-// no-op while lock control is unimplemented, but the read path and
-// shared-oplock grants already consult FileLock, so a dead handle's
-// locks must not outlive it once IRP_MJ_LOCK_CONTROL lands.
-//
 static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
 {
     PFILE_OBJECT fileObject = IrpSp->FileObject;
@@ -75,10 +54,6 @@ static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT
     }
 }
 
-//
-//  IRP_MJ_CLEANUP dispatch entry: dispatches by device type to the
-//  per-node cleanup handler, then completes the IRP.
-//
 NTSTATUS BlorgCleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
