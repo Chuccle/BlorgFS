@@ -612,6 +612,11 @@ VOID ShimFailNextWorkItem(VOID);
 ULONG ShimDrainWorkItems(VOID);
 ULONG ShimPendingWorkItems(VOID);
 
+typedef BOOLEAN (*PSHIM_WAIT_ROUTINE)(VOID);
+
+VOID ShimSetWaitRoutine(PSHIM_WAIT_ROUTINE Routine);
+VOID ShimRunWhileWaiting(const char* What);
+
 BOOLEAN RtlEqualString(const STRING* String1, const STRING* String2, BOOLEAN CaseInSensitive);
 NTSTATUS RtlUnicodeToUTF8N(PCHAR Destination, ULONG MaxBytes, PULONG ActualBytes, PCWCH Source, ULONG SourceBytes);
 NTSTATUS RtlUTF8ToUnicodeN(PWSTR Destination, ULONG MaxBytes, PULONG ActualBytes, const CHAR* Source, ULONG SourceBytes);

@@ -97,7 +97,6 @@
     <ClCompile Include="DevIoCtrlTest.cpp" />
     <ClCompile Include="FspTest.cpp" />
     <ClCompile Include="DispatchSchedTest.cpp" />
-    <ClCompile Include="DispatchStressTest.cpp" />
     <ClCompile Include="StatisticsTest.cpp" />
     <ClCompile Include="PathCacheTest.cpp" />
     <ClCompile Include="PathCacheSchedTest.cpp" />

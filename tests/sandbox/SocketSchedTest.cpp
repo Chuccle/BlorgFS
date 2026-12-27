@@ -349,10 +349,12 @@ struct PrewarmProof
 
     ULONG Steps;
     BOOLEAN CompleteAtPassive;
+    BOOLEAN Unload;
 
     DEVICE_OBJECT Device;
     Gone Driver;
     long Stopped;
+    ULONG Answered;
 
     long Outstanding;
     long LeftOpen;
@@ -371,8 +373,12 @@ int PrewarmStopped(void* Parameter)
 
 int ConnectToAnswer(void* Parameter)
 {
-    return PrewarmStopped(Parameter) ||
-        (WskModelDeferredCount() > 0 && WskModelConnects() >= ((const PrewarmProof::Server*)Parameter)->Connect);
+    const PrewarmProof::Server* server = (const PrewarmProof::Server*)Parameter;
+
+    KmSchedNoteFootprint(&server->Proof->Answered, sizeof(ULONG), 0);
+
+    return PrewarmStopped(Parameter) || server->Proof->Answered == server->Proof->Steps ||
+        (WskModelDeferredCount() > 0 && WskModelConnects() >= server->Connect);
 }
 
 int WorkToRun(void* Parameter)
@@ -389,7 +395,10 @@ void PrewarmTransportThread(void* Parameter)
     if (WskModelDeferredCount() > 0)
     {
         server->Proof->Driver.Use();
-        WskModelReleaseDeferred();
+        const int answered = WskModelReleaseDeferred();
+
+        KmSchedNoteFootprint(&server->Proof->Answered, sizeof(ULONG), 1);
+        server->Proof->Answered += answered;
     }
 }
 
@@ -419,6 +428,15 @@ void PrewarmUnloadThread(void* Parameter)
     proof->Stopped = 1;
 }
 
+void PrewarmFillThread(void* Parameter)
+{
+    SOCKADDR_IN remote = {};
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(80);
+
+    BlorgPrewarmSocketPool((PSOCKADDR)&remote, ((const PrewarmProof*)Parameter)->Steps);
+}
+
 void PrewarmSetup(void* Parameter)
 {
     PrewarmProof* proof = (PrewarmProof*)Parameter;
@@ -429,6 +447,7 @@ void PrewarmSetup(void* Parameter)
 
     proof->Driver.Marked = 0;
     proof->Stopped = 0;
+    proof->Answered = 0;
     proof->Servers[0] = { proof, 1 };
     proof->Servers[1] = { proof, 2 };
     global.FileSystemDeviceObject = &proof->Device;
@@ -439,15 +458,22 @@ void PrewarmSetup(void* Parameter)
     WskModelSetConnectBehaviour(&deferred);
     WskModelSetCompletionIrql(proof->CompleteAtPassive ? PASSIVE_LEVEL : DISPATCH_LEVEL);
 
-    SOCKADDR_IN remote = {};
-    remote.sin_family = AF_INET;
-    remote.sin_port = htons(80);
-
-    BlorgPrewarmSocketPool((PSOCKADDR)&remote, proof->Steps);
+    if (proof->Unload)
+    {
+        PrewarmFillThread(proof);
+    }
+    else
+    {
+        KmSchedSpawn(PrewarmFillThread, proof);
+    }
 
     KmSchedSpawn(PrewarmTransportThread, &proof->Servers[0]);
     KmSchedSpawn(proof->CompleteAtPassive ? PrewarmTransportThread : PrewarmWorkerThread, &proof->Servers[1]);
-    KmSchedSpawn(PrewarmUnloadThread, proof);
+
+    if (proof->Unload)
+    {
+        KmSchedSpawn(PrewarmUnloadThread, proof);
+    }
 }
 
 void PrewarmTeardown(void* Parameter)
@@ -463,7 +489,7 @@ void PrewarmTeardown(void* Parameter)
     global.FileSystemDeviceObject = nullptr;
 }
 
-void ProvePrewarm(BOOLEAN Tls, BOOLEAN CompleteAtPassive, ULONG Steps)
+void ProvePrewarm(BOOLEAN Tls, BOOLEAN CompleteAtPassive, ULONG Steps, BOOLEAN Unload)
 {
     static PrewarmProof proof;
 
@@ -471,6 +497,7 @@ void ProvePrewarm(BOOLEAN Tls, BOOLEAN CompleteAtPassive, ULONG Steps)
     proof.Fewest = MAXULONG;
     proof.CompleteAtPassive = CompleteAtPassive;
     proof.Steps = Steps;
+    proof.Unload = Unload;
     global.TlsEnabled = Tls;
 
     Prove(PrewarmSetup, PrewarmTeardown, &proof);
@@ -479,23 +506,29 @@ void ProvePrewarm(BOOLEAN Tls, BOOLEAN CompleteAtPassive, ULONG Steps)
     EXPECT_EQ(0, proof.Driver.UsedAfter) << "a step ran after the drain returned";
     EXPECT_EQ(0, proof.Outstanding) << "the drain returned with a step in flight";
     EXPECT_EQ(0, proof.LeftOpen) << "a socket went into the pool after it was emptied";
-    EXPECT_EQ(1u, proof.Fewest) << "no schedule stopped the fill after its first step";
+    EXPECT_EQ(Unload ? 1u : Steps, proof.Fewest)
+        << (Unload ? "no schedule stopped the fill after its first step" : "a schedule stalled the fill");
     EXPECT_EQ(Steps, proof.Most) << "no schedule let the fill finish, or one overran its count";
 }
 
 TEST_F(SocketSchedTest, UnloadWaitsForAPrewarmStepThatEndsOnAWorker)
 {
-    ProvePrewarm(FALSE, FALSE, 1);
+    ProvePrewarm(FALSE, FALSE, 1, TRUE);
 }
 
 TEST_F(SocketSchedTest, UnloadWaitsForAPrewarmHandshake)
 {
-    ProvePrewarm(TRUE, FALSE, 1);
+    ProvePrewarm(TRUE, FALSE, 1, TRUE);
 }
 
 TEST_F(SocketSchedTest, UnloadWaitsForThePrewarmLoopAsWellAsItsStep)
 {
-    ProvePrewarm(FALSE, TRUE, 2);
+    ProvePrewarm(FALSE, TRUE, 2, TRUE);
+}
+
+TEST_F(SocketSchedTest, AStepThatEndsUnderThePrewarmLoopDoesNotStallTheFill)
+{
+    ProvePrewarm(FALSE, TRUE, 2, FALSE);
 }
 
 struct PoolProof

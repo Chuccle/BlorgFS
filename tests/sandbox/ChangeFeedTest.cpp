@@ -1,11 +1,8 @@
 ﻿#include <gtest/gtest.h>
 
-#include <atomic>
-#include <chrono>
 #include <cstring>
 #include <cwchar>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -329,48 +326,35 @@ protected:
         BlorgPathCacheInit();
         SandboxInitialize();
         ChangeFeedTest::SetUp();
+        HeldLive = -1;
+        ShimSetWaitRoutine(Deliver);
     }
 
     void TearDown() override
     {
-        Drain();
+        SandboxDrainCompletions();
+        ShimDrainWorkItems();
         BlorgCleanupWskClient();
+        ShimSetWaitRoutine(nullptr);
         ChangeFeedTest::TearDown();
     }
 
-    static void Drain()
+    static BOOLEAN Deliver()
     {
-        SandboxDrainCompletions();
-        ShimDrainWorkItems();
-    }
-
-    void StartPoll()
-    {
-        Answered = false;
-        Poller = std::thread([this] { Backoff = BlorgChangeFeedPoll(); Answered = true; });
-
-        while (!Answered && 0 == ShimPendingWorkItems() && 0 == SandboxSocketsParked())
+        if (SandboxCompletionsPending())
         {
-            std::this_thread::yield();
-        }
-    }
-
-    ULONG FinishPoll()
-    {
-        while (!Answered)
-        {
-            Drain();
-            std::this_thread::yield();
+            SandboxCompleteOne();
+            return TRUE;
         }
 
-        Poller.join();
-        return Backoff;
-    }
+        if (0 == SandboxSocketsParked())
+        {
+            return FALSE;
+        }
 
-    ULONG Poll()
-    {
-        StartPoll();
-        return FinishPoll();
+        HeldLive = global.ChangeFeedLive;
+        SandboxResumeStalled();
+        return TRUE;
     }
 
     static std::string LastRequestLine()
@@ -381,10 +365,10 @@ protected:
         return request.substr(0, request.find("\r\n"));
     }
 
-    std::thread Poller;
-    std::atomic<bool> Answered{ false };
-    ULONG Backoff = 0;
+    static LONG HeldLive;
 };
+
+LONG ChangeFeedPollTest::HeldLive;
 
 TEST_F(ChangeFeedPollTest, FailedPollsBackOffDoublingToTheCapAndAnAnswerResetsIt)
 {
@@ -393,18 +377,18 @@ TEST_F(ChangeFeedPollTest, FailedPollsBackOffDoublingToTheCapAndAnAnswerResetsIt
     for (ULONG backoff : expected)
     {
         SandboxFailNextAcquiresWith(1, STATUS_CONNECTION_REFUSED);
-        EXPECT_EQ(backoff, Poll());
+        EXPECT_EQ(backoff, BlorgChangeFeedPoll());
         EXPECT_EQ(0, global.ChangeFeedLive);
     }
 
     static const SANDBOX_STEP answer[] = { RESET_ANSWER(TRUE) };
     SandboxSetPeerScript(answer, RTL_NUMBER_OF(answer));
 
-    EXPECT_EQ(0u, Poll());
+    EXPECT_EQ(0u, BlorgChangeFeedPoll());
     EXPECT_EQ(1, global.ChangeFeedLive);
 
     SandboxFailNextAcquiresWith(1, STATUS_CONNECTION_REFUSED);
-    EXPECT_EQ(1000u, Poll()) << "a success must start the doubling over";
+    EXPECT_EQ(1000u, BlorgChangeFeedPoll()) << "a success must start the doubling over";
     EXPECT_EQ(0, global.ChangeFeedLive);
 }
 
@@ -413,11 +397,11 @@ TEST_F(ChangeFeedPollTest, ThePollAfterAnAnswerAsksFromWhereItLeftOff)
     static const SANDBOX_STEP answer[] = { RESET_ANSWER(TRUE) };
 
     SandboxSetPeerScript(answer, RTL_NUMBER_OF(answer));
-    ASSERT_EQ(0u, Poll());
+    ASSERT_EQ(0u, BlorgChangeFeedPoll());
     EXPECT_EQ("GET /get_changes?epoch=0&since=0 HTTP/1.1", LastRequestLine());
 
     SandboxSetPeerScript(answer, RTL_NUMBER_OF(answer));
-    ASSERT_EQ(0u, Poll());
+    ASSERT_EQ(0u, BlorgChangeFeedPoll());
     EXPECT_EQ("GET /get_changes?epoch=9&since=3 HTTP/1.1", LastRequestLine());
 }
 
@@ -430,16 +414,9 @@ TEST_F(ChangeFeedPollTest, AHeldPollIsWaitedForUntilTheServerAnswers)
     };
 
     SandboxSetPeerScript(held, RTL_NUMBER_OF(held));
-    StartPoll();
 
-    Drain();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    EXPECT_FALSE(Answered) << "the poll returned with the server still holding it";
-    EXPECT_EQ(0, global.ChangeFeedLive);
-
-    SandboxResumeStalled();
-
-    EXPECT_EQ(0u, FinishPoll());
+    EXPECT_EQ(0u, BlorgChangeFeedPoll());
+    EXPECT_EQ(0, HeldLive) << "the poll returned, or went live, with the server still holding it";
     EXPECT_EQ(1, global.ChangeFeedLive);
 }
 

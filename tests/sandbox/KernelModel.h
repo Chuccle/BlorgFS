@@ -81,8 +81,6 @@ void KmForgetLocksIn(const void* Block, size_t Size);
 
 int KmRenewLockId(const void* Lock, int Id);
 
-void KmSetLockIdRecycling(int Enabled);
-
 void KmResetLockOrder(void);
 
 typedef struct _KM_DPC KM_DPC;
@@ -142,13 +140,6 @@ void KmResetObjects(void);
 
 void KmAbsorbBaseline(void);
 
-typedef void (*PKM_THREAD_ROUTINE)(void* Context);
-
-typedef struct _KM_THREAD KM_THREAD;
-
-KM_THREAD* KmStartThread(PKM_THREAD_ROUTINE Routine, void* Context);
-void KmJoinThread(KM_THREAD* Thread);
-
 void* KmGetThreadScratch(int Slot);
 void KmSetThreadScratch(int Slot, void* Value);
 
@@ -161,17 +152,6 @@ typedef struct _KM_APC_STATE
 KM_APC_STATE* KmApcState(void);
 
 void KmResetPerThreadModelState(void);
-
-typedef struct _KM_BARRIER
-{
-    volatile long Count;
-    long Target;
-} KM_BARRIER;
-
-void KmInitializeBarrier(KM_BARRIER* Barrier, long Target);
-void KmBarrierWait(KM_BARRIER* Barrier);
-
-void KmJitter(void);
 
 void KmReset(void);
 
