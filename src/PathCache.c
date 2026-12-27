@@ -169,7 +169,7 @@ static VOID PathCacheRemoveEntry(PATH_CACHE_BUCKET* Bucket, PPATH_CACHE_ENTRY En
     ExFreePool(Entry);
 }
 
-// A not-found keeps the short TTL: one behind a symlink is never reported.
+// A not-found keeps the short TTL: the server's watcher can miss a create.
 static BOOLEAN PathCacheEntryLive(const PATH_CACHE_ENTRY* Entry, ULONG64 Now, ULONG64 Lifetime)
 {
     const ULONG64 lifetime = Entry->Exists ? Lifetime : C_CAST(ULONG64, PATH_CACHE_TTL_100NS);
