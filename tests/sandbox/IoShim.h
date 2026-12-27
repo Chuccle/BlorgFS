@@ -19,6 +19,9 @@ extern "C" {
 #ifndef STATUS_BUFFER_OVERFLOW
 #define STATUS_BUFFER_OVERFLOW           ((NTSTATUS)0x80000005L)
 #endif
+#ifndef STATUS_NO_SUCH_FILE
+#define STATUS_NO_SUCH_FILE              ((NTSTATUS)0xC000000FL)
+#endif
 #ifndef STATUS_NO_MORE_FILES
 #define STATUS_NO_MORE_FILES             ((NTSTATUS)0x80000006L)
 #endif

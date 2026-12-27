@@ -431,6 +431,7 @@ typedef struct _CCB
 } CCB, * PCCB;
 
 #define CCB_FLAG_MATCH_ALL 0x0001
+#define CCB_FLAG_SEARCHED  0x0002
 
 CHECK_PADDING_BETWEEN(CCB, NodeTypeCode, NodeByteSize);
 CHECK_PADDING_BETWEEN(CCB, NodeByteSize, Flags);

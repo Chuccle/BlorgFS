@@ -238,12 +238,14 @@ void DirCtrlEnumerateHarness(void)
     __CPROVER_assume(NULL != Output);
 
     const ULONG first = NextMatch(start);
+    const BOOLEAN searched = BooleanFlagOn(ccb.Flags, CCB_FLAG_SEARCHED);
     ULONG index = start;
     ULONG used;
     Next = start;
 
     const NTSTATUS status = DirCtrlEnumerate(&ccb, &index, returnSingle, NameAt, Output, length, mode, Scratch, &used);
 
+    __CPROVER_assert(FlagOn(ccb.Flags, CCB_FLAG_SEARCHED), "the handle has been searched");
     __CPROVER_assert(used == Used && used <= length, "what was written is what is reported");
     __CPROVER_assert(index >= Next && NextMatch(Next) >= index, "the next query misses no entry and repeats none");
 
@@ -260,7 +262,8 @@ void DirCtrlEnumerateHarness(void)
     }
     else
     {
-        __CPROVER_assert(STATUS_NO_MORE_FILES == status && 0 == Used && first >= Entries, "otherwise nothing matched");
+        __CPROVER_assert(0 == Used && first >= Entries, "otherwise nothing matched");
+        __CPROVER_assert(status == (!searched ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES), "which only the first query of a handle calls no such file");
         REACHED("nothing matched");
     }
 }
