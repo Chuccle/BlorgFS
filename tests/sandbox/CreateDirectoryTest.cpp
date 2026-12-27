@@ -673,6 +673,82 @@ TEST_F(CreateDirectoryTest, RelativeOpenAgainstARelativelyOpenedDirectoryUsesIts
     CloseOpener(&mediaOpener);
 }
 
+TEST_F(CreateDirectoryTest, ANameIsCheckedBeforeItIsLookedUp)
+{
+    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
+    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\clip.bin", FALSE));
+    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\what? a: b.bin", FALSE));
+
+    const struct
+    {
+        const wchar_t* Name;
+        NTSTATUS       Expected;
+    } opens[] =
+    {
+        { L"\\media\\clip.bin", STATUS_SUCCESS },
+        { L"\\media\\clip.bin::$data", STATUS_SUCCESS },
+        { L"\\media\\what? a: b.bin", STATUS_SUCCESS },
+        { L"\\media\\", STATUS_SUCCESS },
+        { L"\\media\\clip.bin\\", STATUS_NOT_A_DIRECTORY },
+        { L"\\media::$DATA", STATUS_FILE_IS_A_DIRECTORY },
+        { L"\\::$DATA", STATUS_FILE_IS_A_DIRECTORY },
+        { L"::$DATA", STATUS_OBJECT_NAME_INVALID },
+        { L"media", STATUS_OBJECT_NAME_INVALID },
+        { L"\\\\media", STATUS_OBJECT_NAME_INVALID },
+        { L"\\media\\\\clip.bin", STATUS_OBJECT_NAME_INVALID },
+        { L"\\media\\\\", STATUS_OBJECT_NAME_INVALID },
+        { L"\\media\\.\\clip.bin", STATUS_OBJECT_NAME_INVALID },
+        { L"\\media\\..\\media\\clip.bin", STATUS_OBJECT_NAME_INVALID },
+        { L"\\media\\..", STATUS_OBJECT_NAME_INVALID },
+        { L"\\media/clip.bin", STATUS_OBJECT_NAME_INVALID }
+    };
+
+    for (const auto& open : opens)
+    {
+        SCOPED_TRACE(::testing::Message() << open.Name);
+
+        CreateOpener opener;
+        PrepareOpener(&opener, Path(open.Name), FILE_READ_DATA, kShareAll, 0);
+
+        EXPECT_EQ(open.Expected, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+
+        if (STATUS_SUCCESS == open.Expected)
+        {
+            CloseOpener(&opener);
+        }
+    }
+}
+
+TEST_F(CreateDirectoryTest, ARelativeNameIsCheckedWithItsJoinedPathFreed)
+{
+    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
+
+    CreateOpener parent;
+    PrepareOpener(&parent, Path(L"\\media"), FILE_LIST_DIRECTORY, kShareAll, 0);
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &parent.CreateIrp));
+
+    const size_t before = ShimPoolOutstanding();
+
+    CreateOpener child;
+    PrepareOpener(&child, Path(L"..\\media"), FILE_READ_DATA, kShareAll, 0);
+    child.FileObject.RelatedFileObject = &parent.FileObject;
+
+    EXPECT_EQ(STATUS_OBJECT_NAME_INVALID, ShimCallDriver(BlorgCreate, Volume, &child.CreateIrp));
+    EXPECT_EQ(before, ShimPoolOutstanding());
+
+    CloseOpener(&parent);
+}
+
+TEST_F(CreateDirectoryTest, AnOpenByFileIdIsRefusedNotReadAsAName)
+{
+    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
+
+    CreateOpener opener;
+    PrepareOpener(&opener, Path(L"\\media"), FILE_READ_DATA, kShareAll, FILE_OPEN_BY_FILE_ID);
+
+    EXPECT_EQ(STATUS_NOT_IMPLEMENTED, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+}
+
 TEST_F(CreateDirectoryTest, RelativeOpenThatAsksTheServerFreesItsJoinedPath)
 {
     PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
