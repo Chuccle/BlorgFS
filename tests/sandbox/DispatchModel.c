@@ -358,6 +358,7 @@ VOID ShimAcknowledgeOplockBreak(VOID)
     PIRP irp = OplockParked.Irp;
 
     OplockParked.Irp = NULL;
+    KmSchedNoteReceipt(irp);
     irp->IoStatus.Status = STATUS_SUCCESS;
     OplockParked.Complete(OplockParked.Context, irp);
 }
@@ -373,6 +374,7 @@ static NTSTATUS OplockAnswer(NTSTATUS Status, PIRP Irp, PVOID Context,
         OplockParked.Irp = Irp;
         OplockParked.Context = Context;
         OplockParked.Complete = Complete;
+        KmSchedNoteHandoff(Irp);
 
         KmSchedYield();
     }

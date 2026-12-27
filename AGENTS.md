@@ -470,8 +470,24 @@ can see without waiting for it (a resource, which can be tried) is a switch
 point after the claim too.
 
 A plain field makes no switch point, so a lock that is missing altogether
-is not seen as an interleaving. Register the access (`KmSchedNoteAccess`)
-and turn race detection on.
+is not seen as an interleaving. Race detection sees it instead: two accesses
+to the same memory, one of them a write, that nothing orders fail the proof.
+The proofs are built with `/p:TraceAccesses=true` (`AccessTracing.props`),
+which needs LLVM's `clang-cl` and names the program `<project>Traced.exe`. Clang
+compiles the driver's files in it and reports every read and write they make,
+so a new field needs nothing said about it. What is still said by hand:
+
+- A model or a test that touches memory the driver shares notes it
+  (`KmSchedNoteAccess`), as those are not compiled that way.
+- A model's queue notes what it hands from one thread to another
+  (`KmSchedNoteHandoff`, `KmSchedNoteReceipt`), as the kernel's own queue would
+  order the two.
+- A field the driver shares without a lock on purpose is allowed in the proof's
+  Setup (`KmSchedAllowRaces`; `UnlockedReadState.h` for what reads share).
+
+No other traced access is in the footprints the reduction works from. It is
+sound without them because every two that conflict are ordered by something
+that is, or else the proof fails.
 
 Event waits and the driver's own thread are part of an exploration
 (`KeWaitForSingleObject` in `NtShim.c`, `PsCreateSystemThread` in

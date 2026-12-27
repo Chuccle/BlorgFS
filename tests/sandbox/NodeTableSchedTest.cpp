@@ -893,6 +893,32 @@ TEST(SchedulerAudit, RaceDetectorFlagsUnsynchronizedAccess)
         << "the detector fired but the model did not record the violation";
 }
 
+void TracedWriter(void* Parameter)
+{
+    BlorgTlsInitializeConnectionState((PTLS_CONNECTION_STATE)Parameter);
+}
+
+void TracedSetup(void* Parameter)
+{
+    KmSchedSpawn(TracedWriter, Parameter);
+    KmSchedSpawn(TracedWriter, Parameter);
+}
+
+TEST_F(NodeTableSchedTest, TheCompilerReportsWhatTheDriverTouches)
+{
+    static TLS_CONNECTION_STATE shared;
+
+    KmSchedSetRaceDetection(1);
+    KmExpectViolation(KmViolationLifetime);
+
+    KmExploreInterleavings(TracedSetup, RaceControlTeardown, &shared, 1);
+
+    KmSchedSetRaceDetection(0);
+
+    EXPECT_GT(KmSchedRaceCount(), 0) << "build the proofs with /p:TraceAccesses=true";
+    KmTakeViolation();
+}
+
 TEST_F(NodeTableSchedTest, RandomAtomicPinSmoke)
 {
     const wchar_t* path = L"\\media\\contended.bin";

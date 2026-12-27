@@ -1052,7 +1052,7 @@ VOID IoQueueWorkItem(PIO_WORKITEM IoWorkItem, PIO_WORKITEM_ROUTINE Routine, WORK
 
     LeaveCriticalSection(&WorkItemCs);
 
-    KmSchedNoteRelease((const void*)&WorkItemHead);
+    KmSchedNoteHandoff(IoWorkItem);
 }
 
 ULONG ShimPendingWorkItems(VOID)
@@ -1089,7 +1089,7 @@ ULONG ShimDrainWorkItems(VOID)
 
         if (item)
         {
-            KmSchedNoteAcquire((const void*)&WorkItemHead);
+            KmSchedNoteReceipt(item);
             KmSchedNoteFootprint(item, sizeof(*item), 1);
 
             WorkItemHead = item->Next;
@@ -1257,8 +1257,8 @@ POBJECT_TYPE* PsThreadType = &PsThreadTypeObject;
 static OBJECT_TYPE* IoFileObjectTypeObject = (OBJECT_TYPE*)&IoFileObjectTypeObject;
 POBJECT_TYPE* IoFileObjectType = &IoFileObjectTypeObject;
 
-ULONG KeGetCurrentProcessorIndex(VOID) { return 0; }
-ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return 1; }
+ULONG KeGetCurrentProcessorIndex(VOID) { return (ULONG)(KmSchedSelfIndex() + 1); }
+ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return KM_SCHED_MAX_THREADS + 1; }
 
 static volatile LONG64 PerformanceTicks = 0;
 

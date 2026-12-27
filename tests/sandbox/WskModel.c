@@ -110,6 +110,7 @@ static void WskModelQueuePending(WSK_MODEL_PENDING* Pending)
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
+    KmSchedNoteHandoff(Pending);
     Pending->Next = PendingHead;
     PendingHead = Pending;
 
@@ -129,6 +130,7 @@ static WSK_MODEL_PENDING* WskModelTakePending(void)
     if (pending)
     {
         PendingHead = pending->Next;
+        KmSchedNoteReceipt(pending);
     }
 
     LeaveCriticalSection(&PendingCs);
@@ -199,6 +201,7 @@ int WskModelPumpCancellations(VOID)
             {
                 found = *link;
                 *link = found->Next;
+                KmSchedNoteReceipt(found);
                 break;
             }
 
