@@ -566,6 +566,11 @@ NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT Vo
         return STATUS_ACCESS_DENIED;
     }
 
+    if (FlagOn(IrpSp->Flags, SL_OPEN_TARGET_DIRECTORY) || FlagOn(IrpSp->Parameters.Create.Options, FILE_DELETE_ON_CLOSE))
+    {
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    }
+
     const BOOLEAN relative = (NULL != IrpSp->FileObject->RelatedFileObject);
     UNICODE_STRING path = IrpSp->FileObject->FileName;
 

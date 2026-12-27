@@ -221,10 +221,11 @@ NTSTATUS BlorgSetInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
-    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject) &&
-        FilePositionInformation == irpSp->Parameters.SetFile.FileInformationClass)
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject))
     {
-        result = FileInfoSetPosition(Irp, irpSp);
+        result = (FilePositionInformation == irpSp->Parameters.SetFile.FileInformationClass)
+            ? FileInfoSetPosition(Irp, irpSp)
+            : STATUS_MEDIA_WRITE_PROTECTED;
     }
 
     Irp->IoStatus.Information = 0;

@@ -384,6 +384,21 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbDeniesAccessOutsideReadOnlyMask)
         << "CreateIsAccessPermitted must reject before CreateOpenNode takes a reference";
 }
 
+TEST_F(CreateDirectoryTest, AnOpenThatWouldRenameOrDeleteIsRefusedAsWriteProtected)
+{
+    MakePublishedNode(L"\\media", TRUE);
+
+    for (const bool rename : { true, false })
+    {
+        CreateOpener opener;
+        PrepareOpener(&opener, Path(L"\\media"), DELETE | SYNCHRONIZE, kShareAll, rename ? 0 : FILE_DELETE_ON_CLOSE);
+        opener.CreateStack.Flags = rename ? SL_OPEN_TARGET_DIRECTORY : 0;
+
+        EXPECT_EQ(STATUS_MEDIA_WRITE_PROTECTED, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+        EXPECT_EQ(nullptr, opener.FileObject.FsContext);
+    }
+}
+
 TEST_F(CreateDirectoryTest, OpenRootDcbSucceedsWithReadOnlyAccessMask)
 {
     CreateOpener opener;
