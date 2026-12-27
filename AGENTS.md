@@ -1941,6 +1941,11 @@ A 404 with `x-not-found: folder` is `STATUS_OBJECT_PATH_NOT_FOUND`, and the path
 cache keeps which of the two it was. A 400 is an invalid name. A failure with no
 meaning of its own, a 500 or 503 among them, is `STATUS_UNEXPECTED_NETWORK_ERROR`.
 
+A 416 means the file shrank on the server while a handle was open, and is
+`STATUS_FILE_INVALID`. Never let a paging read inside the size the driver holds
+end with `STATUS_END_OF_FILE`: Windows then fills the page with zeros and the
+read succeeds.
+
 Byte-range locks hold between handles of this volume only; the server is not
 told. While a file has locks its fast I/O is `FastIoIsQuestionable`, so a fast
 read asks first. Every change of `IsFastIoPossible` goes through

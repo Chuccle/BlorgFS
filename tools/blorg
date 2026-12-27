@@ -925,10 +925,12 @@ change_corpus() {
                 echo inner | tee "$feed/gone/inner.bin" >"$feed/swapped/inner.bin" &&
                 head -c 100 /dev/urandom >"$feed/stable.bin" &&
                 head -c 200 /dev/urandom >"$feed/doomed.bin" &&
+                head -c 8000000 /dev/zero | tr '\0' Q >"$feed/shrinks.bin" &&
                 head -c 4096 /dev/urandom >"$feed/grows.bin"
             ;;
         change)
             head -c 123 /dev/urandom >"$feed/born.bin" &&
+                head -c 100 /dev/urandom >"$feed/shrinks.bin" &&
                 rm -rf "$feed/doomed.bin" "$feed/gone" "$feed/swapped" &&
                 echo file >"$feed/swapped" &&
                 head -c 1000 /dev/urandom >>"$feed/grows.bin" &&
