@@ -58,6 +58,24 @@ VOID BlorgReleaseNodeFromReadAhead(PVOID Context)
     ExReleaseResourceLite(C_CAST(PFCB, Context)->Header.Resource);
 }
 
+// Under the node's resource, or an answer from before a grant could overwrite
+// it.
+VOID BlorgUpdateFastIoPossible(PCOMMON_CONTEXT Node)
+{
+    if (!FsRtlOplockIsFastIoPossible(&Node->Header.Oplock))
+    {
+        Node->Header.IsFastIoPossible = FastIoIsNotPossible;
+    }
+    else if (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(Node) && FsRtlAreThereCurrentFileLocks(&C_CAST(PFCB, Node)->FileLock))
+    {
+        Node->Header.IsFastIoPossible = FastIoIsQuestionable;
+    }
+    else
+    {
+        Node->Header.IsFastIoPossible = FastIoIsPossible;
+    }
+}
+
 _Function_class_(FAST_IO_CHECK_IF_POSSIBLE)
 BOOLEAN BlorgFastIoCheckIfPossible(
     PFILE_OBJECT FileObject,

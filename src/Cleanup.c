@@ -29,8 +29,7 @@ static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT
             }
 
             FsRtlCheckOplock(&node->Header.Oplock, Irp, NULL, NULL, NULL);
-            node->Header.IsFastIoPossible =
-                FsRtlOplockIsFastIoPossible(&node->Header.Oplock) ? FastIoIsPossible : FastIoIsNotPossible;
+            BlorgUpdateFastIoPossible(node);
 
             ExReleaseResourceLite(node->Header.Resource);
 

@@ -22,6 +22,8 @@ VOID BlorgReleaseNodeFromReadAhead(
     PVOID Context
 );
 
+VOID BlorgUpdateFastIoPossible(struct _COMMON_CONTEXT* Node);
+
 _Function_class_(FAST_IO_CHECK_IF_POSSIBLE)
 BOOLEAN
 BlorgFastIoCheckIfPossible(

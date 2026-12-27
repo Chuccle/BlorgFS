@@ -131,9 +131,8 @@ VOID StructsModelDestroyVolume(PDEVICE_OBJECT VolumeDeviceObject)
 
 BOOLEAN FsRtlCheckLockForOplockRequest(PFILE_LOCK FileLock, PLARGE_INTEGER AllocationSize)
 {
-    (void)FileLock;
     (void)AllocationSize;
-    return TRUE;
+    return !FileLock->FastIoIsQuestionable;
 }
 
 static volatile LONG LastOplockOpenCount = 0;

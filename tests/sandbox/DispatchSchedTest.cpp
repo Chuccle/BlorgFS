@@ -574,6 +574,112 @@ TEST_F(DispatchSchedTest, NoInterleavingLeavesFastIoOnUnderAnExclusiveOplock)
     EXPECT_GT(proof.NotAllowed, 0) << "no schedule granted the oplock first";
 }
 
+struct LockProof
+{
+    DispatchProof Dispatch;
+    IO_STACK_LOCATION LockStack[3];
+    IRP Locks[3];
+    LARGE_INTEGER Length;
+    IO_STACK_LOCATION ReadStack;
+    IRP Read;
+
+    long Wrong;
+};
+
+NTSTATUS SendLock(LockProof* proof, int index)
+{
+    return ShimCallDriver(BlorgLockControl, proof->Dispatch.Volume, &proof->Locks[index]);
+}
+
+void PrepareLock(LockProof* proof, int index, UCHAR minor, OpenerState* owner, LONGLONG start)
+{
+    PIO_STACK_LOCATION stack = &proof->LockStack[index];
+
+    stack->MajorFunction = IRP_MJ_LOCK_CONTROL;
+    stack->MinorFunction = minor;
+    stack->Flags = SL_EXCLUSIVE_LOCK;
+    stack->DeviceObject = proof->Dispatch.Volume;
+    stack->FileObject = &owner->FileObject;
+    stack->Parameters.LockControl.ByteOffset.QuadPart = start;
+    stack->Parameters.LockControl.Length = &proof->Length;
+    proof->Locks[index].StackLocation = stack;
+}
+
+void LockThread(void* Parameter)
+{
+    LockProof* proof = (LockProof*)Parameter;
+
+    proof->Wrong += (STATUS_SUCCESS != SendLock(proof, 1));
+}
+
+void UnlockThread(void* Parameter)
+{
+    LockProof* proof = (LockProof*)Parameter;
+
+    proof->Wrong += (STATUS_SUCCESS != SendLock(proof, 2));
+}
+
+void LockReadThread(void* Parameter)
+{
+    LockProof* proof = (LockProof*)Parameter;
+
+    ShimCallDriver(BlorgRead, proof->Dispatch.Volume, &proof->Read);
+}
+
+void LockSetup(void* Parameter)
+{
+    LockProof* proof = (LockProof*)Parameter;
+
+    DispatchBuild(&proof->Dispatch);
+    ShimCallDriver(BlorgCreate, proof->Dispatch.Volume, &proof->Dispatch.OpenerA.CreateIrp);
+    ShimCallDriver(BlorgCreate, proof->Dispatch.Volume, &proof->Dispatch.OpenerB.CreateIrp);
+    AllowUnlockedReadState((PFCB)proof->Dispatch.Node);
+
+    memset(proof->LockStack, 0, sizeof(proof->LockStack));
+    memset(proof->Locks, 0, sizeof(proof->Locks));
+    memset(&proof->ReadStack, 0, sizeof(proof->ReadStack));
+    memset(&proof->Read, 0, sizeof(proof->Read));
+    proof->Length.QuadPart = 8;
+
+    PrepareLock(proof, 0, IRP_MN_LOCK, &proof->Dispatch.OpenerB, 0);
+    PrepareLock(proof, 1, IRP_MN_LOCK, &proof->Dispatch.OpenerA, 8);
+    PrepareLock(proof, 2, IRP_MN_UNLOCK_SINGLE, &proof->Dispatch.OpenerB, 0);
+    proof->Wrong += (STATUS_SUCCESS != SendLock(proof, 0));
+
+    proof->ReadStack.MajorFunction = IRP_MJ_READ;
+    proof->ReadStack.DeviceObject = proof->Dispatch.Volume;
+    proof->ReadStack.FileObject = &proof->Dispatch.OpenerB.FileObject;
+    proof->ReadStack.Parameters.Read.Length = 1;
+    proof->ReadStack.Parameters.Read.ByteOffset.QuadPart = MAXLONG64 - 1;
+    proof->Read.Flags = IRP_NOCACHE;
+    proof->Read.StackLocation = &proof->ReadStack;
+
+    KmSchedSpawn(LockThread, proof);
+    KmSchedSpawn(UnlockThread, proof);
+    KmSchedSpawn(LockReadThread, proof);
+}
+
+void LockTeardown(void* Parameter)
+{
+    LockProof* proof = (LockProof*)Parameter;
+    const PFCB fcb = (PFCB)proof->Dispatch.Node;
+
+    proof->Wrong += (FastIoIsQuestionable != fcb->Header.IsFastIoPossible || 1 != fcb->FileLock.Count);
+
+    DispatchProofTeardown(&proof->Dispatch);
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingLeavesFastIoUnquestionedOverALock)
+{
+    static LockProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(LockSetup, LockTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Wrong) << "a lock is held, and a fast read would not look for it";
+}
+
 struct UnwaitingOpenProof
 {
     DispatchProof Dispatch;

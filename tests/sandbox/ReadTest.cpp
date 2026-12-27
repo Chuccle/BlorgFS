@@ -1274,6 +1274,105 @@ TEST_F(ReadTest, FastIoReadCountsOnlyHandledReads)
     EXPECT_EQ(completed, Fcb->ReadIdleLastEndQpc);
 }
 
+struct LockRequest
+{
+    IO_STACK_LOCATION Stack;
+    IRP Irp;
+    LARGE_INTEGER Length;
+};
+
+void PrepareLock(LockRequest* request, PFILE_OBJECT file, UCHAR minor, UCHAR flags, LONGLONG start, LONGLONG length)
+{
+    memset(request, 0, sizeof(*request));
+
+    request->Length.QuadPart = length;
+    request->Stack.MajorFunction = IRP_MJ_LOCK_CONTROL;
+    request->Stack.MinorFunction = minor;
+    request->Stack.Flags = flags;
+    request->Stack.FileObject = file;
+    request->Stack.DeviceObject = file->DeviceObject;
+    request->Stack.Parameters.LockControl.ByteOffset.QuadPart = start;
+    request->Stack.Parameters.LockControl.Length = &request->Length;
+    request->Irp.StackLocation = &request->Stack;
+}
+
+NTSTATUS LockRange(PFILE_OBJECT file, UCHAR minor, UCHAR flags, LONGLONG start, LONGLONG length)
+{
+    LockRequest request;
+    PrepareLock(&request, file, minor, flags, start, length);
+
+    const NTSTATUS status = ShimCallDriver(BlorgLockControl, file->DeviceObject, &request.Irp);
+    EXPECT_EQ(1u, request.Irp.CompletionCount);
+
+    return status;
+}
+
+TEST_F(ReadTest, ALockedRangeIsClosedToOtherHandlesHoweverTheyRead)
+{
+    ReadRequest* theirs = PrepareRead(Fcb, 4, 16, 0);
+    PFILE_OBJECT owner = &PrepareRead(Fcb, 0, 0, 0)->FileObject;
+    PFILE_OBJECT other = &theirs->FileObject;
+    LARGE_INTEGER offset = {};
+    IO_STATUS_BLOCK status = {};
+    unsigned char buffer[16] = {};
+
+    owner->PrivateCacheMap = owner;
+    other->PrivateCacheMap = other;
+    Fcb->Header.IsFastIoPossible = FastIoIsPossible;
+
+    EXPECT_EQ(STATUS_SUCCESS, LockRange(owner, IRP_MN_LOCK, SL_EXCLUSIVE_LOCK, 0, 8));
+    EXPECT_EQ(FastIoIsQuestionable, Fcb->Header.IsFastIoPossible);
+    EXPECT_EQ(STATUS_LOCK_NOT_GRANTED, LockRange(other, IRP_MN_LOCK, 0, 4, 8));
+
+    EXPECT_TRUE(BlorgFastIoRead(owner, &offset, sizeof(buffer), TRUE, 0, buffer, &status, Volume));
+    EXPECT_FALSE(BlorgFastIoRead(other, &offset, sizeof(buffer), TRUE, 0, buffer, &status, Volume));
+    EXPECT_EQ(STATUS_FILE_LOCK_CONFLICT, ShimCallDriver(BlorgRead, Volume, &theirs->Irp));
+
+    offset.QuadPart = 8;
+    EXPECT_TRUE(BlorgFastIoRead(other, &offset, sizeof(buffer), TRUE, 0, buffer, &status, Volume));
+
+    EXPECT_EQ(STATUS_RANGE_NOT_LOCKED, LockRange(other, IRP_MN_UNLOCK_SINGLE, 0, 0, 8));
+    EXPECT_EQ(STATUS_SUCCESS, LockRange(owner, IRP_MN_UNLOCK_SINGLE, 0, 0, 8));
+    EXPECT_EQ(FastIoIsPossible, Fcb->Header.IsFastIoPossible);
+
+    offset.QuadPart = 0;
+    EXPECT_TRUE(BlorgFastIoRead(other, &offset, sizeof(buffer), TRUE, 0, buffer, &status, Volume));
+}
+
+TEST_F(ReadTest, ALockWaitsForAnOplockToBreakAndIsFinishedOnce)
+{
+    PFILE_OBJECT file = &PrepareRead(Fcb, 0, 0, 0)->FileObject;
+    LockRequest request;
+    PrepareLock(&request, file, IRP_MN_LOCK, SL_EXCLUSIVE_LOCK, 0, 8);
+
+    ShimForceNextOplockCheck(STATUS_PENDING);
+    EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgLockControl, Volume, &request.Irp));
+    EXPECT_EQ(0u, request.Irp.CompletionCount);
+
+    ShimAcknowledgeOplockBreak();
+    ShimDrainWorkItems();
+
+    EXPECT_EQ(1u, request.Irp.CompletionCount);
+    EXPECT_EQ(STATUS_SUCCESS, request.Irp.IoStatus.Status);
+    EXPECT_EQ(FastIoIsQuestionable, Fcb->Header.IsFastIoPossible);
+
+    ShimForceNextOplockCheck(STATUS_CANCELLED);
+    EXPECT_EQ(STATUS_CANCELLED, LockRange(file, IRP_MN_UNLOCK_SINGLE, 0, 0, 8));
+    EXPECT_EQ(STATUS_SUCCESS, LockRange(file, IRP_MN_UNLOCK_SINGLE, 0, 0, 8));
+}
+
+TEST_F(ReadTest, OnlyAFileCanBeLocked)
+{
+    PFILE_OBJECT file = &PrepareRead(VcbNode, 0, 0, 0)->FileObject;
+    DEVICE_OBJECT disk = {};
+    ScopedDeviceKind asDisk(&global.DiskDeviceObject, &disk);
+
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, LockRange(file, IRP_MN_LOCK, 0, 0, 8));
+
+    file->DeviceObject = &disk;
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, LockRange(file, IRP_MN_LOCK, 0, 0, 8));
+}
+
 TEST_F(ReadTest, ANonPagingUncachedReadLocksItsBufferAndIssuesInline)
 {
     static const SANDBOX_STEP script[] =

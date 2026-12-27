@@ -137,6 +137,7 @@
     <ClCompile Include="..\..\src\FileInfo.c" />
     <ClCompile Include="..\..\src\FlushBuffers.c" />
     <ClCompile Include="..\..\src\FsCtrl.c" />
+    <ClCompile Include="..\..\src\LockCtrl.c" />
     <ClCompile Include="..\..\src\Read.c" />
     <ClCompile Include="..\..\src\Security.c" />
     <ClCompile Include="..\..\src\VolumeInfo.c" />
