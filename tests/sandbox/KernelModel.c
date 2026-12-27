@@ -494,6 +494,26 @@ void KmReleaseLocksIn(const void* Block, size_t Size)
     }
 }
 
+void KmForgetLocksIn(const void* Block, size_t Size)
+{
+    const uintptr_t start = (uintptr_t)Block;
+
+    KmEnsureOrderCs();
+    EnterCriticalSection(&OrderCs);
+
+    const long minted = (NextLockId < KM_MAX_LOCKS) ? NextLockId : KM_MAX_LOCKS - 1;
+
+    for (int id = 1; id <= minted; ++id)
+    {
+        if (Locks[id] && (uintptr_t)Locks[id] - start < Size)
+        {
+            Locks[id] = NULL;
+        }
+    }
+
+    LeaveCriticalSection(&OrderCs);
+}
+
 int KmRenewLockId(const void* Lock, int Id)
 {
     if (Id <= 0)

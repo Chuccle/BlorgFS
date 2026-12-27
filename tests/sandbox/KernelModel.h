@@ -75,6 +75,10 @@ void KmReleaseLockId(int Id);
 
 void KmReleaseLocksIn(const void* Block, size_t Size);
 
+// For a block just allocated, not one being freed: only the first replay would
+// give up the ids.
+void KmForgetLocksIn(const void* Block, size_t Size);
+
 int KmRenewLockId(const void* Lock, int Id);
 
 void KmSetLockIdRecycling(int Enabled);

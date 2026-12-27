@@ -177,6 +177,8 @@ static PVOID ShimAllocate(POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag, B
 
     unsigned char* body = (unsigned char*)(header + 1);
 
+    KmForgetLocksIn(body, NumberOfBytes);
+
     memset(body, Zero ? 0 : 0xCD, NumberOfBytes);
 
     const ULONG64 backGuard = SHIM_POOL_GUARD;
