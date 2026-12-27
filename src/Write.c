@@ -1,9 +1,5 @@
 ﻿#include "Driver.h"
 
-//
-// IRP_MJ_WRITE dispatch. Not yet implemented for any device type: BlorgFS
-// is currently read-only against its HTTP backend.
-//
 NTSTATUS BlorgWrite(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);

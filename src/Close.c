@@ -1,16 +1,5 @@
 ﻿#include "Driver.h"
 
-//
-//  IRP_MJ_CLOSE handling: drops the final reference on a node (FCB/DCB/VCB).
-//  Never takes the VCB resource: FCB/DCB closes go through
-//  BlorgNodeDereference (one interlocked decrement under the node's table
-//  bucket lock shared), and a node whose last handle leaves is deferred to
-//  the reap worker, which retires idle nodes and their newly empty
-//  ancestors in batches under a single VCB-exclusive acquire. The root DCB
-//  and VCB are never table-resident or reaped, so their counts are plain
-//  interlocked drops.
-//
-
 static NTSTATUS CloseVolume(PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
 {
     PFILE_OBJECT fileObject = IrpSp->FileObject;
@@ -54,10 +43,6 @@ static NTSTATUS CloseVolume(PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDevic
     }
 }
 
-//
-//  IRP_MJ_CLOSE dispatch entry: dispatches by device type to the
-//  per-node close handler, then completes the IRP.
-//
 NTSTATUS BlorgClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);

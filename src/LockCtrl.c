@@ -1,10 +1,5 @@
 ﻿#include "Driver.h"
 
-//
-// Byte-range lock control (IRP_MJ_LOCK_CONTROL) dispatch. Currently a
-// stub: no lock-control support is implemented for any device type.
-//
-
 NTSTATUS BlorgLockControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);

@@ -1,121 +1,16 @@
 ﻿#include "Driver.h"
 
-//
-// The disk cache's I/O: the cache file, reads served from it, and fetched
-// blocks written into it. DiskCache.h says what it is for and what a block
-// is stored under; DiskCacheIndex.c decides which slot holds what.
-//
-// Reads
-// ---------------------------------------------------------------------
-// A non-cached read is served from the file as far as the blocks it covers
-// are held for the version the open's FCB names, each pinned for as long as
-// the read is in flight. Held blocks are read with one IRP per run that
-// sits in consecutive slots, each into a partial MDL of the read's own, so
-// nothing is copied. The IRPs are this driver's own, sent straight to the
-// cache file's device and finished by a completion routine, which needs no
-// APC from the thread that issued them: the read path can run with APCs
-// disabled (a paging read under a page fault), and a synchronous Zw call
-// would wait on one.
-//
-// The blocks it does not hold are fetched, one ranged GET per run of them,
-// into the client's buffer as any fetch is while the cache is live, offered
-// to the cache, and copied into the read's pages. The clock leaves what it
-// keeps scattered through a file larger than the cache, so serving a read
-// only when every block was held served almost nothing there while the
-// blocks went on being written; simulated on a file 1.5 times the cache,
-// re-read, it served 0% of reads against 40% of blocks held. A read that
-// fetches is admitted to the fair-share scheduler (Read.c) before it
-// starts, as one fetch of its whole length, and its caller says how many
-// runs it may fetch: each is a request of its own, and every request
-// counts against the fair share's fetch limit. A cache file read failing,
-// a part that cannot be started once others are in flight, or a run
-// fetched at another version than the held blocks, fails the read back to
-// its caller to be fetched whole; a fetch failing fails it.
-//
-// Fills
-// ---------------------------------------------------------------------
-// A fetch completion offers what it received. Each whole block in it that
-// the index admits is copied into a block of nonpaged pool there and then,
-// before the reader's IRP is completed and its pages go back to whoever
-// owns them, and queued. A file system can only be called at <= APC_LEVEL,
-// and a fetch completes at DISPATCH_LEVEL, so the writes are issued from a
-// work item. Copies waiting for their write are bounded by
-// DISK_CACHE_FILL_BACKLOG; past it, fetched blocks are simply not kept.
-//
-// Versions
-// ---------------------------------------------------------------------
-// A fill is keyed by the version the open's FCB names, and admitted only
-// if the response's entity tag names that same version: a fetch that read
-// a file the server has since replaced carries the new tag and is not kept
-// under the old key. A read is keyed the same way, so once the FCB is
-// refreshed to a new version (Create.c) its old blocks stop matching and
-// age out. A read in flight across such a refresh keeps the key it pinned
-// its blocks under, and a run it fetches must be of that version too.
-//
-// The file
-// ---------------------------------------------------------------------
-// Opened for non-buffered I/O, so the cache file does not also occupy the
-// Windows cache it exists to stand behind, and sized once to hold every
-// slot. Its DACL admits only SYSTEM and Administrators: the bytes in it are
-// files read through this volume, and once the volume carries its own ACLs
-// a copy readable by anyone would leak them. Slots are first handed out in
-// file order, so the first fills extend what NTFS has written in order
-// rather than making it zero a gap ahead of each.
-//
-// The file and its directory are opened without following reparse points,
-// and refused unless SYSTEM or Administrators own them. ProgramData lets any
-// user create a directory, so one could be waiting at the configured path
-// with a link in it or a file whose DACL the user chose; this driver would
-// then be writing as SYSTEM wherever the user pointed it. A store that fails
-// the check is refused, not repaired, since repairing races the user. A
-// store on this driver's own volume is refused too: its I/O would come back
-// into this driver.
-//
-// Nothing in the file is trusted across loads. The index starts empty, so
-// a block is served only after this load wrote it, and the file is opened
-// without sharing, so nothing else can change it in between.
-//
-// Losing the file
-// ---------------------------------------------------------------------
-// Without FILE_SHARE_DELETE nobody can open the file to delete or rename
-// it while the cache holds it, and NTFS will not delete or rename the
-// directory around an open file. What can still take it away is its volume
-// going: a removable disk pulled, or a forced dismount. Every I/O on it
-// then fails, so the first failed read or write turns the cache off for the
-// rest of the load (DiskCacheLost): a read it failed is fetched instead, as
-// any failed read is, and nothing further is sent to a file that is gone.
-// A disk cache is disposable, so a disk error that leaves the file in place
-// is treated the same way rather than told apart from it.
-//
-// Teardown
-// ---------------------------------------------------------------------
-// Busy counts the cache's own work in flight -- each read, each fill from
-// admission to the end of its write, and the fill worker -- plus one for
-// the cache being live. Cleanup clears Live, which stops new work, drops
-// that one, and waits for the count to reach zero before closing the file.
-// Work already counted may count more (a fill counts the worker it starts),
-// which a rundown reference could not do once teardown began.
-//
-
 #define DISK_CACHE_TAG 'cDPB'
 
-//
-// Bytes of fetched blocks copied but not yet written, past which a fetched
-// block is not kept. A slow or busy disk then costs hit rate, not memory.
-//
 #define DISK_CACHE_FILL_BACKLOG (32ull * 1024 * 1024)
 
-//
-// One block on its way into the cache: a copy of what a fetch received,
-// and the slot reserved for it.
-//
 typedef struct _DISK_CACHE_FILL
 {
-    LIST_ENTRY Link; // In DiskCache.Fills until the worker issues its write
-    PVOID Buffer;    // DISK_CACHE_BLOCK_SIZE bytes, NonPagedPoolNx, page aligned
-    PMDL Mdl;        // Describes Buffer
-    ULONG Slot;      // Reserved and pinned for this block
-    ULONG Reserved;  // explicit tail padding
+    LIST_ENTRY Link;
+    PVOID Buffer;
+    PMDL Mdl;
+    ULONG Slot;
+    ULONG Reserved;
 } DISK_CACHE_FILL, * PDISK_CACHE_FILL;
 
 CHECK_PADDING_BETWEEN(DISK_CACHE_FILL, Link, Buffer);
@@ -126,27 +21,17 @@ CHECK_PADDING_END(DISK_CACHE_FILL, Reserved);
 
 struct _DISK_CACHE_READ;
 
-//
-// Why a read the cache began must be fetched whole after all: a part read
-// from the cache file failed or came back short, a fetched run is of
-// another version than the held blocks beside it, which the read would
-// otherwise return mixed, or a part could not be started (no IRP, MDL,
-// mapping or fetch for it) after others were.
-//
 #define DISK_CACHE_READ_FAILED    0x1
 #define DISK_CACHE_READ_STALE     0x2
 #define DISK_CACHE_READ_UNSTARTED 0x4
 
-//
-// One run of a read's blocks the cache did not hold, being fetched.
-//
 typedef struct _DISK_CACHE_READ_FETCH
 {
-    struct _DISK_CACHE_READ* Read; // The read this run belongs to
-    PUCHAR Target;                 // Where in the read's mapped buffer the body is copied
-    ULONG64 Offset;                // File offset of the run
-    ULONG Length;                  // Bytes asked of the server
-    ULONG Reserved;                // explicit tail padding
+    struct _DISK_CACHE_READ* Read;
+    PUCHAR Target;
+    ULONG64 Offset;
+    ULONG Length;
+    ULONG Reserved;
 } DISK_CACHE_READ_FETCH, * PDISK_CACHE_READ_FETCH;
 
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ_FETCH, Read, Target);
@@ -155,26 +40,22 @@ CHECK_PADDING_BETWEEN(DISK_CACHE_READ_FETCH, Offset, Length);
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ_FETCH, Length, Reserved);
 CHECK_PADDING_END(DISK_CACHE_READ_FETCH, Reserved);
 
-//
-// One read being served from the cache, shared by the IRPs and fetches it
-// was split into.
-//
 typedef struct _DISK_CACHE_READ
 {
-    PIRP Irp;                               // The read being served
-    PDISK_CACHE_READ_COMPLETION Completion; // Called once, when the last part is done
-    DISK_CACHE_KEY Key;                     // The file and version the held blocks were pinned under; every fetched run must be of it
-    volatile LONG Outstanding;              // Parts in flight, plus one the issuer holds
-    volatile LONG Status;                   // First failure, or STATUS_SUCCESS
-    volatile LONG64 Bytes;                  // Bytes the parts reported read
-    ULONG Span;                             // Bytes asked of the cache file and the server in all
-    ULONG DiskSpan;                         // Of those, bytes before end of file asked of the cache file
-    ULONG Valid;                            // The caller's Valid, handed back
+    PIRP Irp;
+    PDISK_CACHE_READ_COMPLETION Completion;
+    DISK_CACHE_KEY Key;
+    volatile LONG Outstanding;
+    volatile LONG Status;
+    volatile LONG64 Bytes;
+    ULONG Span;
+    ULONG DiskSpan;
+    ULONG Valid;
     ULONG SlotCount;
     ULONG FetchCount;
-    volatile LONG Refetch;                  // DISK_CACHE_READ_* reasons it must be fetched whole instead
+    volatile LONG Refetch;
     DISK_CACHE_READ_FETCH Fetches[DISK_CACHE_MAX_READ_FETCHES];
-    ULONG Slots[DISK_CACHE_MAX_READ_BLOCKS]; // Pinned, one per block in file order, or DISK_CACHE_NO_SLOT where fetched
+    ULONG Slots[DISK_CACHE_MAX_READ_BLOCKS];
 } DISK_CACHE_READ, * PDISK_CACHE_READ;
 
 CHECK_PADDING_BETWEEN(DISK_CACHE_READ, Irp, Completion);
@@ -195,23 +76,22 @@ CHECK_PADDING_END(DISK_CACHE_READ, Slots);
 static struct
 {
     DISK_CACHE_INDEX Index;
-    HANDLE Handle;               // Kernel handle to the cache file
-    PFILE_OBJECT FileObject;     // Referenced from Handle; every IRP names it
-    PDEVICE_OBJECT Device;       // Top of the cache file's volume stack
+    HANDLE Handle;
+    PFILE_OBJECT FileObject;
+    PDEVICE_OBJECT Device;
     KSPIN_LOCK FillLock;
-    LIST_ENTRY Fills;            // Copied blocks waiting for the worker, under FillLock
-    BOOLEAN FillWorkerQueued;    // The worker is queued or running, under FillLock
-    volatile LONG64 FillBytes;   // Bytes of fills copied and not yet written
-    volatile LONG Live;          // Nonzero while new reads and fills may start
-    volatile LONG Busy;          // Work in flight, plus one while Live; see the file header
-    KEVENT Idle;                 // Set when Busy reaches zero
+    LIST_ENTRY Fills;
+    BOOLEAN FillWorkerQueued;
+    volatile LONG64 FillBytes;
+    volatile LONG Live;
+    volatile LONG Busy;
+    KEVENT Idle;
 } DiskCache;
 
 static IO_WORKITEM_ROUTINE DiskCacheFillWorker;
 static IO_COMPLETION_ROUTINE DiskCacheReadDone;
 static IO_COMPLETION_ROUTINE DiskCacheFillDone;
 
-// Counts one more piece of work, unless the cache is not live.
 static BOOLEAN DiskCacheEnter(VOID)
 {
     if (!ReadNoFence(&DiskCache.Live))
@@ -242,22 +122,11 @@ static VOID DiskCacheLeave(VOID)
     }
 }
 
-//
-// Turns the cache off after an I/O on its file failed; see "Losing the
-// file". Work already counted finishes, and the file is closed at unload
-// as usual. <= DISPATCH_LEVEL.
-//
 static VOID DiskCacheLost(VOID)
 {
     InterlockedExchange(&DiskCache.Live, 0);
 }
 
-//
-// The key a fetch for Node is admitted under, as the last read noted it,
-// with Block left zero, or FALSE if BlorgDiskCacheNoteFile has not run for
-// it yet. File[0] is published last
-// and is never zero once set, so seeing it means File[1] is there too.
-//
 static BOOLEAN DiskCacheKeyOf(PNON_PAGED_NODE Node, PDISK_CACHE_KEY Key)
 {
     Key->File[0] = C_CAST(ULONG64, ReadAcquire64(C_CAST(volatile LONG64*, &Node->DiskCacheFile[0])));
@@ -275,13 +144,6 @@ static BOOLEAN DiskCacheKeyOf(PNON_PAGED_NODE Node, PDISK_CACHE_KEY Key)
     return TRUE;
 }
 
-//
-// Sends one read or write of Length bytes at DiskOffset in the cache file,
-// described by Mdl, to the cache file's device. Routine runs with Context
-// when it is done and owns the IRP from then: it frees it and returns
-// STATUS_MORE_PROCESSING_REQUIRED. A failure means nothing was sent.
-// <= APC_LEVEL.
-//
 static NTSTATUS DiskCacheIssue(UCHAR MajorFunction, PMDL Mdl, ULONG Length, ULONG64 DiskOffset, PIO_COMPLETION_ROUTINE Routine, PVOID Context)
 {
     PIRP irp = IoAllocateIrp(DiskCache.Device->StackSize, FALSE);
@@ -320,13 +182,6 @@ static NTSTATUS DiskCacheIssue(UCHAR MajorFunction, PMDL Mdl, ULONG Length, ULON
     return STATUS_SUCCESS;
 }
 
-//
-// Drops one hold on Read; the last unpins its blocks, marking them served
-// if the read succeeded, and hands the IRP back through its completion,
-// saying whether it is to be fetched whole. A read that came back short
-// failed. A fetch that failed fails the read outright: fetching it whole
-// would ask the same server again. <= DISPATCH_LEVEL.
-//
 static VOID DiskCacheReadSettle(PDISK_CACHE_READ Read)
 {
     if (0 != InterlockedDecrement(&Read->Outstanding))
@@ -403,10 +258,6 @@ static NTSTATUS DiskCacheReadDone(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID C
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-//
-// Whether what FileBuffer received belongs to the version Key names, as
-// its entity tag says.
-//
 static BOOLEAN DiskCacheIsVersion(const DISK_CACHE_KEY* Key, const FILE_BUFFER* FileBuffer)
 {
     return FileBuffer->HasVersion && FileBuffer->VersionSize == Key->Size && FileBuffer->VersionTime == Key->ModifiedTime;
@@ -414,17 +265,6 @@ static BOOLEAN DiskCacheIsVersion(const DISK_CACHE_KEY* Key, const FILE_BUFFER* 
 
 static VOID DiskCacheFill(const DISK_CACHE_KEY* Key, const UCHAR* Source, ULONG64 Offset, ULONG Length);
 
-//
-// Completion for one fetched run of a partly held read, on the WSK
-// completion chain at <= DISPATCH_LEVEL. The body arrived in the client's
-// buffer, for the reason BlorgDiskCacheLive gives; it is copied into the
-// read's pages and offered to the cache before the read is settled. A body
-// of another version than the one the read's held blocks were pinned for
-// is not copied, and the read is fetched whole instead. That is checked
-// against the read's own key, not the node's: the node's moves on when its
-// FCB is refreshed, and the check must not depend on whether the cache is
-// still live, since the held blocks were read either way.
-//
 static VOID DiskCacheReadFetched(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerContext)
 {
     PDISK_CACHE_READ_FETCH fetch = CallerContext;
@@ -460,21 +300,11 @@ static VOID DiskCacheReadFetched(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID
     DiskCacheReadSettle(read);
 }
 
-//
-// Gives back one block of the fill backlog. A fill charges its block
-// before anything else, and the charge and the test against
-// DISK_CACHE_FILL_BACKLOG are one interlocked add, since completions on
-// several processors could otherwise all pass the test before any added.
-//
 static VOID DiskCacheUnchargeFill(VOID)
 {
     InterlockedAdd64(&DiskCache.FillBytes, -C_CAST(LONG64, DISK_CACHE_BLOCK_SIZE));
 }
 
-//
-// Ends a fill: its slot becomes servable if it was written and is freed if
-// not, and the copy goes. <= DISPATCH_LEVEL.
-//
 static VOID DiskCacheFillSettle(PDISK_CACHE_FILL Fill, BOOLEAN Written)
 {
     BlorgDiskCacheIndexCommit(&DiskCache.Index, Fill->Slot, Written);
@@ -515,12 +345,6 @@ static NTSTATUS DiskCacheFillDone(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID C
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-//
-// Issues the write of every queued fill, until the queue is empty, or
-// gives each up once the cache is off. Runs from a work item allocated by
-// whoever queued it, which it frees first, and counted in Busy from then
-// until it returns.
-//
 static VOID DiskCacheFillWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
@@ -555,11 +379,6 @@ static VOID DiskCacheFillWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
     DiskCacheLeave();
 }
 
-//
-// Queues Fill for writing and starts the worker if it is not already
-// going. If no work item can be had for it, everything queued is given up
-// rather than left for a worker that may never come. <= DISPATCH_LEVEL.
-//
 static VOID DiskCacheQueueFill(PDISK_CACHE_FILL Fill)
 {
     KIRQL oldIrql;
@@ -606,9 +425,6 @@ static VOID DiskCacheQueueFill(PDISK_CACHE_FILL Fill)
     }
 }
 
-//
-// Whether SYSTEM or Administrators own the file Handle is open on.
-//
 static BOOLEAN DiskCacheOwnedByAdmins(HANDLE Handle)
 {
     ULONG descriptorBuffer[64];
@@ -629,12 +445,8 @@ static BOOLEAN DiskCacheOwnedByAdmins(HANDLE Handle)
     return RtlEqualSid(owner, SeExports->SeLocalSystemSid) || RtlEqualSid(owner, SeExports->SeAliasAdminsSid);
 }
 
-//
-// Opens or creates Path (a directory when Options says so) with a DACL that
-// admits only SYSTEM and Administrators, for a file that does not exist
-// yet. An existing one keeps its own, so it is refused unless SYSTEM or
-// Administrators own it; a reparse point anywhere along Path is refused.
-//
+// An existing file keeps its DACL, so it is refused unless SYSTEM or
+// Administrators own it.
 static NTSTATUS DiskCacheOpen(const UNICODE_STRING* Path, ACCESS_MASK Access, ULONG Options, PHANDLE Handle)
 {
     ULONG aclBuffer[(sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)) / sizeof(ULONG)];
@@ -698,10 +510,6 @@ static NTSTATUS DiskCacheOpen(const UNICODE_STRING* Path, ACCESS_MASK Access, UL
     return status;
 }
 
-//
-// Creates the directory Path is in, if it is missing. Only the last level:
-// the default lives under ProgramData, which exists.
-//
 static NTSTATUS DiskCacheCreateParent(const UNICODE_STRING* Path)
 {
     UNICODE_STRING parent = *Path;
@@ -834,11 +642,6 @@ VOID BlorgDiskCacheCleanup(VOID)
     DiskCache.Handle = NULL;
 }
 
-//
-// Two independent 64-bit hashes of the case-folded path: FNV-1a, and a
-// rotate-multiply over the same characters. Computed once per node; File[0]
-// is forced nonzero, since zero means not computed yet.
-//
 VOID BlorgDiskCacheNoteFile(PNON_PAGED_NODE Node, const UNICODE_STRING* Path, ULONG64 Size, ULONG64 ModifiedTime, PDISK_CACHE_KEY Key)
 {
     RtlZeroMemory(Key, sizeof(*Key));
@@ -878,16 +681,6 @@ VOID BlorgDiskCacheNoteFile(PNON_PAGED_NODE Node, const UNICODE_STRING* Path, UL
     Key->ModifiedTime = ModifiedTime;
 }
 
-//
-// What is read from the file is the valid bytes rounded up to a page, whose
-// tail past end of file the fill wrote as zeros; what is fetched stops at
-// the valid bytes, as a whole fetch would. A held part is read into a
-// partial MDL of the read's own; a fetched one lands in the client's buffer
-// and is copied into the read's mapped pages on completion. If a part
-// cannot be started once some already are, the read cannot be handed back,
-// since those are writing into its buffer; it goes back through Completion
-// once they are done, to be fetched whole.
-//
 static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* Path, ULONG64 Offset, ULONG64 At, ULONG Length, ULONG Slot)
 {
     PMDL source = Read->Irp->MdlAddress;
@@ -948,10 +741,6 @@ static NTSTATUS DiskCacheReadPart(PDISK_CACHE_READ Read, const UNICODE_STRING* P
     return status;
 }
 
-//
-// Runs of blocks a read pinned by BlorgDiskCacheIndexPinHeld would have to
-// fetch, at most DISK_CACHE_MAX_READ_FETCHES.
-//
 static ULONG DiskCacheRunsToFetch(const ULONG* Slots, ULONG Count)
 {
     ULONG runs = 0;
@@ -1102,11 +891,6 @@ BOOLEAN BlorgDiskCacheLive(VOID)
     return 0 != ReadNoFence(&DiskCache.Live);
 }
 
-//
-// The blocks from Block on that a fill of the bytes up to End would take:
-// every whole one, and the file's last block if End is end of file. What a
-// fill counts as dropped when it gives up on the rest of a body.
-//
 static ULONG64 DiskCacheBlocksLeft(ULONG64 Block, ULONG64 End, ULONG64 Size)
 {
     const ULONG64 whole = (End >> DISK_CACHE_BLOCK_SHIFT) - Block;
@@ -1114,15 +898,6 @@ static ULONG64 DiskCacheBlocksLeft(ULONG64 Block, ULONG64 End, ULONG64 Size)
     return ((End == Size) && (0 != (End & (DISK_CACHE_BLOCK_SIZE - 1)))) ? whole + 1 : whole;
 }
 
-//
-// Copies every whole block of Length bytes at Offset of Key's file in
-// Source -- or the file's last block, if they reach end of file -- and
-// queues it to be written, if the index admits it. Source is a body of the
-// version Key names. A full write backlog or a failed allocation drops the
-// rest, each block counted as dropped: nothing this completion could do for
-// the next block would succeed where that one failed. <= DISPATCH_LEVEL,
-// from a fetch completion.
-//
 static VOID DiskCacheFill(const DISK_CACHE_KEY* Key, const UCHAR* Source, ULONG64 Offset, ULONG Length)
 {
     DISK_CACHE_KEY key = *Key;

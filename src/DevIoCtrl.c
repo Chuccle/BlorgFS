@@ -6,26 +6,8 @@
 #include <ntddstor.h>
 #include <ntddvol.h>
 
-//
-//  IRP_MJ_DEVICE_CONTROL handling for the VDO/DDO/FSDO: synthetic disk
-//  geometry and MOUNTDEV identity IOCTLs so the volume mounts and image
-//  activation succeeds, plus the FSDO's TLS-pin-update IOCTL.
-//
-
-//
-//  Synthetic physical-disk number reported for this volume. Arbitrary but
-//  must match between IOCTL_STORAGE_GET_DEVICE_NUMBER and
-//  IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS. Chosen high to avoid colliding
-//  with real disks.
-//
 #define BLORGFS_SYNTHETIC_DISK_NUMBER  0x42
 
-//
-//  Synthetic backing-disk geometry (~1 TB), computed from the same
-//  components reported via IOCTL_DISK_GET_DRIVE_GEOMETRY so the two IOCTLs
-//  stay consistent. The sector size is in Driver.h, shared with the volume
-//  size queries.
-//
 #define BLORGFS_DISK_CYLINDERS            0x20000ULL
 #define BLORGFS_DISK_TRACKS_PER_CYLINDER  255ULL
 #define BLORGFS_DISK_SECTORS_PER_TRACK    63ULL
@@ -34,50 +16,9 @@
                                            BLORGFS_DISK_SECTORS_PER_TRACK *   \
                                            BLORGFS_DISK_BYTES_PER_SECTOR)
 
-//
-//  Pushes a new TLS certificate pin (32-byte SHA-256 of the leaf's DER
-//  SubjectPublicKeyInfo -- see BlorgTlsSetPin/BlorgTlsCheckPin in
-//  TlsHandshake.c) without a driver reload. 0x800 is the first function
-//  code in Microsoft's reserved-for-vendor-use range. METHOD_BUFFERED:
-//  fixed 32-byte payload. FILE_WRITE_ACCESS: this changes what the driver
-//  trusts, so it requires the same access an admin-only write would; also
-//  enforced by the FSDO device SDDL (BLORGFS_FSDO_DEVICE_SDDL_STRING in
-//  Driver.h), which grants World no write access. Device type is
-//  FILE_DEVICE_UNKNOWN, not FILE_DEVICE_FILE_SYSTEM: the latter makes the
-//  I/O manager route the request as IRP_MJ_FILE_SYSTEM_CONTROL instead of
-//  the IRP_MJ_DEVICE_CONTROL this is handled under, so it would never reach
-//  DevIoCtrlFsdo at all (see the same note on the statistics IOCTLs in
-//  Statistics.h).
-//
 #define IOCTL_BLORGFS_SET_TLS_PIN \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
-//
-//  IRP_MJ_DEVICE_CONTROL handler for the FSDO: the vendor IOCTLs --
-//  IOCTL_BLORGFS_SET_TLS_PIN to push a new cert pin at runtime, and the
-//  statistics query/reset pair (Statistics.h) the perf harness samples.
-//  Reachable from usermode as \\.\BlorgFS via the symbolic link
-//  DriverEntry publishes.
-//
-//  The statistics query rejects a caller whose BLORGFS_STATISTICS_RESPONSE
-//  does not match this driver's: the counter block is append-only, but a
-//  harness built against a different revision would still read the wrong
-//  fields out of the tail, and silently-wrong performance numbers are
-//  worse than none. Both size and version are checked, since a field
-//  reordering can leave the size identical.
-//
-//  Those two gate fields arrive as *input*, so the query validates
-//  InputBufferLength as well as OutputBufferLength. METHOD_BUFFERED gives
-//  one system buffer sized max(in, out) with only the first
-//  InputBufferLength bytes filled in, so a caller passing an output buffer
-//  and no input -- the natural shape for something named "query", and legal
-//  at the Win32 layer -- would otherwise have its revision decided by
-//  whatever the uninitialized tail of that buffer happened to hold. The
-//  buffer is genuinely large enough either way (OutputBufferLength is
-//  checked first), so this is a determinism fix rather than a bounds one:
-//  a revision that cannot be read is rejected as a bad parameter instead of
-//  being guessed at.
-//
 static NTSTATUS DevIoCtrlFsdo(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     switch (IrpSp->Parameters.DeviceIoControl.IoControlCode)
@@ -143,36 +84,8 @@ static NTSTATUS DevIoCtrlFsdo(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     }
 }
 
-//
-//  IRP_MJ_DEVICE_CONTROL handler for the DDO: answers the MOUNTDEV identity
-//  IOCTLs and the synthetic disk-geometry/device-number/volume-extents
-//  IOCTLs that mount and process/image-activation code paths probe for.
-//  Each device must identify itself with its OWN name for
-//  IOCTL_MOUNTDEV_QUERY_DEVICE_NAME: the mount manager follows B: -> DDO
-//  and asks the DDO who it is, and answering with the VDO's name makes it
-//  resolve the volume to a device that doesn't match, so the volume lookup
-//  fails with "cannot find the file specified".
-//  IOCTL_MOUNTDEV_QUERY_UNIQUE_ID needs only a stable, volume-unique blob
-//  -- a fixed string is fine since BlorgFS exposes exactly one volume (B:).
-//  Suggested link name is B: with UseOnlyIfThereAreNoOtherLinks so the
-//  mount manager leaves any existing B: (fallback symlink or user
-//  assignment) alone rather than fighting over it.
-//  LINK_CREATED/LINK_DELETED notifications require no per-link state, so
-//  they are just acknowledged -- returning an error would make the manager
-//  treat registration as failed. B: presents as a local fixed disk
-//  (FILE_DEVICE_DISK), so apps doing free-space/disk-size checks before
-//  launching probe IOCTL_DISK_GET_DRIVE_GEOMETRY; rejecting it surfaces to
-//  user mode as ERROR_INVALID_FUNCTION and aborts the launch, so a
-//  synthetic-but-self-consistent geometry is reported for a large fixed
-//  disk, generous enough that space checks pass.
-//  IOCTL_STORAGE_GET_DEVICE_NUMBER and IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS
-//  are both issued during process creation as the loader maps the image's
-//  volume to a backing storage device to establish the new process's image
-//  identity; rejecting either makes NtCreateUserProcess fail with
-//  STATUS_INVALID_DEVICE_REQUEST ("Incorrect function") even though every
-//  file operation and the image section succeed, so both report a synthetic
-//  disk number/extent kept consistent with each other.
-//
+// Each device must answer IOCTL_MOUNTDEV_QUERY_DEVICE_NAME with its own name,
+// or the volume lookup fails; refusing the disk IOCTLs fails process creation.
 static NTSTATUS DevIoCtrlDisk(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     ULONG outLength = IrpSp->Parameters.DeviceIoControl.OutputBufferLength;
@@ -326,15 +239,6 @@ static NTSTATUS DevIoCtrlDisk(PDEVICE_OBJECT DeviceObject, PIRP Irp, PIO_STACK_L
     }
 }
 
-//
-//  IRP_MJ_DEVICE_CONTROL dispatch entry: routes to the DDO or FSDO handler
-//  by device type and completes the IRP; the VDO has no IOCTLs of its own
-//  (falls through to STATUS_INVALID_DEVICE_REQUEST). The DDO is the
-//  synthetic "disk" the volume sits on, and during process creation (and
-//  mount-manager registration) the kernel resolves the volume's backing
-//  disk and queries it directly, so the disk answers the identity and
-//  MOUNTDEV IOCTLs alongside the volume.
-//
 NTSTATUS BlorgDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);

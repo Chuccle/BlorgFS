@@ -1,61 +1,5 @@
 ﻿#include "Driver.h"
 
-//
-// IRP_MJ_FILE_SYSTEM_CONTROL dispatch: user FSCTLs (oplock request/
-// acknowledge, ported from fastfat's FatOplockRequest) and volume mount
-// handling.
-//
-
-//
-//  Handles every user FSCTL -- in practice the oplock request/acknowledge
-//  family, adapted from fastfat's FatOplockRequest. A single switch on the
-//  control code routes and validates in one pass: each oplock code states
-//  the node types it is legal on (the legacy codes are file-only; a
-//  directory takes its Read/Read-Handle oplock solely through the unified,
-//  METHOD_BUFFERED FSCTL_REQUEST_OPLOCK), then falls through to the common
-//  handoff. Returns STATUS_PENDING once the IRP has been handed to the
-//  FsRtl oplock package (which then owns it -- held pending a break, or
-//  already completed), telling BlorgFileSystemControl to leave the IRP
-//  alone; validation failures return the error and let the dispatcher
-//  complete the IRP with it.
-//
-//  The handoff takes only the node resource exclusive: the handle behind
-//  this FSCTL keeps RefCount nonzero (so the node cannot be reaped), and
-//  opens and cleanups move the FCB's UncleanCount under this same node
-//  resource, so the count cannot change during the grant. OpenCount only
-//  steers a grant -- FsRtl ignores it on an acknowledge: a shared (Read)
-//  grant is denied by a conflicting byte-range lock (files only), while an
-//  exclusive grant, which only a file can ask for, needs the sole open
-//  handle, which UncleanCount counts as fastfat's does. RefCount would
-//  not do: it drops at close, and Cc keeps a cleaned-up file object open
-//  for its cache map long after the handle is gone.
-//
-//  Every oplock code tests the node for NULL before reading its type, and
-//  that check is load-bearing rather than defensive. BlorgFileSystemControl
-//  routes the FSDO down this same IRP_MN_USER_FS_REQUEST arm as the volume,
-//  and a handle on the control device has no node behind it --
-//  CreateFileSystem reports FILE_OPENED and leaves FsContext NULL. The
-//  oplock FSCTLs are all FILE_ANY_ACCESS, so reaching them needs only the
-//  GENERIC_READ the FSDO's SDDL grants World (BLORGFS_FSDO_DEVICE_SDDL_STRING,
-//  Driver.h); without the check, GET_NODE_TYPE dereferences NULL and any
-//  local caller can bugcheck the machine with one FSCTL. They answer
-//  STATUS_INVALID_DEVICE_REQUEST rather than STATUS_INVALID_PARAMETER: the
-//  request is not malformed, it is aimed at a device that has no such
-//  operation.
-//
-//  FSCTL_FILESYSTEM_GET_STATISTICS(_EX) is handled first and separately: it
-//  is a volume-wide query with no node to validate, so it must not fall
-//  through the FCB/DCB type checks the oplock codes need. Answering it in
-//  the documented FILESYSTEM_STATISTICS shape (Statistics.h) is what makes
-//  `fsutil fsinfo statistics B:` work against this volume rather than
-//  needing a bespoke tool. STATUS_BUFFER_OVERFLOW from the fill is a
-//  success outcome for these FSCTLs, not an error -- callers are expected
-//  to probe with a short buffer and resize -- so the status is returned
-//  as-is alongside the byte count. After FsRtlOplockFsctrl returns, the IRP
-//  belongs to FsRtl (held pending a break, or already completed) and must
-//  not be touched or completed here; the check may have broken conflicting
-//  oplocks, so IsFastIoPossible is refreshed before releasing the lock.
-//
 static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     PCOMMON_CONTEXT node = IrpSp->FileObject->FsContext;
@@ -158,27 +102,6 @@ static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     return STATUS_PENDING;
 }
 
-//
-// Handles IRP_MN_MOUNT_VOLUME: validates the target device is our DDO,
-// creates the volume device object, wires it into the FSDO extension and
-// the mount IRP's VPB (marking it mounted), and releases the DDO
-// reference the I/O manager took for the mount attempt.
-//
-// Ownership is settled by pointer identity against global.DiskDeviceObject,
-// not by reading a magic out of the target's extension. This is the one
-// device object that reaches this driver without having been created by
-// it: once IoRegisterFileSystem has run, the I/O manager offers every
-// arriving volume to every registered file system until one claims it, so
-// a disc or a USB stick going in delivers another driver's storage device
-// here. Its extension is not ours to interpret -- it can be NULL outright
-// (IoCreateDevice with DeviceExtensionSize 0), or shorter than the
-// ULONG64 a magic check reads out of it, and a value that happened to
-// match would make this driver claim a volume it does not back. A pointer
-// comparison dereferences nothing and cannot be imitated. It also stays
-// correct in the window DriverEntry opens between IoRegisterFileSystem
-// and the DDO existing: global.DiskDeviceObject is still NULL there, and
-// the explicit NULL test below keeps a NULL target from matching it.
-//
 static NTSTATUS FsCtrlMountVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     PDEVICE_OBJECT targetDeviceObject = IrpSp->Parameters.MountVolume.DeviceObject;
@@ -214,13 +137,6 @@ static NTSTATUS FsCtrlMountVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     return STATUS_SUCCESS;
 }
 
-//
-// IRP_MJ_FILE_SYSTEM_CONTROL dispatch entry point: for the volume/FSDO
-// devices, routes IRP_MN_USER_FS_REQUEST to FsCtrlUser (oplock
-// requests) and IRP_MN_MOUNT_VOLUME to FsCtrlMountVolume; the disk device
-// has no handling. Leaves the IRP untouched (does not complete it) if the
-// result is STATUS_PENDING, since that means an oplock request now owns it.
-//
 NTSTATUS BlorgFileSystemControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);

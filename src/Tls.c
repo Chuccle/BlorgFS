@@ -4,42 +4,12 @@
 #include "Tls.h"
 #endif
 
-//
-// TLS 1.3 crypto primitives and handshake message construction/parsing:
-// SHA-256/HMAC/HKDF, AES-GCM record encrypt/decrypt, ECDH key exchange,
-// ECDSA verify, DER/SPKI helpers, and ClientHello/ServerHello/Certificate/
-// CertificateVerify message codecs. Compiled unmodified into both the
-// kernel driver and the usermode TlsTest harness (see Tls.h).
-//
-
-//
-// Process-wide algorithm provider handles, opened once by BlorgTlsGlobalInit
-// and shared by every connection. Opening a provider is a name-resolution
-// and refcount round trip that a single TLS 1.3 handshake would otherwise
-// pay about thirty times over -- one per transcript hash, one per
-// HKDF-Expand-Label HMAC, plus the ECDH and ECDSA operations -- all of it
-// on the connection-establishment critical path that a fresh stream walks
-// once per pooled connection it opens. Only AES-GCM is opened
-// BCRYPT_PROV_DISPATCH (its keys are used from the DISPATCH-level record
-// path); the rest are handshake-only and therefore PASSIVE-only. BCrypt
-// algorithm handles are safe to create hashes and keys from concurrently,
-// which is what makes one shared handle per algorithm correct here.
-//
 static BCRYPT_ALG_HANDLE TlsAesGcmProvider = NULL;
 static BCRYPT_ALG_HANDLE TlsSha256Provider = NULL;
 static BCRYPT_ALG_HANDLE TlsHmacSha256Provider = NULL;
 static BCRYPT_ALG_HANDLE TlsEcdhP256Provider = NULL;
 static BCRYPT_ALG_HANDLE TlsEcdsaP256Provider = NULL;
 
-//
-// Yields the shared provider for AlgId when BlorgTlsGlobalInit opened one, in
-// which case *OwnedOut is FALSE and the caller must not close it; falls
-// back to opening a private one the caller does close. The fallback is
-// what keeps the usermode test harnesses working (this file compiles into
-// them unmodified, see Tls.h, and they have no driver load to call
-// BlorgTlsGlobalInit from) -- in the driver the shared handle is always
-// present and nothing is opened per call.
-//
 static NTSTATUS TlsResolveProvider(
     BCRYPT_ALG_HANDLE Shared,
     LPCWSTR AlgId,
@@ -158,7 +128,6 @@ cleanup:
     return status;
 }
 
-// RFC 5869 extract: PRK = HMAC-Hash(salt, IKM), with salt as the HMAC key.
 NTSTATUS BlorgTlsHkdfExtract(
     const UCHAR* TLS_RESTRICT Salt, ULONG SaltLen,
     const UCHAR* TLS_RESTRICT Ikm, ULONG IkmLen,
@@ -167,11 +136,6 @@ NTSTATUS BlorgTlsHkdfExtract(
     return BlorgTlsHmacSha256(Salt, SaltLen, Ikm, IkmLen, Out);
 }
 
-//
-// RFC 5869 expand. scratch holds the previous T (<= TLS_HASH_LEN) + info +
-// a 1-byte counter; 256 bytes is generous headroom for every TLS 1.3 info
-// blob BlorgTlsHkdfExpandLabel builds, not a tight fit.
-//
 NTSTATUS BlorgTlsHkdfExpand(
     const UCHAR* TLS_RESTRICT Prk, ULONG PrkLen,
     const UCHAR* TLS_RESTRICT Info, ULONG InfoLen,
@@ -225,12 +189,6 @@ NTSTATUS BlorgTlsHkdfExpand(
     return STATUS_SUCCESS;
 }
 
-//
-// Builds HkdfLabel = uint16(Length) || opaque8("tls13 " + Label) ||
-// opaque8(Context) and expands it. Label length is counted manually
-// rather than via strlen, keeping this file free of any dependency on
-// which CRT string routines a given build (kernel vs usermode) links.
-//
 NTSTATUS BlorgTlsHkdfExpandLabel(
     const UCHAR* TLS_RESTRICT Secret, ULONG SecretLen,
     const char* TLS_RESTRICT Label,
@@ -280,11 +238,6 @@ NTSTATUS BlorgTlsHkdfExpandLabel(
     return BlorgTlsHkdfExpand(Secret, SecretLen, info, infoLen, Out, Length);
 }
 
-//
-// RFC 8446 5.3: nonce = static_iv XOR (seq_num, left-padded with zeros to
-// iv_length). iv_length is 12 here and seq_num is 64 bits, so only the
-// last 8 bytes of the IV are ever touched -- the first 4 stay as-is.
-//
 static VOID TlsBuildNonce(const UCHAR StaticIv[TLS_IV_LEN], ULONGLONG SeqNum, UCHAR NonceOut[TLS_IV_LEN])
 {
     ULONG i;
@@ -432,27 +385,6 @@ cleanup:
     return status;
 }
 
-//
-// Opens the process-wide algorithm providers every connection shares (see
-// their declarations at the top of this file). Called once at driver load.
-// All-or-nothing: any failure closes whatever was already opened and
-// returns, leaving every handle NULL, so the TlsResolveProvider fallback
-// keeps the crypto working -- just at the old per-call open cost -- rather
-// than leaving a half-initialized set behind. AES-GCM is the only one that
-// needs BCRYPT_PROV_DISPATCH (Socket.c destroys its keys from the WSK
-// close-completion path) and the only one carrying a chaining mode.
-//
-// BCRYPT_PROV_DISPATCH is what makes keys derived from that provider usable
-// at DISPATCH_LEVEL (see BlorgTlsImportKeyHandle) -- required in the real
-// driver, where the record-layer hot path runs there, but usermode CNG
-// rejects it outright (STATUS_INVALID_PARAMETER). The AES-GCM open is
-// retried without the flag on that specific failure, so the usermode test
-// harnesses this file also compiles into (Tls.h) can still exercise
-// BlorgTlsImportKeyHandle: none of them run anything at a real
-// DISPATCH_LEVEL, so a non-DISPATCH-safe handle costs them nothing. In the
-// real driver that retry is never reached -- BCRYPT_PROV_DISPATCH always
-// succeeds there.
-//
 NTSTATUS BlorgTlsGlobalInit(VOID)
 {
     NTSTATUS status = BCryptOpenAlgorithmProvider(
@@ -502,11 +434,6 @@ NTSTATUS BlorgTlsGlobalInit(VOID)
     return STATUS_SUCCESS;
 }
 
-//
-// Closes the process-wide providers opened by BlorgTlsGlobalInit. Also the
-// unwind path for a partially successful BlorgTlsGlobalInit, hence the
-// per-handle NULL checks and the NULLing afterwards.
-//
 VOID BlorgTlsGlobalCleanup(VOID)
 {
     BCRYPT_ALG_HANDLE* providers[] =
@@ -528,11 +455,6 @@ VOID BlorgTlsGlobalCleanup(VOID)
     }
 }
 
-//
-// Wraps a raw AES-GCM key into a BCRYPT_KEY_HANDLE bound to the shared
-// dispatch-safe provider, so the returned handle can be used for
-// encrypt/decrypt from completion routines running at DISPATCH_LEVEL.
-//
 NTSTATUS BlorgTlsImportKeyHandle(const UCHAR Key[TLS_KEY_LEN], BCRYPT_KEY_HANDLE* KeyHandleOut)
 {
     if (!TlsAesGcmProvider)
@@ -592,10 +514,6 @@ NTSTATUS BlorgTlsAeadDecryptKeyed(
         NULL, 0, PlaintextOut, CiphertextLen, &resultLen, 0);
 }
 
-//
-// Generates an ephemeral ECDH P-256 key pair, exporting the public point in
-// uncompressed X9.62 form (0x04 || X || Y) and the raw private scalar.
-//
 NTSTATUS BlorgTlsEcdhGenerateKeyPair(UCHAR PrivateKeyOut[TLS_ECC_COORD_LEN], UCHAR PublicKeyOut[TLS_ECC_PUBKEY_LEN])
 {
     BCRYPT_ALG_HANDLE algHandle = NULL;
@@ -653,14 +571,6 @@ cleanup:
     return status;
 }
 
-//
-// Computes the ECDH P-256 shared secret's X coordinate. The own-key private
-// blob must carry the public point (X, Y) alongside the private scalar (d)
-// because BCrypt's private-key import has no "scalar-only" form. BCrypt
-// returns the X coordinate byte-reversed relative to the big-endian
-// convention used everywhere else in this module and in TLS, so the result
-// is reversed back before returning.
-//
 NTSTATUS BlorgTlsEcdhComputeSharedSecret(
     const UCHAR OwnPrivateKey[TLS_ECC_COORD_LEN],
     const UCHAR OwnPublicKey[TLS_ECC_PUBKEY_LEN],
@@ -809,14 +719,6 @@ cleanup:
     return status;
 }
 
-//
-// Fills in the fixed RFC 5480 SubjectPublicKeyInfo template for id-ecPublicKey
-// + prime256v1 (SEQUENCE(89) { SEQUENCE(19) { OID id-ecPublicKey(9), OID
-// prime256v1(10) }, BIT STRING(66) { 0 unused bits, 0x04||X||Y(65) } }) with
-// the given uncompressed public point. Every field has a fixed, known length
-// -- no ASN.1 variable-length integers appear anywhere in a P-256 SPKI, so
-// this is a template fill-in, not a general encoder.
-//
 NTSTATUS BlorgTlsEncodeP256SubjectPublicKeyInfo(const UCHAR PublicKey[TLS_ECC_PUBKEY_LEN], UCHAR DerOut[TLS_SPKI_DER_LEN])
 {
     static const UCHAR header[] =
@@ -834,13 +736,6 @@ NTSTATUS BlorgTlsEncodeP256SubjectPublicKeyInfo(const UCHAR PublicKey[TLS_ECC_PU
     return STATUS_SUCCESS;
 }
 
-//
-// Validates a DER SubjectPublicKeyInfo against the exact fixed P-256 header
-// and extracts the uncompressed public point. Fails closed on anything that
-// doesn't match this exact shape -- wrong key type, unrecognised OID, or
-// malformed structure all land here rather than being partially parsed --
-// and rejects any point not in uncompressed (0x04-prefixed) form.
-//
 NTSTATUS BlorgTlsDecodeP256SubjectPublicKeyInfo(const UCHAR* Der, ULONG DerLen, UCHAR PublicKeyOut[TLS_ECC_PUBKEY_LEN])
 {
     static const UCHAR expectedHeader[] =
@@ -872,11 +767,6 @@ NTSTATUS BlorgTlsDecodeP256SubjectPublicKeyInfo(const UCHAR* Der, ULONG DerLen, 
     return STATUS_SUCCESS;
 }
 
-//
-// Handshake message construction/parsing (see Tls.h). Wire-format
-// constants are file-local -- callers only ever deal in parsed values or
-// opaque buffers, never these numbers directly.
-//
 #define TLS_EXT_SERVER_NAME          0x0000
 #define TLS_EXT_SUPPORTED_GROUPS     0x000A
 #define TLS_EXT_SIGNATURE_ALGORITHMS 0x000D
@@ -888,23 +778,17 @@ NTSTATUS BlorgTlsDecodeP256SubjectPublicKeyInfo(const UCHAR* Der, ULONG DerLen, 
 #define TLS_SIGALG_ECDSA_SECP256R1_SHA256    0x0403
 #define TLS_VERSION_1_3                     0x0304
 
-// Writes Value as big-endian (network order), matching TLS wire format.
 static VOID TlsPutUint16(UCHAR* Buffer, USHORT Value)
 {
     Buffer[0] = C_CAST(UCHAR, Value >> 8);
     Buffer[1] = C_CAST(UCHAR, Value & 0xFF);
 }
 
-// Reads a big-endian (network order) 16-bit value, matching TLS wire format.
 static USHORT TlsGetUint16(const UCHAR* Buffer)
 {
     return C_CAST(USHORT, (C_CAST(USHORT, Buffer[0]) << 8) | Buffer[1]);
 }
 
-//
-// Writes the low 24 bits of Value as big-endian, matching the 3-byte length
-// fields used throughout TLS handshake message framing.
-//
 static VOID TlsPutUint24(UCHAR* Buffer, ULONG Value)
 {
     Buffer[0] = C_CAST(UCHAR, (Value >> 16) & 0xFF);
@@ -912,15 +796,7 @@ static VOID TlsPutUint24(UCHAR* Buffer, ULONG Value)
     Buffer[2] = C_CAST(UCHAR, Value & 0xFF);
 }
 
-//
-// Builds a ClientHello with a single cipher suite (AES-128-GCM-SHA256),
-// group (secp256r1), and signature algorithm (ecdsa_secp256r1_sha256), plus
-// an optional SNI extension. Every length field is computed from what was
-// actually written, never hand-counted. Unlike every other extension here,
-// supported_versions' version list uses a single-BYTE length prefix (max
-// 254 bytes / 127 versions per RFC 8446 4.2.1), not uint16 -- do not
-// "normalize" it to match the others.
-//
+// supported_versions has a one-byte length, unlike the rest.
 NTSTATUS BlorgTlsBuildClientHello(
     const UCHAR Random[TLS_HANDSHAKE_RANDOM_LEN],
     const UCHAR ClientPublicKey[TLS_ECC_PUBKEY_LEN],
@@ -1034,15 +910,7 @@ NTSTATUS BlorgTlsBuildClientHello(
     return STATUS_SUCCESS;
 }
 
-//
-// Parses a ServerHello, requiring the AES-128-GCM-SHA256 cipher suite and
-// confirming TLS 1.3 + a usable key share via extensions (legacy_version is
-// not authoritative; the supported_versions extension is). Unlike
-// ClientHello, ServerHello's supported_versions and key_share extensions
-// each carry a single value, not a length-prefixed list. Unrecognized
-// extensions are ignored, not an error -- a ServerHello may legitimately
-// include extensions this driver has no need to act on.
-//
+// legacy_version is not authoritative.
 NTSTATUS BlorgTlsParseServerHello(
     const UCHAR* Message, ULONG MessageLen,
     UCHAR ServerRandomOut[TLS_HANDSHAKE_RANDOM_LEN],
@@ -1154,11 +1022,6 @@ NTSTATUS BlorgTlsParseServerHello(
     return STATUS_SUCCESS;
 }
 
-//
-// Parses a Certificate message and returns only the first (leaf) entry's
-// DER bytes. Any further chain certs after the leaf are intentionally
-// ignored -- pinning only needs the leaf's key, not the rest of the chain.
-//
 NTSTATUS BlorgTlsParseCertificateMessage(
     const UCHAR* Message, ULONG MessageLen,
     const UCHAR** LeafCertOut, ULONG* LeafCertLenOut)
@@ -1202,15 +1065,6 @@ NTSTATUS BlorgTlsParseCertificateMessage(
     return STATUS_SUCCESS;
 }
 
-//
-// Reads a DER TLV header at *Data, advancing *Data past the tag+length
-// to point at the value; returns the value's length via *ValueLen.
-// Handles short-form and 1/2-byte long-form lengths -- sufficient for
-// every field in a leaf certificate signed by any well-known CA (none
-// of them are large enough to need a 3+ byte length). Fails closed
-// (returns FALSE) on the indefinite-length form, longer encodings, or
-// running past End.
-//
 static BOOLEAN TlsDerReadTlv(const UCHAR** Data, const UCHAR* End, UCHAR ExpectedTag, ULONG* ValueLen)
 {
     const UCHAR* p = *Data;
@@ -1265,11 +1119,6 @@ static BOOLEAN TlsDerReadTlv(const UCHAR** Data, const UCHAR* End, UCHAR Expecte
     return TRUE;
 }
 
-//
-// Same header parsing as TlsDerReadTlv, but the tag isn't checked (the
-// caller doesn't care what field this is, only how many bytes to skip
-// past it) and *Data lands after the value rather than at its start.
-//
 static BOOLEAN TlsDerSkipTlv(const UCHAR** Data, const UCHAR* End)
 {
     const UCHAR* p = *Data;
@@ -1323,16 +1172,6 @@ static BOOLEAN TlsDerSkipTlv(const UCHAR** Data, const UCHAR* End)
     return TRUE;
 }
 
-//
-// Walks Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm,
-// signatureValue } and tbsCertificate ::= SEQUENCE { version?,
-// serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo,
-// ... } to reach subjectPublicKeyInfo, skipping every other field by length
-// only (their content is never interpreted). Returns the SPKI's full TLV
-// span (tag+length+value), not just its value, since
-// BlorgTlsDecodeP256SubjectPublicKeyInfo expects to see the leading
-// SEQUENCE tag itself.
-//
 NTSTATUS BlorgTlsExtractSpkiFromCertificate(
     const UCHAR* CertDer, ULONG CertDerLen,
     const UCHAR** SpkiOut, ULONG* SpkiLenOut)
@@ -1381,15 +1220,7 @@ NTSTATUS BlorgTlsExtractSpkiFromCertificate(
     return STATUS_SUCCESS;
 }
 
-//
-// Parses a CertificateVerify message (ecdsa_secp256r1_sha256 only) and
-// converts its DER SEQUENCE { INTEGER r, INTEGER s } signature to the raw
-// r || s (32 + 32 bytes) form BCryptVerifySignature expects. DER INTEGERs
-// are variable-length and may carry a leading 0x00 to stay non-negative
-// (P-256's field/order both have their top bit sometimes set); that padding
-// byte is stripped, and a shorter-than-32-byte value (leading zero bytes
-// not encoded in DER) is left-zero-padded back out to 32 the other way.
-//
+// A DER INTEGER may carry a leading zero or drop some.
 NTSTATUS BlorgTlsParseCertificateVerifyMessage(
     const UCHAR* Message, ULONG MessageLen,
     UCHAR RawSignatureOut[64])
@@ -1470,14 +1301,6 @@ NTSTATUS BlorgTlsParseCertificateVerifyMessage(
     return STATUS_SUCCESS;
 }
 
-//
-// Builds the exact byte sequence the server signs for CertificateVerify:
-// 64 spaces, the fixed context string "TLS 1.3, server CertificateVerify"
-// (33 bytes, stored as raw hex rather than an ASCII string literal), a
-// 0x00 separator, then the transcript hash, per RFC 8446 4.4.3. Returns
-// failure if the assembled length doesn't match TLS_CERT_VERIFY_CONTENT_LEN
-// in Tls.h, which would indicate that constant is wrong.
-//
 NTSTATUS BlorgTlsBuildServerCertVerifyContent(const UCHAR TranscriptHash[TLS_HASH_LEN], UCHAR ContentOut[TLS_CERT_VERIFY_CONTENT_LEN])
 {
     static const UCHAR contextString[] =
@@ -1504,11 +1327,7 @@ NTSTATUS BlorgTlsBuildServerCertVerifyContent(const UCHAR TranscriptHash[TLS_HAS
     return (TLS_CERT_VERIFY_CONTENT_LEN == offset) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
-//
-// Compares two buffers without early-exit branching on the result, so
-// comparison time doesn't leak how many leading bytes matched (used for
-// MAC/pin comparisons).
-//
+// No early exit: the time taken must not depend on where they differ.
 BOOLEAN BlorgTlsConstantTimeEqual(const UCHAR* A, const UCHAR* B, ULONG Len)
 {
     UCHAR diff = 0;
@@ -1522,11 +1341,6 @@ BOOLEAN BlorgTlsConstantTimeEqual(const UCHAR* A, const UCHAR* B, ULONG Len)
     return 0 == diff;
 }
 
-//
-// Strips the TLSInnerPlaintext zero-padding and trailing real content-type
-// byte from a decrypted record (RFC 8446 5.2), returning the content type
-// and the length of the content preceding it.
-//
 BOOLEAN BlorgTlsStripInnerPlaintext(const UCHAR* Plaintext, ULONG PlaintextLen, UCHAR* ContentTypeOut, ULONG* ContentLenOut)
 {
     ULONG i = PlaintextLen;
@@ -1546,23 +1360,12 @@ BOOLEAN BlorgTlsStripInnerPlaintext(const UCHAR* Plaintext, ULONG PlaintextLen, 
     return TRUE;
 }
 
-//
-// Zero-initializes a connection's TLS state and sets it to the not-started
-// stage.
-//
 VOID BlorgTlsInitializeConnectionState(PTLS_CONNECTION_STATE State)
 {
     RtlZeroMemory(State, sizeof(TLS_CONNECTION_STATE));
     State->State = TlsHandshakeNotStarted;
 }
 
-//
-// Releases a connection's AEAD key handles, if any, and zeroes the state.
-// BCryptDestroyKey is DISPATCH-safe here because the handle traces back to
-// TlsAesGcmProvider (BlorgTlsGlobalInit), which was opened with
-// BCRYPT_PROV_DISPATCH -- required because Socket.c calls this from the WSK
-// close-completion path, which runs at DISPATCH_LEVEL.
-//
 VOID BlorgTlsDestroyConnectionState(PTLS_CONNECTION_STATE State)
 {
     if (State->WriteKeyHandle)
