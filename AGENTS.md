@@ -511,6 +511,10 @@ live gets its long lifetime.
 later stands.
 A read never turns fast I/O on under an exclusive oplock, which
 `DispatchSchedTest.cpp` proves too.
+It proves as well that fast I/O is never left unquestioned over a lock, that a
+query never mixes two versions of a file, that a replaced file or folder is not
+opened against half of an update nor lost while something in it closes, and that
+no watcher misses a loss of the change feed.
 `StatisticsSchedTest.cpp` proves that a slow fetch is never reported half
 written.
 `NodeTableSchedTest.cpp` proves that no reap runs once the node table is torn
@@ -535,6 +539,8 @@ size:
   ends once. The cryptography is a stand-in.
 - `Registry.c`: no registry reads or writes out of bounds or leaves a setting at
   a value the driver does not accept.
+- `Create.c`: a path let through has no empty name, dot name or slash in it, and
+  only `::$DATA` and a closing backslash are taken off.
 - `Client.c`: a path is respelled only as Windows would take it for the same
   name, whole and in place.
 - `DirCtrl.c`, `FileInfo.c`, `VolumeInfo.c`: a reply ends inside the caller's
@@ -772,9 +778,10 @@ handles another thread closes meanwhile, and one whose first read an oplock
 break parks (`transmit`);
 `Test-BlorgCorrectness.ps1` passes; server errors reach a program as the
 Win32 error it expects (a missing file is `FileNotFound`, a missing
-directory `DirectoryNotFound`, reading past the end returns 0 bytes);
-files the host creates, removes and grows under the mounted volume show up
-on `B:` through the change feed and are reported to a `FileSystemWatcher`
+directory `DirectoryNotFound`, a delete or rename write protected, reading past
+the end returns 0 bytes); a range one handle locks cannot be read through
+another (`locks`); files and folders the host creates, removes, grows and
+replaces under the mounted volume show up on `B:` through the change feed and are reported to a `FileSystemWatcher`
 (`changes`, driven from the host by `change_corpus` in `tools/blorg`); the
 service is still RUNNING. A bugcheck or unexplained reboot anywhere
 fails the run, and the minidumps come back in `diag/dumps`. CI then
@@ -1738,8 +1745,8 @@ remove them; both are in-memory only and both are lost on unload.
 
 | Cache | Answers | Kept for, feed down | Kept for, feed live |
 |---|---|---|---|
-| Path cache | An open's exists/not-found and metadata, without a fileinfo GET | 4 s (`PATH_CACHE_TTL_100NS`) | 5 min (`PATH_CACHE_FEED_TTL_100NS`); a not-found stays 4 s, since the server's watcher can miss a create |
-| Listing cache | A directory query, without a dirinfo GET; an open's not-found from its parent's listing | Fresh 4 s, then served stale 26 s more while one background refetch replaces it | Fresh 5 min, then the same 26 s of stale |
+| Path cache | An open's exists/not-found and metadata, without a fileinfo GET | 4 s (`PATH_CACHE_TTL_100NS`) | 5 min (`PATH_CACHE_FEED_TTL_100NS`), which the server's reset once a minute cuts to about one; a not-found stays 4 s, since the server's watcher can miss a create |
+| Listing cache | A directory query, without a dirinfo GET; an open's not-found from its parent's listing | Fresh 4 s, then served stale 26 s more while one background refetch replaces it | Fresh 5 min, cut to about one by the same reset, then the same 26 s of stale |
 
 A listing is an immutable, reference-counted snapshot. Each handle
 enumerates the one it took on its initial query until it restarts the
@@ -1810,8 +1817,8 @@ its reads fail until it goes.
 
 ### The change feed
 
-server-rs numbers every debounced batch its filesystem watcher reports and
-answers `GET /get_changes?epoch=E&since=G` with what changed after
+server-rs numbers each batch of changes as its filesystem watcher reports it,
+without debouncing, and answers `GET /get_changes?epoch=E&since=G` with what changed after
 generation `G` as a `ChangeBatch` (the `schemas` table), holding the
 request up to 20 s when nothing has. `ChangeFeed.c` follows it: one system
 thread per volume, one poll in flight, started when the volume is created
@@ -1840,14 +1847,34 @@ The feed is live from the first reset the server answers until the first
 poll that fails (a 503 while the server's watcher is down, a 404 from a
 server that predates the feed, a timeout); a failure backs off 1 s doubling
 to 30 s. A reset, or a batch from another server process (`epoch`), flushes
-everything. The 5-minute bound stays because the feed only reports what the
-server's watcher sees. `ChangeFeed=0` under `Parameters` turns the follower
+everything.
+
+**Nothing cached outlives a change by much more than a minute.** The watcher can
+miss changes (a write through a memory mapping, another machine's on a network
+mount), so once a minute the server drops all it has cached and sends every
+client a reset. That is the bound while the feed is live, not the 5-minute
+lifetime, which only decides if the resets stop while polls still succeed.
+Everything read again after a reset costs a request, so a warm benchmark that
+runs past a minute includes some.
+
+**A folder watch ends when changes may have been missed.** A batch from a new
+epoch, which is what the driver sees after a failed poll or a server restart,
+completes every watch with `STATUS_NOTIFY_ENUM_DIR` and nothing in it, and the
+program lists the folder again. FsRtl keeps no sign of that for a handle between
+two watches, so each handle remembers how many losses it had seen (`NotifyLosses`)
+and its next watch says so. The reset once a minute keeps its epoch and ends no
+watch; it would make every Explorer window list its folder every minute. The cost
+is a gap: a loss the server reports by a reset in the same epoch, as when its own
+watcher overflows, looks the same, so the caches are right and the watchers are
+not told.
+
+`ChangeFeed=0` under `Parameters` turns the follower
 off; `PerfHarness stats` reports whether it is live and its polls, failures,
 resets, paths and flushes.
 
 **A resident FCB is refreshed on reopen, not while it is open.** An FCB
 outlives its last handle while the cache manager holds the file's pages. The
-warm open path (`CreateFcbIsCurrent` in `Create.c`) trusts it only while its
+warm open path (`CreateNodeIsCurrent` in `Create.c`) trusts it only while its
 metadata stamp passes the path cache's own rule
 (`BlorgPathCacheTicketCurrent`: no invalidation since, younger than the
 lifetime), or the path cache holds the same size and write time. Otherwise
@@ -1861,9 +1888,18 @@ the one the FCB holds is dropped, and a `no-store` one never counts as current.
 While any handle is open the FCB is left alone, since its readers share one cache,
 and a purge refused by a mapped view or a running image keeps the old copy
 until the next reported change or the cache's lifetime, so opens in between
-do not retry it (`FcbRefreshesDeferred`). Directories' own times are not
-refreshed this way; their listings are cached separately. The guest's
-`changes` check reads `grows.bin` before it grows and again after.
+do not retry it (`FcbRefreshesDeferred`). The guest's `changes` check reads
+`grows.bin` before it grows and again after.
+
+**A folder is checked on reopen too.** A DCB stays while anything in it is open,
+so one the server has deleted could otherwise be opened for as long. It is
+trusted only while the path cache holds a folder of that name with the same write
+time; otherwise the open asks the server, and the folder takes the new time. Where
+the server has a file in place of a folder, or the reverse, the old node and all
+beneath it leave the node table (`BlorgDetachNode`) and live on for their open
+handles only. The one exception is a file that has a handle open: opens of its
+path keep getting it until the last handle closes. The root is never checked, so
+it reports 0 for its times, and mounting does not wait for the server.
 
 **Index a path-keyed table by the top bits of `BlorgHashPath`, never by
 masking `RtlHashUnicodeString` directly.** Its default is x65599, and 65599
@@ -1873,6 +1909,29 @@ buckets: 121 directories of one tree in 19 of them, and a repeat `dir /s`
 refetched two thirds of them from evictions alone. The sandbox shim hashes
 with x65599 so a test sees the real spread
 (`PathCacheListingTest.EveryListingOfADeepTreeStaysCached`).
+
+### Answers that differ from NTFS on purpose
+
+The rest of what was compared with NTFS answers the same.
+
+| Asked | Answer | Why |
+|---|---|---|
+| A name with `:`, `*`, `?`, `"`, `<` or `>` | Looked up on the server, so not found if it is not there | A Linux host can hold such names. NTFS says the name is invalid. Only `::$DATA` is taken as a stream |
+| `.` within a path the kernel receives | `STATUS_OBJECT_NAME_INVALID`, as for `..` | NTFS says the path is not found. Win32 removes both before the driver sees them |
+| A listing | Has no `.` and `..` entries | Programs skip them |
+| Creating a file or a folder, one that exists included | `STATUS_ACCESS_DENIED` | The volume is read-only |
+| An open by file id | `STATUS_NOT_IMPLEMENTED` | Nothing maps an id back to a path |
+| A file's id | A 64-bit hash of its path as the server spells it (`BlorgFileIndex`), in listings and handles alike | Nothing is stored for it. It changes when the file is renamed on the server, and two files can share one by chance |
+| A delete, a rename or delete on close | `STATUS_MEDIA_WRITE_PROTECTED` | The volume is read-only |
+
+A 404 with `x-not-found: folder` is `STATUS_OBJECT_PATH_NOT_FOUND`, and the path
+cache keeps which of the two it was. A 400 is an invalid name. A failure with no
+meaning of its own, a 500 or 503 among them, is `STATUS_UNEXPECTED_NETWORK_ERROR`.
+
+Byte-range locks hold between handles of this volume only; the server is not
+told. While a file has locks its fast I/O is `FastIoIsQuestionable`, so a fast
+read asks first. Every change of `IsFastIoPossible` goes through
+`BlorgUpdateFastIoPossible`, with the node's resource held.
 
 ### Subtree listings
 
