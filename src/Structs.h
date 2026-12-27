@@ -488,7 +488,8 @@ typedef enum _PATH_CACHE_RESULT
 {
     PathCacheMiss = 0,
     PathCacheExists,
-    PathCacheNotFound
+    PathCacheNotFound,
+    PathCacheFolderNotFound
 } PATH_CACHE_RESULT;
 
 VOID BlorgPathCacheInit(VOID);
@@ -499,6 +500,7 @@ PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_EN
 VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result);
 VOID BlorgPathCacheInsertExists(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket);
+VOID BlorgPathCacheInsertFolderNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 
 PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN AllowStale, _Out_opt_ PBOOLEAN Stale, _Out_opt_ PBOOLEAN RefreshOwed, _Inout_opt_ PPATH_CACHE_TICKET Ticket, _Out_writes_bytes_opt_(Dir->Length) PWCH Spelling);
 BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listing, _In_opt_ const PATH_CACHE_TICKET* Ticket);

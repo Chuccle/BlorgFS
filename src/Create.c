@@ -256,6 +256,12 @@ static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* File
             BlorgPathCacheInsertNotFound(&netCtx->Path, &netCtx->Ticket);
             FsRtlExitFileSystem();
         }
+        else if (STATUS_OBJECT_PATH_NOT_FOUND == Status)
+        {
+            FsRtlEnterFileSystem();
+            BlorgPathCacheInsertFolderNotFound(&netCtx->Path, &netCtx->Ticket);
+            FsRtlExitFileSystem();
+        }
 
         ExFreePool(netCtx->Path.Buffer);
         ExFreePool(netCtx);
@@ -538,6 +544,11 @@ static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, PUNICODE_STRI
     if (PathCacheNotFound == cached)
     {
         return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    if (PathCacheFolderNotFound == cached)
+    {
+        return STATUS_OBJECT_PATH_NOT_FOUND;
     }
 
     if (PathCacheExists == cached)

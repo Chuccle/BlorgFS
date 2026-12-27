@@ -181,6 +181,7 @@ typedef struct _HTTP_CONTEXT
     ULONG SubtreeEntries;
 
     BOOLEAN NoStore;
+    BOOLEAN FolderNotFound;
 
     BOOLEAN HasVersion;
     ULONG64 VersionSize;
@@ -311,6 +312,16 @@ static NTSTATUS HttpGetContentLengthFromHeaders(const struct phr_header* Headers
     NTSTATUS result = HttpFindUniqueHeader(Headers, HeaderCount, contentLengthName, sizeof(contentLengthName) - 1, &header);
 
     return NT_SUCCESS(result) ? HttpStrToSize(header->value, header->value_len, ContentLength) : result;
+}
+
+static BOOLEAN HttpSaysFolderNotFound(const struct phr_header* Headers, SIZE_T HeaderCount)
+{
+    static const char notFoundName[] = "x-not-found";
+    static const char folder[] = "folder";
+    const struct phr_header* header;
+
+    return NT_SUCCESS(HttpFindUniqueHeader(Headers, HeaderCount, notFoundName, sizeof(notFoundName) - 1, &header)) &&
+        HttpTokenEquals(header->value, header->value_len, folder, sizeof(folder) - 1);
 }
 
 static BOOLEAN HttpForbidsStoring(const struct phr_header* Headers, SIZE_T HeaderCount)
@@ -1630,13 +1641,13 @@ static VOID HttpOnTlsReceive(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID 
     HttpIssueTlsReceive(ctx);
 }
 
-static NTSTATUS HttpStatusToNtStatus(int StatusCode)
+static NTSTATUS HttpStatusToNtStatus(int StatusCode, BOOLEAN FolderNotFound)
 {
     switch (StatusCode)
     {
         case 404:
         {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+            return FolderNotFound ? STATUS_OBJECT_PATH_NOT_FOUND : STATUS_OBJECT_NAME_NOT_FOUND;
         }
         case 403:
         {
@@ -1685,7 +1696,7 @@ static VOID HttpReadResponse(HTTP_CONTEXT* Ctx)
                 Ctx->Socket = NULL;
             }
 
-            HttpFail(Ctx, HttpStatusToNtStatus(Ctx->StatusCode));
+            HttpFail(Ctx, HttpStatusToNtStatus(Ctx->StatusCode, Ctx->FolderNotFound));
             return;
         }
 
@@ -1855,6 +1866,7 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
     Ctx->BodyEndOffset = bodyEndOffset;
     Ctx->NoStore = (HttpOpDirInfo == Ctx->Operation || HttpOpFileInfo == Ctx->Operation) &&
         HttpForbidsStoring(Ctx->Headers, headerCount);
+    Ctx->FolderNotFound = (404 == Ctx->StatusCode) && HttpSaysFolderNotFound(Ctx->Headers, headerCount);
     Ctx->HasVersion = (HttpOpFileRead == Ctx->Operation) &&
         HttpParseFileVersion(Ctx->Headers, headerCount, &Ctx->VersionSize, &Ctx->VersionTime);
 
