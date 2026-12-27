@@ -479,6 +479,37 @@ TEST_F(HttpClientTest, NotFoundMapsToObjectNameNotFound)
     FreeMdl();
 }
 
+TEST_F(HttpClientTest, EveryRefusalHasAnErrorOfItsOwnKind)
+{
+    static const struct
+    {
+        SANDBOX_STEP Step;
+        NTSTATUS     Expected;
+    } answers[] =
+    {
+        { DELIVER("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"), STATUS_OBJECT_NAME_INVALID },
+        { DELIVER("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"), STATUS_ACCESS_DENIED },
+        { DELIVER("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n"), STATUS_END_OF_FILE },
+        { DELIVER("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"), STATUS_UNEXPECTED_NETWORK_ERROR },
+        { DELIVER("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"), STATUS_UNEXPECTED_NETWORK_ERROR },
+        { DELIVER("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n"), STATUS_UNEXPECTED_NETWORK_ERROR }
+    };
+
+    for (const auto& answer : answers)
+    {
+        SCOPED_TRACE(answer.Expected);
+        SandboxSetPeerScript(&answer.Step, 1);
+
+        unsigned char target[8] = {};
+
+        Read(target, sizeof(target));
+        Drain();
+
+        EXPECT_EQ(answer.Expected, LastRead.Status);
+        FreeMdl();
+    }
+}
+
 TEST_F(HttpClientTest, ACompleteErrorResponseKeepsItsConnection)
 {
     static const SANDBOX_STEP script[] =
