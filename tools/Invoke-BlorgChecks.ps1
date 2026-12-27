@@ -27,9 +27,9 @@
              backend. The gate to run by hand before considering a change
              done.
 
-      Perf   Fast, plus PerfHarness workloads against a mounted BlorgFS
-             volume, compared to a stored baseline by
-             Compare-BlorgMetrics.ps1. Needs the driver loaded and a
+      Perf   PerfHarness workloads against a mounted BlorgFS volume,
+             compared to a stored baseline by Compare-BlorgMetrics.ps1.
+             Builds nothing. Needs PerfHarness built, the driver loaded and a
              backend reachable -- so it runs where the driver runs, which
              in this project usually means inside the VM (deploy it with
              deploy\Deploy-ToVM.ps1 first).
