@@ -1303,13 +1303,115 @@ VOID IoSetTopLevelIrp(PIRP Irp)
     KmSetThreadScratch(0, Irp);
 }
 
+static BOOLEAN FileLockConflicts(PFILE_LOCK FileLock, PFILE_OBJECT FileObject, LONGLONG Start, LONGLONG End, BOOLEAN ForLock)
+{
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(FileLock, sizeof(*FileLock), 0);
+
+    for (ULONG i = 0; i < FileLock->Count; ++i)
+    {
+        if (FileLock->Held[i].Start < End && Start < FileLock->Held[i].End &&
+            FileObject != FileLock->Held[i].Owner &&
+            (FileLock->Held[i].Exclusive || ForLock))
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+static VOID FileLockRemove(PFILE_LOCK FileLock, ULONG Index)
+{
+    FileLock->Held[Index] = FileLock->Held[--FileLock->Count];
+    FileLock->FastIoIsQuestionable = (0 != FileLock->Count);
+}
+
+// Only locks that fail at once: none is kept waiting for another.
+NTSTATUS FsRtlProcessFileLock(PFILE_LOCK FileLock, PIRP Irp, PVOID Context)
+{
+    (void)Context;
+
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    const LONGLONG start = irpSp->Parameters.LockControl.ByteOffset.QuadPart;
+    const LONGLONG end = start + irpSp->Parameters.LockControl.Length->QuadPart;
+    const BOOLEAN exclusive = (BOOLEAN)(0 != (irpSp->Flags & SL_EXCLUSIVE_LOCK));
+    NTSTATUS status = STATUS_RANGE_NOT_LOCKED;
+
+    if (IRP_MN_LOCK == irpSp->MinorFunction)
+    {
+        status = STATUS_LOCK_NOT_GRANTED;
+
+        if (!FileLockConflicts(FileLock, irpSp->FileObject, start, end, exclusive) &&
+            FileLock->Count < RTL_NUMBER_OF(FileLock->Held))
+        {
+            KmSchedNoteFootprint(FileLock, sizeof(*FileLock), 1);
+            FileLock->Held[FileLock->Count].Owner = irpSp->FileObject;
+            FileLock->Held[FileLock->Count].Start = start;
+            FileLock->Held[FileLock->Count].End = end;
+            FileLock->Held[FileLock->Count].Exclusive = exclusive;
+            FileLock->Count++;
+            FileLock->FastIoIsQuestionable = TRUE;
+            status = STATUS_SUCCESS;
+        }
+    }
+    else
+    {
+        KmSchedAtomicYield();
+        KmSchedNoteFootprint(FileLock, sizeof(*FileLock), 1);
+
+        for (ULONG i = 0; i < FileLock->Count; ++i)
+        {
+            if (irpSp->FileObject == FileLock->Held[i].Owner && start == FileLock->Held[i].Start && end == FileLock->Held[i].End)
+            {
+                FileLockRemove(FileLock, i);
+                status = STATUS_SUCCESS;
+                break;
+            }
+        }
+    }
+
+    KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+    Irp->IoStatus.Status = status;
+    Irp->Completed = TRUE;
+    Irp->CompletionCount++;
+
+    return status;
+}
+
+BOOLEAN FsRtlFastUnlockAll(PFILE_LOCK FileLock, PFILE_OBJECT FileObject, PEPROCESS Process, PVOID Context)
+{
+    (void)Process; (void)Context;
+
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(FileLock, sizeof(*FileLock), 1);
+
+    for (ULONG i = FileLock->Count; i > 0; --i)
+    {
+        if (FileObject == FileLock->Held[i - 1].Owner)
+        {
+            FileLockRemove(FileLock, i - 1);
+        }
+    }
+
+    return TRUE;
+}
+
+BOOLEAN FsRtlCheckLockForReadAccess(PFILE_LOCK FileLock, PIRP Irp)
+{
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    const LONGLONG start = irpSp->Parameters.Read.ByteOffset.QuadPart;
+
+    return !FileLockConflicts(FileLock, irpSp->FileObject, start, start + irpSp->Parameters.Read.Length, FALSE);
+}
+
 BOOLEAN FsRtlFastCheckLockForRead(
     PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
     ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId)
 {
-    (void)FileLock; (void)FileOffset; (void)Length;
-    (void)Key; (void)FileObject; (void)ProcessId;
-    return TRUE;
+    (void)Key; (void)ProcessId;
+
+    return !FileLockConflicts(FileLock, FileObject, FileOffset->QuadPart, FileOffset->QuadPart + Length->QuadPart, FALSE);
 }
 
 typedef struct _SHIM_SID

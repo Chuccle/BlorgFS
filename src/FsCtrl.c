@@ -95,8 +95,7 @@ static NTSTATUS FsCtrlUser(PIRP Irp, PIO_STACK_LOCATION IrpSp, PBOOLEAN TakenOve
     const NTSTATUS result = FsRtlOplockFsctrl(&node->Header.Oplock, Irp, oplockCount);
     *TakenOver = TRUE;
 
-    node->Header.IsFastIoPossible =
-        FsRtlOplockIsFastIoPossible(&node->Header.Oplock) ? FastIoIsPossible : FastIoIsNotPossible;
+    BlorgUpdateFastIoPossible(node);
 
     ExReleaseResourceLite(node->Header.Resource);
 

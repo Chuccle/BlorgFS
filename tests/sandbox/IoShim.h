@@ -76,6 +76,12 @@ extern "C" {
 #ifndef STATUS_FILE_LOCK_CONFLICT
 #define STATUS_FILE_LOCK_CONFLICT        ((NTSTATUS)0xC0000054L)
 #endif
+#ifndef STATUS_LOCK_NOT_GRANTED
+#define STATUS_LOCK_NOT_GRANTED          ((NTSTATUS)0xC0000055L)
+#endif
+#ifndef STATUS_RANGE_NOT_LOCKED
+#define STATUS_RANGE_NOT_LOCKED          ((NTSTATUS)0xC000007EL)
+#endif
 #ifndef STATUS_NOT_A_DIRECTORY
 #define STATUS_NOT_A_DIRECTORY           ((NTSTATUS)0xC0000103L)
 #endif
@@ -110,6 +116,7 @@ extern "C" {
 #define IRP_MJ_DIRECTORY_CONTROL        0x0c
 #define IRP_MJ_FILE_SYSTEM_CONTROL      0x0d
 #define IRP_MJ_DEVICE_CONTROL           0x0e
+#define IRP_MJ_LOCK_CONTROL             0x11
 #define IRP_MJ_CLEANUP                  0x12
 #define IRP_MJ_QUERY_SECURITY           0x14
 
@@ -118,6 +125,8 @@ extern "C" {
 #define IRP_MN_USER_FS_REQUEST          0x00
 #define IRP_MN_MOUNT_VOLUME             0x01
 #define IRP_MN_DPC                      0x01
+#define IRP_MN_LOCK                     0x01
+#define IRP_MN_UNLOCK_SINGLE            0x02
 
 #define IO_NO_INCREMENT                 0
 #define IO_DISK_INCREMENT               1
@@ -128,6 +137,7 @@ extern "C" {
 #define SL_RETURN_SINGLE_ENTRY          0x02
 #define SL_INDEX_SPECIFIED              0x04
 #define SL_WATCH_TREE                   0x01
+#define SL_EXCLUSIVE_LOCK               0x02
 
 #define FILE_OPENED                     0x00000001
 
@@ -261,7 +271,7 @@ struct _IO_STACK_LOCATION
 
         struct
         {
-            PVOID Length;
+            PLARGE_INTEGER Length;
             ULONG Key;
             LARGE_INTEGER ByteOffset;
         } LockControl;

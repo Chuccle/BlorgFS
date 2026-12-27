@@ -2,6 +2,7 @@
 
 NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject);
 NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp);
+NTSTATUS BlorgVolumeLockControl(PIRP Irp, PIO_STACK_LOCATION IrpSp, PBOOLEAN TakenOver);
 NTSTATUS BlorgFspRead(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 
 static VOID FspCompleteRequest(PIRP Irp, NTSTATUS Status, CCHAR PriorityBoost)
@@ -19,6 +20,7 @@ VOID BlorgFspDispatch(PIRP Irp)
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     PIRP outerIrp = IoGetTopLevelIrp();
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
+    BOOLEAN takenOver = FALSE;
 
     BLORGFS_PRINT("BlorgFspDispatch: Irp = %p\n", Irp);
 
@@ -53,13 +55,18 @@ VOID BlorgFspDispatch(PIRP Irp)
             result = BlorgVolumeDirectoryControl(Irp, irpSp);
             break;
         }
+        case IRP_MJ_LOCK_CONTROL:
+        {
+            result = BlorgVolumeLockControl(Irp, irpSp, &takenOver);
+            break;
+        }
         default:
         {
             break;
         }
     }
 
-    if (STATUS_PENDING != result)
+    if (STATUS_PENDING != result && !takenOver)
     {
         FspCompleteRequest(Irp, result, IO_DISK_INCREMENT);
     }

@@ -1170,7 +1170,6 @@ static NTSTATUS ReadCached(PIRP Irp, PIO_STACK_LOCATION IrpSp, PFCB Fcb, ULONG L
     return result;
 }
 
-// Under the resource, or an answer from before a grant could overwrite it.
 static VOID ReadAllowFastIo(PFCB Fcb)
 {
     if (FastIoIsPossible == Fcb->Header.IsFastIoPossible ||
@@ -1180,11 +1179,7 @@ static VOID ReadAllowFastIo(PFCB Fcb)
         return;
     }
 
-    if (FsRtlOplockIsFastIoPossible(&Fcb->Header.Oplock))
-    {
-        Fcb->Header.IsFastIoPossible = FastIoIsPossible;
-    }
-
+    BlorgUpdateFastIoPossible(C_CAST(PCOMMON_CONTEXT, Fcb));
     ExReleaseResourceLite(Fcb->Header.Resource);
 }
 

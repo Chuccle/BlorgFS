@@ -149,6 +149,7 @@
     <ClCompile Include="..\third_party\flatcc\src\runtime\verifier.c" />
     <ClCompile Include="FlushBuffers.c" />
     <ClCompile Include="FsCtrl.c" />
+    <ClCompile Include="LockCtrl.c" />
     <ClCompile Include="Socket.c" />
     <ClCompile Include="Tls.c" />
     <ClCompile Include="TlsRecord.c" />

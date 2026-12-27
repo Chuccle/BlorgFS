@@ -32,7 +32,20 @@ typedef enum _FAST_IO_POSSIBLE
 
 typedef struct _OPLOCK { PVOID Opaque[4]; } OPLOCK, * POPLOCK;
 
-typedef struct _FILE_LOCK { PVOID Opaque[8]; } FILE_LOCK, * PFILE_LOCK;
+typedef struct _FILE_LOCK
+{
+    BOOLEAN FastIoIsQuestionable;
+    ULONG   Count;
+    struct
+    {
+        PFILE_OBJECT Owner;
+        LONGLONG     Start;
+        LONGLONG     End;
+        BOOLEAN      Exclusive;
+    } Held[2];
+} FILE_LOCK, * PFILE_LOCK;
+
+#define FsRtlAreThereCurrentFileLocks(FL) ((FL)->FastIoIsQuestionable)
 
 typedef struct _SHARE_ACCESS
 {
@@ -83,6 +96,10 @@ BOOLEAN ShimOplockGranted(VOID);
 VOID ShimBreakGrantedOplock(VOID);
 
 BOOLEAN FsRtlCheckLockForOplockRequest(PFILE_LOCK FileLock, PLARGE_INTEGER AllocationSize);
+
+NTSTATUS FsRtlProcessFileLock(PFILE_LOCK FileLock, PIRP Irp, PVOID Context);
+BOOLEAN FsRtlCheckLockForReadAccess(PFILE_LOCK FileLock, PIRP Irp);
+BOOLEAN FsRtlFastUnlockAll(PFILE_LOCK FileLock, PFILE_OBJECT FileObject, PEPROCESS Process, PVOID Context);
 
 BOOLEAN FsRtlFastCheckLockForRead(
     PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
