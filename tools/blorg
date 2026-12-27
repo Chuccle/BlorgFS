@@ -78,14 +78,9 @@ have() { command -v "$1" >/dev/null 2>&1; }
 hdr()  { echo; echo "==> $*"; }
 
 # --------------------------------------------------------------- package
-#
-# pins | server | package: the combined BlorgFS + server-rs package. The one
-# recipe: build.yml runs these commands, and a package built by hand is
-# built the same way.
 
 SERVER_TARGETS=(linux-x64:x86_64-unknown-linux-musl:server-rs windows-x64:x86_64-pc-windows-gnu:server-rs.exe)
 
-# Gitlink of PATH in REPO's index (mode 160000), or fail.
 gitlink() {
     local line
     line="$(git -C "$1" ls-files -s -- "$2")" || return 1
@@ -93,10 +88,6 @@ gitlink() {
     awk '{print $2}' <<<"$line"
 }
 
-# blorg pins: the driver's schemas pin must equal the schemas pin inside
-# the pinned server-rs commit, or the two sides compile different schemas
-# and only a mounted volume shows it. Reads the index, not the working tree,
-# so it answers for what is committed. Prints "server_rs schemas".
 cmd_pins() {
     local srv="$REPO/third_party/server-rs" server_pin driver_schemas server_schemas
     [[ -e "$srv/.git" ]] || die "third_party/server-rs is not checked out (git submodule update --init third_party/server-rs)"
@@ -114,9 +105,6 @@ cmd_pins() {
     echo "$server_pin $driver_schemas"
 }
 
-# flatc built from server-rs's own buildtools/flatbuffers submodule: its
-# build.rs runs flatc, and the generated code must match its flatbuffers
-# crate. Cached by submodule commit. Prints the directory holding flatc.
 server_flatc() {
     local srv="$1" rev dir
     rev="$(git -C "$srv" rev-parse HEAD:buildtools/flatbuffers 2>/dev/null)" || die "no buildtools/flatbuffers in $srv"
@@ -133,13 +121,6 @@ server_flatc() {
     echo "$dir"
 }
 
-# blorg server [--out DIR] [linux-x64|windows-x64 ...]: cross-builds the
-# pinned server-rs (cargo build --release --locked, default features) into
-# DIR/<platform>/. Default: both platforms into out/server.
-#
-# A clean server-rs checkout's binaries are kept in the cache, keyed by its
-# commit, the target and the compiler, so an unchanged pin is a copy rather
-# than a build. A checkout with local changes is always built.
 cmd_server() {
     local out="$OUT/server" want=() srv flatc="" t plat triple bin rev="" key
     while (( $# )); do
@@ -173,8 +154,7 @@ cmd_server() {
     note "servers in $out"
 }
 
-# The driver build file NAME from the first of DIRS that has it, any case:
-# Inf2Cat writes blorgfs.cat, and the package may be assembled on Linux.
+# Any case: Inf2Cat writes blorgfs.cat.
 find_build_file() {
     local name="$1" d hit; shift
     for d in "$@"; do
@@ -185,13 +165,6 @@ find_build_file() {
     return 1
 }
 
-# blorg package --driver DIR [--servers DIR] [--out DIR] [--release]
-#   --driver   the driver build output, x64\Release as msbuild left it
-#              (BlorgFS.sys/.cer there, the staged INF/catalog in BlorgFS\)
-#   --servers  blorg server's output (default out/server)
-#   --release  use VERSION as is (a tagged release); otherwise the version
-#              carries both commits, e.g. 0.1.0+g417fc40.s2fa2955
-# Prints the version. Layout: manifest.json, driver/, server/<platform>/.
 cmd_package() {
     local driver="" servers="$OUT/server" out="$OUT/package" release=0
     while (( $# )); do
@@ -270,37 +243,11 @@ PY
     echo "$version"
 }
 
-# ----------------------------------------------------------------- guest
-#
-# The one interface to the Windows test guest on a KVM/QEMU host, for CI
-# and for a person at a shell on the host alike.
-#
-# Settings. Everything is overridable from the environment, so CI, a cloud
-# host and a developer's Linux box all drive the same guest the same way:
-#
-#   GUEST_HOME      state root (image + current run)
-#   GUEST_IMAGE_DIR golden image and its key (default: $GUEST_HOME/image)
-#   GUEST_RUN_DIR   the running guest's disk, sockets and logs
-#                   (default: $GUEST_HOME/run)
-#   GUEST_GOLDEN    base image every run starts from
-#                   (default: $GUEST_IMAGE_DIR/golden.qcow2)
-#   GUEST_KEY       SSH key the image trusts (default: next to the image)
-#   GUEST_CPUS      vCPUs              (default: min(nproc, 4))
-#   GUEST_MEM_MB    RAM in MiB         (default: 4096)
-#   GUEST_SSH_PORT  host port forwarded to the guest's sshd (default: 2222)
-#   GUEST_TAP       host tap device the guest's backend NIC is plugged into
-#                   (default: blorg0, created by blorg guest host-setup)
-#   GUEST_ALLOW_TCG set to 1 to run without KVM -- works, but Windows is
-#                   unusably slow under pure emulation; meant for smoke
-#                   tests of the tooling itself, never for a real run.
-
 GUEST_HOME="${GUEST_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/blorgfs-guest}"
 GUEST_IMAGE_DIR="${GUEST_IMAGE_DIR:-$GUEST_HOME/image}"
 GUEST_RUN_DIR="${GUEST_RUN_DIR:-$GUEST_HOME/run}"
 GUEST_SSH_PORT="${GUEST_SSH_PORT:-2222}"
 GUEST_TAP="${GUEST_TAP:-blorg0}"
-# The backend link: the host's end of the tap, and the guest's, which
-# guest_up assigns to the NIC with this MAC.
 GUEST_TAP_HOST_IP=10.0.3.1
 GUEST_TAP_GUEST_IP=10.0.3.2
 GUEST_TAP_MAC=52:54:00:b1:0f:02
@@ -312,8 +259,6 @@ fi
 
 GUEST_GOLDEN="${GUEST_GOLDEN:-$GUEST_IMAGE_DIR/golden.qcow2}"
 GUEST_KEY="${GUEST_KEY:-$GUEST_IMAGE_DIR/id_ed25519}"
-# The files of one running guest, under GUEST_RUN_DIR; called again by
-# whatever points GUEST_RUN_DIR somewhere else (the image build).
 guest_paths() {
     GUEST_DISK="$GUEST_RUN_DIR/disk.qcow2"
     GUEST_PIDFILE="$GUEST_RUN_DIR/qemu.pid"
@@ -335,26 +280,12 @@ guest_accel() {
     fi
 }
 
-# Prints the QEMU argument list, one per line, for a guest booting from
-# $1 (a qcow2). Extra arguments (CD-ROMs for the image build) follow.
-#
-# Device choices are deliberate:
-#   - SeaBIOS (QEMU's default firmware): no Secure Boot, so test signing
-#     can be switched on at all.
-#   - q35's built-in AHCI + ide-hd and e1000e: both have inbox Windows
-#     drivers. discard=unmap lets the guest's TRIM shrink the qcow2.
-#   - virtio-serial port named org.qemu.guest_agent.0: the QEMU guest
-#     agent's channel, a fallback way in when the guest network is down.
-#   - user-mode networking with only sshd forwarded, and only on loopback:
-#     nothing outside this host can reach the guest.
-#   - std VGA, so QMP screendump can show a bugcheck screen.
+# SeaBIOS: Secure Boot would keep test signing from being switched on.
 guest_qemu_args() {
     local disk="$1"; shift
     local accel cpu
     accel="$(guest_accel)"
     if [[ "$accel" == "kvm" ]]; then
-        # Hyper-V enlightenments: a large win for Windows under KVM and
-        # invisible to the driver under test.
         cpu="host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time"
     else
         cpu="max"
@@ -426,10 +357,6 @@ guest_wait() {
     die "SSH did not answer within ${timeout}s"
 }
 
-# What a guest that stopped answering is doing, written to the log so it can
-# be read wherever the log can (CI artifacts may not be): the VM's run state,
-# whether Windows' guest agent still answers, the serial tail, and the screen
-# as a base64 PNG (a bugcheck screen names its stop code).
 guest_report() {
     local png="$GUEST_RUN_DIR/screen-unanswered.png"
     echo "blorg: VM state: $(guest_qmp query-status 2>&1 | tr -d '\n')"
@@ -448,8 +375,6 @@ guest_up() {
     mkdir -p "$GUEST_RUN_DIR"
     if (( fresh )) || [[ ! -f "$GUEST_DISK" ]]; then
         rm -f "$GUEST_DISK"
-        # A thin overlay: the golden image is never written, so every fresh
-        # run starts from exactly the same disk.
         qemu-img create -q -f qcow2 -F qcow2 -b "$GUEST_GOLDEN" "$GUEST_DISK"
     fi
     rm -f "$GUEST_QMP" "$GUEST_QGA" "$GUEST_PIDFILE"
@@ -471,15 +396,6 @@ guest_up() {
     note "up"
 }
 
-# The backend NIC: a second e1000e on the host's tap device, plugged in only
-# when host-setup has created it. User networking (net0) proxies every TCP
-# connection through sockets in QEMU's own event loop, with its own buffers:
-# under four concurrent streams it held a fetch's first byte back ~227 ms and
-# left fresh connects averaging ~1 s, so it is kept for sshd alone. On the
-# tap the driver's traffic is ordinary routed packets the host kernel queues,
-# which tc can shape like a real link. Passed to QEMU by guest_up rather than
-# from guest_qemu_args, so the golden image (keyed on that function) is not
-# rebuilt for it.
 guest_has_tap() { ip link show "$GUEST_TAP" >/dev/null 2>&1; }
 
 guest_tap_args() {
@@ -488,15 +404,10 @@ guest_tap_args() {
         -device "e1000e,netdev=net1,mac=$GUEST_TAP_MAC"
 }
 
-# Windows offers the tap NIC to DHCP, which nothing answers, so it gets a
-# static address. The overlay disk is new on every fresh boot, so this runs on
-# every guest_up; on an existing disk the address is already there.
 guest_tap_address() {
     ssh_guest "\$a = \$null; for (\$i = 0; \$i -lt 30 -and -not \$a; \$i++) { \$a = Get-NetAdapter | Where-Object MacAddress -eq '${GUEST_TAP_MAC//:/-}'; if (-not \$a) { Start-Sleep 1 } }; if (-not \$a) { exit 1 }; if (-not (Get-NetIPAddress -InterfaceIndex \$a.ifIndex -IPAddress $GUEST_TAP_GUEST_IP -ErrorAction SilentlyContinue)) { Set-NetIPInterface -InterfaceIndex \$a.ifIndex -Dhcp Disabled; New-NetIPAddress -InterfaceIndex \$a.ifIndex -IPAddress $GUEST_TAP_GUEST_IP -PrefixLength 24 | Out-Null }; exit 0" >/dev/null
 }
 
-# Where the guest reaches services on this host: the tap when there is one,
-# otherwise user networking's alias for the host.
 guest_backend_host() {
     if guest_has_tap; then echo "$GUEST_TAP_HOST_IP"; else echo "10.0.2.2"; fi
 }
@@ -530,8 +441,8 @@ guest_reboot() {
     local timeout="${1:-900}" before after start=$SECONDS
     before="$(guest_boot_id)"
     ssh_guest 'Restart-Computer -Force' >/dev/null 2>&1 || true
-    # Wait for the boot id to change, not merely for SSH to answer: sshd
-    # can still accept a connection in the seconds before shutdown begins.
+    # Not only an answer over SSH: sshd still accepts connections before the
+    # shutdown begins.
     while (( SECONDS - start < timeout )); do
         sleep 10
         after="$(guest_boot_id 2>/dev/null || true)"
@@ -552,15 +463,9 @@ guest_ps() {
     scp_guest "$script" "Administrator@127.0.0.1:$GUEST_STAGE/$name"
     local quoted=() a
     for a in "$@"; do quoted+=("'${a//\'/\'\'}'"); done
-    # A child powershell so the script's own `exit N` becomes ssh's exit code.
     ssh_guest "powershell -NoProfile -ExecutionPolicy Bypass -File '$GUEST_STAGE/$name' ${quoted[*]:-}; exit \$LASTEXITCODE"
 }
 
-# What the QEMU process is doing on the host, which tells a main loop spinning
-# (CPU climbing, threads running) from one parked in a lock or in I/O (CPU
-# flat, threads in D or futex wait). Two samples a second apart give the CPU
-# delta; per-thread state and kernel wait channel say where each is parked.
-# Written to the log because CI artifacts may not be readable.
 guest_qemu_process_report() {
     local pid
     pid="$(cat "$GUEST_PIDFILE" 2>/dev/null)" || { echo "blorg: no qemu pidfile"; return 0; }
@@ -581,13 +486,6 @@ guest_qemu_process_report() {
     tail -n 20 "$GUEST_QEMU_LOG" 2>/dev/null
 }
 
-# Everything the host can say about a guest that went wrong, in one text
-# file (or stdout): each section is its own best-effort command, so a dead
-# QEMU or a stuck monitor costs that section and nothing else. The monitor
-# queries run under a short timeout; a monitor that does not answer is a
-# finding, and the process report beside it says whether QEMU was spinning
-# or parked. dmesg is where KVM faults, the OOM killer and I/O errors on the
-# runner's disk would show.
 guest_host_report() {
     local out="${1:-/dev/stdout}"
     (
@@ -623,9 +521,6 @@ guest_host_report() {
     return 0
 }
 
-# What the hypervisor says about itself, for a snapshot command that hung.
-# Short timeout: a monitor stuck in loadvm answers nothing, and that silence
-# is itself the finding.
 guest_snapshot_diagnose() {
     note "snapshot command failed; host report follows"
     guest_host_report >&2
@@ -634,11 +529,6 @@ guest_snapshot_diagnose() {
     fi
 }
 
-# savevm/loadvm with a bounded wait (GUEST_SNAPSHOT_TIMEOUT, default 180 s;
-# savevm took 1 s and loadvm 10 min in the run that hung). A second attempt
-# is made only when the monitor still answered "info status" after the
-# first: loadvm is synchronous in QEMU's main loop, so a hung one cannot be
-# retried through the same monitor and a retry would only wait again.
 guest_snapshot_cmd() {
     local verb="$1" name="$2" attempt
     for attempt in 1 2; do
@@ -664,9 +554,6 @@ guest_revert() {
     note "reverted to '$name'"
 }
 
-# Prepares a Debian/Ubuntu machine to host the guest: QEMU, the image-build
-# tools, and /dev/kvm for the current user. GitHub's ubuntu runners expose
-# KVM; on a cloud VM pick a size with nested virtualization.
 guest_host_setup() {
     sudo apt-get update -qq
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
@@ -678,16 +565,12 @@ guest_host_setup() {
         return 1
     fi
 
-    # GitHub's runners ship /dev/kvm root-only. A udev rule (rather than a
-    # one-off chmod) keeps it usable if the device node is recreated.
     echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
         | sudo tee /etc/udev/rules.d/99-blorgfs-kvm.rules >/dev/null
     sudo udevadm control --reload-rules
     sudo udevadm trigger --name-match=kvm
     sudo chmod 0666 /dev/kvm
 
-    # The guest's backend link (see guest_has_tap), owned by this user so
-    # QEMU opens it unprivileged. A host reboot removes it; run this again.
     if ! guest_has_tap; then
         sudo ip tuntap add dev "$GUEST_TAP" mode tap user "$(id -un)"
     fi
@@ -697,13 +580,8 @@ guest_host_setup() {
     echo "blorg: ready ($(qemu-system-x86_64 --version | head -n1))"
 }
 
-# blorg guest run [--out DIR] SCRIPT: runs SCRIPT (bash, with `blorg` on
-# PATH and $SESSION_OUT for files to keep) against the live guest -- the one
-# a `blorg guest test --keep` left up, or a fresh one. Commands are echoed
-# (bash -x) into DIR/session/transcript.txt. Exits with the script's code.
 guest_run() { guest_session session "$@"; }
 
-# guest_session NAME [--out DIR] SCRIPT: guest run, into DIR/NAME.
 guest_session() (
     set +e -uo pipefail
     local name="$1" out="$PWD/guest-results" script rc bindir
@@ -742,9 +620,6 @@ guest_session() (
     exit "$rc"
 )
 
-# blorg guest selftest [--out DIR]: every way of acting in the guest, once,
-# against a guest a test run left up (package installed, B: mounted).
-# Transcript and files in DIR/selftest/.
 guest_selftest() {
     local script
     script="$(mktemp)"
@@ -824,52 +699,6 @@ cmd_guest() {
     esac
 }
 
-# ----------------------------------------------------------- guest image
-#
-# Builds the golden Windows image the BlorgFS test guest boots from.
-#
-# Unattended end to end: Windows Setup runs from the install ISO with
-# autounattend.xml from a generated config ISO, Invoke-BlorgGuest.ps1
-# -Step Image does the guest-side configuration and powers off, then this
-# script boots the result once to prove SSH and test signing work before
-# publishing it.
-#
-#   blorg guest image [--iso PATH|URL] [--virtio-iso PATH|URL]
-#                     [--image-index N]
-#
-# Defaults build Windows Server 2025 Standard (Server Core) from Microsoft's
-# public 180-day evaluation ISO: build 26100, the oldest Windows the driver
-# loads on (src/BlorgFS.vcxproj targets NTDDI 0x0A000010, 24H2; on 2022 it
-# fails to start with "procedure not found"). Server Core because a
-# filesystem driver test needs no desktop, and the image is a fraction of
-# the size to build, cache and boot. The evaluation clock starts when the
-# image is built, so CI keys its image cache by quarter and rebuilds well
-# inside 180 days.
-#
-# Environment (all optional):
-#   WINDOWS_ISO_URL      install ISO (default: Server 2025 evaluation, en-US)
-#   WINDOWS_IMAGE_INDEX  index in install.wim (default 1: Standard Core)
-#   VIRTIO_ISO_URL       virtio-win ISO, for the QEMU guest agent; set to
-#                        "none" to skip the agent
-#   OPENSSH_ZIP_URL      Win32-OpenSSH release zip
-#   *_SHA256             the pin for each of the three (below)
-#   BUILD_TIMEOUT_MIN    give up on Windows Setup after this (default 45)
-#   STALL_MIN            give up sooner if the guest's screen has not
-#                        changed for this long (default 20): it is stuck
-# plus the GUEST_* settings above.
-#
-# Every input is pinned by SHA-256, so the same recipe always builds from
-# the same bytes and a moved download fails the build instead of silently
-# changing the guest. Overriding a URL means overriding its pin too; an
-# empty pin (VAR=) uses the input unchecked and prints its hash.
-#
-# Output: $GUEST_IMAGE_DIR/golden.qcow2 and the SSH key it trusts,
-# $GUEST_IMAGE_DIR/id_ed25519.
-
-# blorg guest image-key: a hash of everything the image is built from (this
-# recipe, the machine it installs on, the answer file and
-# Invoke-BlorgGuest.ps1's Image step), and nothing else, so changing how
-# tests run never forces a rebuild.
 guest_image_key() {
     {
         declare -f guest_image guest_qemu_args
@@ -910,16 +739,12 @@ guest_image() (
     DOWNLOADS="$GUEST_HOME/downloads"
     mkdir -p "$WORK" "$DOWNLOADS"
 
-    # Local path or URL -> local path, checked against its pin. URLs are cached
-    # under downloads/ so a retried build does not fetch a 5 GB ISO twice.
     fetch() {
         local src="$1" name="$2" pin="$3" path="$1" from="$1"
         if [[ ! -f "$src" ]]; then
             path="$DOWNLOADS/$name"
             if [[ ! -s "$path" ]]; then
                 note "downloading $name"
-                # A stalled transfer (under 100 KB/s for a minute) fails and is
-                # retried rather than hanging the build.
                 from="$(curl -fL --retry 4 --retry-delay 5 --speed-limit 102400 --speed-time 60 \
                         -o "$path.part" -w '%{url_effective}' "$src")"
                 mv "$path.part" "$path"
@@ -944,12 +769,8 @@ guest_image() (
     fi
     openssh_zip="$(fetch "$OPENSSH_ZIP_URL" OpenSSH-Win64.zip "$OPENSSH_ZIP_SHA256")"
 
-    # A fresh key and password per image. Both only ever reach a guest that
-    # listens on this host's loopback, but there is no reason to share them
-    # between images either.
     rm -f "$WORK/id_ed25519" "$WORK/id_ed25519.pub"
     ssh-keygen -q -t ed25519 -N '' -C blorgfs-guest -f "$WORK/id_ed25519"
-    # Base64 plus a fixed tail: always meets Windows' complexity rule.
     password="$(openssl rand -base64 18 | tr -d '\n')Aa1!"
 
     cfg="$WORK/config"
@@ -958,8 +779,7 @@ guest_image() (
     xml="${xml//@ADMIN_PASSWORD@/$password}"
     xml="${xml//@IMAGE_INDEX@/$WINDOWS_IMAGE_INDEX}"
     printf '%s\n' "$xml" > "$cfg/autounattend.xml"
-    # Setup silently ignores an answer file that is not well-formed XML and
-    # waits at its language screen, which only shows up as a timeout.
+    # Setup ignores a malformed answer file and waits at its language screen.
     python3 -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1])' "$cfg/autounattend.xml" \
         || die "autounattend.xml is not well-formed XML"
     cp "$REPO/tools/guest/Invoke-BlorgGuest.ps1" "$cfg/"
@@ -971,8 +791,6 @@ guest_image() (
     rm -f "$disk"
     qemu-img create -q -f qcow2 "$disk" 64G
 
-    # Install pass. Same machine as a test run, plus the install and config
-    # CDs and, when there is one, the virtio-win CD.
     GUEST_RUN_DIR="$WORK/install"
     guest_paths
     mkdir -p "$GUEST_RUN_DIR/screens"
@@ -991,13 +809,7 @@ guest_image() (
     qemu-system-x86_64 "${args[@]}" -daemonize -pidfile "$GUEST_PIDFILE" >"$GUEST_QEMU_LOG" 2>&1 \
         || die "QEMU failed to start: $(cat "$GUEST_QEMU_LOG")"
 
-    # Windows Setup reboots several times on its own; the run is over when
-    # Invoke-BlorgGuest.ps1 -Step Image powers off and QEMU exits. A screenshot
-    # every two minutes shows where a build that hangs stopped (a setup dialog,
-    # a missing driver), so keep them -- CI uploads the directory on failure.
     note "installing Windows (timeout ${BUILD_TIMEOUT_MIN} min, or ${STALL_MIN} min on one screen); screenshots in $GUEST_RUN_DIR/screens"
-    # Why an install was abandoned, as a check annotation: readable through the
-    # API from places where the log and the screenshots are not.
     install_failed() {
         local why="$1" tail_serial agent_log
         guest_qmp screendump "{\"filename\": \"$GUEST_RUN_DIR/screens/failed.png\", \"format\": \"png\"}" >/dev/null 2>&1 || true
@@ -1025,9 +837,6 @@ serial: ${tail_serial:-empty}"
         if (( (SECONDS - start) / 120 >= shot )); then
             png="$GUEST_RUN_DIR/screens/$(printf %03d "$shot").png"
             guest_qmp screendump "{\"filename\": \"$png\", \"format\": \"png\"}" >/dev/null 2>&1 || true
-            # Also into the log, base64, whenever the screen changed: a log is
-            # readable from places an artifact download is not (behind an
-            # egress proxy), and a stuck install is diagnosed by its screen.
             if [[ -s "$png" ]]; then
                 sum="$(sha256sum "$png" | cut -c1-16)"
                 if [[ "$sum" != "${last_sum:-}" ]]; then
@@ -1036,8 +845,6 @@ serial: ${tail_serial:-empty}"
                     last_change=$SECONDS
                 fi
             fi
-            # A heartbeat every two minutes, so a slow install and a stuck one
-            # read differently in the log.
             note "installing: $(( (SECONDS - start) / 60 )) min, screen unchanged for $(( (SECONDS - last_change) / 60 )) min"
             shot=$(( shot + 1 ))
         fi
@@ -1045,12 +852,9 @@ serial: ${tail_serial:-empty}"
     done
     note "install finished in $(( (SECONDS - start) / 60 )) min"
 
-    # Verify pass: boot the result through blorg guest exactly as a test run will,
-    # and check what Invoke-BlorgGuest.ps1 -Step Image was meant to leave behind.
     verify_env=(GUEST_GOLDEN="$disk" GUEST_KEY="$WORK/id_ed25519" GUEST_RUN_DIR="$WORK/verify")
     env "${verify_env[@]}" "$BLORG" guest up --fresh
-    # A script file, not an inline command: OpenSSH hands an inline command to
-    # powershell.exe through Windows argv parsing, which mangles quotes.
+    # A file, not an inline command: Windows argv parsing mangles quotes.
     cat > "$WORK/check.ps1" <<'PS1'
 $f = @()
 if ((bcdedit /enum '{current}' | Out-String) -notmatch 'testsigning\s+Yes') { $f += 'testsigning off' }
@@ -1492,7 +1296,7 @@ def open_qmp(path):
     # minutes is stuck, not slow: the caller sets BLORG_QMP_TIMEOUT to fail
     # sooner and say why instead of burning ten minutes of a CI runner.
     ch = Channel(path, timeout=int(os.environ.get("BLORG_QMP_TIMEOUT", "600")))
-    ch.recv()  # greeting
+    ch.recv()
     ch.call("qmp_capabilities")
     return ch
 

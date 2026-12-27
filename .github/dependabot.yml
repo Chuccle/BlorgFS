@@ -11,13 +11,11 @@ updates:
   - package-ecosystem: "gitsubmodule"
     directory: "/"
     registries:
-      - schemas # Allow version updates for dependencies in this registry
+      - schemas
     schedule:
       interval: "weekly"
-    # The driver and the server must compile the same schema (`tools/blorg
-    # pins` fails the build otherwise), so a schemas bump and the server-rs
-    # bump that adopts it have to arrive as one PR, not two that are each
-    # red alone.
+    # A schemas bump and the server-rs bump that adopts it must arrive as one
+    # PR.
     groups:
       package-contract:
         patterns:

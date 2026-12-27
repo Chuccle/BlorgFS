@@ -98,35 +98,12 @@ function Invoke-GuestPowerShell([string]$Command) {
         '-NoProfile', '-Command', $Command) | Out-Null
 }
 
-#
-# Every guest call in this sweep goes through here first.
-#
-# vmrun reports "VMware Tools are not running in the guest" for three
-# different situations -- the VM is powered off, it is mid-boot, or Tools
-# have not published yet -- and the first sweep died on the second of those
-# between two points, discarding four of five measurements after the first
-# had already run. A sweep that reboots the guest five times cannot treat
-# guest availability as a precondition; it has to be something the script
-# re-establishes.
-#
-# directoryExistsInGuest is deliberately not the probe. It answered
-# "exists" while runProgramInGuest was still failing, which is how the
-# original readiness loop passed and the very next call did not.
-#
 function Wait-Guest([int]$TimeoutSeconds = 300) {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $failures = 0
     $reset = $false
 
     while ((Get-Date) -lt $deadline) {
-        #
-        # Joined to one string on purpose. `vmrun list` returns an array of
-        # lines, and `-notmatch` against an array is a filter, not a test:
-        # it returns the lines that do not match, which is non-empty (the
-        # "Total running VMs" header) even when the VM is listed. As a
-        # condition that is always true, so the loop kept restarting a VM
-        # that was already up and never reached the probe below.
-        #
         $running = (& $vmrun -T ws list 2>&1) -join "`n"
 
         if ($running -notmatch [regex]::Escape($vmx)) {
@@ -135,29 +112,12 @@ function Wait-Guest([int]$TimeoutSeconds = 300) {
             continue
         }
 
-        #
-        # PowerShell, not cmd.exe. vmrun returns 1 for `cmd.exe /c exit 0`
-        # and for `cmd.exe /c ver` on a perfectly healthy guest -- its
-        # argument handling for cmd does not survive the trip -- so a
-        # cmd-based probe reports every guest as dead. That is worse than no
-        # probe: it fired the hard-reset escalation below against a guest
-        # that was fine, and the reset is what actually broke it.
-        #
         & $vmrun @auth runProgramInGuest $vmx '-activeWindow' `
             'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' `
             '-NoProfile' '-Command' 'exit 0' 2>&1 | Out-Null
 
         if ($LASTEXITCODE -eq 0) { return }
 
-        #
-        # A guest can be listed as running, report Tools as running, and
-        # still refuse every program launch -- observed here as a black
-        # console with checkToolsState saying "running". Waiting longer does
-        # not fix that state; only a hard reset does. Escalating once per
-        # Wait-Guest keeps a wedged guest from consuming the whole sweep,
-        # and not escalating on the first failure keeps an ordinary
-        # mid-boot window from triggering a needless reset.
-        #
         $failures++
 
         if ($failures -eq 6 -and -not $reset) {
@@ -173,12 +133,6 @@ function Wait-Guest([int]$TimeoutSeconds = 300) {
     throw "guest did not become usable within $TimeoutSeconds s -- refusing to measure against a VM that may be down"
 }
 
-#
-# The registry value is written before the reboot rather than after, because
-# the driver reads it once in DriverEntry. Writing it to a running driver
-# and then measuring would report the previous point's granularity under
-# this point's label -- a silent off-by-one across the whole sweep.
-#
 function Set-Granularity([int]$Kb) {
     Wait-Guest
 
@@ -191,11 +145,6 @@ Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\BlorgFS\Paramete
 function Reset-Driver {
     Invoke-GuestPowerShell 'shutdown /r /t 0'
 
-    #
-    # Long enough that the probe cannot catch the pre-shutdown guest still
-    # answering and call it ready, which would run the point against the
-    # previous point's driver.
-    #
     Start-Sleep -Seconds 25
 
     Wait-Guest
@@ -231,11 +180,6 @@ foreach ($kb in $GranularityKb) {
         if ($line -match '^([A-Za-z0-9_]+)=(.+)$') { $kv[$Matches[1]] = $Matches[2] }
     }
 
-    #
-    # A missing key means the harness on the guest predates this report
-    # format, which would otherwise surface as a column of zeroes that reads
-    # exactly like "granularity made no difference".
-    #
     foreach ($required in 'UserReadSamples', 'UserReadsOverFrame', 'ThroughputMBs', 'FetchBytes', 'Bytes') {
         if (-not $kv.ContainsKey($required)) {
             throw "report for $label has no '$required' -- redeploy PerfHarness (saved at $localReport)"

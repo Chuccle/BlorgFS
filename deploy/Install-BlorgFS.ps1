@@ -48,7 +48,7 @@
 .PARAMETER TlsPinHex
     If passed, a 64-hex-char (32-byte) SHA-256 SPKI pin, written as TlsPin (REG_BINARY).
     Required for -TlsEnabled to actually complete a handshake -- without it every TLS
-    connection fails closed at the Certificate message (see Driver.h's TlsEnabled comment).
+    connection fails closed at the Certificate message.
 
 .PARAMETER DiskCacheMb
     If passed, writes DiskCacheMb (REG_DWORD) to the service Parameters key: the size of
@@ -83,10 +83,7 @@ function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 function Write-Warn2($msg) { Write-Host "WARNING: $msg" -ForegroundColor Yellow }
 
 if ($RemoteHost -and $RemoteHost.Length -gt 127) {
-    # Driver-side limit: BLORGFS_REG_HOST_MAX_CHARS (Driver.h) is 128 WCHARs
-    # including the NUL. An oversized value wouldn't error in the driver -- it
-    # silently falls back to the compiled-in default host, which is far more
-    # confusing than failing here.
+    # Past this the driver silently falls back to its default host.
     throw "RemoteHost must be at most 127 characters, got $($RemoteHost.Length)."
 }
 
@@ -119,31 +116,13 @@ if (Test-Path $CertPath) {
 Write-Step "(Re)installing '$ServiceName' from $InfPath"
 $existing = sc.exe query $ServiceName 2>&1 | Out-String
 if ($existing -notmatch "1060") {
-    # 1060 = service does not exist; anything else means it's there and needs clearing first
     sc.exe stop $ServiceName 2>&1 | Out-Null
     Start-Sleep -Seconds 2
     sc.exe delete $ServiceName 2>&1 | Out-Null
     Start-Sleep -Seconds 1
 }
 
-# Two steps, in this order, both required:
-#
-# 1. Stage the package into the Driver Store via pnputil. BlorgFS.inf's
-#    DestinationDirs = 13 means "run from Driver Store" (driver package
-#    isolation), which InstallHinfSection's plain CopyFiles engine cannot
-#    write into directly -- without this step it fails the copy outright
-#    (interactively: a "cannot copy the file" prompt that blames the source
-#    location even though it's correct; non-interactively: silent exit 0
-#    with nothing written to setupapi.dev.log).
-#
-# 2. Actually run the [DefaultInstall.NTamd64] section via
-#    InstallHinfSection, which is what executes CopyFiles (now a cheap
-#    in-store resolve) *and* [DefaultInstall.NTamd64.Services]'s AddService.
-#    pnputil's own /install flag does NOT do this for a primitive/non-PnP
-#    driver like this one -- /install only installs against a matching
-#    hardware ID, and a primitive driver (Class=SoftwareDevice, no
-#    Manufacturer/Models section) has none, so pnputil silently stages the
-#    package and stops there, leaving the service unregistered.
+# pnputil first: InstallHinfSection cannot write into the Driver Store itself.
 pnputil.exe /add-driver $InfPath /install
 Start-Sleep -Seconds 2
 rundll32.exe setupapi.dll,InstallHinfSection DefaultInstall.NTamd64 132 $InfPath
@@ -199,9 +178,6 @@ while ((Get-Date) -lt $deadline) {
 
 if ($mounted) {
     Write-Host "BlorgFS is up: $($DriveLetter): is mounted." -ForegroundColor Green
-    # Explicit so callers reading $LASTEXITCODE (Deploy-ToVM.ps1's status-file
-    # wrapper) get a deliberate 0 rather than whatever the last native command
-    # happened to leave behind.
     exit 0
 } else {
     Write-Warn2 "$($DriveLetter): did not appear within $MountTimeoutSeconds s. The service reports running, but the volume-arrival/mount step may have failed -- check the debugger."

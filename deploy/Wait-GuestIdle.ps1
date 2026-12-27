@@ -19,12 +19,6 @@
     and a number it can judge than by a failed deploy.
 #>
 param([int]$MaxWaitSeconds = 420, [int]$IdlePercent = 25, [int]$ConsecutiveSamples = 3)
-#
-# Wait for the guest to finish its post-boot maintenance before measuring.
-# A freshly booted Windows guest runs Defender, SearchIndexer, Windows Update
-# and TiWorker, which saturate a 2-vCPU guest for minutes -- long enough to
-# swallow a whole benchmark and make vmrun calls look wedged.
-#
 $log = 'C:\BlorgFS-Deploy\settle.log'
 "waiting for guest idle (<= $IdlePercent% for $ConsecutiveSamples samples)" | Set-Content $log
 $deadline = (Get-Date).AddSeconds($MaxWaitSeconds)

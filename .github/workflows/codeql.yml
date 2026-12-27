@@ -1,24 +1,6 @@
 name: "CodeQL Advanced"
 
-# Weekly rather than per-push: PREfast (RunCodeAnalysis=true in
-# BlorgFS.vcxproj) already gates every build.yml run on push/PR, so CodeQL
-# is a deeper second opinion rather than a duplicate of that cost.
-#
-# The other two triggers exist because a schedule alone cannot validate a
-# change to this analysis. Scheduled workflows only ever run on the default
-# branch, so anything that alters what CodeQL reports -- a query-pack pin in
-# codeql-config.yml above all -- would be merged unrun and only surface as a
-# changed finding set the following Saturday. A pull request touching this
-# workflow or its config therefore runs the analysis it is changing, and
-# workflow_dispatch makes a re-scan available on demand rather than on a
-# seven-day wait (a pack bump, or re-triaging after a fix).
-#
-# The push trigger is what makes the Security tab work at all: code scanning
-# only shows alerts for the default branch from an on.push analysis, so
-# without it the schedule produced results that were uploaded and then never
-# surfaced anywhere a person would look. CodeQL itself says so as a workflow
-# warning on every run.
-#
+# Code scanning shows alerts only from a push analysis of the default branch.
 on:
   push:
     branches: [ master ]
@@ -102,12 +84,6 @@ jobs:
       shell: pwsh
       run: choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
 
-    # Same two defects build.yml had, and the same fix. The generator was
-    # pinned to "Visual Studio 17 2022" while the runner image moved to
-    # Visual Studio 18, and a multi-line `shell: cmd` step reports only the
-    # last command's exit code -- which was `cd ..\..\..`, so the failed
-    # configure was swallowed and CodeQL failed later for unrelated-looking
-    # reasons. Let cmake pick the generator, and fail where the error is.
     - name: Build flatcc compiler
       if: matrix.language == 'c-cpp' && steps.cache_flatcc.outputs.cache-hit != 'true' && steps.flatcc_hash.outputs.flatcc_hash != 'none'
       shell: pwsh

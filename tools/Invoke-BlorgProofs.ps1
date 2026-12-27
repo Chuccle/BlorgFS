@@ -72,10 +72,6 @@ function Get-VcVars {
     throw "vcvars64.bat not found; CBMC needs MSVC's cl to preprocess."
 }
 
-#
-# One entry per proof. Bound is deliberately explicit and visible in the
-# output: a reader should never have to guess what "SUCCESS" covered.
-#
 $proofs = @(
     @{
         Name     = 'TlsDerReadTlv'

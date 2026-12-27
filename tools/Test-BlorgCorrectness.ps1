@@ -84,8 +84,6 @@ if (-not (Test-Path "$root\")) {
     exit 2
 }
 
-# Backend paths are the volume-relative path with forward slashes. Each
-# segment is escaped separately so the separators survive.
 function To-BackendPath {
     param([string]$FullName)
     $rel = $FullName.Substring($root.Length).TrimStart('\')
@@ -151,30 +149,13 @@ function Read-DriverRange {
 
 Write-Host "===== BlorgFS differential correctness ($root vs $BackendUrl) ====="
 
-# Deliberately NOT Get-ChildItem -Recurse: PowerShell's filesystem provider
-# treats '[' / ']' as wildcard syntax in its own path parser, even under
-# -LiteralPath, in recursive enumeration -- a real corpus with scene-release
-# names like "[Ryuuga] - ..." throws "Illegal characters in path" from
-# PowerShell's own path engine, not from the driver or Win32. Raw .NET
-# enumeration bypasses that provider layer entirely, which is also what
-# confirmed this is a test-script artifact rather than a driver bug: the
-# same names round-trip fine through [System.IO.Directory] APIs.
+# Not Get-ChildItem -Recurse: it takes [ and ] as wildcards, even under
+# -LiteralPath.
 Write-Host "Enumerating $root (excluding large / non-curated directories) ..."
-# SteamLibrary is huge and irrelevant; temp holds download-client staging
-# areas (Sonarr/Radarr's cross-seed_linkdirs, .RecycleBin, etc.) that are
-# prone to symlinks/hardlinks -- exactly the kind of thing that turns a
-# bounded enumeration into an unbounded one. Neither is curated media, so
-# neither belongs in a correctness sample.
 $excludeDirs = @('SteamLibrary', 'temp')
 $topDirs = [System.IO.Directory]::GetDirectories("$root\") |
     Where-Object { $excludeDirs -notcontains (Split-Path $_ -Leaf) }
 
-# Enumerate everything first, THEN choose smallest-first. Capping during
-# enumeration selected "first N encountered" -- traversal order, not size --
-# and sorting afterwards only ordered what had already been chosen, so the
-# documented smallest-first coverage did not exist. Materialising the list
-# costs memory proportional to the corpus's file COUNT (paths only, no
-# contents), which is the price of the selection property being real.
 $allFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
 foreach ($top in $topDirs) {
     try {
@@ -195,22 +176,14 @@ foreach ($f in $targets) {
     $bp = To-BackendPath $f.FullName
     $label = $f.FullName.Substring($root.Length)
 
-    # ---- size ----
     $httpLen = $null
     try {
         $httpLen = Get-HttpLength $bp
-        #
-        # Unverifiable is not passing: a backend that will not state a
-        # length makes the size comparison impossible, and logging that as
-        # green is how a metadata deserialise bug hides behind a chatty
-        # server. Fail and say which side withheld it.
-        #
         if ($httpLen -lt 0)               { Bad "size:$label" "backend HEAD gave no Content-Length -- size unverifiable" }
         elseif ($httpLen -eq $f.Length)   { Ok "size:$label ($($f.Length))" }
         else                              { Bad "size:$label" "driver $($f.Length) != backend $httpLen" }
     } catch { Bad "size:$label" "HEAD failed: $($_.Exception.Message)" }
 
-    # ---- hash ----
     if ($f.Length -le $MaxHashBytes) {
         try {
             $dh = Hash-DriverFile $f.FullName
@@ -220,24 +193,13 @@ foreach ($f in $targets) {
         } catch { Bad "hash:$label" $_.Exception.Message }
     }
 
-    # ---- range ----
     if ($f.Length -gt 4096) {
         try {
             $rnd = [Random]::new(20260820)
             $bad = @()
             for ($i = 0; $i -lt 6; $i++) {
-                # Explicit conditionals rather than [Math]::Min: with a
-                # multi-GB file's Int64 length, [Math]::Min(65536, $f.Length)
-                # resolves to the (int,int) overload and throws trying to
-                # narrow the length down to Int32 -- silent overload
-                # resolution, not an intentional narrowing.
-                #
-                # Next's bound is EXCLUSIVE, so the ceiling is maxOff + 1:
-                # with the bare maximum as the bound, the final byte of the
-                # file was unreachable and the range check never sampled the
-                # last-page boundary at all. Residual limit: offsets past
-                # 2 GiB in a >2 GiB file stay unsampled -- stated here rather
-                # than silently believed covered.
+                # Not [Math]::Min: it takes the Int32 overload and throws on a
+                # large file.
                 $maxOff = [long]($f.Length - 1)
                 $randCeiling = if ($maxOff -lt [int]::MaxValue) { [int]$maxOff + 1 } else { [int]::MaxValue }
                 $off = [long]$rnd.Next(0, $randCeiling)
@@ -253,7 +215,6 @@ foreach ($f in $targets) {
             else            { Ok  "range:$label (6 random ranges)" }
         } catch { Bad "range:$label" $_.Exception.Message }
 
-        # ---- reread ----
         try {
             $rereadWant = if ($f.Length -lt 131072) { [int]$f.Length } else { 131072 }
             $a = Read-DriverRange $f.FullName 0 $rereadWant
@@ -262,15 +223,9 @@ foreach ($f in $targets) {
             else { Bad "reread:$label" "two reads of the same range differed" }
         } catch { Bad "reread:$label" $_.Exception.Message }
 
-        # ---- tail ----
         try {
             $want = if ($f.Length -lt 4096) { [int]$f.Length } else { 4096 }
             $t = Read-DriverRange $f.FullName ($f.Length - $want) ($want + 4096)
-            #
-            # The count alone is not the check: a tail of the right length
-            # filled with zeros would pass it. The bytes must match what the
-            # backend holds for that same range.
-            #
             $h = Get-HttpBytes $bp ($f.Length - $want) ($f.Length - 1)
             if ($t.Count -ne $want) {
                 Bad "tail:$label" "read past EOF returned $($t.Count), expected $want"

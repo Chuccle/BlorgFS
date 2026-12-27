@@ -189,9 +189,6 @@ param(
     [switch]$IncludeKernelDump
 )
 
-# Each step is a function, so its helpers and preferences stay its own;
-# `exit` in a step ends the script with that step's exit code.
-
 function Invoke-ImageStep {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -233,14 +230,12 @@ function Invoke-ImageStep {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dest 'install-sshd.ps1')
         if ($LASTEXITCODE -ne 0) { throw "install-sshd.ps1 exited $LASTEXITCODE" }
 
-        # First start writes %ProgramData%\ssh\sshd_config and the host keys.
         Set-Service -Name sshd -StartupType Automatic
         Start-Service sshd
         Stop-Service sshd
 
-        # Administrators read their keys from one machine-wide file (the
-        # stock sshd_config's "Match Group administrators" block), and sshd
-        # ignores that file unless only Administrators and SYSTEM can touch it.
+        # sshd ignores this file unless only Administrators and SYSTEM can
+        # write it.
         $keys = 'C:\ProgramData\ssh\administrators_authorized_keys'
         Copy-Item (Join-Path $ConfigDrive 'authorized_keys') $keys -Force
         Invoke-Native icacls.exe @($keys, '/inheritance:r', '/grant', 'Administrators:F', '/grant', 'SYSTEM:F')
@@ -271,9 +266,6 @@ function Invoke-ImageStep {
             Write-Host '    virtio-win ISO not attached; skipping (SSH is the primary channel)'
             return
         }
-        # vioserial carries the agent's channel; without it the service starts
-        # and never sees its port. The newest Server build in the ISO (2k25,
-        # else 2k22) is the one for this image.
         $inf = Get-ChildItem (Join-Path $virtio 'vioserial') -Recurse -Filter 'vioser.inf' |
             Where-Object { $_.FullName -match '\\2k2[25]\\amd64\\' } |
             Sort-Object FullName -Descending | Select-Object -First 1
@@ -290,26 +282,23 @@ function Invoke-ImageStep {
         Invoke-Native bcdedit.exe @('/timeout', '0')
     }
 
-    # Keyed by image name, so it can be set before the driver exists. Done
-    # here so a default (verifier-on) run needs no reboot before its tests:
-    # -Step Prepare only reboots when a run asks for something else.
     Step 'Driver Verifier on BlorgFS.sys' {
         verifier.exe /standard /driver BlorgFS.sys | Out-Null
     }
 
     Step 'Kernel crash dumps' {
         $k = 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
-        Set-ItemProperty $k CrashDumpEnabled 2      # kernel memory dump
+        Set-ItemProperty $k CrashDumpEnabled 2
         Set-ItemProperty $k AutoReboot 1
         Set-ItemProperty $k Overwrite 1
-        Set-ItemProperty $k AlwaysKeepMemoryDump 1  # disk-space pressure must not eat the evidence
+        Set-ItemProperty $k AlwaysKeepMemoryDump 1
         Set-ItemProperty $k MinidumpsCount 50
     }
 
     Step 'Windows Update off' {
         foreach ($svc in 'wuauserv', 'UsoSvc', 'WaaSMedicSvc') {
             Stop-Service $svc -Force -ErrorAction SilentlyContinue
-            # WaaSMedicSvc refuses Set-Service; the registry is the only lever.
+            # WaaSMedicSvc refuses Set-Service.
             Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$svc" Start 4 -ErrorAction SilentlyContinue
         }
         $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
@@ -357,9 +346,6 @@ function Invoke-PrepareStep {
     try {
         if (Test-Path $ResultsDir) { Remove-Item -Recurse -Force $ResultsDir }
         New-Item -ItemType Directory -Force -Path $ResultsDir | Out-Null
-        # A guest kept from an earlier run (--keep, then --booted) still has
-        # its changes step's signals, and the host would act on one before
-        # this run's step asks for it.
         Remove-Item 'C:\blorgfs-ci\changes-*' -Force -ErrorAction SilentlyContinue
 
         $bcd = bcdedit /enum '{current}' | Out-String
@@ -369,9 +355,8 @@ function Invoke-PrepareStep {
             if ($LASTEXITCODE -ne 0) { throw "bcdedit testsigning failed ($LASTEXITCODE) -- is Secure Boot on? It must be off for a test-signed driver." }
             $reboot = $true
         }
-        # With kernel debugging on and no debugger attached, a breakpoint
-        # freezes the guest instead of bugchecking, so a run would only time
-        # out. Off, it bugchecks, reboots and leaves a dump.
+        # With kernel debugging on and no debugger, a breakpoint freezes the
+        # guest.
         if ($bcd -match '(?m)^debug\s+Yes') {
             Write-Host '==> Turning kernel debugging off'
             bcdedit /debug '{current}' off | Out-Null
@@ -423,9 +408,7 @@ function Invoke-TestStep {
     $script:Started = (Get-Date).ToUniversalTime()
     $script:Mounted = $false
 
-    # Logs and results as BOM-less UTF-8: Windows PowerShell 5.1's own
-    # Tee-Object and Set-Content -Encoding utf8 write UTF-16 or a BOM, which
-    # the host side (and anything reading results.json) then trips over.
+    # Windows PowerShell's own writers add a BOM or use UTF-16.
     $script:Utf8 = New-Object System.Text.UTF8Encoding $false
     filter Write-StepLog {
         param([string]$Log)
@@ -452,9 +435,6 @@ function Invoke-TestStep {
         }
     }
 
-    # Runs one step. The body returns $true/$false (or throws); any other
-    # string fails the step with that string as the reason, and 'skip' is
-    # for a step whose precondition is missing.
     function Invoke-Step {
         param([string]$Name, [scriptblock]$Body, [switch]$NeedsMount)
         $log = Join-Path $logs (($Name -replace '[^\w.-]', '_') + '.log')
@@ -468,7 +448,7 @@ function Invoke-TestStep {
             try {
                 $r = & $Body $log
                 if ($r -is [array]) { $r = $r[-1] }
-                # Strings first: `$true -eq 'skip'` is true in PowerShell.
+                # Strings first: $true -eq 'skip' is true.
                 if ($r -is [string]) {
                     if ($r -eq 'skip') { $status = 'skip'; $detail = 'not applicable' }
                     else { $status = 'fail'; $detail = $r }
@@ -488,8 +468,6 @@ function Invoke-TestStep {
         return ($status -ne 'fail')
     }
 
-    # Runs a PowerShell script in a child process (so its `exit N` is just an
-    # exit code), streaming output to the console and the step log.
     function Invoke-ChildScript {
         param([string]$Log, [string]$File, [hashtable]$Arguments = @{})
         $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $File)
@@ -498,8 +476,7 @@ function Invoke-TestStep {
             if ($v -is [switch] -or $v -is [bool]) { if ($v) { $argList += "-$k" } }
             else { $argList += "-$k"; $argList += "$v" }
         }
-        # Under 'Stop', Windows PowerShell 5.1 turns the child's first stderr
-        # line into a terminating error; the exit code is the result here.
+        # Under Stop, the child's first stderr line is a terminating error.
         $ErrorActionPreference = 'Continue'
         & powershell.exe @argList 2>&1 | ForEach-Object { "$_" } | Write-StepLog -Log $Log
         return $LASTEXITCODE
@@ -531,8 +508,6 @@ function Invoke-TestStep {
             $true
         } | Out-Null
 
-        # Across the NIC, before the driver tries the same path: a failure
-        # here is the network or the host, not the filesystem.
         Invoke-Step 'server' {
             param($log)
             try {
@@ -552,8 +527,7 @@ function Invoke-TestStep {
 
         Invoke-Step 'install' {
             param($log)
-            # Paths passed explicitly: under `powershell -File`, Windows
-            # PowerShell 5.1 leaves $PSScriptRoot empty in param() defaults.
+            # Passed: under -File, $PSScriptRoot is empty in param() defaults.
             $driver = Join-Path $package 'driver'
             $installArgs = @{
                 InfPath = (Join-Path $driver 'BlorgFS.inf'); CertPath = (Join-Path $driver 'BlorgFS.cer')
@@ -596,8 +570,6 @@ function Invoke-TestStep {
                 elseif ($haveFiles[$f.path] -ne [long]$f.size) { $bad += "size $($f.path): volume $($haveFiles[$f.path]) != $($f.size)" }
                 $haveFiles.Remove($f.path)
             }
-            # feed\ is the changes step's, made by the host after the corpus
-            # manifest was written; a TLS pass finds it left by the first.
             foreach ($extra in $haveFiles.Keys) { if (-not ($TlsPort -and $extra.StartsWith('feed\'))) { $bad += "unexpected file $extra" } }
             foreach ($d in $want.directories) {
                 if (-not $haveDirs.ContainsKey($d)) { $bad += "missing directory $d" }
@@ -627,7 +599,6 @@ function Invoke-TestStep {
                 $line | Write-StepLog -Log $log
                 if ($Outcome -eq 'FAIL') { $failed.Add($Check) }
             }
-            # The exception a .NET method threw, without PowerShell's wrapper.
             function Get-ThrownException([System.Management.Automation.ErrorRecord]$Record) {
                 $e = $Record.Exception
                 while ($e -is [System.Management.Automation.MethodInvocationException] -and $e.InnerException) { $e = $e.InnerException }
@@ -644,15 +615,10 @@ function Invoke-TestStep {
                 }
             }
 
-            # 404 -> STATUS_OBJECT_NAME_NOT_FOUND -> FileNotFoundException
             Expect-Error 'opening a missing file fails with FileNotFound' ([System.IO.FileNotFoundException]) {
                 [System.IO.File]::OpenRead((Join-Path $root 'names\does-not-exist.bin')).Dispose()
             }
 
-            # NTFS answers a missing parent with STATUS_OBJECT_PATH_NOT_FOUND.
-            # A 404 cannot say which component is missing, so the driver
-            # answers STATUS_OBJECT_NAME_NOT_FOUND for both: reported, never
-            # failed.
             try {
                 [System.IO.File]::OpenRead((Join-Path $root 'no-such-dir\file.bin')).Dispose()
                 Report 'FAIL' 'opening under a missing directory' 'it succeeded'
@@ -664,8 +630,6 @@ function Invoke-TestStep {
                 [System.IO.Directory]::GetFiles((Join-Path $root 'no-such-dir')) | Out-Null
             }
 
-            # Reading past the end of a file is end-of-file (0 bytes), not an
-            # error.
             try {
                 $f = [System.IO.File]::OpenRead((Join-Path $root 'names\no-extension'))
                 try {
@@ -678,8 +642,6 @@ function Invoke-TestStep {
                 Report 'FAIL' 'reading past the end returns 0 bytes' $_.Exception.Message
             }
 
-            # Case sensitivity is undecided driver behaviour: reported, never
-            # failed.
             try {
                 $len = (New-Object System.IO.FileInfo (Join-Path $root 'NAMES\NO-EXTENSION')).Length
                 Report 'INFO' 'open with different casing' "succeeded, $len bytes"
@@ -691,16 +653,6 @@ function Invoke-TestStep {
             $true
         } | Out-Null
 
-        # A mapped read's fetch is the one whose pages the driver cannot take
-        # at their word: for the pages of a cluster already resident, Mm
-        # puts its one shared dummy page in the MDL, so a copy taken from
-        # those pages after the fetch holds whatever was last written there.
-        # Non-cached reads, which Mm's pages cannot answer, then go to the
-        # disk cache. It admits a block on its second miss and writes it
-        # behind the read, and drops what its fill backlog cannot hold, so
-        # the passes repeat until one is served: by the volume's own
-        # statistics it fetches at most half its reads, where a cache that
-        # serves nothing fetches every one. Five passes without that fail.
         Invoke-Step 'mapped' -NeedsMount {
             param($log)
             if (-not ('BlorgMapped' -as [type])) {
@@ -852,20 +804,6 @@ public static class BlorgMapped {
             $true
         } | Out-Null
 
-        # The change feed, end to end, in two phases the host makes on its
-        # copy of the corpus when asked (change_corpus in tools/blorg): seed
-        # creates feed\ and must appear, then everything in it is looked at
-        # so the path cache, the listing cache and a not-found are all warm,
-        # and change alters it. With the feed live those entries are trusted
-        # for minutes, so only the feed's invalidations make the change
-        # visible within the deadline, and only the feed reports it to a
-        # watcher: a short TTL would converge too, but silently.
-        #
-        # grows.bin is read whole before it grows. Its FCB then lives on after
-        # the last close while the cache manager keeps its pages, so the
-        # reopen after the change is the one that must notice and drop them
-        # (CreateFcbRefresh in Create.c): the new size, and reads to the new
-        # end.
         Invoke-Step 'changes' -NeedsMount {
             param($log)
             if (-not $HostChanges) { return 'skip' }
@@ -968,9 +906,8 @@ function Invoke-DiagnosticsStep {
         Select-Object -First 200 TimeCreated, Id, ProviderName, Message |
         Format-List | Out-File -Encoding ascii -Width 200 (Join-Path $diag 'system-errors.txt')
 
-    # 1001 from WER-SystemErrorReporting is "the computer has rebooted from a
-    # bugcheck", with the code and parameters; 41 from Kernel-Power is the
-    # unclean-restart marker that accompanies it.
+    # 1001 from WER-SystemErrorReporting follows a bugcheck, 41 from Kernel-
+    # Power an unclean restart.
     $bugEvents = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since } -ErrorAction SilentlyContinue |
         Where-Object {
             ($_.ProviderName -eq 'Microsoft-Windows-WER-SystemErrorReporting' -and $_.Id -eq 1001) -or
