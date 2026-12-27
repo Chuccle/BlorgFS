@@ -111,9 +111,12 @@ static NTSTATUS DirCtrlEnumerate(PCCB Ccb, PULONG Index, BOOLEAN ReturnSingle, U
     PDIRECTORY_INFO listing = Ccb->Entries;
     ULONG endEntry = C_CAST(ULONG, listing->FileCount + listing->SubDirCount);
     BOOLEAN matched = BooleanFlagOn(Ccb->Flags, CCB_FLAG_MATCH_ALL);
+    const BOOLEAN first = !BooleanFlagOn(Ccb->Flags, CCB_FLAG_SEARCHED);
     PUCHAR lastEntry = NULL;
     ULONG used = 0;
     BOOLEAN overflow = FALSE;
+
+    SetFlag(Ccb->Flags, CCB_FLAG_SEARCHED);
 
     if (!matched && !FsRtlDoesNameContainWildCards(&Ccb->SearchPattern))
     {
@@ -156,9 +159,14 @@ static NTSTATUS DirCtrlEnumerate(PCCB Ccb, PULONG Index, BOOLEAN ReturnSingle, U
 
     *BytesUsed = used;
 
+    if (!lastEntry && overflow)
+    {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+
     if (!lastEntry)
     {
-        return overflow ? STATUS_BUFFER_OVERFLOW : STATUS_NO_MORE_FILES;
+        return first ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
     }
 
     WriteULongToMode(C_CAST(PULONG, lastEntry), 0, OutMode);
@@ -342,25 +350,33 @@ static BOOLEAN DirCtrlHasCriteria(const CCB* Ccb)
 
 static NTSTATUS DirCtrlBeginScan(PCCB Ccb, const UNICODE_STRING* Pattern)
 {
-    Ccb->Flags = 0;
+    const BOOLEAN given = Pattern && Pattern->Buffer && 0 < Pattern->Length;
 
-    if (Ccb->SearchPattern.Buffer)
+    if (given || !DirCtrlHasCriteria(Ccb))
     {
+        const BOOLEAN matchAll = !given || (sizeof(WCHAR) == Pattern->Length && L'*' == Pattern->Buffer[0]);
+        UNICODE_STRING upcased = { 0 };
+
+        if (!matchAll)
+        {
+            const NTSTATUS result = RtlUpcaseUnicodeString(&upcased, Pattern, TRUE);
+
+            if (!NT_SUCCESS(result))
+            {
+                return result;
+            }
+        }
+
         RtlFreeUnicodeString(&Ccb->SearchPattern);
-        RtlZeroMemory(&Ccb->SearchPattern, sizeof(UNICODE_STRING));
+        Ccb->SearchPattern = upcased;
+        Ccb->Flags = (Ccb->Flags & CCB_FLAG_SEARCHED) | (matchAll ? CCB_FLAG_MATCH_ALL : 0);
     }
 
     BlorgReleaseDirectoryInfo(Ccb->Entries);
     Ccb->Entries = NULL;
+    Ccb->CurrentIndex = 0;
 
-    if (!Pattern || !Pattern->Buffer || 0 == Pattern->Length ||
-        (sizeof(WCHAR) == Pattern->Length && L'*' == Pattern->Buffer[0]))
-    {
-        SetFlag(Ccb->Flags, CCB_FLAG_MATCH_ALL);
-        return STATUS_SUCCESS;
-    }
-
-    return RtlUpcaseUnicodeString(&Ccb->SearchPattern, Pattern, TRUE);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS DirCtrlReturnEntries(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCCB Ccb)
@@ -464,11 +480,6 @@ static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     {
         beginScan = FALSE;
         ExConvertExclusiveToSharedLite(dcb->Header.Resource);
-    }
-
-    if (restartScan)
-    {
-        ccb->CurrentIndex = 0;
     }
 
     if (beginScan && !netDone)
