@@ -435,16 +435,53 @@ NTSTATUS FsRtlOplockBreakH(POPLOCK O, PIRP I, ULONG F, PVOID C, POPLOCK_WAIT_COM
     return OplockAnswer(InterlockedExchange(&OplockForcedHandleBreak, STATUS_SUCCESS), I, C, W, P);
 }
 
-VOID FsRtlNotifyCleanup(PNOTIFY_SYNC S, PLIST_ENTRY L, PVOID C) { (void)S; (void)L; (void)C; }
+static volatile LONG NotifyRaises;
+
+VOID ShimRaiseNextNotify(VOID) { InterlockedExchange(&NotifyRaises, 1); }
+
+static VOID NotifyFinish(PLIST_ENTRY List, PVOID Context, BOOLEAN All)
+{
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(List, sizeof(*List), 1);
+
+    for (PLIST_ENTRY link = List->Flink; link != List;)
+    {
+        PIRP irp = CONTAINING_RECORD(link, IRP, Tail.Overlay.ListEntry);
+
+        link = link->Flink;
+
+        if (All || Context == IoGetCurrentIrpStackLocation(irp)->FileObject->FsContext2)
+        {
+            RemoveEntryList(&irp->Tail.Overlay.ListEntry);
+            KmSchedNoteReceipt(irp);
+            irp->IoStatus.Status = STATUS_NOTIFY_CLEANUP;
+            irp->Completed = TRUE;
+            irp->CompletionCount++;
+        }
+    }
+}
+
+VOID FsRtlNotifyCleanup(PNOTIFY_SYNC S, PLIST_ENTRY L, PVOID C) { (void)S; NotifyFinish(L, C, FALSE); }
+VOID FsRtlNotifyCleanupAll(PNOTIFY_SYNC S, PLIST_ENTRY L) { (void)S; NotifyFinish(L, NULL, TRUE); }
 
 VOID FsRtlNotifyFullChangeDirectory(
     PNOTIFY_SYNC S, PLIST_ENTRY L, PVOID C, PSTRING F, BOOLEAN W, BOOLEAN I,
     ULONG Filter, PIRP Irp, PVOID Cb, PVOID Sub)
 {
-    (void)S; (void)L; (void)C; (void)F; (void)W; (void)I;
+    (void)S; (void)C; (void)F; (void)W; (void)I;
     (void)Filter; (void)Cb; (void)Sub;
 
+    if (InterlockedExchange(&NotifyRaises, 0))
+    {
+        RaiseException((DWORD)STATUS_INSUFFICIENT_RESOURCES, 0, 0, NULL);
+    }
+
     IoMarkIrpPending(Irp);
+
+    KmSchedAtomicYield();
+    KmSchedNoteFootprint(L, sizeof(*L), 1);
+    InsertTailList(L, &Irp->Tail.Overlay.ListEntry);
+    KmSchedNoteHandoff(Irp);
 }
 
 #define SHIM_NOTIFY_REPORTS_KEPT 64u

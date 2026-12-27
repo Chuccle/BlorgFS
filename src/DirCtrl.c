@@ -551,6 +551,7 @@ static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 }
 
 // The notify package marks the IRP pending, so nothing may touch it afterwards.
+// It raises when it has no memory for a handle's first watch.
 static NTSTATUS DirCtrlNotify(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
     PDCB dcb = IrpSp->FileObject->FsContext;
@@ -562,20 +563,43 @@ static NTSTATUS DirCtrlNotify(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     }
 
     PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(dcb->VolumeDeviceObject);
+    NTSTATUS result = STATUS_PENDING;
 
-    FsRtlNotifyFullChangeDirectory(
-        devExt->NotifySync,
-        &devExt->NotifyList,
-        ccb,
-        C_CAST(PSTRING, &dcb->FullPath),
-        BooleanFlagOn(IrpSp->Flags, SL_WATCH_TREE),
-        FALSE,
-        IrpSp->Parameters.NotifyDirectory.CompletionFilter,
-        Irp,
-        NULL,
-        NULL);
+    ExAcquirePushLockExclusive(&devExt->NotifyLock);
 
-    return STATUS_PENDING;
+    const BOOLEAN missed = (0 != ccb->NotifyLosses) && (devExt->NotifyLosses != ccb->NotifyLosses);
+
+    ccb->NotifyLosses = devExt->NotifyLosses;
+
+    if (missed)
+    {
+        result = STATUS_NOTIFY_ENUM_DIR;
+    }
+    else
+    {
+        __try
+        {
+            FsRtlNotifyFullChangeDirectory(
+                devExt->NotifySync,
+                &devExt->NotifyList,
+                ccb,
+                C_CAST(PSTRING, &dcb->FullPath),
+                BooleanFlagOn(IrpSp->Flags, SL_WATCH_TREE),
+                FALSE,
+                IrpSp->Parameters.NotifyDirectory.CompletionFilter,
+                Irp,
+                NULL,
+                NULL);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            result = GetExceptionCode();
+        }
+    }
+
+    ExReleasePushLockExclusive(&devExt->NotifyLock);
+
+    return result;
 }
 
 NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp)

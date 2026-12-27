@@ -112,6 +112,8 @@ BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK Oplock);
 BOOLEAN FsRtlOplockIsSharedRequest(PIRP Irp);
 NTSTATUS FsRtlOplockBreakH(POPLOCK Oplock, PIRP Irp, ULONG Flags, PVOID Context, POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine, POPLOCK_FS_PREPOST_IRP PostIrpRoutine);
 VOID FsRtlNotifyCleanup(PNOTIFY_SYNC Sync, PLIST_ENTRY List, PVOID Context);
+VOID FsRtlNotifyCleanupAll(PNOTIFY_SYNC Sync, PLIST_ENTRY List);
+VOID ShimRaiseNextNotify(VOID);
 VOID FsRtlNotifyFullChangeDirectory(
     PNOTIFY_SYNC Sync, PLIST_ENTRY List, PVOID Context, PSTRING FullName,
     BOOLEAN WatchTree, BOOLEAN IgnoreBuffer, ULONG Filter, PIRP Irp,
