@@ -7,6 +7,7 @@ extern "C" {
 
 #include "DeviceKindScope.h"
 #include "SchedProof.h"
+#include "UnlockedReadState.h"
 
 namespace
 {
@@ -100,6 +101,7 @@ void FairSetup(void* Parameter)
 
     BlorgCreateFCB(&proof->Fcb, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, proof->Volume, 4096);
     InitializeListHead(&proof->Fcb->Links);
+    AllowUnlockedReadState(proof->Fcb);
 
     memset(proof->Reads, 0, sizeof(proof->Reads));
     IssueReadAhead(proof, &proof->Reads[0]);
@@ -192,16 +194,9 @@ void PrepareCloseRead(CloseProof* proof, CloseRead* read)
     read->Irp.MdlAddress = IoAllocateMdl(read->Buffer, kLength, FALSE, FALSE, nullptr);
 }
 
-CloseProof* CloseThreadStart(void* Parameter)
-{
-    KmSchedNoteAcquire(Parameter);
-
-    return (CloseProof*)Parameter;
-}
-
 void CloseReadThread(void* Parameter)
 {
-    CloseProof* proof = CloseThreadStart(Parameter);
+    CloseProof* proof = (CloseProof*)Parameter;
 
     if (CloseFastIo == proof->Kind)
     {
@@ -217,21 +212,21 @@ void CloseReadThread(void* Parameter)
 
 void CloseSecondThread(void* Parameter)
 {
-    CloseProof* proof = CloseThreadStart(Parameter);
+    CloseProof* proof = (CloseProof*)Parameter;
 
     ShimCallDriver(BlorgRead, proof->Volume, &proof->Second.Irp);
 }
 
 void CloseCleanupThread(void* Parameter)
 {
-    CloseProof* proof = CloseThreadStart(Parameter);
+    CloseProof* proof = (CloseProof*)Parameter;
 
     ShimCallDriver(BlorgCleanup, proof->Volume, &proof->CleanupIrp);
 }
 
 void CloseWorkerThread(void* Parameter)
 {
-    CloseThreadStart(Parameter);
+    (void)Parameter;
 
     ShimDrainWorkItems();
 }
@@ -255,8 +250,7 @@ void CloseSetup(void* Parameter)
     global.ReadAheadGranularity = READ_AHEAD_GRANULARITY;
     global.ReadAheadMaxGranularity = READ_AHEAD_MAX_GRANULARITY;
     global.ReadAheadAdapt = TRUE;
-
-    global.ReadAheadSlackGrowth = FALSE;
+    global.ReadAheadSlackGrowth = TRUE;
 
     proof->Volume = StructsModelCreateVolume();
     global.VolumeDeviceObject = proof->Volume;
@@ -268,14 +262,17 @@ void CloseSetup(void* Parameter)
 
     BlorgCreateFCB(&proof->Fcb, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, proof->Volume, 4096);
     InitializeListHead(&proof->Fcb->Links);
+    AllowUnlockedReadState(proof->Fcb);
     proof->Fcb->UncleanCount = 1;
 
     memset(&proof->Ccb, 0, sizeof(proof->Ccb));
     proof->Ccb.NodeTypeCode = BLORGFS_CCB_SIGNATURE;
     proof->Ccb.NodeByteSize = sizeof(CCB);
     ExInitializePushLock(&proof->Ccb.CacheMapLock);
+    AllowUnlockedReadState(&proof->Ccb);
 
     memset(&proof->FileObject, 0, sizeof(proof->FileObject));
+    AllowUnlockedReadState(&proof->FileObject);
     proof->FileObject.FsContext = proof->Fcb;
     proof->FileObject.FsContext2 = &proof->Ccb;
     proof->FileObject.DeviceObject = proof->Volume;
@@ -313,8 +310,6 @@ void CloseSetup(void* Parameter)
     {
         ShimForceNextCcCopyReadMiss();
     }
-
-    KmSchedNoteRelease(proof);
 
     if (ClosePosted == proof->Kind)
     {

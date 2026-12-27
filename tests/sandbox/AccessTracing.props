@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Condition="'$(TraceAccesses)'=='true'">
+    <TargetName>$(ProjectName)Traced</TargetName>
+    <IntDir>$(Platform)\$(Configuration)\$(ProjectName)Traced\</IntDir>
+    <TracingClang Condition="'$(TracingClang)'==''">$(ProgramW6432)\LLVM\bin</TracingClang>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TraceAccesses)'=='true'">
+    <ClCompile Include="AccessTrace.c" />
+  </ItemGroup>
+
+  <!-- ISO: otherwise Clang makes volatile accesses atomic, which are reported through other calls. -->
+  <Target Name="TraceDriverAccesses" BeforeTargets="ClCompile" Condition="'$(TraceAccesses)'=='true'">
+    <Error Condition="!Exists('$(TracingClang)\clang-cl.exe')" Text="TraceAccesses needs clang-cl.exe, which is not in $(TracingClang). Install LLVM or set TracingClang to its bin directory." />
+    <ItemGroup>
+      <TracedSource Include="@(ClCompile)" Condition="'%(RelativeDir)'=='..\..\src\'" />
+      <ClCompile Remove="@(TracedSource)" />
+    </ItemGroup>
+    <CL Sources="@(TracedSource)"
+        ToolPath="$(TracingClang)"
+        ToolExe="clang-cl.exe"
+        TrackFileAccess="false"
+        MultiProcessorCompilation="false"
+        ObjectFileName="$(IntDir)"
+        AdditionalIncludeDirectories="%(TracedSource.AdditionalIncludeDirectories)"
+        PreprocessorDefinitions="%(TracedSource.PreprocessorDefinitions)"
+        RuntimeLibrary="%(TracedSource.RuntimeLibrary)"
+        Optimization="MaxSpeed"
+        DebugInformationFormat="OldStyle"
+        BufferSecurityCheck="false"
+        WarningLevel="TurnOffAllWarnings"
+        AdditionalOptions="--target=x86_64-pc-windows-msvc /clang:-mcx16 /volatile:iso -Xclang -fsanitize=thread -mllvm -tsan-instrument-func-entry-exit=0 -mllvm -tsan-handle-cxx-exceptions=0" />
+    <ItemGroup>
+      <Link Include="@(TracedSource->'$(IntDir)%(Filename).obj')" />
+    </ItemGroup>
+  </Target>
+</Project>

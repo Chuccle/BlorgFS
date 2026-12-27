@@ -182,6 +182,7 @@ static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NT
     node->Context = Context;
     node->Status = Status;
     node->Bytes = Bytes;
+    KmSchedNoteHandoff(node);
 
     if (DeferredTail)
     {
@@ -204,6 +205,7 @@ VOID SandboxDrainAcquires(VOID)
         NoteSocketModelStep();
         SANDBOX_ACQUIRE_DEFERRED* node = AcquireDeferredHead;
         AcquireDeferredHead = node->Next;
+        KmSchedNoteReceipt(node);
 
         KIRQL saved = KmGetIrql();
         KmSetIrql(DISPATCH_LEVEL);
@@ -229,6 +231,7 @@ VOID SandboxCompleteOne(VOID)
 
     SANDBOX_DEFERRED* node = DeferredHead;
     DeferredHead = node->Next;
+    KmSchedNoteReceipt(node);
 
     if (!DeferredHead)
     {

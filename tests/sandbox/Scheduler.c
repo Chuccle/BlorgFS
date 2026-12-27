@@ -2,6 +2,8 @@
 #include "KernelModel.h"
 
 #include <windows.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,31 +51,57 @@ static unsigned __int64 RngState = 0;
 
 static int BlockedCount = 0;
 
-#define KM_RACE_SLOTS 512
+#define KM_RACE_SLOTS 16384
 #define KM_LOCK_SLOTS 2048
+#define KM_RACE_GRANULE 64
+
+typedef enum _KM_RACE_HOW
+{
+    KmRaceCompiled = 0,
+    KmRaceNoted,
+    KmRaceAtomic
+} KM_RACE_HOW;
 
 typedef struct _KM_RACE_ENTRY
 {
-    const void* Address;
+    ULONG_PTR Granule;
+    unsigned __int64 Run;
+    unsigned __int64 Bytes;
+    KM_RACE_HOW How;
     int WriteThread;
     unsigned long WriteClock;
-    int ReadThread[KM_SCHED_MAX_THREADS + 1];
     unsigned long ReadClock[KM_SCHED_MAX_THREADS + 1];
+
+    const void* WriteAt;
+    const void* ReadAt[KM_SCHED_MAX_THREADS + 1];
 } KM_RACE_ENTRY;
 
 typedef struct _KM_LOCK_CLOCK
 {
-    const void* Address;
+    ULONG_PTR Name;
     unsigned long Clock[KM_SCHED_MAX_THREADS + 1];
 } KM_LOCK_CLOCK;
 
 static KM_RACE_ENTRY RaceTable[KM_RACE_SLOTS];
+static unsigned __int64 RaceRun = 1;
 static KM_LOCK_CLOCK LockClocks[KM_LOCK_SLOTS];
 static unsigned long Vc[KM_SCHED_MAX_THREADS + 1][KM_SCHED_MAX_THREADS + 1];
 static int RaceDetection = 0;
 static int WeakMemory = 0;
+static int Reduction = 0;
 static int RaceStateDirty = 0;
 static long RacesReported = 0;
+
+#define KM_RACE_ALLOWED 16
+
+static struct
+{
+    ULONG_PTR Start;
+    ULONG_PTR End;
+    int Writes;
+} RaceAllowed[KM_RACE_ALLOWED];
+static int RaceAllowedCount = 0;
+
 static int LastClockSlot = -1;
 
 void KmSchedSetRaceDetection(int Enabled)
@@ -86,51 +114,32 @@ long KmSchedRaceCount(void)
     return RacesReported;
 }
 
-static KM_RACE_ENTRY* RaceFind(const void* Address)
+static int NameMemory(const void* Address, ULONG_PTR* Name);
+
+static unsigned RaceHash(ULONG_PTR Name)
 {
-    const unsigned int hash =
-        ((unsigned int)(UINT_PTR)Address >> 4) * 2654435761u;
-    const int start = (int)(hash % KM_RACE_SLOTS);
-
-    for (int i = 0; i < KM_RACE_SLOTS; ++i)
-    {
-        KM_RACE_ENTRY* entry = &RaceTable[(start + i) % KM_RACE_SLOTS];
-
-        if (entry->Address == Address)
-        {
-            return entry;
-        }
-
-        if (!entry->Address)
-        {
-            entry->Address = Address;
-            return entry;
-        }
-    }
-
-    KmReportViolation(KmViolationLifetime, "race detection ran out of slots");
-
-    return NULL;
+    return (unsigned)(((unsigned __int64)Name * 0x9E3779B97F4A7C15ull) >> 40);
 }
 
 static KM_LOCK_CLOCK* LockClockFind(const void* Address)
 {
-    const unsigned int hash =
-        ((unsigned int)(UINT_PTR)Address >> 4) * 2654435761u;
-    const int start = (int)(hash % KM_LOCK_SLOTS);
+    ULONG_PTR name;
 
-    for (int i = 0; i < KM_LOCK_SLOTS; ++i)
+    NameMemory(Address, &name);
+
+    const unsigned start = RaceHash(name);
+
+    for (unsigned i = 0; i < KM_LOCK_SLOTS; ++i)
     {
         KM_LOCK_CLOCK* entry = &LockClocks[(start + i) % KM_LOCK_SLOTS];
 
-        if (entry->Address == Address)
+        if (!entry->Name)
         {
-            return entry;
+            entry->Name = name;
         }
 
-        if (!entry->Address)
+        if (entry->Name == name)
         {
-            entry->Address = Address;
             return entry;
         }
     }
@@ -156,146 +165,327 @@ static unsigned long* RaceMyClock(int* SlotOut)
     return Vc[slot];
 }
 
-static void RaceReport(
-    const char* Kind, const void* Address, int OtherSlot, int MySlot)
+static const char* CodeName(const void* At, char* Name, size_t Size)
 {
+    static int symbolsReady = 0;
+    union
+    {
+        SYMBOL_INFO Info;
+        char Room[sizeof(SYMBOL_INFO) + 128];
+    } symbol = { 0 };
+    IMAGEHLP_LINE64 line = { sizeof(line) };
+    DWORD64 offset = 0;
+    DWORD column = 0;
+
+    const DWORD64 address = (DWORD64)(ULONG_PTR)At - 1;
+
+    if (!symbolsReady)
+    {
+        SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
+        SymInitialize(GetCurrentProcess(), NULL, TRUE);
+        symbolsReady = 1;
+    }
+
+    symbol.Info.SizeOfStruct = sizeof(symbol.Info);
+    symbol.Info.MaxNameLen = 127;
+
+    if (!SymFromAddr(GetCurrentProcess(), address, &offset, &symbol.Info) ||
+        !SymGetLineFromAddr64(GetCurrentProcess(), address, &column, &line))
+    {
+        _snprintf_s(Name, Size, _TRUNCATE, "%p", At);
+        return Name;
+    }
+
+    const char* file = strrchr(line.FileName, '\\');
+
+    _snprintf_s(Name, Size, _TRUNCATE, "%s (%s:%lu)", symbol.Info.Name,
+        file ? file + 1 : line.FileName, line.LineNumber);
+
+    return Name;
+}
+
+static int RaceIsAllowed(const void* Address, int Writes)
+{
+    for (int i = 0; i < RaceAllowedCount; ++i)
+    {
+        if ((ULONG_PTR)Address >= RaceAllowed[i].Start && (ULONG_PTR)Address < RaceAllowed[i].End &&
+            (RaceAllowed[i].Writes || !Writes))
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static void RaceReport(int OtherWrote, int Writes, const void* Address,
+    int OtherSlot, const void* OtherAt, int MySlot, const void* MyAt)
+{
+    if (RaceIsAllowed(Address, OtherWrote && Writes))
+    {
+        return;
+    }
+
     if (RacesReported < 8)
     {
+        char mine[256];
+        char other[256];
+
         fprintf(stderr,
-            "[sched] RACE: unsynchronized %s on %p between modelled threads %d and %d\n",
-            Kind, Address, OtherSlot == KM_SCHED_MAX_THREADS ? -1 : OtherSlot,
-            MySlot == KM_SCHED_MAX_THREADS ? -1 : MySlot);
+            "[sched] RACE on %p: modelled thread %d %s in %s, then %d %s in %s\n", Address,
+            OtherSlot, OtherWrote ? "wrote" : "read", CodeName(OtherAt, other, sizeof(other)),
+            MySlot, Writes ? "wrote" : "read", CodeName(MyAt, mine, sizeof(mine)));
         fflush(stderr);
     }
 
     RacesReported++;
 
     KmReportViolation(KmViolationLifetime,
-        "unsynchronized concurrent %s on a tracked address", Kind);
+        "two threads' accesses to the same memory, at least one a write, that nothing orders");
 }
 
-void KmSchedNoteAccess(const void* Address, int IsWrite)
+static int RaceNoteGranule(const void* Address, ULONG_PTR Granule, unsigned __int64 Bytes,
+    int IsWrite, KM_RACE_HOW How, int Slot, const unsigned long* Clock, const void* At)
 {
-    KM_RACE_ENTRY* entry;
-    unsigned long* myVc;
-    int slot;
+    KM_RACE_ENTRY* own = NULL;
+    KM_RACE_ENTRY* entry = NULL;
+    const unsigned start = RaceHash(Granule);
+    unsigned i = 0;
 
-    KmSchedNoteFootprint(Address, 1, IsWrite);
-
-    if (!RaceDetection || !Address)
+    for (; i < KM_RACE_SLOTS; ++i)
     {
-        return;
+        entry = &RaceTable[(start + i) % KM_RACE_SLOTS];
+
+        if (entry->Run != RaceRun)
+        {
+            break;
+        }
+
+        if (entry->Granule != Granule || !(entry->Bytes & Bytes))
+        {
+            continue;
+        }
+
+        if (entry->Bytes == Bytes && entry->How == How)
+        {
+            own = entry;
+        }
+
+        if (KmRaceCompiled != entry->How && KmRaceCompiled != How &&
+            (KmRaceAtomic == entry->How || KmRaceAtomic == How))
+        {
+            continue;
+        }
+
+        if (entry->WriteClock > Clock[entry->WriteThread])
+        {
+            RaceReport(1, IsWrite, Address,
+                entry->WriteThread, entry->WriteAt, Slot, At);
+        }
+
+        for (int t = 0; IsWrite && t <= KM_SCHED_MAX_THREADS; ++t)
+        {
+            if (entry->ReadClock[t] > Clock[t])
+            {
+                RaceReport(0, 1, Address, t, entry->ReadAt[t], Slot, At);
+            }
+        }
     }
 
-    RaceStateDirty = 1;
-
-    myVc = RaceMyClock(&slot);
-    entry = RaceFind(Address);
-
-    if (!entry)
+    if (!own)
     {
-        return;
+        if (KM_RACE_SLOTS == i)
+        {
+            return 0;
+        }
+
+        own = entry;
+        ZeroMemory(own, sizeof(*own));
+        own->Run = RaceRun;
+        own->Granule = Granule;
+        own->Bytes = Bytes;
+        own->How = How;
     }
 
     if (IsWrite)
     {
-        if (entry->WriteClock > myVc[entry->WriteThread])
-        {
-            RaceReport("write-write", Address, entry->WriteThread, slot);
-        }
-
-        for (int t = 0; t <= KM_SCHED_MAX_THREADS; ++t)
-        {
-            if (entry->ReadClock[t] > myVc[t])
-            {
-                RaceReport("write-read", Address, t, slot);
-            }
-        }
-
-        entry->WriteThread = slot;
-        entry->WriteClock = myVc[slot];
-
-        for (int t = 0; t <= KM_SCHED_MAX_THREADS; ++t)
-        {
-            entry->ReadClock[t] = 0;
-        }
+        own->WriteThread = Slot;
+        own->WriteClock = Clock[Slot];
+        own->WriteAt = At;
+        ZeroMemory(own->ReadClock, sizeof(own->ReadClock));
     }
     else
     {
-        if (entry->WriteClock > myVc[entry->WriteThread])
+        own->ReadClock[Slot] = Clock[Slot];
+        own->ReadAt[Slot] = At;
+    }
+
+    return 1;
+}
+
+void KmSchedAllowRaces(const void* Address, size_t Length, int Writes)
+{
+    if (KM_RACE_ALLOWED == RaceAllowedCount)
+    {
+        KmReportViolation(KmViolationLifetime, "more than %d ranges allowed to race", KM_RACE_ALLOWED);
+        return;
+    }
+
+    RaceAllowed[RaceAllowedCount].Start = (ULONG_PTR)Address;
+    RaceAllowed[RaceAllowedCount].End = (ULONG_PTR)Address + Length;
+    RaceAllowed[RaceAllowedCount].Writes = Writes;
+    RaceAllowedCount++;
+}
+
+static void RaceNote(const void* Address, size_t Length, int IsWrite, KM_RACE_HOW How, const void* At)
+{
+    ULONG_PTR name;
+    int slot;
+
+    if (!(RaceDetection || Reduction) || Current < 0 || !Address || !Length)
+    {
+        return;
+    }
+
+    if (NameMemory(Address, &name))
+    {
+        char code[256];
+
+        KmReportViolation(KmViolationPool, "thread %d touched a block freed earlier in this run, in %s",
+            Current, CodeName(At, code, sizeof(code)));
+    }
+
+    RaceStateDirty = 1;
+
+    const unsigned long* clock = RaceMyClock(&slot);
+    const ULONG_PTR end = name + Length;
+
+    while (name < end)
+    {
+        const unsigned first = (unsigned)(name % KM_RACE_GRANULE);
+        const unsigned count = (unsigned)min(KM_RACE_GRANULE - first, end - name);
+        const unsigned __int64 bytes = (~0ull >> (KM_RACE_GRANULE - count)) << first;
+
+        if (!RaceNoteGranule(Address, name / KM_RACE_GRANULE, bytes, IsWrite, How, slot, clock, At))
         {
-            RaceReport("read-write", Address, entry->WriteThread, slot);
+            KmReportViolation(KmViolationLifetime, "race detection ran out of slots");
+            return;
         }
 
-        entry->ReadThread[slot] = slot;
-        entry->ReadClock[slot] = myVc[slot];
+        name += count;
     }
+}
+
+void KmSchedTraceAccess(const void* Address, size_t Length, int IsWrite, const void* At)
+{
+    if (RaceIsAllowed(Address, 0))
+    {
+        KmSchedNoteFootprint(Address, Length, IsWrite);
+    }
+
+    RaceNote(Address, Length, IsWrite, KmRaceCompiled, At);
+}
+
+static void NoteAtomic(const volatile void* Address, size_t Length, int IsWrite, const void* At)
+{
+    KmSchedNoteFootprint((const void*)Address, Length, IsWrite);
+
+    if (WeakMemory)
+    {
+        RaceNote((const void*)Address, Length, IsWrite, KmRaceAtomic, At);
+    }
+}
+
+void KmSchedNoteAccess(const void* Address, int IsWrite)
+{
+    KmSchedNoteFootprint(Address, 1, IsWrite);
+    RaceNote(Address, 1, IsWrite, KmRaceNoted, _ReturnAddress());
+}
+
+static void ClockJoin(unsigned long* Into, const unsigned long* From)
+{
+    for (int t = 0; t <= KM_SCHED_MAX_THREADS; ++t)
+    {
+        if (From[t] > Into[t])
+        {
+            Into[t] = From[t];
+        }
+    }
+}
+
+static void RaceAcquire(const void* Address, int Once)
+{
+    KM_LOCK_CLOCK* clock;
+    int slot;
+
+    if (!(RaceDetection || Reduction || WeakMemory) || !Address)
+    {
+        return;
+    }
+
+    RaceStateDirty = 1;
+
+    unsigned long* const myVc = RaceMyClock(&slot);
+    clock = LockClockFind(Address);
+
+    if (!clock)
+    {
+        return;
+    }
+
+    ClockJoin(myVc, clock->Clock);
+
+    if (Once)
+    {
+        ZeroMemory(clock->Clock, sizeof(clock->Clock));
+    }
+}
+
+static void RaceRelease(const void* Address)
+{
+    KM_LOCK_CLOCK* clock;
+    int slot;
+
+    if (!(RaceDetection || Reduction || WeakMemory) || !Address)
+    {
+        return;
+    }
+
+    RaceStateDirty = 1;
+
+    unsigned long* const myVc = RaceMyClock(&slot);
+    clock = LockClockFind(Address);
+
+    if (!clock)
+    {
+        return;
+    }
+
+    ClockJoin(clock->Clock, myVc);
+
+    myVc[slot]++;
 }
 
 void KmSchedNoteAcquire(const void* LockAddress)
 {
-    KM_LOCK_CLOCK* clock;
-    unsigned long* myVc;
-    int slot;
-
     KmSchedNoteFootprint(LockAddress, 1, 1);
-
-    if ((!RaceDetection && !WeakMemory) || !LockAddress)
-    {
-        return;
-    }
-
-    RaceStateDirty = 1;
-
-    myVc = RaceMyClock(&slot);
-    clock = LockClockFind(LockAddress);
-
-    if (!clock)
-    {
-        return;
-    }
-
-    for (int t = 0; t <= KM_SCHED_MAX_THREADS; ++t)
-    {
-        if (clock->Clock[t] > myVc[t])
-        {
-            myVc[t] = clock->Clock[t];
-        }
-    }
+    RaceAcquire(LockAddress, 0);
 }
 
 void KmSchedNoteRelease(const void* LockAddress)
 {
-    KM_LOCK_CLOCK* clock;
-    unsigned long* myVc;
-    int slot;
-
     KmSchedNoteFootprint(LockAddress, 1, 1);
+    RaceRelease(LockAddress);
+}
 
-    if ((!RaceDetection && !WeakMemory) || !LockAddress)
-    {
-        return;
-    }
+void KmSchedNoteHandoff(const void* Object)
+{
+    RaceRelease(Object);
+}
 
-    RaceStateDirty = 1;
-
-    myVc = RaceMyClock(&slot);
-    clock = LockClockFind(LockAddress);
-
-    if (!clock)
-    {
-        return;
-    }
-
-    for (int t = 0; t <= KM_SCHED_MAX_THREADS; ++t)
-    {
-        if (myVc[t] > clock->Clock[t])
-        {
-            clock->Clock[t] = myVc[t];
-        }
-    }
-
-    myVc[slot]++;
+void KmSchedNoteReceipt(const void* Object)
+{
+    RaceAcquire(Object, 1);
 }
 
 static int Choice[KM_SCHED_MAX_DEPTH];
@@ -323,8 +513,6 @@ typedef struct _KM_FOOTPRINT
 
     unsigned char Merged;
 } KM_FOOTPRINT;
-
-static int Reduction = 0;
 
 static KM_FOOTPRINT Step;
 static KM_FOOTPRINT StepFootprint[KM_SCHED_MAX_DEPTH][KM_SCHED_MAX_THREADS];
@@ -391,17 +579,6 @@ static int ChooseValue(int Count);
 void KmSchedSetWeakMemory(int Enabled)
 {
     WeakMemory = Enabled;
-}
-
-static void ClockJoin(unsigned long* Into, const unsigned long* From)
-{
-    for (int t = 0; t <= KM_SCHED_MAX_THREADS; ++t)
-    {
-        if (From[t] > Into[t])
-        {
-            Into[t] = From[t];
-        }
-    }
 }
 
 static void WmFullFence(int Slot)
@@ -639,6 +816,37 @@ static unsigned __int64 OutcomeSet[KM_OUTCOME_SLOTS];
 static int OutcomeCount = 0;
 static unsigned __int64 OutcomeDigest = 0;
 
+static int NameMemory(const void* Address, ULONG_PTR* Name)
+{
+    const ULONG_PTR address = (ULONG_PTR)Address;
+    int low = 0;
+    int high = BlockCount - 1;
+
+    while (low <= high)
+    {
+        const int middle = (low + high) / 2;
+        const KM_BLOCK* block = &Blocks[middle];
+
+        if (address < block->Start)
+        {
+            high = middle - 1;
+        }
+        else if (address >= block->End)
+        {
+            low = middle + 1;
+        }
+        else
+        {
+            *Name = KM_BLOCK_TAG | ((ULONG_PTR)block->Serial << 32) | (address - block->Start);
+            return block->Freed;
+        }
+    }
+
+    *Name = address;
+
+    return 0;
+}
+
 void KmSchedNoteFootprint(const void* Address, size_t Length, int IsWrite)
 {
     if (Current < 0 || !Address)
@@ -646,37 +854,13 @@ void KmSchedNoteFootprint(const void* Address, size_t Length, int IsWrite)
         return;
     }
 
-    ULONG_PTR start = (ULONG_PTR)Address;
-    ULONG_PTR end = start + (Length ? Length : 1);
-    const KM_BLOCK* block = NULL;
+    ULONG_PTR start;
 
-    int low = 0;
-    int high = BlockCount - 1;
-
-    while (low <= high)
-    {
-        const int middle = (low + high) / 2;
-
-        if (start < Blocks[middle].Start)
-        {
-            high = middle - 1;
-        }
-        else if (start >= Blocks[middle].End)
-        {
-            low = middle + 1;
-        }
-        else
-        {
-            block = &Blocks[middle];
-            break;
-        }
-    }
-
-    if (block && block->Freed)
+    if (NameMemory(Address, &start))
     {
         KmReportViolation(KmViolationPool,
             "thread %d touched a block freed earlier in this run, %zu bytes in (depth %d)",
-            Current, (size_t)(start - block->Start), Depth);
+            Current, (size_t)(unsigned)start, Depth);
     }
 
     if (!Reduction || Step.Overflow)
@@ -690,13 +874,7 @@ void KmSchedNoteFootprint(const void* Address, size_t Length, int IsWrite)
         return;
     }
 
-    if (block)
-    {
-        const ULONG_PTR base = KM_BLOCK_TAG | ((ULONG_PTR)block->Serial << 32);
-
-        end = base + (end - block->Start);
-        start = base + (start - block->Start);
-    }
+    const ULONG_PTR end = start + (Length ? Length : 1);
 
     for (int i = 0; i < Step.Count; ++i)
     {
@@ -1612,7 +1790,7 @@ static void RunOnce(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
     if (RaceStateDirty)
     {
         ZeroMemory(Vc, sizeof(Vc));
-        ZeroMemory(RaceTable, sizeof(RaceTable));
+        RaceRun++;
         ZeroMemory(LockClocks, sizeof(LockClocks));
         ZeroMemory(WmFenceClock, sizeof(WmFenceClock));
         ZeroMemory(WmFenced, sizeof(WmFenced));
@@ -1621,6 +1799,7 @@ static void RunOnce(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
         RaceStateDirty = 0;
     }
 
+    RaceAllowedCount = 0;
     WmLocationCount = 0;
     StepValues = 0;
     StaleNode = -1;
@@ -1835,7 +2014,7 @@ void KmSchedAtomicYield(void)
 long KmSchedInterlockedIncrement(long volatile* Target, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1848,7 +2027,7 @@ long KmSchedInterlockedIncrement(long volatile* Target, int Order)
 long KmSchedInterlockedDecrement(long volatile* Target, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1861,7 +2040,7 @@ long KmSchedInterlockedDecrement(long volatile* Target, int Order)
 long KmSchedInterlockedExchange(long volatile* Target, long Value, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1874,7 +2053,7 @@ long KmSchedInterlockedExchange(long volatile* Target, long Value, int Order)
 long KmSchedInterlockedCompareExchange(long volatile* Target, long Exchange, long Comparand, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1887,7 +2066,7 @@ long KmSchedInterlockedCompareExchange(long volatile* Target, long Exchange, lon
 __int64 KmSchedInterlockedIncrement64(__int64 volatile* Target, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1900,7 +2079,7 @@ __int64 KmSchedInterlockedIncrement64(__int64 volatile* Target, int Order)
 __int64 KmSchedInterlockedDecrement64(__int64 volatile* Target, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1913,7 +2092,7 @@ __int64 KmSchedInterlockedDecrement64(__int64 volatile* Target, int Order)
 long KmSchedInterlockedOr(long volatile* Target, long Value, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1926,7 +2105,7 @@ long KmSchedInterlockedOr(long volatile* Target, long Value, int Order)
 __int64 KmSchedInterlockedAdd64(__int64 volatile* Target, __int64 Value, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1939,7 +2118,7 @@ __int64 KmSchedInterlockedAdd64(__int64 volatile* Target, __int64 Value, int Ord
 __int64 KmSchedInterlockedExchangeAdd64(__int64 volatile* Target, __int64 Value, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1952,7 +2131,7 @@ __int64 KmSchedInterlockedExchangeAdd64(__int64 volatile* Target, __int64 Value,
 void* KmSchedInterlockedCompareExchangePointer(void* volatile* Target, void* Exchange, void* Comparand, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBeginReadModifyWrite(Target, sizeof(*Target), Order, &slot);
@@ -1965,7 +2144,7 @@ void* KmSchedInterlockedCompareExchangePointer(void* volatile* Target, void* Exc
 long KmSchedReadLong(long volatile* Source, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Source, sizeof(*Source), 0);
+    NoteAtomic(Source, sizeof(*Source), 0, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBegin(Source, sizeof(*Source), &slot);
@@ -1976,7 +2155,7 @@ long KmSchedReadLong(long volatile* Source, int Order)
 __int64 KmSchedReadLong64(__int64 volatile* Source, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Source, sizeof(*Source), 0);
+    NoteAtomic(Source, sizeof(*Source), 0, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBegin(Source, sizeof(*Source), &slot);
@@ -1987,7 +2166,7 @@ __int64 KmSchedReadLong64(__int64 volatile* Source, int Order)
 void* KmSchedReadPointer(void* volatile* Source, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Source, sizeof(*Source), 0);
+    NoteAtomic(Source, sizeof(*Source), 0, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBegin(Source, sizeof(*Source), &slot);
@@ -1998,7 +2177,7 @@ void* KmSchedReadPointer(void* volatile* Source, int Order)
 void KmSchedWriteLong(long volatile* Target, long Value, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBegin(Target, sizeof(*Target), &slot);
@@ -2013,7 +2192,7 @@ void KmSchedWriteLong(long volatile* Target, long Value, int Order)
 void KmSchedWriteLong64(__int64 volatile* Target, __int64 Value, int Order)
 {
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     int slot = 0;
     KM_WM_LOCATION* location = WmBegin(Target, sizeof(*Target), &slot);
@@ -2038,8 +2217,8 @@ long KmSchedIndependentRelaxedLoadStore(long volatile* Source, long volatile* Ta
     }
 
     KmSchedAtomicYield();
-    KmSchedNoteFootprint((const void*)Source, sizeof(*Source), 0);
-    KmSchedNoteFootprint((const void*)Target, sizeof(*Target), 1);
+    NoteAtomic(Source, sizeof(*Source), 0, _ReturnAddress());
+    NoteAtomic(Target, sizeof(*Target), 1, _ReturnAddress());
 
     if (WeakMemory && Current >= 0 && ChooseValue(2))
     {

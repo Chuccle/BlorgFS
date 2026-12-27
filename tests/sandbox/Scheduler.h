@@ -33,10 +33,18 @@ KM_SCHED_RESULT KmExploreInterleavingsSeeded(
 void KmSchedSetRaceDetection(int Enabled);
 long KmSchedRaceCount(void);
 
+void KmSchedTraceAccess(const void* Address, size_t Length, int IsWrite, const void* At);
+
 void KmSchedNoteAccess(const void* Address, int IsWrite);
 
 void KmSchedNoteAcquire(const void* LockAddress);
 void KmSchedNoteRelease(const void* LockAddress);
+
+void KmSchedNoteHandoff(const void* Object);
+void KmSchedNoteReceipt(const void* Object);
+
+// Call from Setup: it lasts one replay.
+void KmSchedAllowRaces(const void* Address, size_t Length, int Writes);
 
 void KmSchedSetReduction(int Enabled);
 

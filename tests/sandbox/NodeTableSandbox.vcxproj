@@ -45,6 +45,7 @@
   <PropertyGroup>
     <IntDir>$(Platform)\$(Configuration)\$(ProjectName)\</IntDir>
   </PropertyGroup>
+  <Import Project="AccessTracing.props" />
 
   <!-- /FS: the C and C++ compiles of one project share a PDB. -->
   <ItemDefinitionGroup>

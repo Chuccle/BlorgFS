@@ -128,10 +128,10 @@ function Add-Result {
 $msbuild = & (Join-Path $PSScriptRoot "Get-BlorgMSBuild.ps1")
 
 function Invoke-Build {
-    param([string]$Project, [string]$Label)
+    param([string]$Project, [string]$Label, [string[]]$Properties = @())
 
     $path = Join-Path $repoRoot $Project
-    $output = & $msbuild $path "/p:Configuration=$Configuration" '/p:Platform=x64' '/v:minimal' '/nologo' 2>&1
+    $output = & $msbuild $path "/p:Configuration=$Configuration" '/p:Platform=x64' $Properties '/v:minimal' '/nologo' 2>&1
     $exit = $LASTEXITCODE
 
     $errors = $output | Select-String -Pattern ': error' | ForEach-Object { $_.Line.Trim() }
@@ -263,6 +263,12 @@ if ($runsBuild -and -not $SkipBuild) {
         @('tests\sandbox\TlsHandshakeSandbox.vcxproj', 'build:TlsHandshakeSandbox'))) {
         $ok = (Invoke-Build $p[0] $p[1]) -and $ok
     }
+
+    if ($runsProofs) {
+        foreach ($p in 'SocketSandbox', 'NodeTableSandbox', 'DispatchSandbox') {
+            $ok = (Invoke-Build "tests\sandbox\$p.vcxproj" "build:${p}Traced" '/p:TraceAccesses=true') -and $ok
+        }
+    }
 }
 
 if ($runsTests) {
@@ -286,15 +292,16 @@ if ($runsProofs) {
 
     $proofFilter = '--gtest_filter=*SchedTest.*:*StressTest.*'
 
-    $ok = (Invoke-TestExe 'SocketSandbox.exe'   'proof:socket'    300  $proofFilter 'build:SocketSandbox') -and $ok
-    $ok = (Invoke-TestExe 'DispatchSandbox.exe' 'proof:dispatch'  600  $proofFilter 'build:DispatchSandbox') -and $ok
+    $ok = (Invoke-TestExe 'SocketSandboxTraced.exe'   'proof:socket'    300  $proofFilter 'build:SocketSandboxTraced') -and $ok
+    $ok = (Invoke-TestExe 'DispatchSandboxTraced.exe' 'proof:dispatch'  600  $proofFilter 'build:DispatchSandboxTraced') -and $ok
 
-    $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'proof:nodetable' 300 $proofFilter 'build:NodeTableSandbox') -and $ok
+    $ok = (Invoke-TestExe 'NodeTableSandboxTraced.exe' 'proof:nodetable' 300 $proofFilter 'build:NodeTableSandboxTraced') -and $ok
 
     $ok = (Invoke-TestExe 'ClientFuzz.exe' 'proof:client-fuzz' 900 '50000' 'build:ClientFuzz') -and $ok
 }
 
 if ($CoverageOnly) {
+    # Untraced, so the pair-of-reads proof cannot pass here.
     foreach ($test in @(
         @('TlsTest.exe', 'coverage:tls', 300, ''),
         @('TlsFuzzTest.exe', 'coverage:tls-fuzz', 300, ''),
@@ -304,7 +311,7 @@ if ($CoverageOnly) {
         @('NodeTableSandbox.exe', 'coverage:nodes', 600, $FastFilter),
         @('DispatchSandbox.exe', 'coverage:dispatch', 900, $FastFilter),
         @('SocketSandbox.exe', 'coverage:socket-proofs', 900, '--gtest_filter=*SchedTest.*:*StressTest.*'),
-        @('DispatchSandbox.exe', 'coverage:dispatch-proofs', 1800, '--gtest_filter=*SchedTest.*:*StressTest.*'),
+        @('DispatchSandbox.exe', 'coverage:dispatch-proofs', 1800, '--gtest_filter=*SchedTest.*:*StressTest.*-*FromAPairOfReads'),
         @('TlsHandshakeSandbox.exe', 'coverage:handshake', 600, ''))) {
         $ok = (Invoke-TestExe $test[0] $test[1] $test[2] $test[3]) -and $ok
     }

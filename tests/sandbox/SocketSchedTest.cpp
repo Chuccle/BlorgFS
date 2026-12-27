@@ -220,6 +220,7 @@ void EndTransfer(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context)
     (void)Status;
     (void)BytesTransferred;
 
+    KmSchedNoteHandoff(Context);
     InterlockedIncrement(&((EndProof*)Context)->Ended);
 }
 
@@ -229,6 +230,7 @@ void EndAcquire(NTSTATUS Status, PKSOCKET Socket, BOOLEAN Reused, PVOID Context)
     (void)Reused;
 
     ((EndProof*)Context)->Socket = Socket;
+    KmSchedNoteHandoff(Context);
     InterlockedIncrement(&((EndProof*)Context)->Ended);
 }
 
@@ -267,6 +269,7 @@ void EndUnloadThread(void* Parameter)
     EndProof* proof = (EndProof*)Parameter;
 
     KmSchedWaitUntilClaim(OperationEnded, proof, NothingToClaim, nullptr, "the operation to end");
+    KmSchedNoteReceipt(proof);
 
     BlorgCloseWskSocketAsync(proof->Socket);
     BlorgCleanupWskClient();
