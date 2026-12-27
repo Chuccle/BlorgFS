@@ -152,11 +152,20 @@ NTSTATUS BlorgFsdPostRequest(PIRP Irp)
     return NT_SUCCESS(lockStatus) ? FspPost(Irp) : lockStatus;
 }
 
+// BlorgOplockPrePostIrp cannot fail, so a read whose buffer it could not lock
+// ends here: a worker has no way to the caller's address.
 VOID BlorgOplockComplete(PVOID Context, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(Context);
 
+    const PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = Irp->IoStatus.Status;
+
+    if (NT_SUCCESS(result) && IRP_MJ_READ == irpSp->MajorFunction &&
+        0 != irpSp->Parameters.Read.Length && !Irp->MdlAddress)
+    {
+        result = STATUS_INVALID_USER_BUFFER;
+    }
 
     if (NT_SUCCESS(result))
     {

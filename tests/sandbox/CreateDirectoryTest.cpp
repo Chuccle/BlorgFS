@@ -865,6 +865,13 @@ TEST_F(CreateDirectoryTest, FailedColdOpenDefersItsInsertedNodeForReap)
         << "the resolved node was never reaped after its open failed";
 }
 
+struct OpenerRead
+{
+    IO_STACK_LOCATION Stack;
+    IRP Irp;
+    unsigned char Buffer[4096];
+};
+
 class FcbReopenTest : public CreateDirectoryTest
 {
 protected:
@@ -885,6 +892,28 @@ protected:
         PrepareOpener(opener, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
         ShimCallDriver(BlorgCreate, Volume, &opener->CreateIrp);
         return opener->CreateIrp.IoStatus.Status;
+    }
+
+    void PrepareOpenerRead(OpenerRead* read, CreateOpener* opener)
+    {
+        memset(read, 0, sizeof(*read));
+        opener->FileObject.DeviceObject = Volume;
+        read->Stack.MajorFunction = IRP_MJ_READ;
+        read->Stack.FileObject = &opener->FileObject;
+        read->Stack.DeviceObject = Volume;
+        read->Stack.Parameters.Read.Length = sizeof(read->Buffer);
+        read->Irp.StackLocation = &read->Stack;
+        read->Irp.UserBuffer = read->Buffer;
+        read->Irp.RequestorMode = UserMode;
+    }
+
+    static void ReleaseOpenerRead(OpenerRead* read)
+    {
+        if (read->Irp.MdlAddress)
+        {
+            MmUnlockPages(read->Irp.MdlAddress);
+            IoFreeMdl(read->Irp.MdlAddress);
+        }
     }
 
     static void ServerChanged(ULONG64 size, ULONG64 lastModified)
@@ -1150,6 +1179,26 @@ TEST_F(FcbReopenTest, ADirectoryRemovedOnTheServerIsNotFoundWhileAFileInItIsHeld
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
 
     CloseOpener(&file);
+}
+
+TEST_F(FcbReopenTest, AReadWhoseBufferCannotBeLockedIsNotPostedByAnOplock)
+{
+    CreateOpener opener;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&opener));
+    OpenerRead read;
+    PrepareOpenerRead(&read, &opener);
+
+    ShimForceNextOplockCheck(STATUS_PENDING);
+    ShimRaiseNextIn("MmProbeAndLockPages");
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &read.Irp));
+    ASSERT_EQ(nullptr, read.Irp.MdlAddress);
+
+    ShimAcknowledgeOplockBreak();
+    EXPECT_EQ(0, ShimDrainWorkItems()) << "a worker would copy to the caller's address in another process";
+    EXPECT_EQ(STATUS_INVALID_USER_BUFFER, read.Irp.IoStatus.Status);
+
+    ReleaseOpenerRead(&read);
+    CloseOpener(&opener);
 }
 
 TEST_F(FcbReopenTest, ReopenWhileAHandleIsOpenSharesTheCopyThatHandleHas)

@@ -631,6 +631,22 @@ VOID IoFreeMdl(PMDL Mdl)
     free(Mdl);
 }
 
+static const char* volatile RaisingApi = NULL;
+
+VOID ShimRaiseNextIn(const char* Api)
+{
+    RaisingApi = Api;
+}
+
+VOID ShimMayRaise(const char* Api)
+{
+    if (RaisingApi && 0 == strcmp(RaisingApi, Api))
+    {
+        RaisingApi = NULL;
+        RaiseException((DWORD)STATUS_INSUFFICIENT_RESOURCES, 0, 0, NULL);
+    }
+}
+
 VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE AccessMode, LOCK_OPERATION Operation)
 {
     (void)AccessMode;
@@ -642,6 +658,8 @@ VOID MmProbeAndLockPages(PMDL Mdl, KPROCESSOR_MODE AccessMode, LOCK_OPERATION Op
     {
         KmReportViolation(KmViolationLifetime, "MmProbeAndLockPages on an already-locked MDL");
     }
+
+    ShimMayRaise("MmProbeAndLockPages");
 
     Mdl->Locked = TRUE;
 }
