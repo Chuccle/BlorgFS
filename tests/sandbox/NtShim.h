@@ -399,6 +399,7 @@ VOID IoBuildPartialMdl(PMDL SourceMdl, PMDL TargetMdl, PVOID VirtualAddress, ULO
 
 VOID ShimFailNextMdlMapping(VOID);
 VOID ShimFailNextMdlAllocation(VOID);
+VOID ShimLimitIrpAllocations(LONG Allocations);
 
 PMDL ShimCreateMdl(PVOID Base, SIZE_T Length);
 VOID ShimFreeMdl(PMDL Mdl);
