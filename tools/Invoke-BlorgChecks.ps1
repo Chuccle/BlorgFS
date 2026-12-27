@@ -15,7 +15,7 @@
              does.
 
       Proof  Build, plus exactly what Fast leaves out: the exhaustive
-             interleaving explorations and the full fuzz corpus. Minutes.
+             interleaving explorations and the full fuzz corpus.
              Run before landing lifetime, dispatch or parser changes.
 
       Fast   Build, plus every usermode test: the crypto vector suite,
@@ -232,6 +232,12 @@ function Invoke-TestExe {
         return $false
     }
 
+    # gtest passes a filter that matches nothing.
+    if ($Arguments -match '--gtest_filter' -and $output -notmatch '(?m)^\[       OK \]') {
+        Add-Result $Label 'FAIL' "no test matched $Arguments"
+        return $false
+    }
+
     Add-Result $Label 'PASS'
     return $true
 }
@@ -288,7 +294,7 @@ if ($runsTests) {
 }
 
 if ($runsProofs) {
-    Write-Host "==> Proof tier (exhaustive; minutes, not seconds)" -ForegroundColor Cyan
+    Write-Host "==> Proof tier (exhaustive)" -ForegroundColor Cyan
 
     $proofFilter = '--gtest_filter=*SchedTest.*'
 
