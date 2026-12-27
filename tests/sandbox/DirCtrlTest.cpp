@@ -183,12 +183,20 @@ TEST_F(DirCtrlTest, APatternWithNoWildcardsThatNamesNoEntryMatchesNone)
 {
     SeedListing(2, 1);
 
-    UNICODE_STRING pattern = Path(L"file1.bi");
-    unsigned char buffer[512] = {};
-    QueryRequest* req = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
-        buffer, sizeof(buffer));
+    for (const wchar_t* name : { L"file1.bi", L"*.none" })
+    {
+        UNICODE_STRING pattern = Path(name);
+        unsigned char buffer[512] = {};
 
-    EXPECT_EQ(STATUS_NO_MORE_FILES, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+        for (const ULONG flags : { SL_RESTART_SCAN, 0 })
+        {
+            QueryRequest* req = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
+                buffer, sizeof(buffer), flags);
+
+            EXPECT_EQ(flags ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES,
+                ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+        }
+    }
 }
 
 TEST_F(DirCtrlTest, AWildcardSearchAllocatesNothingForEachName)
@@ -205,7 +213,7 @@ TEST_F(DirCtrlTest, AWildcardSearchAllocatesNothingForEachName)
             buffer, sizeof(buffer), SL_RESTART_SCAN);
 
         ShimPoolFailAt(-1);
-        EXPECT_EQ(STATUS_NO_MORE_FILES, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+        EXPECT_EQ(STATUS_NO_SUCH_FILE, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
         allocations[i] = ShimPoolAllocations();
     }
 
@@ -415,7 +423,7 @@ TEST_F(DirCtrlTest, ReturnSingleEntryStopsAfterOneMatchEvenWithRoomForMore)
     EXPECT_EQ(1u, Ccb->CurrentIndex);
 }
 
-TEST_F(DirCtrlTest, EmptyListingReturnsNoMoreFiles)
+TEST_F(DirCtrlTest, AnEmptyListingSaysSoOnce)
 {
     SeedListing(0, 0);
 
@@ -423,7 +431,12 @@ TEST_F(DirCtrlTest, EmptyListingReturnsNoMoreFiles)
     QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_NO_MORE_FILES, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+    EXPECT_EQ(STATUS_NO_SUCH_FILE, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+
+    QueryRequest* next = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
+        buffer, sizeof(buffer));
+
+    EXPECT_EQ(STATUS_NO_MORE_FILES, ShimCallDriver(BlorgDirectoryControl, Volume, &next->Irp));
 }
 
 TEST_F(DirCtrlTest, RestartScanResetsCurrentIndexToZero)
@@ -446,6 +459,65 @@ TEST_F(DirCtrlTest, RestartScanResetsCurrentIndexToZero)
     ASSERT_EQ(sizeof(L"file0.bin") - sizeof(WCHAR), second->FileNameLength);
     EXPECT_EQ(0, memcmp(second->FileName, L"file0.bin", second->FileNameLength))
         << "SL_RESTART_SCAN must re-serve the first entry, not resume from index 1";
+}
+
+TEST_F(DirCtrlTest, ARestartTakesANewPatternAndOtherwiseKeepsTheOne)
+{
+    SeedListing(3, 1);
+
+    const struct
+    {
+        const wchar_t* Given;
+        const wchar_t* Found;
+    } restarts[] =
+    {
+        { L"*1.bin", L"file1.bin" },
+        { nullptr, L"file1.bin" },
+        { L"", L"file1.bin" },
+        { L"*2.bin", L"file2.bin" },
+        { nullptr, L"file2.bin" },
+        { L"*", L"file0.bin" },
+        { nullptr, L"file0.bin" }
+    };
+
+    for (const auto& restart : restarts)
+    {
+        UNICODE_STRING pattern = Path(restart.Given ? restart.Given : L"");
+        unsigned char buffer[512] = {};
+        QueryRequest* req = PrepareQuery(Dcb, Ccb, restart.Given ? &pattern : nullptr, FileBothDirectoryInformation,
+            buffer, sizeof(buffer), SL_RESTART_SCAN | SL_RETURN_SINGLE_ENTRY);
+
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+
+        auto* entry = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(buffer);
+        EXPECT_EQ(std::wstring(restart.Found), std::wstring(entry->FileName, entry->FileNameLength / sizeof(WCHAR)));
+    }
+}
+
+TEST_F(DirCtrlTest, ARestartThatCannotTakeItsPatternLeavesTheScanAsItWas)
+{
+    SeedListing(3, 0);
+
+    unsigned char buffer[512] = {};
+    UNICODE_STRING pattern = Path(L"file*");
+    UNICODE_STRING other = Path(L"*2.bin");
+
+    QueryRequest* first = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
+        buffer, sizeof(buffer), SL_RETURN_SINGLE_ENTRY);
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &first->Irp));
+
+    QueryRequest* restart = PrepareQuery(Dcb, Ccb, &other, FileBothDirectoryInformation,
+        buffer, sizeof(buffer), SL_RESTART_SCAN);
+    ShimPoolFailAt(0);
+    EXPECT_EQ(STATUS_NO_MEMORY, ShimCallDriver(BlorgDirectoryControl, Volume, &restart->Irp));
+    ShimPoolFailAt(-1);
+
+    QueryRequest* next = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
+        buffer, sizeof(buffer), SL_RETURN_SINGLE_ENTRY);
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &next->Irp));
+
+    auto* entry = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(buffer);
+    EXPECT_EQ(0, memcmp(entry->FileName, L"file1.bin", entry->FileNameLength));
 }
 
 TEST_F(DirCtrlTest, FileIdBothDirectoryInformationFillsAnEntry)

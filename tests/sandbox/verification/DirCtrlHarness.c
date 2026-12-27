@@ -245,7 +245,7 @@ void DirCtrlEnumerateHarness(void)
     const NTSTATUS status = DirCtrlEnumerate(&ccb, &index, returnSingle, NameAt, Output, length, mode, Scratch, &used);
 
     __CPROVER_assert(used == Used && used <= length, "what was written is what is reported");
-    __CPROVER_assert(index >= Next && NextMatch(Next) >= index, "the next query misses no entry and repeats none");
+    __CPROVER_assert(index >= Next && (NextMatch(Next) >= index || NextMatch(Next) >= Entries), "the next query misses no entry and repeats none");
 
     if (STATUS_SUCCESS == status)
     {
@@ -260,7 +260,8 @@ void DirCtrlEnumerateHarness(void)
     }
     else
     {
-        __CPROVER_assert(STATUS_NO_MORE_FILES == status && 0 == Used && first >= Entries, "otherwise nothing matched");
+        __CPROVER_assert(0 == Used && first >= Entries && 0 != index, "otherwise nothing matched, and the scan is not at its start");
+        __CPROVER_assert(status == ((0 == start) ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES), "which only the first query calls no such file");
         REACHED("nothing matched");
     }
 }
