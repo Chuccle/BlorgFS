@@ -132,6 +132,8 @@ VOID SandboxSocketsReset(VOID)
 {
     SocketsCreated = 0;
     SocketsPooled = 0;
+    ScriptSteps = NULL;
+    ScriptStepCount = 0;
     AcquireFailuresPending = 0;
     AcquireFailureStatus = STATUS_CONNECTION_DISCONNECTED;
 

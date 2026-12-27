@@ -55,8 +55,7 @@ protected:
 
         FreeTree();
 
-        UNICODE_STRING mediaSubtree = Path(L"\\media");
-        BlorgPathCacheInvalidatePrefix(&mediaSubtree);
+        BlorgPathCacheCleanup();
 
         StructsModelDestroyVolume(Volume);
 

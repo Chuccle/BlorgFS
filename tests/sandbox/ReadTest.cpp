@@ -36,7 +36,6 @@ protected:
     void SetUp() override
     {
         SandboxInitialize();
-        BlorgReadInit();
         global.ReadFairFetches = READ_FAIR_FETCHES;
 
         Volume = StructsModelCreateVolume();
@@ -660,8 +659,8 @@ TEST_F(ReadFairTest, ReadAheadPastTheBudgetWaitsThenIssues)
 
 TEST_F(ReadFairTest, AResetCountsWhatIsOnTheLinkInTheWindowItStarts)
 {
-    ReadRequest* first = ReadAhead(CopyFcb, NewBuffer(4));
     Fault(2);
+    ReadRequest* first = ReadAhead(CopyFcb, NewBuffer(4));
     ASSERT_EQ(3u, OnTheLink());
 
     BlorgStatisticsReset();

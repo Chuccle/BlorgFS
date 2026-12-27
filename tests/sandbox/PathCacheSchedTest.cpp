@@ -113,7 +113,6 @@ protected:
     void TearDown() override
     {
         KmAssertQuiescent("PathCacheSchedTest teardown");
-        BlorgPathCacheInit();
     }
 };
 
