@@ -20,6 +20,8 @@
 // One page with its pool header: a larger block takes two.
 #define HTTP_CONTEXT_BLOCK_BYTES (PAGE_SIZE - 16)
 
+#define HTTP_FILE_HEADER_ROOM 2048
+
 // The server is untrusted: this bounds the pool one response can take.
 #define HTTP_MAX_CONTENT_LENGTH C_CAST(SIZE_T, (64 * 1024 * 1024))
 
@@ -2422,6 +2424,14 @@ static NTSTATUS HttpGetFileCommon(
     ctx->Completion.FileRead = CompletionRoutine;
     ctx->CallerContext = CallerContext;
     ctx->ExpectedContentLength = Length;
+
+    // The headers and the body then come in one receive.
+    const NTSTATUS grown = TargetMdl ? STATUS_SUCCESS : HttpGrowBufferIfNeeded(ctx, Length + HTTP_FILE_HEADER_ROOM);
+
+    if (!NT_SUCCESS(grown))
+    {
+        return HttpIssueRequest(ctx, grown);
+    }
 
     const SIZE_T sharedLength = strlen(FileRequest);
 

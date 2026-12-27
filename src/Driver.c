@@ -1,4 +1,4 @@
-#include "Driver.h"
+﻿#include "Driver.h"
 #include "Registry.h"
 #include "Socket.h"
 #include "TlsHandshake.h"
@@ -469,146 +469,6 @@ static NTSTATUS DriverConfigure(PUNICODE_STRING RegistryPath, PUNICODE_STRING Di
     return STATUS_SUCCESS;
 }
 
-#ifndef BLORGFS_SANDBOX_BUILD
-#define AB_N 20000
-#define AB_LIVE 8
-static NPAGED_LOOKASIDE_LIST AbCtx, AbAsync, AbDisk;
-static PAGED_LOOKASIDE_LIST AbScratch;
-static KEVENT AbGo;
-static volatile LONG AbReady;
-static ULONG AbCase;
-
-#define AB_CASES 25
-static const char* const AbNames[AB_CASES] = { "nothing", "ctx2470z", "np2048", "np4096", "np16384", "np67584", "workitem", "np700",
-    "look4080z300", "np4080z300", "irp", "irpinplace", "mdllock", "mdlbuild", "np120z", "look120z", "np48z_np100", "np148",
-    "pg620", "pglook620", "np500z", "look500z", "fill3", "np65536", "ctx2470z_np2048_wi" };
-
-static PVOID AbGet(ULONG Case, PVOID Page, PVOID* Second)
-{
-    PVOID p = NULL;
-    switch (Case)
-    {
-    case 1: return ExAllocatePoolZero(NonPagedPoolNx, 2470, 'hcnB');
-    case 2: return ExAllocatePoolUninitialized(NonPagedPoolNx, 2048, 'hcnB');
-    case 3: return ExAllocatePoolUninitialized(NonPagedPoolNx, 4096, 'hcnB');
-    case 4: return ExAllocatePoolUninitialized(NonPagedPoolNx, 16384, 'hcnB');
-    case 5: return ExAllocatePoolUninitialized(NonPagedPoolNx, 67584, 'hcnB');
-    case 6: return IoAllocateWorkItem(global.FileSystemDeviceObject);
-    case 7: return ExAllocatePoolUninitialized(NonPagedPoolNx, 700, 'hcnB');
-    case 8: p = ExAllocateFromNPagedLookasideList(&AbCtx); if (p) RtlZeroMemory(p, 300); return p;
-    case 9: p = ExAllocatePoolUninitialized(NonPagedPoolNx, 4080, 'hcnB'); if (p) RtlZeroMemory(p, 300); return p;
-    case 10: return IoAllocateIrp(1, FALSE);
-    case 11: IoInitializeIrp(Page, IoSizeOfIrp(1), 1); return Page;
-    case 12: p = IoAllocateMdl(Page, 2048, FALSE, FALSE, NULL); if (p) MmProbeAndLockPages(p, KernelMode, IoWriteAccess); return p;
-    case 13: p = IoAllocateMdl(Page, 2048, FALSE, FALSE, NULL); if (p) MmBuildMdlForNonPagedPool(p); return p;
-    case 14: return ExAllocatePoolZero(NonPagedPoolNx, 120, 'hcnB');
-    case 15: p = ExAllocateFromNPagedLookasideList(&AbAsync); if (p) RtlZeroMemory(p, 120); return p;
-    case 16: *Second = ExAllocatePoolUninitialized(NonPagedPoolNx, 100, 'hcnB'); return ExAllocatePoolZero(NonPagedPoolNx, 48, 'hcnB');
-    case 17: p = ExAllocatePoolUninitialized(NonPagedPoolNx, 148, 'hcnB'); if (p) RtlZeroMemory(p, 48); return p;
-    case 18: return ExAllocatePoolUninitialized(PagedPool, 620, 'hcnB');
-    case 19: return ExAllocateFromPagedLookasideList(&AbScratch);
-    case 20: return ExAllocatePoolZero(NonPagedPoolNx, 500, 'hcnB');
-    case 21: p = ExAllocateFromNPagedLookasideList(&AbDisk); if (p) RtlZeroMemory(p, 500); return p;
-    case 22: *Second = ExAllocatePoolUninitialized(NonPagedPoolNx, 65536, 'hcnB'); IoFreeMdl(IoAllocateMdl(*Second, 65536, FALSE, FALSE, NULL)); return ExAllocatePoolZero(NonPagedPoolNx, 40, 'hcnB');
-    case 23: return ExAllocatePoolUninitialized(NonPagedPoolNx, 65536, 'hcnB');
-    case 24: *Second = ExAllocatePoolUninitialized(NonPagedPoolNx, 2048, 'hcnB'); IoFreeWorkItem(IoAllocateWorkItem(global.FileSystemDeviceObject)); return ExAllocatePoolZero(NonPagedPoolNx, 2470, 'hcnB');
-    }
-    return NULL;
-}
-
-static VOID AbPut(ULONG Case, PVOID P, PVOID Second)
-{
-    if (Second) ExFreePool(Second);
-    if (!P) return;
-    switch (Case)
-    {
-    case 6: IoFreeWorkItem(P); break;
-    case 8: ExFreeToNPagedLookasideList(&AbCtx, P); break;
-    case 10: IoFreeIrp(P); break;
-    case 11: break;
-    case 12: MmUnlockPages(P); IoFreeMdl(P); break;
-    case 13: IoFreeMdl(P); break;
-    case 15: ExFreeToNPagedLookasideList(&AbAsync, P); break;
-    case 19: ExFreeToPagedLookasideList(&AbScratch, P); break;
-    case 21: ExFreeToNPagedLookasideList(&AbDisk, P); break;
-    default: ExFreePool(P); break;
-    }
-}
-
-static VOID AbThread(PVOID Context)
-{
-    PVOID live[AB_LIVE] = { 0 }, second[AB_LIVE] = { 0 };
-    const ULONG which = AbCase;
-    LARGE_INTEGER f, a, b;
-    PVOID page = ExAllocatePoolZero(NonPagedPoolNx, PAGE_SIZE, 'hcnB');
-
-    InterlockedIncrement(&AbReady);
-    KeWaitForSingleObject(&AbGo, Executive, KernelMode, FALSE, NULL);
-
-    for (ULONG i = 0; i < AB_LIVE * 64; ++i) { const ULONG s = i % AB_LIVE; AbPut(which, live[s], second[s]); second[s] = NULL; live[s] = AbGet(which, page, &second[s]); }
-    a = KeQueryPerformanceCounter(&f);
-    for (ULONG i = 0; i < AB_N; ++i) { const ULONG s = i % AB_LIVE; AbPut(which, live[s], second[s]); second[s] = NULL; live[s] = AbGet(which, page, &second[s]); }
-    b = KeQueryPerformanceCounter(NULL);
-    for (ULONG s = 0; s < AB_LIVE; ++s) AbPut(which, live[s], second[s]);
-
-    ExFreePool(page);
-    *C_CAST(PLONG64, Context) = (b.QuadPart - a.QuadPart) * 1000000000 / f.QuadPart / AB_N;
-    PsTerminateSystemThread(STATUS_SUCCESS);
-}
-
-static VOID AllocBench(PUNICODE_STRING RegistryPath)
-{
-    UNICODE_STRING sub = RTL_CONSTANT_STRING(L"\\AllocBench");
-    UNICODE_STRING path = { 0, C_CAST(USHORT, RegistryPath->Length + sub.Length + sizeof(WCHAR)), NULL };
-    path.Buffer = ExAllocatePoolZero(PagedPool, path.MaximumLength, 'hcnB');
-    RtlCopyUnicodeString(&path, RegistryPath);
-    RtlAppendUnicodeStringToString(&path, &sub);
-    RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, path.Buffer);
-
-    ExInitializeNPagedLookasideList(&AbCtx, NULL, NULL, POOL_NX_ALLOCATION, 4080, 'hcnB', 0);
-    ExInitializeNPagedLookasideList(&AbAsync, NULL, NULL, POOL_NX_ALLOCATION, 120, 'hcnB', 0);
-    ExInitializeNPagedLookasideList(&AbDisk, NULL, NULL, POOL_NX_ALLOCATION, 500, 'hcnB', 0);
-    ExInitializePagedLookasideList(&AbScratch, NULL, NULL, 0, 620, 'hcnB', 0);
-    KeInitializeEvent(&AbGo, NotificationEvent, FALSE);
-
-    for (ULONG round = 0; round < 5; ++round)
-    for (ULONG threads = 1; threads <= 3; threads += 2)
-    for (AbCase = 0; AbCase < AB_CASES; ++AbCase)
-    {
-        LONG64 ns[3] = { 0 };
-        PVOID objects[3];
-        HANDLE handle;
-
-        KeClearEvent(&AbGo);
-        AbReady = 0;
-
-        for (ULONG t = 0; t < threads; ++t)
-        {
-            PsCreateSystemThread(&handle, THREAD_ALL_ACCESS, NULL, NULL, NULL, AbThread, &ns[t]);
-            ObReferenceObjectByHandle(handle, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, &objects[t], NULL);
-            ZwClose(handle);
-        }
-
-        LARGE_INTEGER ms = { .QuadPart = -10000 };
-        while (AbReady != C_CAST(LONG, threads)) KeDelayExecutionThread(KernelMode, FALSE, &ms);
-        KeSetEvent(&AbGo, 0, FALSE);
-
-        for (ULONG t = 0; t < threads; ++t) { KeWaitForSingleObject(objects[t], Executive, KernelMode, FALSE, NULL); ObDereferenceObject(objects[t]); }
-
-        WCHAR name[64], value[64];
-        RtlStringCbPrintfW(name, sizeof(name), L"%hs t%lu r%lu", AbNames[AbCase], threads, round);
-        RtlStringCbPrintfW(value, sizeof(value), L"%I64d", (ns[0] + ns[1] + ns[2]) / threads);
-        RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, path.Buffer, name, REG_SZ, value, C_CAST(ULONG, (wcslen(value) + 1) * sizeof(WCHAR)));
-    }
-
-    ExDeleteNPagedLookasideList(&AbCtx);
-    ExDeleteNPagedLookasideList(&AbAsync);
-    ExDeleteNPagedLookasideList(&AbDisk);
-    ExDeletePagedLookasideList(&AbScratch);
-    ExFreePool(path.Buffer);
-}
-#endif
-
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     ExInitializeDriverRuntime(0);
@@ -714,10 +574,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     ObReferenceObject(diskDeviceObject);
     global.DiskDeviceObject = diskDeviceObject;
-
-#ifndef BLORGFS_SANDBOX_BUILD
-    AllocBench(RegistryPath);
-#endif
 
     BlorgDiskCacheInitialize(&diskCachePath, global.DiskCacheMb);
 
