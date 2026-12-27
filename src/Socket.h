@@ -21,6 +21,8 @@ typedef struct _KSOCKET
 
     LIST_ENTRY PoolEntry;
 
+    PIRP CloseIrp;
+
     TLS_CONNECTION_STATE Tls;
 
     PUCHAR TlsRecvBuffer;

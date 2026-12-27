@@ -73,6 +73,7 @@ static VOID SocketFreeKSocket(PKSOCKET Socket)
 {
     BlorgTlsDestroyConnectionState(&Socket->Tls);
     BlorgTlsFreeRecvBuffer(Socket);
+    IoFreeIrp(Socket->CloseIrp);
 
     ExFreePool(Socket);
 }
@@ -386,14 +387,14 @@ VOID BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
 
 static VOID SocketCloseWskSocket(PKSOCKET Socket)
 {
-    KSOCKET_CONTEXT socketContext;
+    KEVENT closed;
 
-    if (NT_SUCCESS(SocketInitializeContext(&socketContext)))
+    KeInitializeEvent(&closed, NotificationEvent, FALSE);
+    IoSetCompletionRoutine(Socket->CloseIrp, SocketContextCompletionRoutine, &closed, TRUE, TRUE, TRUE);
+
+    if (STATUS_PENDING == Socket->WskDispatch->WskCloseSocket(Socket->WskSocket, Socket->CloseIrp))
     {
-        NTSTATUS result = Socket->WskDispatch->WskCloseSocket(Socket->WskSocket, socketContext.Irp);
-
-        SocketWaitForContextCompletion(&socketContext, &result);
-        SocketFreeContext(&socketContext);
+        KeWaitForSingleObject(&closed, Executive, KernelMode, FALSE, NULL);
     }
 
     SocketFreeKSocket(Socket);
@@ -402,14 +403,13 @@ static VOID SocketCloseWskSocket(PKSOCKET Socket)
 static NTSTATUS SocketCloseAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
 
-    IoFreeIrp(Irp);
     SocketFreeKSocket(C_CAST(PKSOCKET, Context));
 
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-// Leaked if there is no IRP: waiting would be fatal at DISPATCH_LEVEL.
 NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
 {
     if (!Socket)
@@ -417,16 +417,9 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
         return STATUS_INVALID_PARAMETER;
     }
 
-    PIRP irp = IoAllocateIrp(1, FALSE);
+    IoSetCompletionRoutine(Socket->CloseIrp, SocketCloseAsyncCompletionRoutine, Socket, TRUE, TRUE, TRUE);
 
-    if (!irp)
-    {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    IoSetCompletionRoutine(irp, &SocketCloseAsyncCompletionRoutine, Socket, TRUE, TRUE, TRUE);
-
-    Socket->WskDispatch->WskCloseSocket(Socket->WskSocket, irp);
+    Socket->WskDispatch->WskCloseSocket(Socket->WskSocket, Socket->CloseIrp);
 
     return STATUS_PENDING;
 }
@@ -815,6 +808,14 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
 
     if (!newSocket)
     {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    newSocket->CloseIrp = IoAllocateIrp(1, FALSE);
+
+    if (!newSocket->CloseIrp)
+    {
+        ExFreePool(newSocket);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 

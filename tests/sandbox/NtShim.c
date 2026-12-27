@@ -623,10 +623,27 @@ PVOID MmGetSystemAddressForMdlSafe(PMDL Mdl, ULONG Priority)
     return Mdl ? Mdl->Base : NULL;
 }
 
+static LONG IrpAllocationsLeft = -1;
+
+VOID ShimLimitIrpAllocations(LONG Allocations)
+{
+    IrpAllocationsLeft = Allocations;
+}
+
 PIRP IoAllocateIrp(CCHAR StackSize, BOOLEAN ChargeQuota)
 {
     (void)StackSize;
     (void)ChargeQuota;
+
+    if (0 == IrpAllocationsLeft)
+    {
+        return NULL;
+    }
+
+    if (0 < IrpAllocationsLeft)
+    {
+        IrpAllocationsLeft--;
+    }
 
     PIRP irp = (PIRP)calloc(1, sizeof(IRP) + sizeof(IO_STACK_LOCATION));
 
