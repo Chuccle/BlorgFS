@@ -633,15 +633,6 @@ C_ASSERT(sizeof(ULONG_PTR) == 8);
 
 static int ReplayedDepth = 0;
 
-#define KM_SHARD_DEPTH 12
-
-static int ShardIndex = 0;
-static int ShardCount = 1;
-static int ShardGroups = 0;
-static int ShardNewGroup = 0;
-static int ShardOwned = 1;
-static int Unowned = 0;
-
 #define KM_OUTCOME_SLOTS 65536
 
 static unsigned __int64 OutcomeSet[KM_OUTCOME_SLOTS];
@@ -898,50 +889,8 @@ void KmSchedSetReduction(int Enabled)
     Reduction = Enabled;
 }
 
-void KmSchedSetShard(int Index, int Count)
-{
-    ShardIndex = Index;
-    ShardCount = Count;
-}
-
-static void ShardDecide(void)
-{
-    if (ShardNewGroup)
-    {
-        ShardOwned = (ShardGroups++ % ShardCount) == ShardIndex;
-        ShardNewGroup = 0;
-    }
-
-    Unowned = !ShardOwned;
-
-    if (Unowned && RecordedDepth > Depth)
-    {
-        RecordedDepth = Depth;
-    }
-}
-
-int KmSchedCopyOutcomes(unsigned __int64* Outcomes, int Capacity)
-{
-    int count = 0;
-
-    for (int slot = 0; slot < KM_OUTCOME_SLOTS && count < Capacity; ++slot)
-    {
-        if (OutcomeSet[slot])
-        {
-            Outcomes[count++] = OutcomeSet[slot];
-        }
-    }
-
-    return count;
-}
-
 void KmSchedNoteOutcome(unsigned __int64 Outcome)
 {
-    if (Unowned)
-    {
-        return;
-    }
-
     unsigned __int64 mixed = Outcome + 0x9E3779B97F4A7C15ull;
     mixed = (mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9ull;
     mixed = (mixed ^ (mixed >> 27)) * 0x94D049BB133111EBull;
@@ -1163,7 +1112,7 @@ static int ChooseValue(int Count)
         return RngNext(Count);
     }
 
-    if (Abandoned || Pruned || Unowned || RandomMode)
+    if (Abandoned || Pruned || RandomMode)
     {
         return 0;
     }
@@ -1172,16 +1121,6 @@ static int ChooseValue(int Count)
     {
         Truncated = 1;
         return 0;
-    }
-
-    if (ShardCount > 1 && !Reduction && Depth == KM_SHARD_DEPTH)
-    {
-        ShardDecide();
-
-        if (Unowned)
-        {
-            return 0;
-        }
     }
 
     if (Depth >= RecordedDepth)
@@ -1400,12 +1339,7 @@ static int ChooseNext(void)
         return runnable[0];
     }
 
-    if (ShardCount > 1 && !Reduction && Depth == KM_SHARD_DEPTH)
-    {
-        ShardDecide();
-    }
-
-    if (Pruned || Unowned)
+    if (Pruned)
     {
         Depth++;
         return runnable[0];
@@ -1602,6 +1536,8 @@ void KmSchedWaitUntilClaim(KM_SCHED_PREDICATE Predicate, void* PredicateContext,
         return;
     }
 
+    HandOff(1, Predicate, PredicateContext, What);
+
     KmSchedNoteFootprint(PredicateContext, 1, 1);
 
     while (!Predicate(PredicateContext))
@@ -1617,8 +1553,6 @@ void KmSchedWaitUntilClaim(KM_SCHED_PREDICATE Predicate, void* PredicateContext,
     }
 
     Claim(ClaimContext);
-
-    HandOff(0, NULL, NULL, NULL);
 }
 
 void CALLBACK FiberTrampoline(PVOID Parameter)
@@ -1696,7 +1630,6 @@ static void RunOnce(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
     Deadlocked = 0;
     Abandoned = 0;
     Pruned = 0;
-    Unowned = 0;
     StepNode = -1;
     SleeperCheck = 0;
     BlockCount = 0;
@@ -1725,11 +1658,6 @@ static void RunOnce(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
         }
     }
 
-    if (ShardCount > 1 && !Reduction && ShardNewGroup)
-    {
-        ShardDecide();
-    }
-
     if (Teardown)
     {
         Teardown(Context);
@@ -1747,7 +1675,6 @@ static int NextSchedule(void)
                 Choice[d]++;
                 RecordedDepth = d + 1;
                 ReplayedDepth = (ValueOwner[d] >= 0) ? ValueOwner[d] : d;
-                ShardNewGroup |= d < KM_SHARD_DEPTH;
                 return 1;
             }
 
@@ -1777,7 +1704,6 @@ static int NextSchedule(void)
         {
             Choice[d]++;
             RecordedDepth = d + 1;
-            ShardNewGroup |= d < KM_SHARD_DEPTH;
             return 1;
         }
     }
@@ -1796,9 +1722,6 @@ KM_SCHED_RESULT KmExploreInterleavings(
     ReplayedDepth = 0;
     RacesReported = 0;
     FootprintReported = 0;
-    ShardGroups = 0;
-    ShardNewGroup = 1;
-    ShardOwned = 1;
     ResetOutcomes();
 
     for (int d = 0; d < KM_SCHED_MAX_DEPTH; ++d)
@@ -1816,11 +1739,6 @@ KM_SCHED_RESULT KmExploreInterleavings(
     do
     {
         RunOnce(Setup, Teardown, Context);
-
-        if (Unowned)
-        {
-            continue;
-        }
 
         result.Schedules++;
 

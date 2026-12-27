@@ -47,10 +47,6 @@ void KmSchedNoteFree(const void* Block);
 
 void KmSchedNoteOutcome(unsigned __int64 Outcome);
 
-int KmSchedCopyOutcomes(unsigned __int64* Outcomes, int Capacity);
-
-void KmSchedSetShard(int Index, int Count);
-
 void KmSchedSpawn(KM_SCHED_BODY Routine, void* Context);
 
 void KmSchedYield(void);

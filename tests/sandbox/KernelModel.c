@@ -611,8 +611,6 @@ unsigned char KmAcquireLock(KM_LOCK* Lock)
         KmReportViolation(KmViolationLifetime, "%s taken after the teardown that waits for its last user returned", Lock->Name);
     }
 
-    KmSchedAtomicYield();
-
     KmRequireIrqlAtMost(KM_DISPATCH_LEVEL, "KeAcquireSpinLock");
 
     KM_THREAD_STATE* state = KmThreadState();
@@ -678,8 +676,6 @@ void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql)
 
 void KmAcquireLockShared(KM_LOCK* Lock)
 {
-    KmSchedAtomicYield();
-
     KmRequireIrqlAtMost(KM_APC_LEVEL, "ExAcquirePushLockShared");
 
     KmRecordOrder(Lock->Id);

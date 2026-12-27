@@ -1,7 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <algorithm>
-
 extern "C" {
 #include "..\..\src\Driver.h"
 #include "Scheduler.h"
@@ -56,58 +54,19 @@ static KM_SCHED_RESULT ExploreReduced(
     return result;
 }
 
-static int ShardFromEnvironment()
-{
-    const char* shard = getenv("KM_SCHED_SHARD");
-    int index = 0;
-    int count = 1;
-
-    if (shard && *shard &&
-        (2 != sscanf(shard, "%d/%d", &index, &count) || count < 1 || index < 0 || index >= count))
-    {
-        return 0;
-    }
-
-    KmSchedSetShard(index, count);
-
-    return count;
-}
-
 static void ExpectReductionReachesFullOutcomes(
     KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context,
-    const KM_SCHED_RESULT& Full, int Shards)
+    const KM_SCHED_RESULT& Full)
 {
-    static unsigned __int64 full[65536];
-    static unsigned __int64 reduced[65536];
-
-    const int fullCount = KmSchedCopyOutcomes(full, 65536);
     const KM_SCHED_RESULT result = ExploreReduced(Setup, Teardown, Context, 1000000);
-    const int reducedCount = KmSchedCopyOutcomes(reduced, 65536);
 
     EXPECT_EQ(0, result.Deadlocks);
     EXPECT_LT(result.Schedules, 1000000) << "the reduced search hit its schedule cap";
 
-    std::sort(reduced, reduced + reducedCount);
-
-    int missing = 0;
-
-    for (int i = 0; i < fullCount; ++i)
-    {
-        if (!std::binary_search(reduced, reduced + reducedCount, full[i]))
-        {
-            missing++;
-        }
-    }
-
-    EXPECT_EQ(0, missing) << "the full search reached outcomes the reduced search did not";
-
-    if (1 == Shards)
-    {
-        EXPECT_EQ(Full.Outcomes, result.Outcomes)
-            << "the reduced search reached a different number of outcomes";
-        EXPECT_EQ(Full.OutcomeDigest, result.OutcomeDigest)
-            << "the reduced search reached a different set of outcomes";
-    }
+    EXPECT_EQ(Full.Outcomes, result.Outcomes)
+        << "the reduced search reached a different number of outcomes";
+    EXPECT_EQ(Full.OutcomeDigest, result.OutcomeDigest)
+        << "the reduced search reached a different set of outcomes";
 
     printf("[  sched   ] reduced: %d runs, %d pruned, %d outcomes; full: %d outcomes\n",
         result.Schedules, result.Pruned, result.Outcomes, Full.Outcomes);
@@ -368,13 +327,8 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
     proof.Vcb = Vcb;
     proof.Path = MakePath(path);
 
-    const int shards = ShardFromEnvironment();
-    ASSERT_NE(0, shards) << "KM_SCHED_SHARD is not index/count";
-
     KM_SCHED_RESULT result =
         KmExploreInterleavings(PinProofSetup, PinProofTeardown, &proof, 10000000);
-
-    KmSchedSetShard(0, 1);
 
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving exists in which a pinned node was retired";
@@ -390,7 +344,7 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 
-    ExpectReductionReachesFullOutcomes(PinProofSetup, PinProofTeardown, &proof, result, shards);
+    ExpectReductionReachesFullOutcomes(PinProofSetup, PinProofTeardown, &proof, result);
 
     EXPECT_EQ(0, proof.Violations);
 
@@ -647,13 +601,8 @@ TEST_F(NodeTableRevivalSchedTest, NoInterleavingFreesARevivedNode)
     proof = {};
     proof.Path = MakePath(path);
 
-    const int shards = ShardFromEnvironment();
-    ASSERT_NE(0, shards) << "KM_SCHED_SHARD is not index/count";
-
     KM_SCHED_RESULT result =
-        KmExploreInterleavings(RevivalProofSetup, RevivalProofTeardown, &proof, 50000000);
-
-    KmSchedSetShard(0, 1);
+        KmExploreInterleavings(RevivalProofSetup, RevivalProofTeardown, &proof, 10000000);
 
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving exists in which a revived node was freed under its opener";
@@ -663,12 +612,12 @@ TEST_F(NodeTableRevivalSchedTest, NoInterleavingFreesARevivedNode)
     EXPECT_EQ(0, result.Truncated)
         << "a schedule hit the depth cap, so the space was not fully explored";
 
-    EXPECT_LT(result.Schedules, 50000000)
+    EXPECT_LT(result.Schedules, 10000000)
         << "hit the schedule cap -- the space was sampled, not exhausted";
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 
-    ExpectReductionReachesFullOutcomes(RevivalProofSetup, RevivalProofTeardown, &proof, result, shards);
+    ExpectReductionReachesFullOutcomes(RevivalProofSetup, RevivalProofTeardown, &proof, result);
 
     EXPECT_EQ(0, proof.Violations);
 
@@ -743,7 +692,7 @@ TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedDirectory)
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 
-    ExpectReductionReachesFullOutcomes(DirectoryPinProofSetup, PinProofTeardown, &proof, result, 1);
+    ExpectReductionReachesFullOutcomes(DirectoryPinProofSetup, PinProofTeardown, &proof, result);
 
     KmSchedSetAtomicYields(1);
     KmSchedSetRaceDetection(1);
@@ -875,7 +824,7 @@ TEST_F(NodeTableSchedTest, NoInterleavingStrandsAnIdleNode)
     const KM_SCHED_RESULT result =
         KmExploreInterleavings(DropProofSetup, DropProofTeardown, &proof, 1000000);
 
-    ExpectReductionReachesFullOutcomes(DropProofSetup, DropProofTeardown, &proof, result, 1);
+    ExpectReductionReachesFullOutcomes(DropProofSetup, DropProofTeardown, &proof, result);
 
     KmSchedSetWeakMemory(0);
     KmSchedSetAtomicYields(0);
@@ -1820,75 +1769,6 @@ TEST(SchedulerAudit, ReductionReachesEveryOutcomeOfALostUpdate)
     EXPECT_EQ(full.OutcomeDigest, reduced.OutcomeDigest)
         << "the reduced exploration reached a different set of outcomes";
     EXPECT_LT(reduced.Schedules, full.Schedules);
-}
-
-static void RepeatedIncrementer(void* Parameter)
-{
-    for (int i = 0; i < 4; ++i)
-    {
-        UnlockedIncrementer(Parameter);
-    }
-}
-
-static void RepeatedIncrementSetup(void* Parameter)
-{
-    LostUpdateAudit* audit = (LostUpdateAudit*)Parameter;
-
-    audit->Counter = 0;
-
-    KmSchedSpawn(RepeatedIncrementer, audit);
-    KmSchedSpawn(RepeatedIncrementer, audit);
-}
-
-TEST(SchedulerAudit, ShardsTogetherRunTheWholeSearch)
-{
-    static LostUpdateAudit audit;
-    static unsigned __int64 whole[64];
-    static unsigned __int64 combined[64];
-
-    KmSchedSetAtomicYields(1);
-
-    const KM_SCHED_RESULT full =
-        KmExploreInterleavings(RepeatedIncrementSetup, LostUpdateTeardown, &audit, 100000);
-    const int wholeCount = KmSchedCopyOutcomes(whole, 64);
-
-    int schedules = 0;
-    int unionCount = 0;
-
-    for (int shard = 0; shard < 3; ++shard)
-    {
-        KmSchedSetShard(shard, 3);
-
-        const KM_SCHED_RESULT part =
-            KmExploreInterleavings(RepeatedIncrementSetup, LostUpdateTeardown, &audit, 100000);
-
-        EXPECT_GT(part.Schedules, 0) << "shard " << shard << " ran nothing";
-        schedules += part.Schedules;
-
-        unsigned __int64 outcomes[64];
-        const int count = KmSchedCopyOutcomes(outcomes, 64);
-
-        for (int i = 0; i < count; ++i)
-        {
-            if (std::find(combined, combined + unionCount, outcomes[i]) == combined + unionCount)
-            {
-                combined[unionCount++] = outcomes[i];
-            }
-        }
-    }
-
-    KmSchedSetShard(0, 1);
-    KmSchedSetAtomicYields(0);
-
-    ASSERT_LT(full.Schedules, 100000) << "the full space was sampled, not exhausted";
-    EXPECT_GT(full.MaxDepth, 12) << "no run reached the shard depth";
-    EXPECT_EQ(full.Schedules, schedules) << "the shards ran a different number of schedules";
-
-    std::sort(whole, whole + wholeCount);
-    std::sort(combined, combined + unionCount);
-
-    EXPECT_TRUE(std::equal(whole, whole + wholeCount, combined, combined + unionCount))
-        << "the shards reached a different set of outcomes";
 }
 
 struct LitmusAudit

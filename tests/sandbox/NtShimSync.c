@@ -83,10 +83,11 @@ VOID ExAcquirePushLockExclusive(PEX_PUSH_LOCK Lock)
 
     if (KmSchedActive())
     {
+        KmSchedNoteFootprint(Lock, 1, 1);
+
         if (PushLockFreePredicate(Lock))
         {
-            KmSchedWaitUntilClaim(PushLockFreePredicate, Lock,
-                PushLockExclusiveClaim, Lock, "push lock exclusive");
+            PushLockExclusiveClaim(Lock);
             return;
         }
 
@@ -129,8 +130,6 @@ VOID ExReleasePushLockExclusive(PEX_PUSH_LOCK Lock)
 
 VOID ExAcquirePushLockShared(PEX_PUSH_LOCK Lock)
 {
-    KmSchedAtomicYield();
-
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockShared");
     ShimRequireApcsDisabled("ExAcquirePushLockShared");
@@ -270,7 +269,7 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 
     if (KmSchedActive())
     {
-        KmSchedNoteFootprint(Resource, 1, 0);
+        KmSchedNoteFootprint(Resource, 1, 1);
 
         if (!Wait && !EresourceFreePredicate(Resource))
         {
@@ -281,8 +280,7 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 
         if (EresourceFreePredicate(Resource))
         {
-            KmSchedWaitUntilClaim(EresourceFreePredicate, Resource,
-                EresourceExclusiveClaim, Resource, "eresource exclusive");
+            EresourceExclusiveClaim(Resource);
         }
         else
         {
@@ -291,6 +289,8 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
             KmSchedWaitUntilClaim(EresourceFreePredicate, Resource,
                 EresourceExclusiveClaimAfterWait, Resource, "eresource exclusive");
         }
+
+        KmSchedAtomicYield();
 
         return TRUE;
     }
@@ -314,8 +314,6 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 
 BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
 {
-    KmSchedAtomicYield();
-
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceSharedLite");
     ShimRequireApcsDisabled("ExAcquireResourceSharedLite");
 
@@ -325,17 +323,30 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
             ? EresourceSharablePredicate
             : EresourceSharableBehindWaitersPredicate;
 
-        KmSchedNoteFootprint(Resource, 1, 0);
-
-        if (!Wait && !sharable(Resource))
+        if (!Wait)
         {
-            return FALSE;
+            KmSchedYield();
+            KmSchedNoteFootprint(Resource, 1, 0);
+
+            if (!sharable(Resource))
+            {
+                return FALSE;
+            }
         }
 
         KmNoteLockAcquire(Resource->Id, "eresource");
 
-        KmSchedWaitUntilClaim(sharable, Resource,
-            EresourceSharedClaim, Resource, "eresource shared");
+        if (Wait)
+        {
+            KmSchedWaitUntilClaim(sharable, Resource,
+                EresourceSharedClaim, Resource, "eresource shared");
+        }
+        else
+        {
+            EresourceSharedClaim(Resource);
+        }
+
+        KmSchedAtomicYield();
 
         return TRUE;
     }

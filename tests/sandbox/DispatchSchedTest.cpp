@@ -473,7 +473,11 @@ struct FastIoProof
 
 UCHAR FastIoFlag(const FastIoProof* proof)
 {
-    return ((PFCB)proof->Request.Dispatch.OpenerA.FileObject.FsContext)->Header.IsFastIoPossible;
+    const PFCB fcb = (PFCB)proof->Request.Dispatch.OpenerA.FileObject.FsContext;
+
+    KmSchedNoteFootprint(&fcb->Header.Oplock, 1, 0);
+
+    return fcb->Header.IsFastIoPossible;
 }
 
 void FastIoRequestThread(void* Parameter)
