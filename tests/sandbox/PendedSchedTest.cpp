@@ -34,12 +34,17 @@ struct PendedRead
     IRP Irp;
     CCB Ccb;
     unsigned char Buffer[kLength];
+    ULONG Length;
+    const void* Expected;
 
-    void Prepare(PDEVICE_OBJECT volume, PFCB fcb, bool uncached)
+    void Prepare(PDEVICE_OBJECT volume, PFCB fcb, bool uncached,
+        void* buffer = nullptr, ULONG length = kLength, const void* expected = "WXYZ")
     {
         memset(this, 0, sizeof(*this));
 
         Fcb = fcb;
+        Length = length;
+        Expected = expected;
 
         Ccb.NodeTypeCode = BLORGFS_CCB_SIGNATURE;
         Ccb.NodeByteSize = sizeof(CCB);
@@ -53,11 +58,11 @@ struct PendedRead
         Stack.MajorFunction = IRP_MJ_READ;
         Stack.FileObject = &FileObject;
         Stack.DeviceObject = volume;
-        Stack.Parameters.Read.Length = kLength;
+        Stack.Parameters.Read.Length = length;
 
         Irp.StackLocation = &Stack;
         Irp.Flags = uncached ? (IRP_PAGING_IO | IRP_NOCACHE) : 0;
-        Irp.MdlAddress = IoAllocateMdl(Buffer, kLength, FALSE, FALSE, nullptr);
+        Irp.MdlAddress = IoAllocateMdl(buffer ? buffer : Buffer, length, FALSE, FALSE, nullptr);
     }
 
     void Issue()
@@ -82,7 +87,7 @@ struct PendedRead
     bool Served() const
     {
         return 1 == Irp.CompletionCount && STATUS_SUCCESS == Irp.IoStatus.Status &&
-            kLength == Irp.IoStatus.Information && 0 == memcmp(Buffer, "WXYZ", kLength);
+            Length == Irp.IoStatus.Information && 0 == memcmp(MmGetMdlVirtualAddress(Irp.MdlAddress), Expected, Length);
     }
 };
 
@@ -97,7 +102,7 @@ struct PendedProof
     long OnTheLink;
     long Contended;
 
-    void Build(ULONG fetches)
+    void Build(ULONG fetches, ULONGLONG size = 4096)
     {
         static const wchar_t* const paths[] = { L"\\media\\copy.bin", L"\\media\\clip.bin" };
 
@@ -118,7 +123,7 @@ struct PendedProof
             name.Length = (USHORT)(wcslen(name.Buffer) * sizeof(wchar_t));
             name.MaximumLength = name.Length;
 
-            BlorgCreateFCB(&Files[i], (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, 4096);
+            BlorgCreateFCB(&Files[i], (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, size);
             InitializeListHead(&Files[i]->Links);
             AllowUnlockedReadState(Files[i]);
         }
@@ -390,6 +395,102 @@ TEST_F(PendedSchedTest, AReadParkedByAnOplockIsServedOnceHoweverSoonTheHolderAns
     EXPECT_EQ(0, proof.Unserved) << "a parked read was lost, failed or served without its bytes";
     EXPECT_EQ(0, proof.OnTheLink);
     EXPECT_GT(proof.Contended, 0) << "no schedule finished the read before its first dispatch returned";
+}
+
+const ULONG kBlock = DISK_CACHE_BLOCK_SIZE;
+const ULONG64 kModifiedTime = (1ull * 10000000) + 116444736000000000ull;
+
+#define BLOCK_ANSWER_HEAD "HTTP/1.1 206 Partial Content\r\nContent-Length: 65536\r\nEtag: \"1.0-30000\"\r\n\r\n"
+
+struct LinkProof : PendedProof
+{
+    DEVICE_OBJECT Device;
+    long Over;
+    long Miscounted;
+};
+
+alignas(PAGE_SIZE) unsigned char LinkBody[3 * kBlock];
+alignas(PAGE_SIZE) unsigned char LinkBuffer[3 * kBlock];
+char LinkAnswer[sizeof(BLOCK_ANSWER_HEAD) - 1 + kBlock];
+
+const SANDBOX_STEP kLinkAnswers[] =
+{
+    { SandboxStepDeliver, (const unsigned char*)LinkAnswer, sizeof(LinkAnswer), STATUS_SUCCESS, FALSE }
+};
+
+void LinkReadThread(void* Parameter)
+{
+    ((LinkProof*)Parameter)->Reads[0].Issue();
+}
+
+void LinkLookThread(void* Parameter)
+{
+    ((LinkProof*)Parameter)->Over += (BlorgReadFetchesInFlight() > 2);
+}
+
+void LinkSetup(void* Parameter)
+{
+    LinkProof* proof = (LinkProof*)Parameter;
+
+    proof->Build(2, sizeof(LinkBody));
+    SandboxSetPeerScript(kLinkAnswers, RTL_NUMBER_OF(kLinkAnswers));
+    DiskCacheModelReset();
+    global.FileSystemDeviceObject = &proof->Device;
+
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\ProgramData\\BlorgFS\\BlockCache.bin");
+    BlorgDiskCacheInitialize(&path, 1);
+
+    FILE_BUFFER held = {};
+    held.BodyBuffer = (PCHAR)LinkBody + kBlock;
+    held.BodyBufferSize = kBlock;
+    held.HasVersion = TRUE;
+    held.VersionSize = sizeof(LinkBody);
+    held.VersionTime = kModifiedTime;
+
+    proof->Files[0]->LastModifiedTime = kModifiedTime;
+
+    for (int i = 0; i < 2; ++i)
+    {
+        BlorgDiskCacheAdmit(proof->Files[0]->NonPaged->DiskCacheFile, &held, kBlock, kBlock);
+    }
+
+    ShimDrainWorkItems();
+
+    proof->ReadCount = 1;
+    proof->Reads[0].Prepare(proof->Volume, proof->Files[0], true, LinkBuffer, sizeof(LinkBody), LinkBody);
+
+    KmSchedSpawn(LinkReadThread, proof);
+    KmSchedSpawn(LinkLookThread, proof);
+}
+
+void LinkTeardown(void* Parameter)
+{
+    LinkProof* proof = (LinkProof*)Parameter;
+
+    proof->Miscounted += (2 != BlorgReadFetchesInFlight());
+
+    PendedProof::Settle();
+    BlorgDiskCacheCleanup();
+    global.FileSystemDeviceObject = nullptr;
+    proof->TearDown();
+}
+
+TEST_F(PendedSchedTest, NoInterleavingMiscountsTheFetchesOnTheLink)
+{
+    static LinkProof proof;
+
+    memset(LinkBody, 0x6D, sizeof(LinkBody));
+    memcpy(LinkAnswer, BLOCK_ANSWER_HEAD, sizeof(BLOCK_ANSWER_HEAD) - 1);
+    memset(LinkAnswer + sizeof(BLOCK_ANSWER_HEAD) - 1, 0x6D, kBlock);
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(LinkSetup, LinkTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Over) << "more fetches were counted than there are";
+    EXPECT_EQ(0, proof.Miscounted) << "two fetches on the link were not counted as two";
+    EXPECT_EQ(0, proof.Unserved);
+    EXPECT_EQ(0, proof.OnTheLink) << "a fetch was still counted after every read finished";
 }
 
 }

@@ -498,4 +498,87 @@ TEST_F(SocketSchedTest, UnloadWaitsForThePrewarmLoopAsWellAsItsStep)
     ProvePrewarm(FALSE, TRUE, 2);
 }
 
+struct PoolProof
+{
+    struct User
+    {
+        PKSOCKET Socket;
+        BOOLEAN Reused;
+    } Users[2];
+
+    long Fresh;
+    long Shared;
+    long LeftOpen;
+};
+
+const SOCKADDR_IN PoolRemote = { AF_INET, 80 };
+
+VOID PoolAcquired(NTSTATUS Status, PKSOCKET Socket, BOOLEAN Reused, PVOID Context)
+{
+    PoolProof::User* user = (PoolProof::User*)Context;
+
+    user->Socket = NT_SUCCESS(Status) ? Socket : nullptr;
+    user->Reused = Reused;
+}
+
+void PoolUserThread(void* Parameter)
+{
+    PoolProof::User* user = (PoolProof::User*)Parameter;
+
+    BlorgReleaseReusableWskSocket(user->Socket);
+    user->Socket = nullptr;
+    BlorgAcquireReusableWskSocketAsync((const SOCKADDR*)&PoolRemote, FALSE, PoolAcquired, user);
+}
+
+void PoolSetup(void* Parameter)
+{
+    PoolProof* proof = (PoolProof*)Parameter;
+
+    WskModelReset();
+    ShimReset();
+    BlorgInitialiseWskClient();
+
+    WSK_MODEL_BEHAVIOUR connected = Behaviour(WskModelInline, STATUS_SUCCESS, 0);
+    WskModelSetConnectBehaviour(&connected);
+
+    for (PoolProof::User& user : proof->Users)
+    {
+        BlorgAcquireReusableWskSocketAsync((const SOCKADDR*)&PoolRemote, TRUE, PoolAcquired, &user);
+    }
+
+    for (PoolProof::User& user : proof->Users)
+    {
+        KmSchedSpawn(PoolUserThread, &user);
+    }
+}
+
+void PoolTeardown(void* Parameter)
+{
+    PoolProof* proof = (PoolProof*)Parameter;
+
+    proof->Fresh += !proof->Users[0].Reused || !proof->Users[1].Reused || 2 != WskModelConnects();
+    proof->Shared += !proof->Users[0].Socket || proof->Users[0].Socket == proof->Users[1].Socket;
+
+    for (PoolProof::User& user : proof->Users)
+    {
+        BlorgReleaseReusableWskSocket(user.Socket);
+    }
+
+    BlorgCleanupWskClient();
+    proof->LeftOpen += KmObjectsLive(KmObjectSocket);
+}
+
+TEST_F(SocketSchedTest, NoInterleavingHandsAPooledSocketToTwoRequests)
+{
+    static PoolProof proof;
+
+    proof = {};
+
+    Prove(PoolSetup, PoolTeardown, &proof);
+
+    EXPECT_EQ(0, proof.Fresh) << "a request connected with a socket in the pool";
+    EXPECT_EQ(0, proof.Shared) << "one socket went to both requests";
+    EXPECT_EQ(0, proof.LeftOpen) << "the pool lost a socket";
+}
+
 }
