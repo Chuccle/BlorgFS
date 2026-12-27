@@ -1230,7 +1230,7 @@ NTSTATUS BlorgVolumeRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         default:
         {
             BLORGFS_PRINT("BlorgVolumeRead: Invalid node type\n");
-            return STATUS_INVALID_PARAMETER;
+            return STATUS_INVALID_DEVICE_REQUEST;
         }
     }
 
