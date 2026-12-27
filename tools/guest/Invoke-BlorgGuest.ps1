@@ -102,15 +102,21 @@
                        reread, tail) against the same server
           errors       what the server answers reaches a program as the
                        Win32 error it expects (missing file, missing
-                       directory, reading past the end); INFO lines report
-                       behaviour that is not settled yet and never fail
+                       directory, a search that finds nothing, a delete
+                       and a rename, reading past the end); INFO lines
+                       report behaviour that is not settled yet and never
+                       fail
+          locks        a range locked through one handle cannot be read
+                       through another until it is unlocked or the handle
+                       closes
           mapped       a file read through a mapped view, around pages
                        already resident, matches the server, and so do the
                        non-cached reads the disk cache then answers
           changes      with -HostChanges: changes made to the served corpus
                        on the host while B: is mounted and its caches are
                        warm reach B: through the server's change feed -- a
-                       new file and directory appear, a removed file goes, a
+                       new file and directory appear, a removed file or
+                       directory goes, one replaced by a file opens as one, a
                        grown file shows its new size -- and are reported to
                        a FileSystemWatcher on the directory. The guest asks
                        for each change by creating
@@ -1423,15 +1429,35 @@ public static class BlorgTransmit {
                 [System.IO.File]::OpenRead((Join-Path $root 'names\does-not-exist.bin')).Dispose()
             }
 
-            try {
+            Expect-Error 'opening under a missing directory fails with DirectoryNotFound' ([System.IO.DirectoryNotFoundException]) {
                 [System.IO.File]::OpenRead((Join-Path $root 'no-such-dir\file.bin')).Dispose()
-                Report 'FAIL' 'opening under a missing directory' 'it succeeded'
-            } catch {
-                Report 'INFO' 'opening under a missing directory' (Get-ThrownException $_).GetType().Name
             }
 
             Expect-Error 'listing a missing directory fails with DirectoryNotFound' ([System.IO.DirectoryNotFoundException]) {
                 [System.IO.Directory]::GetFiles((Join-Path $root 'no-such-dir')) | Out-Null
+            }
+
+            try {
+                $n = [System.IO.Directory]::GetFiles((Join-Path $root 'names'), 'no-match*').Count
+                if ($n -eq 0) { Report 'PASS' 'a search that matches nothing is empty' }
+                else { Report 'FAIL' 'a search that matches nothing is empty' "$n found" }
+            } catch {
+                Report 'FAIL' 'a search that matches nothing is empty' $_.Exception.Message
+            }
+
+            foreach ($change in @{
+                    'deleting a file' = { [System.IO.File]::Delete((Join-Path $root 'names\no-extension')) }
+                    'renaming a file' = { [System.IO.File]::Move((Join-Path $root 'names\no-extension'), (Join-Path $root 'names\renamed')) }
+                }.GetEnumerator()) {
+                $check = "$($change.Key) fails as write protected"
+                try {
+                    & $change.Value
+                    Report 'FAIL' $check 'it succeeded'
+                } catch {
+                    $e = Get-ThrownException $_
+                    if ($e.HResult -eq 0x80070013) { Report 'PASS' $check }
+                    else { Report 'FAIL' $check ('0x{0:X8} {1}' -f $e.HResult, $e.Message) }
+                }
             }
 
             try {
@@ -1454,6 +1480,42 @@ public static class BlorgTransmit {
             }
 
             if ($failed.Count) { return "$($failed.Count) failed: $($failed -join '; ')" }
+            $true
+        } | Out-Null
+
+        Invoke-Step 'locks' -NeedsMount {
+            param($log)
+            $path = "${Drive}:\names\no-extension"
+            function Read-Start($Stream) {
+                $Stream.Position = 0
+                try { return $Stream.Read((New-Object byte[] 16), 0, 16) } catch {
+                    $e = $_.Exception
+                    while ($e.InnerException) { $e = $e.InnerException }
+                    return '0x{0:X8}' -f $e.HResult
+                }
+            }
+            $a = $b = $null
+            try {
+                $a = New-Object System.IO.FileStream $path, 'Open', 'Read', 'ReadWrite', 1
+                $b = New-Object System.IO.FileStream $path, 'Open', 'Read', 'ReadWrite', 1
+                $before = Read-Start $b
+                $a.Lock(0, 8)
+                $held = Read-Start $b
+                $own = Read-Start $a
+                $a.Unlock(0, 8)
+                $after = Read-Start $b
+                $a.Lock(0, 8)
+                $a.Dispose()
+                $closed = Read-Start $b
+            } finally {
+                if ($a) { $a.Dispose() }
+                if ($b) { $b.Dispose() }
+            }
+            "before=$before held=$held own=$own after=$after closed=$closed" | Write-StepLog -Log $log
+            if ($held -ne '0x80070021') { return "another handle read a locked range: $held" }
+            if ($before -lt 1 -or $own -ne $before -or $after -ne $before -or $closed -ne $before) {
+                return "before=$before own=$own after=$after closed=$closed"
+            }
             $true
         } | Out-Null
 
@@ -1635,6 +1697,9 @@ public static class BlorgMapped {
                 foreach ($n in 'stable.bin', 'doomed.bin', 'grows.bin') {
                     if (-not [System.IO.File]::Exists("$dir\$n")) { "$n not there" }
                 }
+                foreach ($n in 'gone', 'swapped') {
+                    if (-not [System.IO.File]::Exists("$dir\$n\inner.bin")) { "$n\inner.bin not there" }
+                }
             }
             if ($failure) { return $failure }
 
@@ -1643,6 +1708,8 @@ public static class BlorgMapped {
             $null = [System.IO.Directory]::Exists("$dir\newdir")
             $null = ([System.IO.FileInfo]::new("$dir\grows.bin")).Length
             $null = [System.IO.File]::ReadAllBytes("$dir\grows.bin")
+            $null = [System.IO.File]::ReadAllBytes("$dir\gone\inner.bin")
+            $null = [System.IO.File]::ReadAllBytes("$dir\swapped\inner.bin")
 
             $watcher = New-Object System.IO.FileSystemWatcher $dir
             $watcher.IncludeSubdirectories = $false
@@ -1663,6 +1730,9 @@ public static class BlorgMapped {
                     if (([System.IO.FileInfo]::new("$dir\grows.bin")).Length -ne 5096) { 'grows.bin not 5096 bytes' }
                     elseif ([System.IO.File]::ReadAllBytes("$dir\grows.bin").Length -ne 5096) { 'grows.bin reads short of 5096 bytes' }
                     if (-not [System.IO.File]::Exists("$dir\newdir\inner.bin")) { 'newdir\inner.bin not there' }
+                    if ([System.IO.Directory]::Exists("$dir\gone")) { 'gone\ still there' }
+                    if ([System.IO.Directory]::Exists("$dir\swapped")) { 'swapped\ still a directory' }
+                    elseif (-not [System.IO.File]::Exists("$dir\swapped")) { 'swapped is not a file' }
                     if ($seen.Count -eq 0) { 'no directory-change notification' }
                 }
                 "watcher: $($seen -join '; ')" | Write-StepLog -Log $log
