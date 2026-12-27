@@ -116,6 +116,21 @@ protected:
     }
 };
 
+TEST_F(SocketKernelTest, TheServersAddressIsKeptOutOfPagedMemory)
+{
+    const long live = KmObjectsLive(KmObjectPool);
+    UNICODE_STRING host = RTL_CONSTANT_STRING(L"server");
+    UNICODE_STRING port = RTL_CONSTANT_STRING(L"8080");
+    ADDRINFOEXW hints = {};
+    SOCKADDR_STORAGE address = {};
+
+    ASSERT_EQ(STATUS_SUCCESS, BlorgResolveWskAddress(&host, &port, &hints, &address));
+
+    EXPECT_EQ(AF_INET, address.ss_family);
+    EXPECT_EQ(htons(8080), ((SOCKADDR_IN*)&address)->sin_port);
+    EXPECT_EQ(live, KmObjectsLive(KmObjectPool)) << "the answer WSK allocated was left behind";
+}
+
 TEST_F(SocketKernelTest, ReceiveThatNeverCompletesTimesOut)
 {
     PKSOCKET socket = AcquireSocket();

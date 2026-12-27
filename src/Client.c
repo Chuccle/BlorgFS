@@ -2204,7 +2204,7 @@ static HTTP_CONTEXT* HttpAllocateContext(HTTP_OPERATION Operation, int ExpectedS
     ctx->ExpectedStatusCode = ExpectedStatusCode;
     ctx->Stage = HttpStageAcquireSocket;
 
-    RtlCopyMemory(&ctx->RemoteAddress, global.RemoteAddressInfo->ai_addr, global.RemoteAddressInfo->ai_addrlen);
+    ctx->RemoteAddress = global.RemoteAddress;
 
     return ctx;
 }

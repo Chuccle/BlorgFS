@@ -345,9 +345,11 @@ VOID BlorgDrainWskSocketPrewarm(VOID)
     }
 }
 
-NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
+// WSK answers in paged memory, and requests are built at DISPATCH_LEVEL.
+NTSTATUS BlorgResolveWskAddress(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PSOCKADDR_STORAGE RemoteAddress)
 {
     KSOCKET_CONTEXT socketContext;
+    PADDRINFOEXW addrInfo = NULL;
 
     NTSTATUS result = SocketInitializeContext(&socketContext);
 
@@ -364,7 +366,7 @@ NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRIN
         0,
         NULL,
         C_CAST(PADDRINFOEXW, Hints),
-        RemoteAddrInfo,
+        &addrInfo,
         NULL,
         NULL,
         socketContext.Irp
@@ -374,15 +376,14 @@ NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRIN
 
     SocketFreeContext(&socketContext);
 
-    return result;
-}
+    if (NT_SUCCESS(result))
+    {
+        RtlCopyMemory(RemoteAddress, addrInfo->ai_addr, min(addrInfo->ai_addrlen, sizeof(*RemoteAddress)));
 
-VOID BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
-{
-    SocketWskProviderNpi.Dispatch->WskFreeAddressInfo(
-        SocketWskProviderNpi.Client,
-        AddrInfo
-    );
+        SocketWskProviderNpi.Dispatch->WskFreeAddressInfo(SocketWskProviderNpi.Client, addrInfo);
+    }
+
+    return result;
 }
 
 static VOID SocketCloseWskSocket(PKSOCKET Socket)

@@ -84,7 +84,6 @@ protected:
         EXPECT_EQ(nullptr, global.FileSystemDeviceObject) << After;
         EXPECT_EQ(nullptr, global.DiskDeviceObject) << After;
         EXPECT_EQ(nullptr, global.VolumeDeviceObject) << After;
-        EXPECT_EQ(nullptr, global.RemoteAddressInfo) << After;
         EXPECT_EQ(nullptr, global.RemoteHostAnsi) << After;
         EXPECT_EQ(nullptr, global.RemoteHostSniAnsi) << After;
     }
@@ -142,7 +141,7 @@ TEST_F(DriverTest, ConfigurationIsSettledBeforeTheFilesystemIsRegistered)
 
     DriverModelOnRegister([]
     {
-        settled = global.RemoteAddressInfo && global.RemoteHostAnsi && global.ChangeFeed &&
+        settled = AF_INET == global.RemoteAddress.ss_family && global.RemoteHostAnsi && global.ChangeFeed &&
             0 != global.ReadAheadGranularity && 0 != global.ReadFairFetches && 0 != global.SubtreeEntries;
     });
 
