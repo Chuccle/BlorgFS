@@ -266,6 +266,22 @@ void DirectoryPinProofSetup(void* Parameter)
     KmSchedSpawn(AncestorRetiringThread, proof);
 }
 
+void FreeNodes(PDCB Root, PDEVICE_OBJECT Volume)
+{
+    while (!IsListEmpty(&Root->ChildrenList))
+    {
+        PCOMMON_CONTEXT node = CONTAINING_RECORD(Root->ChildrenList.Flink, COMMON_CONTEXT, Links);
+
+        while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)) &&
+               !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
+        {
+            node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
+        }
+
+        BlorgFreeFileContext(node, Volume);
+    }
+}
+
 class NodeTableSchedTest : public ::testing::Test
 {
 protected:
@@ -291,19 +307,7 @@ protected:
     void TearDown() override
     {
         BlorgNodeTableTeardown();
-
-        while (!IsListEmpty(&Root->ChildrenList))
-        {
-            PCOMMON_CONTEXT node = CONTAINING_RECORD(Root->ChildrenList.Flink, COMMON_CONTEXT, Links);
-
-            while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)) &&
-                   !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
-            {
-                node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
-            }
-
-            BlorgFreeFileContext(node, Volume);
-        }
+        FreeNodes(Root, Volume);
 
         BlorgFreeFileContext(Root, Volume);
         BlorgFreeFileContext(Vcb, Volume);
@@ -865,9 +869,8 @@ void ReapWorkerThread(void* Parameter)
     ShimDrainWorkItems();
 }
 
-void ReapProofSetup(void* Parameter)
+void ReapNodes(ReapProof* proof)
 {
-    ReapProof* proof = (ReapProof*)Parameter;
     PDCB root = BlorgGetVolumeDeviceExtension(proof->Volume)->RootDcb;
     DIRECTORY_ENTRY_METADATA meta = {};
 
@@ -882,9 +885,14 @@ void ReapProofSetup(void* Parameter)
             BlorgNodeDereference(proof->Node);
         }
     }
+}
 
-    KmSchedSpawn(ReapDropThread, proof);
-    KmSchedSpawn(ReapWorkerThread, proof);
+void ReapProofSetup(void* Parameter)
+{
+    ReapNodes((ReapProof*)Parameter);
+
+    KmSchedSpawn(ReapDropThread, Parameter);
+    KmSchedSpawn(ReapWorkerThread, Parameter);
 }
 
 void ReapProofTeardown(void* Parameter)
@@ -921,6 +929,83 @@ TEST_F(NodeTableSchedTest, NoInterleavingStrandsANodeDroppedDuringAReap)
     ASSERT_NO_FATAL_FAILURE(Prove(ReapProofSetup, ReapProofTeardown, &proof));
 
     EXPECT_EQ(0, proof.Stranded) << "a node dropped during a pass was left idle and unreaped";
+}
+
+struct ReapStopProof
+{
+    ReapProof Reap;
+    long Stopped;
+
+    long LeftQueued;
+    long Reaped;
+    long Left;
+};
+
+int ReapMayServe(void* Parameter)
+{
+    const ReapStopProof* proof = (const ReapStopProof*)Parameter;
+
+    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 0);
+
+    return proof->Stopped || ShimPendingWorkItems() > 0;
+}
+
+void ReapServeThread(void* Parameter)
+{
+    do
+    {
+        KmSchedWaitUntilClaim(ReapMayServe, Parameter, [](void*) {}, nullptr, "a pass to run");
+    } while (ShimDrainWorkItems() > 0);
+}
+
+void ReapStopThread(void* Parameter)
+{
+    ReapStopProof* proof = (ReapStopProof*)Parameter;
+
+    BlorgNodeDereference(proof->Reap.Node);
+    BlorgNodeTableTeardown();
+    proof->LeftQueued += ShimPendingWorkItems();
+
+    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 1);
+    proof->Stopped = 1;
+}
+
+void ReapStopSetup(void* Parameter)
+{
+    ReapStopProof* proof = (ReapStopProof*)Parameter;
+
+    BlorgNodeTableInit(proof->Reap.Volume);
+    ReapNodes(&proof->Reap);
+
+    proof->Stopped = 0;
+
+    KmSchedSpawn(ReapStopThread, proof);
+    KmSchedSpawn(ReapServeThread, proof);
+}
+
+void ReapStopTeardown(void* Parameter)
+{
+    ReapStopProof* proof = (ReapStopProof*)Parameter;
+    PDCB root = BlorgGetVolumeDeviceExtension(proof->Reap.Volume)->RootDcb;
+
+    (IsListEmpty(&root->ChildrenList) ? proof->Reaped : proof->Left)++;
+    FreeNodes(root, proof->Reap.Volume);
+}
+
+TEST_F(NodeTableSchedTest, NoInterleavingReapsAfterTheTableIsTornDown)
+{
+    ReapStopProof proof = {};
+    proof.Reap.Volume = Volume;
+    proof.Reap.Paths[0] = MakePath(L"\\reaped.bin");
+    proof.Reap.Paths[1] = MakePath(L"\\dropped.bin");
+
+    BlorgNodeTableTeardown();
+
+    ASSERT_NO_FATAL_FAILURE(Prove(ReapStopSetup, ReapStopTeardown, &proof));
+
+    EXPECT_EQ(0, proof.LeftQueued) << "a pass was still to run when the teardown returned";
+    EXPECT_GT(proof.Reaped, 0) << "no schedule reaped both nodes first";
+    EXPECT_GT(proof.Left, 0) << "no schedule tore the table down with a node still on the list";
 }
 
 namespace {

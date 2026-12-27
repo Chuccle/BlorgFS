@@ -453,6 +453,71 @@ TEST_F(TeardownSchedTest, CleaningUpTheDiskCacheWaitsForItsReadsAndWrites)
     EXPECT_GT(proof.Written, 0) << "no schedule wrote the fetched blocks";
 }
 
+struct AbandonProof
+{
+    CacheProof Cache;
+    SIZE_T Allocated;
+
+    long LeftAllocated;
+    long Failed;
+    long Written;
+};
+
+void AbandonFirstThread(void* Parameter)
+{
+    CacheAdmit(&((AbandonProof*)Parameter)->Cache, 0, kBlock);
+}
+
+void AbandonSecondThread(void* Parameter)
+{
+    CacheAdmit(&((AbandonProof*)Parameter)->Cache, kBlock, kBlock);
+}
+
+void AbandonSetup(void* Parameter)
+{
+    AbandonProof* proof = (AbandonProof*)Parameter;
+
+    CacheStart(&proof->Cache);
+    CacheAdmit(&proof->Cache, 0, sizeof(CacheBody));
+    proof->Allocated = ShimPoolOutstanding();
+
+    ShimFailNextWorkItem();
+
+    KmSchedSpawn(AbandonFirstThread, proof);
+    KmSchedSpawn(AbandonSecondThread, proof);
+}
+
+void AbandonTeardown(void* Parameter)
+{
+    AbandonProof* proof = (AbandonProof*)Parameter;
+
+    ShimDrainWorkItems();
+
+    const ULONG writes = DiskCacheModelIrps(IRP_MJ_WRITE);
+
+    proof->LeftAllocated += (ShimPoolOutstanding() != proof->Allocated);
+    proof->Failed += (0 == writes);
+    proof->Written += (1 == writes);
+
+    BlorgDiskCacheCleanup();
+    global.FileSystemDeviceObject = nullptr;
+}
+
+TEST_F(TeardownSchedTest, NoFillIsStrandedWhenItsWorkerCannotStart)
+{
+    static AbandonProof proof;
+
+    proof = {};
+
+    CacheFillBody();
+
+    ASSERT_NO_FATAL_FAILURE(Prove(AbandonSetup, AbandonTeardown, &proof));
+
+    EXPECT_EQ(0, proof.LeftAllocated) << "a queued fill was neither written nor given up";
+    EXPECT_GT(proof.Failed, 0) << "no schedule queued both fills before the worker failed to start";
+    EXPECT_GT(proof.Written, 0) << "no schedule queued a fill after it";
+}
+
 struct PartsProof
 {
     CacheProof Cache;
