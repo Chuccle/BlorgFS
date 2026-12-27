@@ -421,6 +421,7 @@ void PrewarmUnloadThread(void* Parameter)
 
     BlorgDrainWskSocketPrewarm();
     proof->Driver.Mark();
+    BlorgCleanupWskClient();
 
     proof->Outstanding += WskModelDeferredCount() + (long)ShimPendingWorkItems();
 
@@ -484,7 +485,11 @@ void PrewarmTeardown(void* Parameter)
     proof->Fewest = (connects < proof->Fewest) ? connects : proof->Fewest;
     proof->Most = (connects > proof->Most) ? connects : proof->Most;
 
-    BlorgCleanupWskClient();
+    if (!proof->Unload)
+    {
+        BlorgCleanupWskClient();
+    }
+
     proof->LeftOpen += KmObjectsLive(KmObjectSocket);
     global.FileSystemDeviceObject = nullptr;
 }
