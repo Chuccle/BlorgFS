@@ -413,7 +413,7 @@ powershell -File tools/Invoke-BlorgChecks.ps1 -Tier Fast
 [README.md](README.md#building-and-testing) has the table of tiers and what
 each needs. `Fast` leaves out the exhaustive interleaving explorations
 (`*SchedTest.*`), which need programs of their own, and most of the fuzz
-corpus; `-Tier Proof` runs exactly those, so run it too before landing
+corpus; `-Tier Proof` runs those, so run it too before landing
 anything that touches node lifetime, dispatch, the path cache, the socket
 watchdog or the HTTP parser.
 
@@ -484,6 +484,14 @@ so a new field needs nothing said about it. What is still said by hand:
   order the two.
 - A field the driver shares without a lock on purpose is allowed in the proof's
   Setup (`KmSchedAllowRaces`; `UnlockedReadState.h` for what reads share).
+
+The traced programs also fail when the driver touches paged pool at
+`DISPATCH_LEVEL` (`ShimRequireResident`), so they run every test, not only the
+proofs. Windows may have that memory paged out at any time, though it rarely
+does: a request sent from a completion once read the server's address where WSK
+had put it, in paged memory, and stopped Windows (bugcheck 0xD1) only under a
+long stress run. What a Windows component hands back has to be allocated in the
+model as the component does it (`WskModel.c`), or nothing is checked.
 
 No other traced access is in the footprints the reduction works from. It is
 sound without them because every two that conflict are ordered by something

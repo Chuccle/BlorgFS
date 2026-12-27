@@ -68,9 +68,46 @@ typedef struct _SHIM_POOL_HEADER
 {
     SIZE_T Size;
     ULONG Tag;
-    ULONG Reserved;
+    ULONG IsPaged;
+    LIST_ENTRY PagedLink;
     ULONG64 FrontGuard;
 } SHIM_POOL_HEADER;
+
+static SRWLOCK PagedLock = SRWLOCK_INIT;
+static LIST_ENTRY PagedBlocks = { &PagedBlocks, &PagedBlocks };
+
+// Paged memory may be out whenever it is touched, so at DISPATCH_LEVEL any
+// touch is a fault that cannot be served.
+VOID ShimRequireResident(const void* Address, SIZE_T Length)
+{
+    if (KmGetIrql() < DISPATCH_LEVEL)
+    {
+        return;
+    }
+
+    AcquireSRWLockShared(&PagedLock);
+
+    const SHIM_POOL_HEADER* found = NULL;
+
+    for (const LIST_ENTRY* entry = PagedBlocks.Flink; entry != &PagedBlocks && !found; entry = entry->Flink)
+    {
+        const SHIM_POOL_HEADER* header = CONTAINING_RECORD(entry, SHIM_POOL_HEADER, PagedLink);
+        const unsigned char* body = (const unsigned char*)(header + 1);
+
+        if ((const unsigned char*)Address < body + header->Size && body < (const unsigned char*)Address + Length)
+        {
+            found = header;
+        }
+    }
+
+    ReleaseSRWLockShared(&PagedLock);
+
+    if (found)
+    {
+        KmReportViolation(KmViolationIrql, "paged pool (tag %.4s, offset %zu) touched at IRQL %u",
+            (const char*)&found->Tag, (SIZE_T)((const unsigned char*)Address - (const unsigned char*)(found + 1)), KmGetIrql());
+    }
+}
 
 static volatile LONG PoolFailIndex = -1;
 static volatile LONG PoolAllocationCounter = 0;
@@ -172,7 +209,7 @@ static PVOID ShimAllocate(POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag, B
 
     header->Size = NumberOfBytes;
     header->Tag = Tag;
-    header->Reserved = 0;
+    header->IsPaged = (PagedPool == PoolType);
     header->FrontGuard = SHIM_POOL_GUARD;
 
     unsigned char* body = (unsigned char*)(header + 1);
@@ -183,6 +220,13 @@ static PVOID ShimAllocate(POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag, B
 
     const ULONG64 backGuard = SHIM_POOL_GUARD;
     memcpy(body + NumberOfBytes, &backGuard, sizeof(backGuard));
+
+    if (header->IsPaged)
+    {
+        AcquireSRWLockExclusive(&PagedLock);
+        InsertTailList(&PagedBlocks, &header->PagedLink);
+        ReleaseSRWLockExclusive(&PagedLock);
+    }
 
     KmObjectCreated(KmObjectPool);
 
@@ -246,6 +290,13 @@ VOID ExFreePool(PVOID P)
     {
         KmReportViolation(KmViolationPool,
             "pool block overrun past %zu bytes (tag %.4s)", header->Size, (const char*)&header->Tag);
+    }
+
+    if (header->IsPaged)
+    {
+        AcquireSRWLockExclusive(&PagedLock);
+        RemoveEntryList(&header->PagedLink);
+        ReleaseSRWLockExclusive(&PagedLock);
     }
 
     KmReleaseLocksIn(P, header->Size);
