@@ -628,8 +628,6 @@ static VOID ReadNoteUserRead(PIRP Irp)
         fileObject->CurrentByteOffset.QuadPart =
             irpSp->Parameters.Read.ByteOffset.QuadPart + Irp->IoStatus.Information;
     }
-
-    SetFlag(fileObject->Flags, FO_FILE_FAST_IO_READ);
 }
 
 static VOID ReadSucceeded(PIRP Irp, LONG64 ArrivedQpc)

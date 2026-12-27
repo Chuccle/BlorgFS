@@ -272,7 +272,6 @@ void CloseSetup(void* Parameter)
     AllowUnlockedReadState(&proof->Ccb);
 
     memset(&proof->FileObject, 0, sizeof(proof->FileObject));
-    AllowUnlockedReadState(&proof->FileObject);
     proof->FileObject.FsContext = proof->Fcb;
     proof->FileObject.FsContext2 = &proof->Ccb;
     proof->FileObject.DeviceObject = proof->Volume;

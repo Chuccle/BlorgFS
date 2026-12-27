@@ -18,8 +18,3 @@ inline void AllowUnlockedReadState(PCCB Ccb)
     KmSchedAllowRaces(&Ccb->ReadAheadGranularity,
         offsetof(CCB, CacheMapLock) - offsetof(CCB, ReadAheadGranularity), 1);
 }
-
-inline void AllowUnlockedReadState(PFILE_OBJECT FileObject)
-{
-    KmSchedAllowRaces(&FileObject->Flags, sizeof(FileObject->Flags), 1);
-}
