@@ -163,6 +163,9 @@ typedef struct _HTTP_CONTEXT
 
     PVOID CallerContext;
 
+    // HttpOpFileInfo only.
+    PUNICODE_STRING Path;
+
     PIO_WORKITEM WorkItem;
 
     HTTP_STAGE Stage;
@@ -722,6 +725,80 @@ static NTSTATUS HttpDeserializeDirectoryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_INFO*
     return STATUS_SUCCESS;
 }
 
+// Buffer holds one more character than Utf8 has bytes.
+static NTSTATUS HttpDecodePath(flatbuffers_string_t Utf8, PWCH Buffer, PUNICODE_STRING Path)
+{
+    const SIZE_T length = flatbuffers_string_len(Utf8);
+    ULONG convertedBytes = 0;
+
+    Buffer[0] = L'\\';
+
+    if (0 != length)
+    {
+        const NTSTATUS status = RtlUTF8ToUnicodeN(
+            Buffer + 1,
+            C_CAST(ULONG, length * sizeof(WCHAR)),
+            &convertedBytes,
+            Utf8,
+            C_CAST(ULONG, length));
+
+        if (!NT_SUCCESS(status))
+        {
+            return status;
+        }
+    }
+
+    const SIZE_T chars = 1 + (convertedBytes / sizeof(WCHAR));
+
+    if (chars * sizeof(WCHAR) > MAXUSHORT)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    for (SIZE_T i = 1; i < chars; ++i)
+    {
+        if (L'/' == Buffer[i])
+        {
+            Buffer[i] = L'\\';
+        }
+    }
+
+    Path->Buffer = Buffer;
+    Path->Length = C_CAST(USHORT, chars * sizeof(WCHAR));
+    Path->MaximumLength = Path->Length;
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS HttpRespellPath(flatbuffers_string_t Utf8, PUNICODE_STRING Path)
+{
+    PWCH buffer = ExAllocatePoolUninitialized(PagedPool, (flatbuffers_string_len(Utf8) + 1) * sizeof(WCHAR), 'PBLR');
+
+    if (!buffer)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    UNICODE_STRING spelled;
+    NTSTATUS status = HttpDecodePath(Utf8, buffer, &spelled);
+
+    if (NT_SUCCESS(status))
+    {
+        if (RtlEqualUnicodeString(&spelled, Path, TRUE))
+        {
+            RtlCopyMemory(Path->Buffer, spelled.Buffer, Path->Length);
+        }
+        else
+        {
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
+
+    ExFreePool(buffer);
+
+    return status;
+}
+
 static NTSTATUS HttpDeserializeDirectoryEntryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_ENTRY_METADATA DirEntryInfo)
 {
     PCHAR body = Ctx->Buffer + Ctx->BodyOffset;
@@ -749,7 +826,9 @@ static NTSTATUS HttpDeserializeDirectoryEntryInfo(HTTP_CONTEXT* Ctx, PDIRECTORY_
     DirEntryInfo->IsDirectory = BlorgMetaFlat_DirectoryEntryMetadata_directory(dirEntMeta);
     DirEntryInfo->NoStore = Ctx->NoStore;
 
-    return STATUS_SUCCESS;
+    flatbuffers_string_t path = BlorgMetaFlat_DirectoryEntryMetadata_path(dirEntMeta);
+
+    return path ? HttpRespellPath(path, Ctx->Path) : STATUS_SUCCESS;
 }
 
 static NTSTATUS HttpDeserializeChangeBatch(HTTP_CONTEXT* Ctx, PCHANGE_BATCH* OutBatch)
@@ -832,50 +911,17 @@ static NTSTATUS HttpDeserializeChangeBatch(HTTP_CONTEXT* Ctx, PCHANGE_BATCH* Out
 
         for (SIZE_T i = 0; i < listLength; ++i, ++entry)
         {
-            flatbuffers_string_t path = flatbuffers_string_vec_at(lists[k], i);
-            SIZE_T pathLength = flatbuffers_string_len(path);
-            ULONG convertedBytes = 0;
+            PUNICODE_STRING path = &batch->Entries[entry].Path;
+            NTSTATUS status = HttpDecodePath(flatbuffers_string_vec_at(lists[k], i), cursor, path);
 
-            cursor[0] = L'\\';
-
-            if (0 != pathLength)
-            {
-                NTSTATUS status = RtlUTF8ToUnicodeN(
-                    cursor + 1,
-                    C_CAST(ULONG, pathLength * sizeof(WCHAR)),
-                    &convertedBytes,
-                    path,
-                    C_CAST(ULONG, pathLength));
-
-                if (!NT_SUCCESS(status))
-                {
-                    ExFreePool(batch);
-                    return status;
-                }
-            }
-
-            SIZE_T pathChars = 1 + (convertedBytes / sizeof(WCHAR));
-
-            if (pathChars * sizeof(WCHAR) > MAXUSHORT)
+            if (!NT_SUCCESS(status))
             {
                 ExFreePool(batch);
-                return STATUS_INVALID_PARAMETER;
-            }
-
-            for (SIZE_T c = 1; c < pathChars; ++c)
-            {
-                if (L'/' == cursor[c])
-                {
-                    cursor[c] = L'\\';
-                }
+                return status;
             }
 
             batch->Entries[entry].Kind = kinds[k];
-            batch->Entries[entry].Path.Buffer = cursor;
-            batch->Entries[entry].Path.Length = C_CAST(USHORT, pathChars * sizeof(WCHAR));
-            batch->Entries[entry].Path.MaximumLength = batch->Entries[entry].Path.Length;
-
-            cursor += pathChars;
+            cursor += path->Length / sizeof(WCHAR);
         }
     }
 
@@ -2280,7 +2326,7 @@ NTSTATUS BlorgHttpGetDirectoryInfo(
 }
 
 NTSTATUS BlorgHttpGetFileInformation(
-    const UNICODE_STRING* Path,
+    PUNICODE_STRING Path,
     PBLORG_FILEINFO_COMPLETION CompletionRoutine,
     PVOID CallerContext
 )
@@ -2299,6 +2345,7 @@ NTSTATUS BlorgHttpGetFileInformation(
 
     ctx->Completion.FileInfo = CompletionRoutine;
     ctx->CallerContext = CallerContext;
+    ctx->Path = Path;
 
     BLORGFS_STAT_INC(FileInfoRequests);
     BLORGFS_STAT_INC(MetaDataDiskReads);

@@ -146,6 +146,14 @@ $proofs = @(
         Break    = 'RtlZeroMemory(Entry, EntryBytes);', 'RtlZeroMemory(Entry, NameOffset + Name->Length);'
     }
     @{
+        Name     = 'HttpRespellPath'
+        Source   = 'Client'
+        Function = 'HttpRespellPathHarness'
+        Unwind   = 9
+        Covers   = 'any answer up to 6 bytes for any path up to 9 characters'
+        Break    = 'RtlEqualUnicodeString(&spelled, Path, TRUE)', 'TRUE'
+    }
+    @{
         Name     = 'FileInfoQuery'
         Source   = 'FileInfo'
         Function = 'FileInfoQueryHarness'
@@ -180,9 +188,12 @@ $proofs = @(
 )
 
 $sandbox = @('-DBLORGFS_SANDBOX_BUILD', '-DBLORGFS_KERNEL_BUILD', '-I', (Join-Path $repoRoot 'tests\sandbox'))
+$client = $sandbox + @(
+    '-I', (Join-Path $repoRoot 'third_party\flatcc\include'), '-I', (Join-Path $repoRoot 'third_party\picohttpparser')
+)
 $defines = @{
     Tls = @(); TlsRecord = $sandbox; TlsHandshake = $sandbox; Registry = $sandbox; DirCtrl = $sandbox
-    FileInfo = $sandbox; VolumeInfo = $sandbox; Statistics = $sandbox
+    Client = $client; FileInfo = $sandbox; VolumeInfo = $sandbox; Statistics = $sandbox
 }
 
 $cbmc = Get-Cbmc

@@ -1054,6 +1054,15 @@ static const char kFileInfo[] =
     "\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"
     "\x00\x10\x00\x00\x00\x00\x00\x00";
 
+// M\u00E9dia/Fichier.bin
+static const char kSpelledFileInfo[] =
+    "\x18\x00\x00\x00\x00\x00\x00\x00\x10\x00\x28\x00\x08\x00\x10\x00"
+    "\x18\x00\x20\x00\x00\x00\x04\x00\x10\x00\x00\x00\x24\x00\x00\x00"
+    "\x00\x10\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"
+    "\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00"
+    "\x12\x00\x00\x00\x4d\xc3\xa9\x64\x69\x61\x2f\x46\x69\x63\x68\x69"
+    "\x65\x72\x2e\x62\x69\x6e\x00\x00";
+
 std::wstring EntryPath(const CHANGE_ENTRY& Entry)
 {
     return std::wstring(Entry.Path.Buffer, Entry.Path.Length / sizeof(WCHAR));
@@ -1168,6 +1177,42 @@ TEST_F(HttpClientTest, FeedThatIsNotLiveFailsThePoll)
     ASSERT_EQ(1, LastChanges.Calls);
     EXPECT_FALSE(NT_SUCCESS(LastChanges.Status));
     EXPECT_EQ(nullptr, LastChanges.Batch);
+}
+
+TEST_F(HttpClientTest, AnAnswerRespellsThePathItWasAskedBy)
+{
+    const struct
+    {
+        const wchar_t* Asked;
+        const char* Body;
+        SIZE_T Length;
+        NTSTATUS Status;
+        const wchar_t* Spelled;
+    } answers[] =
+    {
+        { L"\\M\u00C9DIA\\fichier.BIN", kSpelledFileInfo, sizeof(kSpelledFileInfo) - 1, STATUS_SUCCESS, L"\\M\u00E9dia\\Fichier.bin" },
+        { L"\\MEDIA\\fichier.BIN", kSpelledFileInfo, sizeof(kSpelledFileInfo) - 1, STATUS_OBJECT_NAME_NOT_FOUND, L"\\MEDIA\\fichier.BIN" },
+        { L"\\MEDIA\\fichier.BIN", kFileInfo, sizeof(kFileInfo) - 1, STATUS_SUCCESS, L"\\MEDIA\\fichier.BIN" },
+    };
+
+    for (const auto& answer : answers)
+    {
+        char headers[128];
+        sprintf_s(headers, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", answer.Length);
+        Respond(headers, answer.Body, answer.Length);
+
+        std::wstring path = answer.Asked;
+        UNICODE_STRING pathString = MakePath(&path[0]);
+
+        LastFileInfo = {};
+        ASSERT_EQ(STATUS_PENDING, BlorgHttpGetFileInformation(&pathString, OnFileInfo, nullptr));
+
+        Drain();
+
+        ASSERT_EQ(1, LastFileInfo.Calls);
+        EXPECT_EQ(answer.Status, LastFileInfo.Status);
+        EXPECT_EQ(answer.Spelled, path);
+    }
 }
 
 struct NoStoreCase

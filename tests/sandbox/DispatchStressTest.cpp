@@ -21,6 +21,7 @@ struct StressOpener
     IRP CleanupIrp;
     IO_STACK_LOCATION CloseStack;
     IRP CloseIrp;
+    WCHAR Name[32];
 };
 
 struct StressState
@@ -36,7 +37,10 @@ void PrepareStressOpener(StressOpener* opener, StressState* state)
 {
     memset(opener, 0, sizeof(*opener));
 
+    memcpy(opener->Name, state->Path.Buffer, state->Path.Length);
+
     opener->FileObject.FileName = state->Path;
+    opener->FileObject.FileName.Buffer = opener->Name;
     opener->FileObject.DeviceObject = state->Volume;
     opener->SecurityContext.DesiredAccess = FILE_READ_DATA;
 

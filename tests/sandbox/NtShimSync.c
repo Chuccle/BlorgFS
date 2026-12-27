@@ -440,11 +440,18 @@ VOID ExFreeToPagedLookasideList(PPAGED_LOOKASIDE_LIST Lookaside, PVOID Entry)
     ExFreePool(Entry);
 }
 
+// ASCII and Latin-1 only.
 WCHAR RtlUpcaseUnicodeChar(WCHAR Source)
 {
-    if (Source >= L'a' && Source <= L'z')
+    if ((Source >= L'a' && Source <= L'z') ||
+        (Source >= 0xE0 && Source <= 0xFE && 0xF7 != Source))
     {
         return (WCHAR)(Source - (L'a' - L'A'));
+    }
+
+    if (0xFF == Source)
+    {
+        return 0x178;
     }
 
     return Source;

@@ -487,7 +487,7 @@ static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     if (!ReadPointerAcquire(C_CAST(PVOID volatile*, &ccb->Entries)))
     {
         BOOLEAN stale = FALSE;
-        PDIRECTORY_INFO snapshot = BlorgPathCacheLookupListing(&dcb->FullPath, TRUE, &stale, &refreshOwed, NULL);
+        PDIRECTORY_INFO snapshot = BlorgPathCacheLookupListing(&dcb->FullPath, TRUE, &stale, &refreshOwed, NULL, NULL);
 
         if (!snapshot)
         {
