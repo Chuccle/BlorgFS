@@ -670,6 +670,56 @@ static VOID NodeChildUnlink(PCOMMON_CONTEXT Node)
     }
 }
 
+static VOID NodeUnname(PCOMMON_CONTEXT Node)
+{
+    NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
+
+    NodeChildUnlink(Node);
+
+    NT_ASSERT(KeAreApcsDisabled());
+    ExAcquirePushLockExclusive(&bucket->Lock);
+
+    if (Node->TableLink.Flink)
+    {
+        RemoveEntryList(&Node->TableLink);
+        Node->TableLink.Flink = NULL;
+    }
+
+    ExReleasePushLockExclusive(&bucket->Lock);
+}
+
+// For a file replaced by a folder, or the reverse: no path finds the node or
+// anything under it any more, and each goes with its last handle.
+VOID BlorgDetachNode(PCOMMON_CONTEXT Node)
+{
+    PCOMMON_CONTEXT node = Node;
+
+    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(Node->VolumeDeviceObject)->Vcb->Header.Resource));
+
+    for (;;)
+    {
+        NodeUnname(node);
+
+        if (BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node) && !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
+        {
+            node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
+            continue;
+        }
+
+        while (node != Node && node->Links.Flink == &node->ParentDcb->ChildrenList)
+        {
+            node = C_CAST(PCOMMON_CONTEXT, node->ParentDcb);
+        }
+
+        if (node == Node)
+        {
+            return;
+        }
+
+        node = CONTAINING_RECORD(node->Links.Flink, COMMON_CONTEXT, Links);
+    }
+}
+
 static PCOMMON_CONTEXT NodeSearchByName(const DCB* ParentDcb, const UNICODE_STRING* Name)
 {
     for (PCOMMON_CONTEXT child = NodeChildren[BlorgNodeChildBucket(ParentDcb, Name)]; child; child = child->ChildNext)
@@ -744,16 +794,14 @@ NTSTATUS BlorgInsertByPath(PDCB ParentDcb, const UNICODE_STRING* Path, const DIR
                 break;
             }
 
-            if ((BLORGFS_DCB_SIGNATURE != GET_NODE_TYPE(existing)) &&
-                (BLORGFS_ROOT_DCB_SIGNATURE != GET_NODE_TYPE(existing)))
+            if (BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(existing))
             {
-                BlorgReapEmptyAncestorDcbs(currentDcb, VolumeDeviceObject);
-                return STATUS_OBJECT_PATH_NOT_FOUND;
+                currentDcb = C_CAST(PDCB, existing);
+                remainingPath = remainingPart;
+                continue;
             }
 
-            currentDcb = C_CAST(PDCB, existing);
-            remainingPath = remainingPart;
-            continue;
+            BlorgDetachNode(existing);
         }
 
         NTSTATUS status;
