@@ -14,8 +14,9 @@
              edits, which is what the Stop hook in .claude\settings.json
              does.
 
-      Proof  Build, plus exactly what Fast leaves out: the exhaustive
-             interleaving explorations and the full fuzz corpus.
+      Proof  Build, plus what Fast leaves out: the exhaustive interleaving
+             explorations and the full fuzz corpus. Runs the kernel-behaviour
+             suite again too, built to check every access the driver makes.
              Run before landing lifetime, dispatch or parser changes.
 
       Fast   Build, plus every usermode test: the crypto vector suite,
@@ -296,12 +297,10 @@ if ($runsTests) {
 if ($runsProofs) {
     Write-Host "==> Proof tier (exhaustive)" -ForegroundColor Cyan
 
-    $proofFilter = '--gtest_filter=*SchedTest.*'
+    $ok = (Invoke-TestExe 'SocketSandboxTraced.exe'   'proof:socket'    300  '' 'build:SocketSandboxTraced') -and $ok
+    $ok = (Invoke-TestExe 'DispatchSandboxTraced.exe' 'proof:dispatch'  600  '' 'build:DispatchSandboxTraced') -and $ok
 
-    $ok = (Invoke-TestExe 'SocketSandboxTraced.exe'   'proof:socket'    300  $proofFilter 'build:SocketSandboxTraced') -and $ok
-    $ok = (Invoke-TestExe 'DispatchSandboxTraced.exe' 'proof:dispatch'  600  $proofFilter 'build:DispatchSandboxTraced') -and $ok
-
-    $ok = (Invoke-TestExe 'NodeTableSandboxTraced.exe' 'proof:nodetable' 300 $proofFilter 'build:NodeTableSandboxTraced') -and $ok
+    $ok = (Invoke-TestExe 'NodeTableSandboxTraced.exe' 'proof:nodetable' 300 '' 'build:NodeTableSandboxTraced') -and $ok
 
     $ok = (Invoke-TestExe 'ClientFuzz.exe' 'proof:client-fuzz' 900 '50000' 'build:ClientFuzz') -and $ok
 }

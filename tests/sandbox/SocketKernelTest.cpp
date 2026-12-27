@@ -131,6 +131,28 @@ TEST_F(SocketKernelTest, TheServersAddressIsKeptOutOfPagedMemory)
     EXPECT_EQ(live, KmObjectsLive(KmObjectPool)) << "the answer WSK allocated was left behind";
 }
 
+TEST_F(SocketKernelTest, TouchingPagedMemoryAtDispatchLevelIsReported)
+{
+    char* paged = (char*)ExAllocatePoolZero(PagedPool, 8, 'GPST');
+    char* resident = (char*)ExAllocatePoolZero(NonPagedPoolNx, 8, 'GPST');
+    ASSERT_TRUE(paged && resident);
+
+    ShimRequireResident(paged, 8);
+
+    KmSetIrql(DISPATCH_LEVEL);
+    ShimRequireResident(resident, 8);
+    ShimRequireResident(paged + 8, 1);
+
+    KmExpectViolation(KmViolationIrql);
+    ShimRequireResident(paged + 7, 1);
+    KmSetIrql(PASSIVE_LEVEL);
+
+    EXPECT_EQ(KmViolationIrql, KmTakeViolation());
+
+    ExFreePool(resident);
+    ExFreePool(paged);
+}
+
 TEST_F(SocketKernelTest, ReceiveThatNeverCompletesTimesOut)
 {
     PKSOCKET socket = AcquireSocket();
