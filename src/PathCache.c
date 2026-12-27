@@ -28,16 +28,16 @@ typedef struct _PATH_CACHE_ENTRY
     ULONG64                  IssueTime;
     LONG64                   Sequence;
     DIRECTORY_ENTRY_METADATA Meta;
-    BOOLEAN                  Exists;
-    UCHAR                    Reserved[7];
+    PATH_CACHE_RESULT        Result;
+    UCHAR                    Reserved[4];
 } PATH_CACHE_ENTRY, * PPATH_CACHE_ENTRY;
 
 CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Link, Path);
 CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Path, IssueTime);
 CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, IssueTime, Sequence);
 CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Sequence, Meta);
-CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Meta, Exists);
-CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Exists, Reserved);
+CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Meta, Result);
+CHECK_PADDING_BETWEEN(PATH_CACHE_ENTRY, Result, Reserved);
 CHECK_PADDING_END(PATH_CACHE_ENTRY, Reserved);
 
 typedef struct _LISTING_CACHE_ENTRY
@@ -172,7 +172,7 @@ static VOID PathCacheRemoveEntry(PATH_CACHE_BUCKET* Bucket, PPATH_CACHE_ENTRY En
 // A not-found keeps the short TTL: the server's watcher can miss a create.
 static BOOLEAN PathCacheEntryLive(const PATH_CACHE_ENTRY* Entry, ULONG64 Now, ULONG64 Lifetime)
 {
-    const ULONG64 lifetime = Entry->Exists ? Lifetime : C_CAST(ULONG64, PATH_CACHE_TTL_100NS);
+    const ULONG64 lifetime = (PathCacheExists == Entry->Result) ? Lifetime : C_CAST(ULONG64, PATH_CACHE_TTL_100NS);
 
     return PathCacheAge(Entry->IssueTime, Now) < lifetime;
 }
@@ -269,7 +269,9 @@ PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_EN
         {
             if (PathCacheEntryLive(entry, now, lifetime))
             {
-                if (entry->Exists)
+                result = entry->Result;
+
+                if (PathCacheExists == result)
                 {
                     if (Meta)
                     {
@@ -284,11 +286,6 @@ PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_EN
                     {
                         RtlCopyMemory(Spelling, entry->Path.Buffer, entry->Path.Length);
                     }
-                    result = PathCacheExists;
-                }
-                else
-                {
-                    result = PathCacheNotFound;
                 }
             }
             break;
@@ -314,7 +311,7 @@ VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result)
     }
 }
 
-static VOID PathCacheInsert(const UNICODE_STRING* Path, BOOLEAN Exists, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+static VOID PathCacheInsert(const UNICODE_STRING* Path, PATH_CACHE_RESULT Result, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
 {
     if (!PathCache.Ready || !Path || 0 == Path->Length || !Path->Buffer ||
         Path->Length > PATH_CACHE_MAX_PATH_BYTES || (Meta && Meta->NoStore))
@@ -333,7 +330,7 @@ static VOID PathCacheInsert(const UNICODE_STRING* Path, BOOLEAN Exists, const DI
     const ULONG64 now = KeQueryInterruptTime();
     const ULONG64 lifetime = PathCacheLifetime();
 
-    newEntry->Exists = Exists;
+    newEntry->Result = Result;
     newEntry->IssueTime = Ticket ? Ticket->IssueTime : now;
 
     if (Meta)
@@ -384,12 +381,17 @@ static VOID PathCacheInsert(const UNICODE_STRING* Path, BOOLEAN Exists, const DI
 
 VOID BlorgPathCacheInsertExists(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
 {
-    PathCacheInsert(Path, TRUE, Meta, Ticket);
+    PathCacheInsert(Path, PathCacheExists, Meta, Ticket);
 }
 
 VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket)
 {
-    PathCacheInsert(Path, FALSE, NULL, Ticket);
+    PathCacheInsert(Path, PathCacheNotFound, NULL, Ticket);
+}
+
+VOID BlorgPathCacheInsertFolderNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+{
+    PathCacheInsert(Path, PathCacheFolderNotFound, NULL, Ticket);
 }
 
 static VOID ListingCacheDrop(const UNICODE_STRING* Dir)
@@ -588,7 +590,7 @@ static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, const WCHAR* Name, SIZE_
 
     if (PathCacheIsComponent(Name, NameLength) && BlorgAppendPathComponent(Scratch, Name, NameLength))
     {
-        PathCacheInsert(Scratch, TRUE, Meta, Ticket);
+        PathCacheInsert(Scratch, PathCacheExists, Meta, Ticket);
         Scratch->Length = dirLength;
     }
 }

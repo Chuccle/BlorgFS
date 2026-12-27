@@ -1663,6 +1663,22 @@ TEST_F(CreateNetworkTest, NotFoundOnTheServerFailsTheOpenAndIsRemembered)
         << "a remembered not-found must answer the next open without a lookup";
 }
 
+TEST_F(CreateNetworkTest, AMissingFolderIsToldFromAMissingFileAndRemembered)
+{
+    Respond("HTTP/1.1 404 Not Found\r\nx-not-found: folder\r\n", "", 0);
+
+    CreateOpener opener;
+    ASSERT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\nowhere\\gone.bin"));
+
+    Drain();
+
+    EXPECT_EQ(STATUS_OBJECT_PATH_NOT_FOUND, opener.CreateIrp.IoStatus.Status);
+
+    CreateOpener again;
+    EXPECT_EQ(STATUS_OBJECT_PATH_NOT_FOUND, SendToTheNetwork(&again, L"\\NOWHERE\\gone.bin"));
+    EXPECT_EQ(1u, again.CreateIrp.CompletionCount);
+}
+
 TEST_F(CreateNetworkTest, NotFoundOvertakenByAnInvalidationIsNotRemembered)
 {
     Respond("HTTP/1.1 404 Not Found\r\n", "", 0, TRUE);
