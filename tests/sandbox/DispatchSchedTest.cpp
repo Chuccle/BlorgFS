@@ -679,6 +679,88 @@ TEST_F(DispatchSchedTest, NoInterleavingOfTwoAnswersTakesAFileBackToTheEarlier)
     EXPECT_GT(proof.AfterApplied, 0) << "no schedule ended with the later one";
 }
 
+struct FaultProof
+{
+    TwoAnswersProof Answers;
+    FILE_OBJECT FileObject;
+    IO_STACK_LOCATION Stack;
+    IRP Irp;
+
+    long Wrong;
+    long Applied;
+};
+
+void FaultThread(void* Parameter)
+{
+    FaultProof* proof = (FaultProof*)Parameter;
+
+    ShimCallDriver(BlorgRead, proof->Answers.Dispatch.Volume, &proof->Irp);
+}
+
+void FaultOpenThread(void* Parameter)
+{
+    TwoAnswersProof* proof = &((FaultProof*)Parameter)->Answers;
+
+    AnswerOpen(proof, &proof->Dispatch.OpenerA, &proof->After);
+}
+
+void FaultSetup(void* Parameter)
+{
+    FaultProof* proof = (FaultProof*)Parameter;
+    DispatchProof* dispatch = &proof->Answers.Dispatch;
+
+    DispatchBuild(dispatch);
+
+    PFCB fcb = (PFCB)dispatch->Node;
+
+    memset(&fcb->MetaTicket, 0, sizeof(PATH_CACHE_TICKET));
+    proof->Answers.After.Meta.Size = kSizeAfter;
+    BlorgPathCacheTakeTicket(&proof->Answers.After.Ticket);
+    proof->Answers.After.Path = &dispatch->Path;
+
+    memset(&proof->FileObject, 0, sizeof(proof->FileObject));
+    proof->FileObject.FsContext = fcb;
+    proof->FileObject.DeviceObject = dispatch->Volume;
+    proof->FileObject.SectionObjectPointer = &fcb->NonPaged->SectionObjectPointers;
+
+    memset(&proof->Stack, 0, sizeof(proof->Stack));
+    proof->Stack.MajorFunction = IRP_MJ_READ;
+    proof->Stack.FileObject = &proof->FileObject;
+    proof->Stack.DeviceObject = dispatch->Volume;
+    proof->Stack.Parameters.Read.Length = PAGE_SIZE;
+    proof->Stack.Parameters.Read.ByteOffset.QuadPart = 4 * PAGE_SIZE;
+
+    memset(&proof->Irp, 0, sizeof(proof->Irp));
+    proof->Irp.StackLocation = &proof->Stack;
+    proof->Irp.Flags = IRP_PAGING_IO | IRP_NOCACHE;
+
+    KmSchedSpawn(FaultThread, proof);
+    KmSchedSpawn(FaultOpenThread, proof);
+}
+
+void FaultTeardown(void* Parameter)
+{
+    FaultProof* proof = (FaultProof*)Parameter;
+
+    proof->Wrong += 1 != proof->Irp.CompletionCount || STATUS_END_OF_FILE != proof->Irp.IoStatus.Status;
+    proof->Applied += ((LONGLONG)kSizeAfter == ((PFCB)proof->Answers.Dispatch.Node)->Header.FileSize.QuadPart);
+
+    DispatchProofTeardown(&proof->Answers.Dispatch);
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingReadsAFilesSizeWhileAnOpenChangesIt)
+{
+    static FaultProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(FaultSetup, FaultTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Wrong);
+    EXPECT_EQ(0, proof.Answers.Dispatch.Violations);
+    EXPECT_GT(proof.Applied, 0) << "no schedule gave the file its new size";
+}
+
 struct QueryState
 {
     FILE_OBJECT FileObject;
