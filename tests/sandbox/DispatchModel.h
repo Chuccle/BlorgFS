@@ -1,61 +1,20 @@
 ﻿#pragma once
 
-//
-// Prototypes for everything DispatchModel.c implements.
-//
-// This header is included last, after NtShim, FsRtlShim, IoShim and
-// FileInfoShim, because these signatures draw types from all of them --
-// PCC_FILE_SIZES, PSHARE_ACCESS, PETHREAD, PIO_STATUS_BLOCK. Declaring
-// them earlier is what produced "syntax error: identifier
-// 'PCC_FILE_SIZES'".
-//
-// They matter beyond tidiness: without a prototype MSVC assumes "extern
-// int", so a function returning a pointer or a 64-bit value has its result
-// silently truncated to 32 bits, and the dispatch file calling it gets a
-// wrong answer rather than a build error.
-//
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-//
-// Implemented by DispatchModel.c. Declared here so the dispatch files get
-// real prototypes: without them MSVC assumes "extern int", and a function
-// returning a pointer or a 64-bit value silently truncates.
-//
 VOID KdBreakPoint(VOID);
 
-//
-// Controls for the two branches DispatchModel.c's default stubs made
-// structurally unreachable: the oplock-pending path (Create.c x3, Read.c)
-// and the cache-miss repost path (Read.c / FspWorkQueue.c). See
-// DispatchModel.c for why each mattered. The FSP worker's shutdown wait
-// used to need a third of these (ShimSignalWaitObject1) before
-// KeWaitForMultipleObjects became a real wait on real events -- see
-// FspWorkQueueStressTest.cpp.
-//
 VOID ShimForceNextOplockCheck(NTSTATUS Status);
 VOID ShimForceNextOplockRequestExclusive(VOID);
 VOID ShimForceNextCcCopyReadMiss(VOID);
 VOID ShimSetNextCcCopyReadInformation(ULONG Information);
 VOID ShimSetCcCopyReadTicks(LONG64 Ticks);
 
-//
-// What a reopened FCB's refresh asked of Cc and Mm (Create.c
-// CreateFcbRefresh): how many purges were attempted, and a switch that
-// makes the next one fail the way a user-mapped view makes the real one
-// fail.
-//
 LONG ShimCachePurges(VOID);
 VOID ShimRefuseNextCachePurge(VOID);
 
-//
-// The read-ahead granule the driver last told Cc on a file object
-// (CcSetReadAheadGranularity), zero if it never did, and a reset that
-// forgets every file object a test read through; and how many times the
-// driver has told Cc a granule at all.
-//
 ULONG ShimReadAheadGranularity(PFILE_OBJECT F);
 VOID ShimReadAheadGranularityReset(VOID);
 LONG ShimReadAheadGranularitySets(VOID);
@@ -103,11 +62,6 @@ typedef struct _OBJECT_ATTRIBUTES
         (p)->SecurityQualityOfService = NULL; \
     }
 
-//
-// Starts nothing; the thread handle comes back NULL. ShimSystemThreadAttributes
-// keeps the attributes of the last call, 0 for none, so a test can check a
-// thread's handle was asked for as a kernel handle.
-//
 NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG Access, POBJECT_ATTRIBUTES ObjectAttributes,
     HANDLE ProcessHandle, PVOID ClientId, PVOID StartRoutine, PVOID StartContext);
 extern ULONG ShimSystemThreadAttributes;
@@ -148,11 +102,6 @@ VOID FsRtlNotifyFullReportChange(
     PVOID TargetContext);
 BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name, BOOLEAN IgnoreCase, PWCH Upcase);
 
-//
-// What FsRtlNotifyFullReportChange was asked to report, oldest first, so a
-// test can assert on the directory a change was reported into and how. The
-// path is copied; ShimNotifyReportsReset forgets them all.
-//
 typedef struct _SHIM_NOTIFY_REPORT
 {
     WCHAR  Path[260];

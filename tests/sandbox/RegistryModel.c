@@ -1,7 +1,3 @@
-//
-// One selected Parameters value; all others are missing. This exercises
-// the parser's default policy without duplicating its validation rules.
-//
 #include "SandboxSocket.h"
 #include <wchar.h>
 

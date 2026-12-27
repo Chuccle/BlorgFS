@@ -1,14 +1,5 @@
 ﻿#pragma once
 
-//
-// The mount-manager IOCTL surface DevIoCtrl.c answers.
-//
-// A volume that does not respond to these does not get a drive letter, and
-// the failure surfaces as "Incorrect function" from an unrelated operation
-// long before any file IRP arrives -- so these codes are load-bearing even
-// though the structures behind them are trivial.
-//
-
 #define MOUNTDEVCONTROLTYPE 0x0000004D
 
 #define IOCTL_MOUNTDEV_QUERY_UNIQUE_ID \

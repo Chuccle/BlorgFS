@@ -1,13 +1,4 @@
-﻿//
-// Functional tests for DiskCacheIndex.c, the part of the disk cache that
-// decides which slot holds which block: second-miss admission, pinning
-// what a read can be served, splitting the rest into fetches, version
-// matching, and the clock that picks a victim.
-// The cache's I/O (DiskCache.c) is not compiled here; this is the state
-// it relies on.
-//
-
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 extern "C" {
 #include "..\..\src\Driver.h"
@@ -40,10 +31,6 @@ protected:
         return key;
     }
 
-    //
-    // Misses the block twice, which admits it, and commits the fill.
-    // Returns the slot it went into.
-    //
     ULONG Fill(const DISK_CACHE_KEY& Key)
     {
         ULONG slot = DISK_CACHE_NO_SLOT;
@@ -55,11 +42,6 @@ protected:
         return slot;
     }
 
-    //
-    // Whether every block from Key to LastBlock is held. Like a read the
-    // cache serves whole, a range found held is unpinned as served, which
-    // marks it for the clock; one that is not leaves no mark and no pin.
-    //
     BOOLEAN Held(const DISK_CACHE_KEY& Key, ULONG64 LastBlock = MAXULONG64)
     {
         ULONG slots[8];
@@ -90,12 +72,6 @@ TEST_F(DiskCacheIndexTest, ABlockIsAdmittedOnlyOnItsSecondMiss)
     EXPECT_TRUE(Held(key));
 }
 
-//
-// A file read twice is held whole after the second pass, as long as it
-// fits: no block of it loses its first miss to another block of the same
-// pass. A direct-mapped ghost table lost about a fifth of a file this way,
-// on every pass, measured in the guest.
-//
 TEST_F(DiskCacheIndexTest, EveryBlockMissedOnceIsAdmittedOnItsNextMiss)
 {
     DISK_CACHE_INDEX wide;
@@ -163,10 +139,6 @@ TEST_F(DiskCacheIndexTest, ABlockIsServedOnlyToTheVersionItWasFilledFor)
     EXPECT_FALSE(Held(Key(2, 0, 1000)));
 }
 
-//
-// A read is served as far as its blocks are held, so pinning a range pins
-// the held blocks and names the holes, rather than refusing the range.
-//
 TEST_F(DiskCacheIndexTest, OnlyTheHeldBlocksOfARangeArePinned)
 {
     const ULONG s0 = Fill(Key(1, 0));
@@ -187,20 +159,11 @@ TEST_F(DiskCacheIndexTest, OnlyTheHeldBlocksOfARangeArePinned)
         BlorgDiskCacheIndexUnpin(&index, &slots[i], 1, FALSE);
     }
 
-    //
-    // The pins are all gone: with every slot unpinned, two more blocks
-    // still find victims.
-    //
     Fill(Key(2, 0));
     Fill(Key(2, 1));
     EXPECT_TRUE(Held(Key(2, 0), 1));
 }
 
-//
-// A block pinned for a read and then fetched instead -- the read failed, or
-// the block was swallowed into a fetch -- was not served, so it earns no
-// protection from the clock.
-//
 TEST_F(DiskCacheIndexTest, ABlockPinnedButNotServedIsNotMarked)
 {
     for (ULONG64 block = 0; block < 4; ++block)
@@ -219,12 +182,6 @@ TEST_F(DiskCacheIndexTest, ABlockPinnedButNotServedIsNotMarked)
     EXPECT_FALSE(Held(Key(1, 0)));
 }
 
-//
-// More holes than a read may fetch are joined across the shortest held
-// gap, whose blocks are given up and unpinned; the rest stay pinned to be
-// served. Every other block held of twelve is six holes, joined into four
-// fetches by giving up the first two held gaps (ties go to the first).
-//
 TEST_F(DiskCacheIndexTest, AReadWithTooManyHolesJoinsTheClosest)
 {
     DISK_CACHE_INDEX wide;
@@ -254,10 +211,6 @@ TEST_F(DiskCacheIndexTest, AReadWithTooManyHolesJoinsTheClosest)
         EXPECT_EQ(served, DISK_CACHE_NO_SLOT != slots[i]) << "block " << i;
     }
 
-    //
-    // The two given up were unpinned: unpinning the four left frees every
-    // slot, so all sixteen can be taken again.
-    //
     for (ULONG i : { 0u, 6u, 8u, 10u })
     {
         BlorgDiskCacheIndexUnpin(&wide, &slots[i], 1, FALSE);
@@ -271,11 +224,6 @@ TEST_F(DiskCacheIndexTest, AReadWithTooManyHolesJoinsTheClosest)
     BlorgDiskCacheIndexCleanup(&wide);
 }
 
-//
-// A read allowed fewer fetches joins its holes further: with the fetch
-// limit leaving room for one, the six holes become one run from the first
-// to the last, and only the block before it is served.
-//
 TEST_F(DiskCacheIndexTest, AReadAllowedOneFetchJoinsEveryHole)
 {
     DISK_CACHE_INDEX wide;
@@ -313,11 +261,6 @@ TEST_F(DiskCacheIndexTest, AReadAllowedOneFetchJoinsEveryHole)
     BlorgDiskCacheIndexCleanup(&wide);
 }
 
-//
-// A held gap given up is counted out whole: with two blocks held between
-// each of four holes, joining two holes gives up both blocks between them,
-// and the count left is the six still pinned.
-//
 TEST_F(DiskCacheIndexTest, AGivenUpGapIsCountedOutWhole)
 {
     DISK_CACHE_INDEX wide;
@@ -361,13 +304,6 @@ TEST_F(DiskCacheIndexTest, AGivenUpGapIsCountedOutWhole)
     BlorgDiskCacheIndexCleanup(&wide);
 }
 
-//
-// One victim costs the clock DISK_CACHE_CLOCK_REACH slots at most, however
-// large the cache and however many slots are marked. Unbounded, a sweep
-// after a pass that served every block walked the whole cache under the
-// spin lock; with every slot marked, the hand now stops after its reach,
-// takes the first slot it passed, and leaves the marks beyond untouched.
-//
 TEST_F(DiskCacheIndexTest, TheClockLooksNoFurtherThanItsReach)
 {
     const ULONG count = 4 * DISK_CACHE_CLOCK_REACH;
@@ -464,12 +400,6 @@ TEST_F(DiskCacheIndexTest, WithEverySlotPinnedNothingIsAdmitted)
     BlorgDiskCacheIndexCommit(&index, slot, TRUE);
 }
 
-//
-// A read unpins every block it pinned in one call, under one acquisition of
-// the index lock, where one call per block took the lock seventeen times
-// for a 1 MB hit. The holes a read fetched instead are skipped, every pin
-// is dropped, and a read that was served marks each block for the clock.
-//
 TEST_F(DiskCacheIndexTest, ARangeIsUnpinnedWholeSkippingItsHoles)
 {
     const ULONG s0 = Fill(Key(1, 0));

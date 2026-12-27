@@ -1,12 +1,3 @@
-//
-// The WSK provider model. See WskModel.h for why the completion timing is
-// under test control rather than fixed.
-//
-
-//
-// This is scaffolding, not driver code: its atomics must not become
-// scheduling points (see NtShim.h).
-//
 #define BLORGFS_SHIM_INTERNAL
 
 #include "..\..\src\Driver.h"
@@ -21,10 +12,6 @@ typedef struct _WSK_MODEL_CONNECTION
     BOOLEAN Closed;
 } WSK_MODEL_CONNECTION;
 
-//
-// One outstanding operation. Held so a deferred completion, or a
-// cancellation the driver initiates, can be finished later.
-//
 typedef struct _WSK_MODEL_PENDING
 {
     PIRP Irp;
@@ -46,13 +33,7 @@ static WSK_MODEL_BEHAVIOUR ConnectBehaviour;
 
 static volatile LONG Connects = 0;
 
-//
-// The address family the driver asked WskSocketConnect for, taken from the
-// LOCAL address: real WSK fixes the socket's family from that parameter,
-// not from the remote, so a local address of the wrong family is how an
-// otherwise correct connect ends up on a socket that can never reach the
-// peer. Recorded per connect so a test can assert the two agree.
-//
+// WSK takes the socket's family from the local address, not the remote.
 static USHORT LastLocalFamily = 0;
 static USHORT LastRemoteFamily = 0;
 static volatile LONG Sends = 0;
@@ -60,18 +41,10 @@ static volatile LONG Receives = 0;
 static volatile LONG Closes = 0;
 static volatile LONG Cancelled = 0;
 
-//
-// See WskModelLastSendBytes (WskModel.h) for why this is captured at
-// WskModelSend time rather than read back out of the completed IRP.
-//
 #define WSK_MODEL_LAST_SEND_CAPACITY 4096
 static unsigned char LastSendBuffer[WSK_MODEL_LAST_SEND_CAPACITY];
 static SIZE_T LastSendLength = 0;
 
-//
-// The provider hands this back as the client handle; nothing
-// dereferences it, so an address is all it needs to be.
-//
 static int ModelClientStorage;
 #define ModelClient (*(PWSK_CLIENT)&ModelClientStorage)
 
@@ -89,16 +62,6 @@ static void EnsurePendingCs(void)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Completion
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Delivers one operation's result. Receives copy their payload into the
-// caller's MDL window first, because the driver reads that buffer inside
-// its completion routine -- filling it afterwards would let a bug that
-// reads uninitialised data pass.
-//
 static void WskModelComplete(WSK_MODEL_PENDING* Pending, NTSTATUS Status, SIZE_T Bytes)
 {
     if (Pending->IsReceive && NT_SUCCESS(Status) && Bytes > 0 && Pending->Mdl)
@@ -130,11 +93,6 @@ static void WskModelComplete(WSK_MODEL_PENDING* Pending, NTSTATUS Status, SIZE_T
     IoCompleteRequest(Pending->Irp, IO_NO_INCREMENT);
 }
 
-//
-// Runs a completion at DISPATCH_LEVEL, which is where WSK delivers them.
-// Running at the caller's level would silently excuse the bugs the model
-// exists to catch.
-//
 static void WskModelCompleteAtDispatch(WSK_MODEL_PENDING* Pending, NTSTATUS Status, SIZE_T Bytes)
 {
     unsigned char saved = KmGetIrql();
@@ -188,11 +146,6 @@ int WskModelReleaseDeferred(VOID)
 
         if (WskModelNever == pending->Behaviour.Completion)
         {
-            //
-            // Never-completing operations stay outstanding. Putting them
-            // back rather than dropping them is what lets the watchdog be
-            // the only thing that ends them.
-            //
             WskModelQueuePending(pending);
             return released;
         }
@@ -221,12 +174,6 @@ int WskModelDeferredCount(VOID)
     return count;
 }
 
-//
-// The transport noticing a cancel. In the kernel this is asynchronous, so
-// the test drives it explicitly -- which also lets a test choose to pump
-// cancellations BEFORE or AFTER a racing real completion, and so exercise
-// both orderings of the driver's refcount protocol.
-//
 int WskModelPumpCancellations(VOID)
 {
     int completed = 0;
@@ -266,10 +213,6 @@ int WskModelPumpCancellations(VOID)
         completed++;
     }
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Provider entry points
-///////////////////////////////////////////////////////////////////////////
 
 static NTSTATUS WskModelIssue(
     PIRP Irp,
@@ -375,15 +318,6 @@ static const WSK_PROVIDER_CONNECTION_DISPATCH ConnectionDispatch =
     WskModelReceive
 };
 
-//
-// Documented as callable at DISPATCH_LEVEL, but with no owning process the
-// transport captures the caller's security context in pageable code, so a
-// connect must be issued below DISPATCH_LEVEL.
-//
-// A Never connect is a peer that does not answer the SYN: no connection
-// exists until one would have, so the only way it ends is the driver's
-// watchdog cancelling it, and the cancel hands back no socket.
-//
 static NTSTATUS WskModelSocketConnect(
     PWSK_CLIENT Client, USHORT SocketType, ULONG Protocol,
     PSOCKADDR LocalAddress, PSOCKADDR RemoteAddress,
@@ -504,10 +438,6 @@ NTSTATUS WskCaptureProviderNPI(PWSK_REGISTRATION Registration, ULONG WaitTimeout
 
 VOID WskReleaseProviderNPI(PWSK_REGISTRATION Registration) { (void)Registration; }
 VOID WskDeregister(PWSK_REGISTRATION Registration) { (void)Registration; }
-
-///////////////////////////////////////////////////////////////////////////
-// Test control
-///////////////////////////////////////////////////////////////////////////
 
 VOID WskModelSetSendBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour) { SendBehaviour = *Behaviour; }
 VOID WskModelSetReceiveBehaviour(const WSK_MODEL_BEHAVIOUR* Behaviour) { ReceiveBehaviour = *Behaviour; }

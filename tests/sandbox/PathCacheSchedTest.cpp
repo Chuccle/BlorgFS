@@ -1,31 +1,3 @@
-//
-// Exhaustive interleaving proof of PathCache.c's cross-shard concurrency,
-// on the real PathCache.c.
-//
-// Each bucket is guarded by its own EX_PUSH_LOCK, so within one bucket the
-// lock already serializes everything -- that is an ordinary instance of
-// the push-lock protocol this project has proven correct elsewhere. The
-// risk specific to sharding is different: PathCache.Count is one counter
-// shared by every bucket, updated via a plain Interlocked op from inside
-// whichever bucket's lock happens to be held, so two threads working
-// entirely different buckets -- different locks, no shared critical
-// section -- must still never lose an update to it.
-//
-// This drives three threads across the real public API -- an insert, a
-// targeted invalidate of an unrelated path, and a racing lookup -- through
-// every interleaving the scheduler can construct, rather than the one or
-// two orderings a hand-written test would think to try.
-//
-// The invalidate is the long thread: it takes its path bucket and then the
-// listing buckets of the path and of its parent, three lock pairs to the
-// others' one each. Every acquire and release is a scheduling point, so the
-// space is at most 13!/(3! 3! 7!) = 34320 schedules -- past the 1680 it was
-// before invalidation dropped listings, and past a cap sized for that.
-//
-// The proofs after it cover the two places the listing cache depends on an
-// ordering: the invalidation ticket, and the one-shot refresh claim.
-//
-
 #include <gtest/gtest.h>
 
 extern "C" {
@@ -71,14 +43,6 @@ void InvalidateThread(void* Parameter)
     InterlockedIncrement(&proof->InvalidateRan);
 }
 
-//
-// Races a lookup of the path the other thread is concurrently inserting.
-// The outcome (hit or miss) is not asserted -- it legitimately depends on
-// the interleaving -- only that taking the bucket lock shared while
-// another thread holds it (or is about to take it exclusive) never
-// corrupts anything, which the model's own push-lock protocol checks
-// enforce by aborting the run.
-//
 void LookupThread(void* Parameter)
 {
     PathCacheProof* proof = (PathCacheProof*)Parameter;
@@ -105,9 +69,6 @@ void PathCacheProofSetup(void* Parameter)
     proof->Inserted.Length = (USHORT)(wcslen(proof->InsertedBuffer) * sizeof(wchar_t));
     proof->Inserted.MaximumLength = proof->Inserted.Length;
 
-    // A different directory, and a different string length, to bias this
-    // toward a different bucket than Inserted rather than colliding on it
-    // by construction -- the cross-shard case is the one under proof.
     wcscpy_s(proof->InvalidatedBuffer, L"\\media\\shard-b\\other-reel.mkv");
     proof->Invalidated.Buffer = proof->InvalidatedBuffer;
     proof->Invalidated.Length = (USHORT)(wcslen(proof->InvalidatedBuffer) * sizeof(wchar_t));
@@ -116,9 +77,6 @@ void PathCacheProofSetup(void* Parameter)
     proof->Meta = {};
     proof->Meta.Size = 4096;
 
-    // Pre-populate the path the invalidate thread targets, so the race is
-    // "invalidate races a concurrent unrelated insert", not "invalidate a
-    // path that was never cached to begin with".
     BlorgPathCacheInsertExists(&proof->Invalidated, &proof->Meta, nullptr);
 
     KmSchedSpawn(InsertThread, proof);
@@ -136,11 +94,6 @@ void PathCacheProofTeardown(void* Parameter)
 class PathCacheSchedTest : public ::testing::Test
 {
 protected:
-    //
-    // Each schedule's teardown cleans the path cache up, so it is set up
-    // again for the tests after these, which rely on PathCacheTest.cpp's
-    // process-wide environment having left it ready.
-    //
     void TearDown() override
     {
         KmAssertQuiescent("PathCacheSchedTest teardown");
@@ -157,10 +110,6 @@ TEST_F(PathCacheSchedTest, NoInterleavingOfCrossShardOpsCorruptsState)
     KM_SCHED_RESULT result =
         KmExploreInterleavings(PathCacheProofSetup, PathCacheProofTeardown, &proof, 100000);
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
-    // assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
 
     EXPECT_EQ(0, result.Truncated)
@@ -176,23 +125,6 @@ TEST_F(PathCacheSchedTest, NoInterleavingOfCrossShardOpsCorruptsState)
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
-//
-// The ticket protocol (BlorgPathCacheTakeTicket), across every interleaving:
-// a reader takes its ticket, reads, and inserts what it read, while another
-// thread invalidates the same directory. Whatever the order, a result whose
-// ticket predates the invalidation must not be in the cache once both
-// threads finish -- the cache would otherwise serve, for a full TTL, what
-// the server said before the change it was just told about. Both the path
-// cache insert and the listing publish carry the ticket, and both are
-// checked: the listing is the one a re-list serves, the path entry the one
-// an open does.
-//
-// Checked after the threads finish, against a ticket taken then: an entry
-// may be present only if the reader's ticket is as new as the final
-// sequence. A single-threaded test can only show the refusal for one fixed
-// order; the window that matters is the invalidation landing between the
-// ticket and the bucket lock, which only the scheduler reaches reliably.
-//
 struct TicketProof
 {
     UNICODE_STRING Dir;
@@ -303,17 +235,6 @@ TEST_F(PathCacheSchedTest, NoInterleavingKeepsAResultReadBeforeAnInvalidation)
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
-//
-// An open the path cache misses resolves from its parent's cached listing
-// and inserts what it found (Create.c), while the feed reports a change to
-// that child. The invalidation advances the sequence, sweeps the child's
-// bucket, then drops the parent's listing, each under its own lock; an open
-// that reads the listing in between reads what preceded the change. Taking
-// a ticket at the lookup would date that read after the invalidation, and
-// the insert would outlive it. Every result the open could insert here
-// came from the one listing, which predates the change, so once both
-// threads finish the child must not be cached.
-//
 struct ListingProvenanceProof
 {
     UNICODE_STRING Dir;
@@ -421,13 +342,6 @@ TEST_F(PathCacheSchedTest, NoInterleavingCachesAChildFromAListingAnInvalidationO
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
-//
-// Every query that finds a listing stale races to claim its one refresh
-// under the shared bucket lock, so the claim itself has to be the arbiter:
-// two lookups holding the lock shared together must not both come away
-// owing it (two requests where one was meant) or both come away not owing
-// it (a stale listing nobody refreshes until it ages out).
-//
 struct RefreshClaimProof
 {
     UNICODE_STRING Dir;
@@ -474,7 +388,6 @@ void RefreshClaimSetup(void* Parameter)
     BlorgPathCachePublishListing(&proof->Dir, listing, nullptr);
     BlorgReleaseDirectoryInfo(listing);
 
-    // Past the 4-second fresh window, inside the 30-second stale one.
     ShimAdvanceInterruptTime(5ULL * 10ULL * 1000ULL * 1000ULL);
 
     KmSchedSpawn(RefreshClaimThread, proof);
@@ -512,14 +425,6 @@ TEST_F(PathCacheSchedTest, ConcurrentStaleLookupsOweExactlyOneRefresh)
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
-//
-// The same window for a resident FCB, which is stamped with the ticket of
-// the lookup that resolved its open (Create.c) and trusted while that
-// ticket is current. A lookup that finds the path's entry after the
-// invalidation advanced the sequence but before it swept the entry reads
-// what preceded the change; were the stamp the lookup's own ticket, it
-// would pass for current after the invalidation finished.
-//
 struct StampProof
 {
     UNICODE_STRING Path;
@@ -618,16 +523,6 @@ TEST_F(PathCacheSchedTest, NoInterleavingStampsAnFcbCurrentWithWhatAnInvalidatio
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
-//
-// The listing budget is one counter shared by every listing bucket, and two
-// publishes into different buckets hold different locks. Each listing here
-// fits the budget alone and the two together do not, so whatever the
-// order, at most one may be kept. Testing the counter and then adding to
-// it kept both whenever both tested before either added, which only
-// interleaving the interlocked operations themselves reaches; hence atomic
-// yields, and the reduction, since a publish that finds the budget full
-// first sweeps all 256 listing buckets.
-//
 struct ListingBudgetProof
 {
     UNICODE_STRING First;
@@ -667,7 +562,6 @@ void ListingBudgetSetup(void* Parameter)
     ShimReset();
     BlorgPathCacheInit();
 
-    // About 20 MB: over half the 32 MB budget.
     proof->Listing = BuildSyntheticListing(36000, 0, 250);
 
     KmSchedSpawn(ListingBudgetFirstThread, proof);
@@ -728,4 +622,4 @@ TEST_F(PathCacheSchedTest, NoInterleavingOfPublishesInTwoBucketsOverrunsTheListi
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
-} // namespace
+}

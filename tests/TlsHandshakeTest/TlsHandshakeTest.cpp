@@ -1,11 +1,3 @@
-// Stage 3 test: drives a real TLS 1.3 handshake (ClientHello through
-// Finished, plus an application-data round trip) against a live
-// `openssl s_server -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256
-// -groups P-256`, using plain Winsock -- not WSK. This is deliberately
-// the same handshake code shape (Tls.c) that will later be driven by
-// WSK in the kernel driver; only the socket I/O in this file is
-// throwaway test scaffolding.
-
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -15,22 +7,13 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
-// Resolves a path under <repo root>\FuzzSeeds\, with repo root found by
-// walking up from this exe's own path until a directory containing
-// BlorgFS.sln turns up, rather than any machine- or session-specific
-// location or a hardcoded directory-depth guess -- MSBuild's actual
-// output directory for a project built as part of the .sln (the normal
-// way to build this) is the solution root's x64\<Config>\, not a
-// project-nested TlsHandshakeTest\x64\<Config>\, so a fixed "N
-// components up" count silently breaks depending on how the exe
-// happened to be built.
 static void GetFuzzSeedPath(char* outPath, size_t outSize, const char* name)
 {
     char dir[MAX_PATH];
     GetModuleFileNameA(NULL, dir, MAX_PATH);
 
     char* lastSlash = strrchr(dir, '\\');
-    if (lastSlash) *lastSlash = '\0'; // drop the exe filename itself
+    if (lastSlash) *lastSlash = '\0';
 
     for (int levels = 0; levels < 10; levels++)
     {
@@ -50,11 +33,6 @@ static void GetFuzzSeedPath(char* outPath, size_t outSize, const char* name)
     sprintf_s(outPath, outSize, "%s\\FuzzSeeds\\%s.bin", dir, name);
 }
 
-// Dumps real captured handshake bytes as fuzz seeds -- mutating actual
-// wire data from a live handshake is a better starting corpus than
-// synthetic buffers, since it's already structurally valid and a fuzzer
-// only needs to explore nearby mutations, not stumble onto validity from
-// scratch.
 static void DumpSeed(const char* name, const void* data, unsigned long len)
 {
     char path[MAX_PATH];
@@ -95,9 +73,6 @@ static void CheckStatus(const char* label, NTSTATUS status)
     }
 }
 
-// --- TCP record-framing helpers (test-only; the driver's equivalent is
-// WSK-based buffering in Client.c, not this) -----------------------------
-
 struct RECV_BUFFER
 {
     unsigned char data[16384];
@@ -112,10 +87,6 @@ static bool FillMore(SOCKET s, RECV_BUFFER* rb)
     return true;
 }
 
-// Reads one TLS record (5-byte header + declared-length payload) off the
-// socket, buffering across recv() calls as needed and handling multiple
-// records arriving in one recv() (leftover bytes are shifted down, not
-// dropped).
 static bool ReadRecord(SOCKET s, RECV_BUFFER* rb, unsigned char header[5], unsigned char* payload, unsigned long payloadCapacity, unsigned long* payloadLen)
 {
     while (rb->len < 5)
@@ -144,9 +115,6 @@ static bool ReadRecord(SOCKET s, RECV_BUFFER* rb, unsigned char header[5], unsig
     return true;
 }
 
-// TLSInnerPlaintext = content || content_type || zeros*. Strips the
-// trailing zero padding and returns the real content type + content
-// length.
 static bool StripInnerPlaintext(const unsigned char* plaintext, unsigned long plaintextLen, unsigned char* contentTypeOut, unsigned long* contentLenOut)
 {
     unsigned long i = plaintextLen;
@@ -162,7 +130,7 @@ static bool StripInnerPlaintext(const unsigned char* plaintext, unsigned long pl
 
 int main()
 {
-    setvbuf(stdout, NULL, _IONBF, 0); // see output up to the crash point, not lost in a buffer
+    setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== Stage 3: live TLS 1.3 handshake vs openssl s_server ===\n\n");
 
     WSADATA wsaData;
@@ -192,17 +160,8 @@ int main()
 
     printf("Connected to 127.0.0.1:%u\n\n", ntohs(addr.sin_port));
 
-    // Transcript accumulates raw handshake MESSAGE bytes (header + body)
-    // in order -- not record bytes -- per RFC 8446 4.4.1. static: this and
-    // the other large scratch buffers below (rb, payload, flight,
-    // decrypted) run once in a single-threaded harness, so there's no
-    // reason to pay ~70KB of concurrent stack for them -- same reasoning
-    // as why the real driver keeps its equivalents in a heap-allocated
-    // TLS_HANDSHAKE_CONTEXT rather than as locals.
     static unsigned char transcript[8192];
     unsigned long transcriptLen = 0;
-
-    // --- ClientHello ---
 
     unsigned char clientPrivate[TLS_ECC_COORD_LEN];
     unsigned char clientPublic[TLS_ECC_PUBKEY_LEN];
@@ -221,9 +180,9 @@ int main()
 
     {
         unsigned char record[5 + TLS_CLIENT_HELLO_MAX_LEN];
-        record[0] = 0x16; // handshake
+        record[0] = 0x16;
         record[1] = 0x03;
-        record[2] = 0x01; // legacy_record_version: 0x0301 for the first record only, per real-world convention
+        record[2] = 0x01;
         record[3] = C_CAST(unsigned char, clientHelloLen >> 8);
         record[4] = C_CAST(unsigned char, clientHelloLen & 0xFF);
         memcpy(record + 5, clientHello, clientHelloLen);
@@ -231,8 +190,6 @@ int main()
         int sent = send(sock, reinterpret_cast<const char*>(record), C_CAST(int, 5 + clientHelloLen), 0);
         Check("send(ClientHello)", sent == C_CAST(int, 5 + clientHelloLen));
     }
-
-    // --- ServerHello ---
 
     static RECV_BUFFER rb = { {0}, 0 };
     unsigned char header[5];
@@ -247,7 +204,6 @@ int main()
 
     Check("ServerHello record type == handshake (0x16)", 0x16 == header[0]);
 
-    // payload is the ServerHello handshake message (header + body) directly, unencrypted.
     memcpy(transcript + transcriptLen, payload, payloadLen);
     transcriptLen += payloadLen;
 
@@ -260,8 +216,6 @@ int main()
     unsigned char serverRandom[TLS_HANDSHAKE_RANDOM_LEN];
     unsigned char serverPublic[TLS_ECC_PUBKEY_LEN];
     CheckStatus("BlorgTlsParseServerHello", BlorgTlsParseServerHello(payload + 4, shBodyLen, serverRandom, serverPublic));
-
-    // --- Key schedule through the handshake secret ---
 
     unsigned char zero32[32] = { 0 };
     unsigned char sharedSecret[TLS_ECC_COORD_LEN];
@@ -298,8 +252,6 @@ int main()
     CheckStatus("BlorgTlsHkdfExpandLabel(client key)", BlorgTlsHkdfExpandLabel(clientHsTraffic, TLS_HASH_LEN, "key", NULL, 0, TLS_KEY_LEN, clientHsKey));
     CheckStatus("BlorgTlsHkdfExpandLabel(client iv)", BlorgTlsHkdfExpandLabel(clientHsTraffic, TLS_HASH_LEN, "iv", NULL, 0, TLS_IV_LEN, clientHsIv));
 
-    // --- Encrypted flight: EncryptedExtensions, Certificate, CertificateVerify, Finished ---
-
     static unsigned char flight[16384];
     unsigned long flightLen = 0;
     ULONGLONG serverSeq = 0;
@@ -319,19 +271,15 @@ int main()
             return 1;
         }
 
-        if (0x15 == header[0]) // alert
+        if (0x15 == header[0])
         {
             printf("  [FAIL] server sent an alert instead of a handshake record: level=%u description=%u\n",
                 payloadLen > 0 ? payload[0] : 0, payloadLen > 1 ? payload[1] : 0);
             return 1;
         }
 
-        if (0x14 == header[0]) // change_cipher_spec
+        if (0x14 == header[0])
         {
-            // RFC 8446 Appendix D.4: a vestigial 1-byte record some
-            // servers still send for middlebox compatibility -- no
-            // semantic meaning in TLS 1.3, not part of the encrypted
-            // flight, not counted in the AEAD sequence number.
             printf("  [SKIP] change_cipher_spec (middlebox-compat, ignored)\n");
             continue;
         }
@@ -344,14 +292,12 @@ int main()
             return 1;
         }
 
-        // Ciphertext and tag are passed separately to BlorgTlsAeadDecrypt: the
-        // tag is the trailing TLS_TAG_LEN bytes of the record payload.
         static unsigned char decrypted[16384];
         unsigned long ciphertextLen = payloadLen - TLS_TAG_LEN;
         CheckStatus("BlorgTlsAeadDecrypt(handshake record)",
             BlorgTlsAeadDecrypt(serverHsKey, serverHsIv, serverSeq, header, 5, payload, ciphertextLen, payload + ciphertextLen, decrypted));
 
-        if (0 == serverSeq) // only need one real record as an AEAD fuzz seed
+        if (0 == serverSeq)
         {
             DumpSeed("aead_key", serverHsKey, TLS_KEY_LEN);
             DumpSeed("aead_iv", serverHsIv, TLS_IV_LEN);
@@ -375,8 +321,6 @@ int main()
         memcpy(flight + flightLen, decrypted, contentLen);
         flightLen += contentLen;
 
-        // Drain as many complete handshake messages as are now available
-        // from the front of the accumulated flight buffer.
         unsigned long msgOffset = 0;
 
         while (msgOffset + 4 <= flightLen)
@@ -389,22 +333,18 @@ int main()
 
             if (msgOffset + msgTotalLen > flightLen)
             {
-                break; // incomplete message, need another record
+                break;
             }
 
             const unsigned char* msgBody = flight + msgOffset + 4;
 
-            // Append this message's raw bytes to the transcript BEFORE
-            // acting on it -- every transcript-hash checkpoint below is
-            // "everything up to and including the message just parsed".
             memcpy(transcript + transcriptLen, flight + msgOffset, msgTotalLen);
             transcriptLen += msgTotalLen;
 
-            if (0x08 == msgType) // EncryptedExtensions
+            if (0x08 == msgType)
             {
-                // Nothing this driver needs from it.
             }
-            else if (0x0B == msgType) // Certificate
+            else if (0x0B == msgType)
             {
                 DumpSeed("certificate_message_body", msgBody, msgBodyLen);
 
@@ -426,7 +366,7 @@ int main()
                 CheckStatus("BlorgTlsSha256(transcript through Certificate)", BlorgTlsSha256(transcript, transcriptLen, transcriptHashThroughCert));
                 sawCertificate = true;
             }
-            else if (0x0F == msgType) // CertificateVerify
+            else if (0x0F == msgType)
             {
                 Check("Certificate seen before CertificateVerify", sawCertificate);
 
@@ -446,7 +386,7 @@ int main()
                 CheckStatus("BlorgTlsSha256(transcript through CertificateVerify)", BlorgTlsSha256(transcript, transcriptLen, transcriptHashThroughCertVerify));
                 sawCertVerify = true;
             }
-            else if (0x14 == msgType) // Finished
+            else if (0x14 == msgType)
             {
                 Check("CertificateVerify seen before Finished", sawCertVerify);
                 Check("Finished body length == 32", 32 == msgBodyLen);
@@ -470,13 +410,9 @@ int main()
             msgOffset += msgTotalLen;
         }
 
-        // Shift any leftover partial message to the front for next round.
         memmove(flight, flight + msgOffset, flightLen - msgOffset);
         flightLen -= msgOffset;
     }
-
-    // --- Master secret + application traffic secrets (not exercised further here,
-    // but derived to confirm the schedule completes correctly end to end) ---
 
     unsigned char derivedForMaster[TLS_HASH_LEN];
     CheckStatus("BlorgTlsHkdfExpandLabel(derived, master)", BlorgTlsHkdfExpandLabel(handshakeSecret, TLS_HASH_LEN, "derived", emptyHash, TLS_HASH_LEN, TLS_HASH_LEN, derivedForMaster));
@@ -491,8 +427,6 @@ int main()
     unsigned char serverAppTraffic[TLS_HASH_LEN];
     CheckStatus("BlorgTlsHkdfExpandLabel(c ap traffic)", BlorgTlsHkdfExpandLabel(masterSecret, TLS_HASH_LEN, "c ap traffic", transcriptHashThroughServerFinished, TLS_HASH_LEN, TLS_HASH_LEN, clientAppTraffic));
     CheckStatus("BlorgTlsHkdfExpandLabel(s ap traffic)", BlorgTlsHkdfExpandLabel(masterSecret, TLS_HASH_LEN, "s ap traffic", transcriptHashThroughServerFinished, TLS_HASH_LEN, TLS_HASH_LEN, serverAppTraffic));
-
-    // --- Client Finished: send it, encrypted under the client handshake traffic key ---
 
     unsigned char clientFinishedKey[TLS_HASH_LEN];
     CheckStatus("BlorgTlsHkdfExpandLabel(client finished key)", BlorgTlsHkdfExpandLabel(clientHsTraffic, TLS_HASH_LEN, "finished", NULL, 0, TLS_HASH_LEN, clientFinishedKey));
@@ -510,7 +444,7 @@ int main()
 
         unsigned char plaintext[4 + TLS_HASH_LEN + 1];
         memcpy(plaintext, finishedMsg, sizeof(finishedMsg));
-        plaintext[sizeof(finishedMsg)] = 0x16; // inner content type: handshake
+        plaintext[sizeof(finishedMsg)] = 0x16;
 
         unsigned char aad[5] = { 0x17, 0x03, 0x03, 0x00, 0x00 };
         unsigned long recordLen = C_CAST(unsigned long, sizeof(plaintext)) + TLS_TAG_LEN;

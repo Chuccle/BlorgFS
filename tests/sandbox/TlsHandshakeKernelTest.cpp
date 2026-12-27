@@ -1,42 +1,7 @@
-//
-// Kernel-behaviour tests for the real TlsHandshake.c, run against the
-// kernel rule model with a scriptable WSK peer (WskModel.h) -- the same
-// substrate SocketKernelTest.cpp uses, since the handshake drives the
-// exact same async WSK primitives Socket.c exposes (BlorgSendWskAsync,
-// BlorgReceiveWskAsyncMdl).
-//
-// TlsHandshake.c had zero measured coverage before this file existed: the
-// only other project that compiles it is DispatchSandbox (built for
-// unrelated IRP-dispatch coverage), and the one thing that actually drives
-// it end to end -- TlsHandshakeTest.cpp -- is an integration test against a
-// live openssl s_server, excluded from the Fast tier for exactly that
-// reason (see tools\Invoke-BlorgChecks.ps1).
-//
-// These tests act as the TLS *server* side of a handshake instead of a
-// live peer: BlorgTlsStartHandshakeAsync generates its own ephemeral ECDHE key
-// pair and client random internally, so a script can't be built in advance
-// the way SocketKernelTest.cpp's fixed byte payloads can. Instead each test
-// captures the real ClientHello the driver sends (WskModelLastSendBytes),
-// derives the same key schedule from it using the crypto primitives Tls.h
-// already exposes, builds a throwaway self-signed leaf certificate and
-// signs CertificateVerify with a fresh ECDSA key, and scripts the result
-// back through WskModelSetReceiveBehaviour -- the same receive-callback
-// path TlsHandshakeIssueReceiveRecordHeader drains in the driver.
-//
-// BlorgTlsCheckPin is the priority: it's the actual security boundary (a
-// MITM'd certificate -- cryptographically valid, just not the pinned one
-// -- must be rejected) and had no verification that it did anything.
-//
-
 #include <gtest/gtest.h>
 
 #include <vector>
 
-// bcrypt.h itself comes in transitively, inside the extern "C" block below,
-// via Driver.h -> Tls.h -- which is the only place its prerequisite NT
-// types (ULONG, WINAPI, ...) are already correctly set up in this
-// kernel-model sandbox build. Its declarations stay visible after the
-// extern "C" block closes, same as every other type this file uses from it.
 extern "C" {
 #include "..\..\src\Driver.h"
 #include "..\..\src\Socket.h"
@@ -46,16 +11,6 @@ extern "C" {
 namespace
 {
 
-///////////////////////////////////////////////////////////////////////////
-// Minimal DER helpers -- test-only, mirrors what BlorgTlsParseCertificateVerifyMessage
-// (Tls.c) decodes back out.
-///////////////////////////////////////////////////////////////////////////
-
-// Encodes a 32-byte unsigned big-endian value as a DER INTEGER: strips
-// redundant leading zero bytes, then re-adds exactly one if the remaining
-// high bit is set (DER INTEGERs are signed; a top bit would otherwise read
-// as negative). Mirrors, in reverse, the padding BlorgTlsParseCertificateVerifyMessage
-// strips when decoding r/s back out of the wire signature.
 ULONG DerEncodeUnsignedInteger(const UCHAR value32[32], UCHAR* out)
 {
     const UCHAR* p = value32;
@@ -84,9 +39,6 @@ ULONG DerEncodeUnsignedInteger(const UCHAR value32[32], UCHAR* out)
     return o;
 }
 
-// SEQUENCE { INTEGER r, INTEGER s } from BCryptSignHash's raw r||s (64
-// bytes) -- the wire form CertificateVerify carries and
-// BlorgTlsParseCertificateVerifyMessage expects.
 ULONG DerEncodeEcdsaSignature(const UCHAR rawSig[64], UCHAR* out)
 {
     UCHAR rEnc[35];
@@ -97,21 +49,13 @@ ULONG DerEncodeEcdsaSignature(const UCHAR rawSig[64], UCHAR* out)
 
     ULONG o = 0;
     out[o++] = 0x30;
-    out[o++] = C_CAST(UCHAR, contentLen); // r and s are each <= 35 bytes DER-encoded, so this never needs long form
+    out[o++] = C_CAST(UCHAR, contentLen);
     memcpy(out + o, rEnc, rLen); o += rLen;
     memcpy(out + o, sEnc, sLen); o += sLen;
 
     return o;
 }
 
-//
-// A fake but structurally valid leaf certificate DER carrying the given
-// P-256 SPKI. BlorgTlsExtractSpkiFromCertificate only walks TLV *lengths* to
-// reach subjectPublicKeyInfo and never validates the issuing CA's
-// signature -- this driver pins the leaf's SPKI directly, it doesn't
-// verify a chain -- so every field ahead of the SPKI just needs to be a
-// well-formed, correctly-lengthed TLV, not a semantically real X.509 field.
-//
 ULONG BuildFakeLeafCertificate(const UCHAR spki[TLS_SPKI_DER_LEN], UCHAR* out)
 {
     static const UCHAR serial[] = { 0x02, 0x01, 0x01 };
@@ -119,27 +63,27 @@ ULONG BuildFakeLeafCertificate(const UCHAR spki[TLS_SPKI_DER_LEN], UCHAR* out)
 
     UCHAR tbsContent[3 + 2 + 2 + 2 + 2 + TLS_SPKI_DER_LEN];
     ULONG o = 0;
-    memcpy(tbsContent + o, serial, sizeof(serial)); o += sizeof(serial);        // serialNumber
-    memcpy(tbsContent + o, emptySeq, sizeof(emptySeq)); o += sizeof(emptySeq);  // signature AlgorithmIdentifier
-    memcpy(tbsContent + o, emptySeq, sizeof(emptySeq)); o += sizeof(emptySeq);  // issuer
-    memcpy(tbsContent + o, emptySeq, sizeof(emptySeq)); o += sizeof(emptySeq);  // validity
-    memcpy(tbsContent + o, emptySeq, sizeof(emptySeq)); o += sizeof(emptySeq);  // subject
-    memcpy(tbsContent + o, spki, TLS_SPKI_DER_LEN); o += TLS_SPKI_DER_LEN;      // subjectPublicKeyInfo
+    memcpy(tbsContent + o, serial, sizeof(serial)); o += sizeof(serial);
+    memcpy(tbsContent + o, emptySeq, sizeof(emptySeq)); o += sizeof(emptySeq);
+    memcpy(tbsContent + o, emptySeq, sizeof(emptySeq)); o += sizeof(emptySeq);
+    memcpy(tbsContent + o, emptySeq, sizeof(emptySeq)); o += sizeof(emptySeq);
+    memcpy(tbsContent + o, emptySeq, sizeof(emptySeq)); o += sizeof(emptySeq);
+    memcpy(tbsContent + o, spki, TLS_SPKI_DER_LEN); o += TLS_SPKI_DER_LEN;
 
     UCHAR tbs[2 + sizeof(tbsContent)];
     ULONG to = 0;
     tbs[to++] = 0x30;
-    tbs[to++] = C_CAST(UCHAR, o); // < 128 for every field size above -- single-byte DER length
+    tbs[to++] = C_CAST(UCHAR, o);
     memcpy(tbs + to, tbsContent, o); to += o;
 
     static const UCHAR sigAlg[] = { 0x30, 0x00 };
-    static const UCHAR sigVal[] = { 0x03, 0x01, 0x00 }; // empty BIT STRING, 0 unused bits
+    static const UCHAR sigVal[] = { 0x03, 0x01, 0x00 };
 
     ULONG certContentLen = to + C_CAST(ULONG, sizeof(sigAlg)) + C_CAST(ULONG, sizeof(sigVal));
 
     ULONG oo = 0;
     out[oo++] = 0x30;
-    out[oo++] = C_CAST(UCHAR, certContentLen); // also < 128
+    out[oo++] = C_CAST(UCHAR, certContentLen);
     memcpy(out + oo, tbs, to); oo += to;
     memcpy(out + oo, sigAlg, sizeof(sigAlg)); oo += sizeof(sigAlg);
     memcpy(out + oo, sigVal, sizeof(sigVal)); oo += sizeof(sigVal);
@@ -147,26 +91,12 @@ ULONG BuildFakeLeafCertificate(const UCHAR spki[TLS_SPKI_DER_LEN], UCHAR* out)
     return oo;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// The fake TLS 1.3 server: builds a real, self-consistent ServerHello and
-// encrypted flight in answer to whatever ClientHello the driver actually
-// sent, using the same crypto/message primitives (Tls.h) the driver
-// itself uses to build and parse them.
-///////////////////////////////////////////////////////////////////////////
-
 enum FLIGHT_VARIANT
 {
     FlightNormal,
-    FlightCertVerifyBeforeCertificate, // wire order only -- transcript/MAC stay logically correct
+    FlightCertVerifyBeforeCertificate,
     FlightCorruptFinishedMac,
 
-    //
-    // Zero-padded (RFC 8446 5.4) out to the largest record a compliant
-    // server may send: TLSInnerPlaintext of 2^14 content bytes plus the
-    // content-type trailer, giving a 2^14 + 1 + 16 = 16401-byte
-    // TLSCiphertext. This is what a server fragmenting a large certificate
-    // chain at the plaintext maximum actually puts on the wire.
-    //
     FlightMaxSizedRecord
 };
 
@@ -209,9 +139,6 @@ struct FakeTlsServer
         TranscriptLen += len;
     }
 
-    // Ephemeral ECDH key pair (for the shared secret), a throwaway ECDSA
-    // signing key (stands in for a CA-issued leaf key), and the fake
-    // certificate carrying its SPKI.
     bool GenerateKeys()
     {
         if (!NT_SUCCESS(BlorgTlsEcdhGenerateKeyPair(ServerEcdhPrivate, ServerEcdhPublic))) return false;
@@ -234,14 +161,6 @@ struct FakeTlsServer
         return LeafCertDerLen > 0;
     }
 
-    //
-    // Reads back the ClientHello the driver actually sent (captured at
-    // issue time by WskModel.c, even while the send is still deferred) and
-    // pulls out the two fields the rest of the key schedule needs: the
-    // client random and the client's ephemeral key_share public point.
-    // Walks the wire format generically rather than assuming fixed offsets,
-    // since whether SNI is present depends on global.RemoteHostSniAnsi.
-    //
     bool CaptureClientHello()
     {
         SIZE_T len = 0;
@@ -255,7 +174,7 @@ struct FakeTlsServer
         ClientHelloMsgLen = msgLen;
 
         const UCHAR* body = ClientHelloMsg + 4;
-        ULONG offset = 2; // legacy_version
+        ULONG offset = 2;
 
         memcpy(ClientRandom, body + offset, TLS_HANDSHAKE_RANDOM_LEN);
         offset += TLS_HANDSHAKE_RANDOM_LEN;
@@ -274,7 +193,7 @@ struct FakeTlsServer
             USHORT thisExtLen = C_CAST(USHORT, (C_CAST(ULONG, body[offset + 2]) << 8) | body[offset + 3]);
             offset += 4;
 
-            if (0x0033 == extType) // key_share: client_shares<0..2^16-1> list length(2), then group(2)+keylen(2)+point
+            if (0x0033 == extType)
             {
                 memcpy(ClientPublicKey, body + offset + 6, TLS_ECC_PUBKEY_LEN);
                 foundKeyShare = true;
@@ -286,11 +205,6 @@ struct FakeTlsServer
         return foundKeyShare;
     }
 
-    //
-    // Builds the ServerHello record and, on the first call, seeds the
-    // transcript with the captured ClientHello ahead of it -- transcript
-    // order is ClientHello then ServerHello, per RFC 8446 4.4.1.
-    //
     ULONG BuildServerHelloRecord(UCHAR* out, bool wrongCipherSuite = false)
     {
         if (0 == TranscriptLen)
@@ -300,26 +214,26 @@ struct FakeTlsServer
 
         UCHAR body[256];
         ULONG o = 0;
-        body[o++] = 0x03; body[o++] = 0x03; // legacy_version -- not authoritative, not checked by the parser
+        body[o++] = 0x03; body[o++] = 0x03;
         memcpy(body + o, ServerRandom, TLS_HANDSHAKE_RANDOM_LEN); o += TLS_HANDSHAKE_RANDOM_LEN;
-        body[o++] = 0x00; // legacy_session_id_echo, empty
+        body[o++] = 0x00;
 
-        if (wrongCipherSuite) { body[o++] = 0x13; body[o++] = 0x02; } // TLS_AES_256_GCM_SHA384 -- this driver only speaks 0x1301
+        if (wrongCipherSuite) { body[o++] = 0x13; body[o++] = 0x02; }
         else { body[o++] = 0x13; body[o++] = 0x01; }
 
-        body[o++] = 0x00; // legacy_compression_method
+        body[o++] = 0x00;
 
         ULONG extLenOffset = o; o += 2;
         ULONG extStart = o;
 
-        body[o++] = 0x00; body[o++] = 0x2B; // supported_versions
+        body[o++] = 0x00; body[o++] = 0x2B;
         body[o++] = 0x00; body[o++] = 0x02;
-        body[o++] = 0x03; body[o++] = 0x04; // TLS 1.3
+        body[o++] = 0x03; body[o++] = 0x04;
 
-        body[o++] = 0x00; body[o++] = 0x33; // key_share
-        body[o++] = 0x00; body[o++] = 0x45; // extension length = 69
-        body[o++] = 0x00; body[o++] = 0x17; // group: secp256r1
-        body[o++] = 0x00; body[o++] = 0x41; // key length = 65
+        body[o++] = 0x00; body[o++] = 0x33;
+        body[o++] = 0x00; body[o++] = 0x45;
+        body[o++] = 0x00; body[o++] = 0x17;
+        body[o++] = 0x00; body[o++] = 0x41;
         memcpy(body + o, ServerEcdhPublic, TLS_ECC_PUBKEY_LEN); o += TLS_ECC_PUBKEY_LEN;
 
         ULONG extLen = o - extStart;
@@ -328,7 +242,7 @@ struct FakeTlsServer
 
         UCHAR msg[4 + sizeof(body)];
         ULONG msgLen = 0;
-        msg[msgLen++] = 0x02; // ServerHello
+        msg[msgLen++] = 0x02;
         msg[msgLen++] = C_CAST(UCHAR, o >> 16); msg[msgLen++] = C_CAST(UCHAR, o >> 8); msg[msgLen++] = C_CAST(UCHAR, o & 0xFF);
         memcpy(msg + msgLen, body, o); msgLen += o;
 
@@ -341,7 +255,6 @@ struct FakeTlsServer
         return 5 + msgLen;
     }
 
-    // Requires the transcript to already hold ClientHello + ServerHello.
     bool DeriveHandshakeSecrets()
     {
         UCHAR sharedSecret[TLS_ECC_COORD_LEN];
@@ -371,32 +284,23 @@ struct FakeTlsServer
         return true;
     }
 
-    //
-    // Builds EncryptedExtensions, Certificate, CertificateVerify and
-    // Finished, appended to the transcript and signed/MACed in the correct
-    // logical order regardless of Variant -- only the bytes actually placed
-    // on the wire are reordered for FlightCertVerifyBeforeCertificate, and
-    // only the Finished MAC's first byte is flipped after computing the
-    // real one for FlightCorruptFinishedMac. Encrypted as a single
-    // application_data record at sequence 0.
-    //
     ULONG BuildEncryptedFlightRecord(UCHAR* out, FLIGHT_VARIANT variant = FlightNormal)
     {
         UCHAR eeMsg[8];
         ULONG eeLen = 0;
         eeMsg[eeLen++] = 0x08;
         eeMsg[eeLen++] = 0x00; eeMsg[eeLen++] = 0x00; eeMsg[eeLen++] = 0x02;
-        eeMsg[eeLen++] = 0x00; eeMsg[eeLen++] = 0x00; // extensions, empty
+        eeMsg[eeLen++] = 0x00; eeMsg[eeLen++] = 0x00;
         AppendToTranscript(eeMsg, eeLen);
 
         UCHAR certBody[256];
         ULONG cbo = 0;
-        certBody[cbo++] = 0x00; // certificate_request_context, empty
+        certBody[cbo++] = 0x00;
         ULONG certListLenOffset = cbo; cbo += 3;
         ULONG certListStart = cbo;
         certBody[cbo++] = C_CAST(UCHAR, LeafCertDerLen >> 16); certBody[cbo++] = C_CAST(UCHAR, LeafCertDerLen >> 8); certBody[cbo++] = C_CAST(UCHAR, LeafCertDerLen & 0xFF);
         memcpy(certBody + cbo, LeafCertDer, LeafCertDerLen); cbo += LeafCertDerLen;
-        certBody[cbo++] = 0x00; certBody[cbo++] = 0x00; // per-certificate extensions, empty
+        certBody[cbo++] = 0x00; certBody[cbo++] = 0x00;
         ULONG certListLen = cbo - certListStart;
         certBody[certListLenOffset] = C_CAST(UCHAR, certListLen >> 16);
         certBody[certListLenOffset + 1] = C_CAST(UCHAR, certListLen >> 8);
@@ -427,7 +331,7 @@ struct FakeTlsServer
 
         UCHAR cvBody[4 + sizeof(sigDer)];
         ULONG cvbo = 0;
-        cvBody[cvbo++] = 0x04; cvBody[cvbo++] = 0x03; // ecdsa_secp256r1_sha256
+        cvBody[cvbo++] = 0x04; cvBody[cvbo++] = 0x03;
         cvBody[cvbo++] = C_CAST(UCHAR, sigDerLen >> 8); cvBody[cvbo++] = C_CAST(UCHAR, sigDerLen & 0xFF);
         memcpy(cvBody + cvbo, sigDer, sigDerLen); cvbo += sigDerLen;
 
@@ -475,15 +379,8 @@ struct FakeTlsServer
         }
 
         memcpy(flightPlain + fpo, finMsg, finMsgLen); fpo += finMsgLen;
-        flightPlain[fpo++] = 0x16; // TLSInnerPlaintext content-type trailer: handshake
+        flightPlain[fpo++] = 0x16;
 
-        //
-        // Zero padding after the content-type trailer, which RFC 8446 5.4
-        // allows and BlorgTlsStripInnerPlaintext scans back over. Grown until the
-        // ciphertext hits exactly the largest a compliant server may emit,
-        // so the record's declared length is the real-world maximum rather
-        // than an arbitrary large number.
-        //
         if (FlightMaxSizedRecord == variant)
         {
             while (fpo + TLS_TAG_LEN < TLS_RECORD_CIPHERTEXT_MAX)
@@ -510,10 +407,6 @@ struct FakeTlsServer
     }
 };
 
-///////////////////////////////////////////////////////////////////////////
-// Fixture
-///////////////////////////////////////////////////////////////////////////
-
 class TlsHandshakeKernelTest : public ::testing::Test
 {
 protected:
@@ -523,7 +416,7 @@ protected:
         WskModelReset();
         ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
         ASSERT_EQ(STATUS_SUCCESS, BlorgTlsGlobalInit());
-        BlorgTlsHandshakeGlobalInit(); // TlsPin.Lock must be initialized before BlorgTlsSetPin/BlorgTlsCheckPin -- normally DriverEntry's job
+        BlorgTlsHandshakeGlobalInit();
         Result = {};
         AcquireResult = {};
     }
@@ -533,12 +426,6 @@ protected:
         BlorgTlsGlobalCleanup();
         BlorgCleanupWskClient();
 
-        //
-        // Nothing may outlive a test -- same discipline as
-        // SocketKernelTest.cpp, and for the same reason: an IRP, MDL or
-        // pool block still live here is a leak in TlsHandshake.c or
-        // Socket.c, not in the harness.
-        //
         KmAssertQuiescent("TlsHandshakeKernelTest teardown");
     }
 
@@ -560,10 +447,6 @@ protected:
         AcquireResult.Socket = Socket;
     }
 
-    // ForceFresh=TRUE throughout: these tests never release a socket back
-    // to Socket.c's connection pool (only BlorgCloseWskSocketAsync), so there is
-    // nothing there for a later test -- in this file or any other sharing
-    // the process -- to collide with.
     PKSOCKET AcquireSocket()
     {
         SOCKADDR_IN address = {};
@@ -595,14 +478,6 @@ protected:
         Result.Status = Status;
     }
 
-    //
-    // Starts the handshake with the ClientHello send deliberately
-    // WskModelDeferred, so the real bytes the driver generated can be
-    // captured (WskModelLastSendBytes) before anything completes --
-    // otherwise BlorgTlsStartHandshakeAsync's send completes inline and issues
-    // the ServerHello receive in the same call, leaving no window to
-    // script a response that depends on what was just generated.
-    //
     PKSOCKET StartAndCaptureClientHello(FakeTlsServer* server)
     {
         PKSOCKET socket = AcquireSocket();
@@ -620,15 +495,6 @@ protected:
         return socket;
     }
 
-    //
-    // Scripts Response as the answer to the next receive, resets the send
-    // behaviour to a plain inline success (for the client Finished the
-    // driver sends once it accepts the flight), then releases the deferred
-    // ClientHello completion and drains the one PASSIVE bounce every
-    // record-payload completion takes here: this model's completions run
-    // "at DISPATCH_LEVEL", and TlsHandshakeOnReceiveRecordPayload bounces
-    // to a work item unconditionally the first time it sees that.
-    //
     void DeliverServerResponse(const UCHAR* response, ULONG responseLen)
     {
         WSK_MODEL_BEHAVIOUR recv = {};
@@ -651,10 +517,6 @@ protected:
 
 TlsHandshakeKernelTest::AcquireRecord TlsHandshakeKernelTest::AcquireResult;
 TlsHandshakeKernelTest::HandshakeRecord TlsHandshakeKernelTest::Result;
-
-///////////////////////////////////////////////////////////////////////////
-// BlorgTlsCheckPin -- the priority: this is the actual security boundary
-///////////////////////////////////////////////////////////////////////////
 
 TEST_F(TlsHandshakeKernelTest, HandshakeSucceedsAndTlsCheckPinAcceptsMatchingCertificate)
 {
@@ -682,24 +544,6 @@ TEST_F(TlsHandshakeKernelTest, HandshakeSucceedsAndTlsCheckPinAcceptsMatchingCer
     BlorgCloseWskSocketAsync(socket);
 }
 
-//
-// A server fragmenting its flight at the plaintext maximum emits a
-// TLSCiphertext of 2^14 + 1 + 16 = 16401 bytes (RFC 8446 5.2 caps the
-// declared length at 2^14 + 256, and this is what the padding rules
-// actually produce). The handshake's own receive path capped a record at
-// 2^14 = 16384 -- the *plaintext* maximum from 5.1 -- so it rejected a
-// legal record 17 bytes over, failing the handshake outright with
-// STATUS_INVALID_PARAMETER before decryption was ever attempted. The
-// post-handshake drain in Client.c already used the correct
-// TLS_RECORD_CIPHERTEXT_MAX, so the two halves of the same connection
-// disagreed on what a valid record was.
-//
-// Nothing here was memory-unsafe: the check rejected rather than
-// overflowed. The consequence is interop -- a server with a large
-// certificate chain simply cannot complete a handshake -- and it would
-// present as a chain-size-dependent connect failure, which is a
-// thoroughly unpleasant thing to diagnose from the outside.
-//
 TEST_F(TlsHandshakeKernelTest, HandshakeAcceptsAMaximallySizedFlightRecord)
 {
     FakeTlsServer server;
@@ -739,14 +583,6 @@ TEST_F(TlsHandshakeKernelTest, HandshakeAcceptsAMaximallySizedFlightRecord)
 
 TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnCertificatePinMismatch)
 {
-    //
-    // The pin-specific status is STATUS_TRUST_FAILURE. It used to be a
-    // customer-defined code (0xE0080001), which the I/O manager has no Win32
-    // mapping for, so a reader on a mounted volume saw "Unknown error" rather
-    // than anything naming a trust failure -- found by mounting over TLS in
-    // the test guest with a wrong pin. Asserting the exact system status is
-    // what keeps a private code from coming back.
-    //
     FakeTlsServer server;
     ASSERT_TRUE(server.GenerateKeys());
 
@@ -773,10 +609,6 @@ TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnCertificatePinMismatch)
 
     BlorgCloseWskSocketAsync(socket);
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Malformed flights -- shapes a well-behaved server never produces
-///////////////////////////////////////////////////////////////////////////
 
 TEST_F(TlsHandshakeKernelTest, HandshakeFailsOnOutOfOrderCertificateVerify)
 {
@@ -855,7 +687,7 @@ TEST_F(TlsHandshakeKernelTest, HandshakeFailsWhenServerSendsAlertInsteadOfServer
     FakeTlsServer server;
     PKSOCKET socket = StartAndCaptureClientHello(&server);
 
-    static const UCHAR alertRecord[] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 }; // fatal, handshake_failure
+    static const UCHAR alertRecord[] = { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 };
 
     DeliverServerResponse(alertRecord, sizeof(alertRecord));
 
@@ -866,4 +698,4 @@ TEST_F(TlsHandshakeKernelTest, HandshakeFailsWhenServerSendsAlertInsteadOfServer
     BlorgCloseWskSocketAsync(socket);
 }
 
-} // namespace
+}

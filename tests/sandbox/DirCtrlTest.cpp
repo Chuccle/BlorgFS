@@ -1,23 +1,4 @@
-﻿//
-// Coverage for the real DirCtrl.c: BlorgVolumeDirectoryControl's
-// QUERY_DIRECTORY enumeration (DirCtrlMatchPattern,
-// DirCtrlEnumerateDirectoryEntries, and all three FILE_*_DIR_INFORMATION
-// fill routines), NOTIFY_CHANGE_DIRECTORY registration, and the
-// dispatch-entry device-type routing -- none of which any other sandbox
-// target drives.
-//
-// Most tests here publish a listing of the directory into the listing cache
-// directly (via the shared ListingBuilder.h, the same builder
-// CreateDirectoryTest.cpp uses), the way a warm directory's queries actually
-// resolve -- cheap, and keeps the enumeration/pattern-matching tests
-// independent of the network. The regression test below is the exception: it drives a real
-// BlorgHttpGetDirectoryInfo call (scripted to stall, via SandboxSocket.h)
-// to prove a real second query sees a real outstanding fetch, not a
-// hand-built stand-in for one, and the subtree test delivers a real
-// FlatBuffers answer through DirCtrlComplete's success path.
-//
-
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 #include <cwchar>
 #include <memory>
@@ -27,8 +8,6 @@
 extern "C" {
 #include "SandboxSocket.h"
 
-// Not declared in any header -- DirCtrl.c's only other caller is
-// BlorgDirectoryControl itself.
 NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 }
 
@@ -100,16 +79,6 @@ protected:
         return name;
     }
 
-    //
-    // Publishes a listing of the DCB's directory the way DirCtrlComplete
-    // would have -- every test that isn't specifically about the cache-miss
-    // path starts from a warm directory so BlorgVolumeDirectoryControl never
-    // reaches the network fetch at all. The listing's layout arithmetic lives
-    // in ListingBuilder.h, shared with CreateDirectoryTest.cpp rather than
-    // copied per fixture. The cache takes its own reference and the
-    // builder's is dropped here, so once the cache lets go a handle's
-    // snapshot is all that keeps the listing alive.
-    //
     void Publish(PDIRECTORY_INFO listing)
     {
         ASSERT_NE(nullptr, listing);
@@ -129,16 +98,6 @@ protected:
         IRP Irp;
     };
 
-    //
-    // IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_WAIT are set directly on
-    // DriverContext[0] rather than via BlorgSetupIrpContext (which the top
-    // -level BlorgDirectoryControl calls and which asserts DriverContext[0]
-    // starts at 0) -- the same reason ReadTest.cpp's non-paging direct
-    // -fetch test calls BlorgVolumeRead directly. IN_FSP is what lets a
-    // first query with an explicit pattern proceed inline instead of
-    // reposting to the (not running, in this harness) FSP queue; WAIT is
-    // what makes the resource acquisitions non-failing.
-    //
     QueryRequest* PrepareQuery(PVOID fsContext, PVOID ccb, PUNICODE_STRING fileName,
         FILE_INFORMATION_CLASS infoClass, PVOID buffer, ULONG length, ULONG slFlags = 0)
     {
@@ -176,10 +135,6 @@ protected:
     std::vector<std::unique_ptr<QueryRequest>> Requests;
 };
 
-///////////////////////////////////////////////////////////////////////////
-// DirCtrlMatchPattern, via a query with an explicit search pattern
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(DirCtrlTest, WildcardPatternMatchesOnlyEntriesSatisfyingIt)
 {
     SeedListing(2, 1);
@@ -194,11 +149,6 @@ TEST_F(DirCtrlTest, WildcardPatternMatchesOnlyEntriesSatisfyingIt)
     ASSERT_EQ(STATUS_SUCCESS, status);
     auto* first = reinterpret_cast<PFILE_BOTH_DIR_INFORMATION>(buffer);
 
-    //
-    // The length is driver-reported, so it is pinned before being used as
-    // the memcmp bound: a zero or truncated length would make the name
-    // comparison pass without comparing the name.
-    //
     ASSERT_EQ(sizeof(L"file0.bin") - sizeof(WCHAR), first->FileNameLength);
     EXPECT_EQ(0, memcmp(first->FileName, L"file0.bin", first->FileNameLength));
 }
@@ -221,11 +171,6 @@ TEST_F(DirCtrlTest, ExactPatternWithNoWildcardsRequiresAnExactMatch)
     EXPECT_EQ(0u, first->NextEntryOffset) << "only one entry can match an exact pattern";
 }
 
-//
-// A user-mode query with no MDL hands the driver a raw user address, so
-// every write to it goes through the user-mode accessors: one copy per
-// entry and the final NextEntryOffset.
-//
 TEST_F(DirCtrlTest, AUserModeQueryWritesItsBufferThroughTheUserModeAccessors)
 {
     SeedListing(2, 0);
@@ -246,13 +191,6 @@ TEST_F(DirCtrlTest, AUserModeQueryWritesItsBufferThroughTheUserModeAccessors)
     EXPECT_EQ(0, memcmp(first->FileName, L"file0.bin", first->FileNameLength));
 }
 
-//
-// A user buffer that faults part way fails the query with the fault's
-// status and leaves the handle where it was, so the next query serves the
-// entries again rather than skipping the ones that were copied before the
-// fault. The fault is armed on the second entry's copy, after the first
-// one reached the buffer.
-//
 TEST_F(DirCtrlTest, AFaultingUserBufferFailsTheQueryWithoutAdvancingTheHandle)
 {
     SeedListing(2, 0);
@@ -281,10 +219,6 @@ TEST_F(DirCtrlTest, AFaultingUserBufferFailsTheQueryWithoutAdvancingTheHandle)
     EXPECT_EQ(0, memcmp(first->FileName, L"file0.bin", first->FileNameLength));
 }
 
-//
-// The last write of a query is the zeroed NextEntryOffset of the entry it
-// stopped on, and it is a user-mode write like the copies before it.
-//
 TEST_F(DirCtrlTest, AFaultOnTheFinalNextEntryOffsetFailsTheQuery)
 {
     SeedListing(1, 0);
@@ -300,11 +234,6 @@ TEST_F(DirCtrlTest, AFaultOnTheFinalNextEntryOffsetFailsTheQuery)
     EXPECT_EQ(0u, Ccb->CurrentIndex);
 }
 
-//
-// A user-mode query whose buffer was locked into an MDL is written through
-// the MDL's system address, which is kernel memory: no user-mode access
-// is made, so an armed fault never fires.
-//
 TEST_F(DirCtrlTest, AUserModeQueryWithAnMdlWritesTheSystemAddress)
 {
     SeedListing(1, 0);
@@ -332,12 +261,6 @@ TEST_F(DirCtrlTest, AUserModeQueryWithAnMdlWritesTheSystemAddress)
     EXPECT_EQ(0, memcmp(first->FileName, L"file0.bin", first->FileNameLength));
 }
 
-//
-// Entries are built in a scratch block sized for the longest name a
-// listing admits. A longer one cannot come out of a decoded listing, but
-// if one did it must overflow like any entry that does not fit, not
-// overrun the scratch.
-//
 TEST_F(DirCtrlTest, ANameLongerThanAListingAdmitsOverflowsRatherThanOverrunning)
 {
     Publish(BuildListing({ std::wstring(MAX_NAME_LEN + 40, L'x') }, {}));
@@ -375,10 +298,6 @@ TEST_F(DirCtrlTest, NoFileNameMatchesEveryEntry)
         << "files are indexed before subdirectories";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// DirCtrlEnumerateDirectoryEntries: buffer sizing and resume
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(DirCtrlTest, BufferTooSmallForTheFirstEntryOverflows)
 {
     SeedListing(1, 0);
@@ -390,14 +309,6 @@ TEST_F(DirCtrlTest, BufferTooSmallForTheFirstEntryOverflows)
     EXPECT_EQ(STATUS_BUFFER_OVERFLOW, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
 }
 
-//
-// The one-entry size comes from the driver, not from a copy of
-// DirCtrlAlignEntrySize: a first query with room to spare reports the stride it
-// chose in the first entry's NextEntryOffset, and that is what sizes the
-// deliberately-just-too-small buffer for the second query. Recomputing the
-// 8-byte rounding here instead would be a second implementation of it,
-// free to drift silently the day DirCtrl.c changes its alignment.
-//
 TEST_F(DirCtrlTest, PartialFillAfterAtLeastOneEntrySucceedsRatherThanOverflowing)
 {
     SeedListing(3, 0);
@@ -476,10 +387,6 @@ TEST_F(DirCtrlTest, RestartScanResetsCurrentIndexToZero)
         << "SL_RESTART_SCAN must re-serve the first entry, not resume from index 1";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// The other two FILL_ROUTINE instantiations
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(DirCtrlTest, FileIdBothDirectoryInformationFillsAnEntry)
 {
     SeedListing(1, 0);
@@ -520,8 +427,6 @@ TEST_F(DirCtrlTest, UnimplementedInformationClassesReportNotImplemented)
         QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, cls, buffer, sizeof(buffer));
         EXPECT_EQ(STATUS_NOT_IMPLEMENTED, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
 
-        // Fresh CCB state for the next class in the loop -- each iteration
-        // is otherwise a restart-scan-equivalent initial query.
         Ccb->CurrentIndex = 0;
         RtlZeroMemory(&Ccb->Flags, sizeof(Ccb->Flags));
         if (Ccb->SearchPattern.Buffer)
@@ -541,10 +446,6 @@ TEST_F(DirCtrlTest, UnknownInformationClassReturnsInvalidInfoClass)
 
     EXPECT_EQ(STATUS_INVALID_INFO_CLASS, BlorgVolumeDirectoryControl(&req->Irp, &req->Stack));
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Validation and dispatch-entry routing
-///////////////////////////////////////////////////////////////////////////
 
 TEST_F(DirCtrlTest, WrongNodeTypeReturnsInvalidParameter)
 {
@@ -603,37 +504,6 @@ TEST_F(DirCtrlTest, NonVolumeDeviceReturnsInvalidDeviceRequest)
     StructsModelDestroyVolume(diskDevice);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Regression: a second query landing while the first's cache-miss fetch
-// is still outstanding
-///////////////////////////////////////////////////////////////////////////
-
-//
-// End-to-end, not hand-built state: a real first QUERY_DIRECTORY with a
-// pattern runs all the way through pattern setup and into a real
-// BlorgHttpGetDirectoryInfo call. The peer closes immediately, so the
-// fetch fails fast rather than genuinely stalling -- simpler to clean up
-// than a parked connection, and the state it leaves behind
-// (ccb->SearchPattern set, ccb->Entries still NULL, because
-// DirCtrlComplete's failure branch never installs a snapshot) is identical
-// to the state a still-outstanding fetch would leave, since ccb->Entries
-// only ever gains a snapshot from a cache hit or a *successful* fetch. A second
-// QUERY_DIRECTORY IRP on the same handle, issued right after (legal for a
-// caller with an asynchronous/overlapped handle -- Create.c never sets
-// FO_SYNCHRONOUS_IO on a directory open, and a real caller could just as
-// easily land here mid-flight rather than after a failure), must not
-// report STATUS_NO_MORE_FILES: NULL means "no listing yet", never "empty
-// directory" (a genuinely empty one still publishes a real zero-count
-// DIRECTORY_INFO).
-//
-// Before the DirCtrl.c fix, the fetch was gated on
-// `(initialQuery || restartScan) && !netDone`, so this second call fell
-// straight through to a NULL listing and returned STATUS_NO_MORE_FILES --
-// confirmed directly against the real driver before the fix landed. A
-// snapshot is now looked for whenever the handle has none, so a second
-// query in this state issues its own fetch too, and DirCtrlComplete
-// installs whichever completes first (see its header comment).
-//
 TEST_F(DirCtrlTest, SecondQueryWhileFirstFetchIsOutstandingDoesNotReportNoMoreFiles)
 {
     static const SANDBOX_STEP script[] = { CLOSE_STEP };
@@ -668,13 +538,6 @@ TEST_F(DirCtrlTest, SecondQueryWhileFirstFetchIsOutstandingDoesNotReportNoMoreFi
     Drain();
 }
 
-//
-// A subtree answer fetched for a query publishes each descendant as a
-// listing of its own and seeds the path cache from the root alone, and the
-// handle's snapshot keeps none of the descendants. This fixture runs no FSP
-// workers, so the requeue after publication fails and completes the query
-// with STATUS_DEVICE_REMOVED.
-//
 TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
 {
     global.SubtreeEntries = 64;
@@ -728,19 +591,6 @@ TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Listing snapshots and serve-stale
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A handle enumerates the snapshot it took on its initial query until it
-// restarts. A newer listing replacing the cached one mid-enumeration must
-// not move entries under the handle's index -- resuming at index 1 of a
-// different listing skips or repeats names, which is what a `dir` racing a
-// refresh would show. The restart is what picks the newer listing up. A
-// test that only ever enumerated one listing could not tell a shared
-// listing from a snapshot.
-//
 TEST_F(DirCtrlTest, NewerListingDoesNotMoveAnEnumerationInProgress)
 {
     SeedListing(3, 0);
@@ -774,15 +624,6 @@ TEST_F(DirCtrlTest, NewerListingDoesNotMoveAnEnumerationInProgress)
         << "a restart scan must take the newer listing";
 }
 
-//
-// Past the fresh window a re-list is still answered at once from the cached
-// snapshot, and exactly one query owes the refetch: a second handle listing
-// the same stale directory must not issue another. The refresh's peer closes
-// at once, so it fails and the snapshot stays as it was -- the case where a
-// per-query refresh would turn every re-list of a slow directory into its
-// own request. Counted through ListingRefreshes, the one place a refresh is
-// visible without a scripted listing response.
-//
 TEST_F(DirCtrlTest, StaleListingAnswersAtOnceAndOwesOneBackgroundRefresh)
 {
     SeedListing(1, 0);
@@ -817,12 +658,6 @@ TEST_F(DirCtrlTest, StaleListingAnswersAtOnceAndOwesOneBackgroundRefresh)
     BlorgFreeFileContext(secondCcb, Volume);
 }
 
-//
-// A miss outside the FSP is posted and looked up again there, so it is
-// counted there, where the fetch is issued, and only once. The FSP queue
-// is not running in this harness, so the post is refused, which is enough
-// to show the query reached it.
-//
 TEST_F(DirCtrlTest, AMissPostedToTheFspIsCountedOnce)
 {
     static const SANDBOX_STEP script[] = { CLOSE_STEP };
@@ -850,15 +685,6 @@ TEST_F(DirCtrlTest, AMissPostedToTheFspIsCountedOnce)
     Drain();
 }
 
-
-//
-// An initial query, and a restart, of a directory whose listing is cached
-// is answered in the FSD: setting the handle's pattern and taking the
-// snapshot need nothing a worker has. Both used to be posted to the FSP
-// before the listing was even looked up, a worker hop, buffer lock and
-// system-PTE map per directory of a fully cached tree walk. The queue is
-// not running in this harness, so a post is refused.
-//
 TEST_F(DirCtrlTest, AQueryOfACachedListingIsAnsweredWithoutAPost)
 {
     SeedListing(2, 1);
@@ -884,4 +710,4 @@ TEST_F(DirCtrlTest, AQueryOfACachedListingIsAnsweredWithoutAPost)
     }
 }
 
-} // namespace
+}

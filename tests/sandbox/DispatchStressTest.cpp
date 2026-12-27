@@ -1,23 +1,3 @@
-//
-// Real-thread stress counterpart to DispatchSchedTest, for exactly the gap
-// DispatchSchedTest documents it cannot close.
-//
-// The systematic scheduler proves "no interleaving of the synchronization
-// primitives the code actually calls corrupts state" -- and, by mutation,
-// proved it does NOT prove "the code calls the primitives it needs to":
-// deleting Header.Resource's acquire/release from CreateOpenExistingFcb passed
-// the scheduler proof at 252 schedules, because a missing lock leaves no
-// scheduling point for the explorer to preempt at.
-//
-// Real OS threads under real preemption do not have that limitation --
-// the CPU can interrupt between any two instructions, lock or no lock. It
-// is not exhaustive and it is not deterministic: whether an actual missing
-// lock manifests as a wrong count on any given run depends on scheduler
-// luck. This is the acknowledged, honest fallback for that gap, not a
-// replacement for it -- run under ASan and with enough iterations and
-// threads to make the adversarial window as wide as practical.
-//
-
 #include <gtest/gtest.h>
 
 extern "C" {
@@ -107,12 +87,6 @@ DWORD WINAPI StressOpenCloseThread(LPVOID Param)
 
         if (NT_SUCCESS(opener.CreateIrp.IoStatus.Status))
         {
-            //
-            // A few instructions of real, uncontrolled work between open
-            // and close -- widening exactly the window a lost update would
-            // need, on real hardware rather than at a cooperative
-            // scheduling point.
-            //
             SwitchToThread();
 
             BlorgCleanup(state->Volume, &opener.CleanupIrp);
@@ -132,15 +106,6 @@ protected:
     }
 };
 
-//
-// Many real threads, many iterations, opening and closing the same file
-// concurrently through the real dispatch entries. The invariant checked
-// is the same as the scheduler proof's: at the end, with every handle
-// closed, ShareAccess.OpenCount and RefCount must both be back to zero --
-// a lost update anywhere in the open/close sequence leaves one of them
-// permanently offset, which a single run surfaces just as reliably as a
-// crash would.
-//
 TEST_F(DispatchStressTest, ManyThreadsOpenAndCloseWithoutLosingCounts)
 {
     ShimReset();
@@ -230,4 +195,4 @@ TEST_F(DispatchStressTest, ManyThreadsOpenAndCloseWithoutLosingCounts)
     StructsModelDestroyVolume(volume);
 }
 
-} // namespace
+}

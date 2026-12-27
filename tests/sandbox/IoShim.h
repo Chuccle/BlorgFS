@@ -1,32 +1,8 @@
 ﻿#pragma once
 
-//
-// The IRP dispatch surface: IO_STACK_LOCATION, the IRP_MJ/IRP_MN codes,
-// and the NTSTATUS values the driver returns.
-//
-// This is the layer that lets the dispatch translation units -- every
-// IRP_MJ handler, the FSP work queue, the cache-manager callbacks --
-// compile and run against the kernel model. It is separated from NtShim.h
-// because it is a different kind of thing: NtShim models kernel
-// *behaviour* (pool that can fail, DPCs that run at DISPATCH, IRPs that
-// can only be completed once), whereas almost everything here is a
-// *layout* or a constant, and the only requirement on it is that it match
-// what ntifs.h says so the driver's own field accesses mean the same
-// thing in both builds.
-//
-// Only the Parameters members the driver actually reads are declared. The
-// real union has around thirty arms; carrying the rest would be surface
-// with nothing behind it, and each one is a place for this file to drift
-// from ntifs.h without anything noticing.
-//
-
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-///////////////////////////////////////////////////////////////////////////
-// Status codes
-///////////////////////////////////////////////////////////////////////////
 
 #ifndef STATUS_WAIT_0
 #define STATUS_WAIT_0                    ((NTSTATUS)0x00000000L)
@@ -104,10 +80,6 @@ extern "C" {
 #define STATUS_CANNOT_DELETE             ((NTSTATUS)0xC0000121L)
 #endif
 
-///////////////////////////////////////////////////////////////////////////
-// Major and minor function codes
-///////////////////////////////////////////////////////////////////////////
-
 #define IRP_MJ_CREATE                   0x00
 #define IRP_MJ_CLOSE                    0x02
 #define IRP_MJ_READ                     0x03
@@ -154,10 +126,6 @@ extern "C" {
 #define FILE_DELETE_ON_CLOSE            0x00001000
 
 #define FO_SYNCHRONOUS_IO               0x00000002
-
-///////////////////////////////////////////////////////////////////////////
-// I/O stack location
-///////////////////////////////////////////////////////////////////////////
 
 typedef struct _IO_SECURITY_CONTEXT
 {
@@ -308,13 +276,6 @@ struct _IO_STACK_LOCATION
     PVOID Context;
 };
 
-//
-// The driver's stack location, as the kernel hands it over. The model
-// stores one per IRP rather than the kernel's stack of them: the only IRPs
-// BlorgFS sends down are the disk cache's, which it allocates itself, so
-// the next location of one is the only location it has and the lower
-// driver's current one (IoCallDriver, DiskCacheModel.c).
-//
 PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP Irp);
 PIO_STACK_LOCATION IoGetNextIrpStackLocation(PIRP Irp);
 NTSTATUS IoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp);
@@ -323,22 +284,8 @@ typedef enum _WAIT_TYPE { WaitAll, WaitAny } WAIT_TYPE;
 
 LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency);
 
-//
-// Moves the counter on by Ticks, as that much time passing would. It
-// otherwise ticks once per call, so a test that needs one interval to be
-// long against another says so here.
-//
 VOID ShimAdvancePerformanceCounter(LONG64 Ticks);
 
-///////////////////////////////////////////////////////////////////////////
-// Filesystem statistics
-///////////////////////////////////////////////////////////////////////////
-
-//
-// The documented FSCTL_FILESYSTEM_GET_STATISTICS shape. Statistics.c fills
-// these directly, so the layouts have to match ntifs.h field for field --
-// fsutil parses them by offset.
-//
 #define FILESYSTEM_STATISTICS_TYPE_NTFS 1
 #define FILESYSTEM_STATISTICS_TYPE_FAT  2
 #define FILESYSTEM_STATISTICS_TYPE_EXFAT 3

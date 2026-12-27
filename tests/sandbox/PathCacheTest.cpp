@@ -1,14 +1,4 @@
-﻿//
-// Functional tests for PathCache.c: the sharded full-path resolution
-// cache wired into the create path (via BlorgPathCacheLookup/InsertExists/
-// InsertNotFound) and into DirCtrlComplete (via BlorgPathCacheSeedListing
-// on a listing publish), and the listing cache beside it. Exercised here through its own public API rather
-// than through IRP dispatch -- the cache's state machine (TTL, targeted/
-// prefix invalidation, per-bucket FIFO eviction) is what OpenCppCoverage
-// showed as never exercised at all, compile-only.
-//
-
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 #include <string>
 #include <vector>
@@ -22,14 +12,6 @@ extern "C" {
 namespace
 {
 
-//
-// BlorgPathCacheInit/Cleanup re-initialize all 512 bucket push locks. A
-// re-initialised lock keeps its model id (KmRenewLockId), so that costs no
-// ids, but the tests here have no need to pay it per test. Bracketing the
-// whole process with one Initialize/Cleanup pair -- the same pattern
-// StatisticsTest.cpp uses for its own process-lifetime table -- keeps this
-// to a one-time cost.
-//
 class PathCacheEnvironment : public ::testing::Environment
 {
 public:
@@ -45,11 +27,6 @@ class PathCacheTest : public ::testing::Test
 protected:
     void SetUp() override
     {
-        // Logically clears every prior test's entries in O(1) -- a
-        // generation bump rather than a re-init -- so tests stay isolated
-        // without touching lock identities. Each test also uses paths no
-        // other test uses, so this is a belt-and-braces reset rather than
-        // a load-bearing one.
         BlorgPathCacheInvalidateAll();
     }
 };
@@ -97,11 +74,6 @@ TEST_F(PathCacheTest, LookupOfNeverInsertedPathMisses)
     EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&path, nullptr));
 }
 
-//
-// A second insert of an already-cached path refreshes the existing entry
-// in place (new metadata, new expiry) rather than appending a duplicate --
-// PathCacheInsert's "entry already in this bucket" branch.
-//
 TEST_F(PathCacheTest, ReinsertingACachedPathRefreshesItInPlace)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\media\\movies\\epsilon.mkv");
@@ -117,12 +89,6 @@ TEST_F(PathCacheTest, ReinsertingACachedPathRefreshesItInPlace)
     EXPECT_EQ(second.IsDirectory, out.IsDirectory);
 }
 
-//
-// KeQueryInterruptTime's backing counter ticks once per call rather than
-// with wall-clock time, so reaching a 4-second TTL by calling it in a loop
-// is not practical -- ShimAdvanceInterruptTime (DispatchModel.c) jumps it
-// directly instead.
-//
 TEST_F(PathCacheTest, LookupAfterTtlExpiryMisses)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\media\\movies\\beta.mkv");
@@ -132,7 +98,6 @@ TEST_F(PathCacheTest, LookupAfterTtlExpiryMisses)
     ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, nullptr))
         << "sanity: the entry must be live before it can prove expiry";
 
-    // PATH_CACHE_TTL_100NS is 4 seconds; 60 seconds clears it with margin.
     ShimAdvanceInterruptTime(60ULL * 10ULL * 1000ULL * 1000ULL);
 
     EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&path, nullptr));
@@ -163,11 +128,6 @@ TEST_F(PathCacheTest, InvalidatingAnUncachedPathIsANoOp)
     EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&path, nullptr));
 }
 
-//
-// \Foobar is a distinct sibling of \Foo, not a member of its subtree --
-// PathCacheIsUnder's own boundary check exists precisely to keep a plain
-// prefix match from confusing the two.
-//
 TEST_F(PathCacheTest, PrefixInvalidationRemovesSubtreeButNotSiblings)
 {
     UNICODE_STRING dir = RTL_CONSTANT_STRING(L"\\media\\movies\\Foo");
@@ -199,31 +159,6 @@ TEST_F(PathCacheTest, PrefixInvalidationRemovesSubtreeButNotSiblings)
     EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&unrelated, nullptr));
 }
 
-//
-// The volume root is a real, reachable value for this API, not a
-// hypothetical: Driver.c creates the root DCB with
-// RTL_CONSTANT_STRING(L"\\"), and DirCtrlComplete hands
-// &dcb->FullPath to BlorgPathCacheSeedListing on every listing publish,
-// which sweeps the same subtree -- so a refresh of the volume root passes
-// exactly this Dir.
-//
-// PathCacheIsUnder's boundary check reads Path->Buffer[Dir->Length /
-// sizeof(WCHAR)] and requires it to be '\'. For Dir = "\" that index is
-// 1, which for "\alpha.bin" is 'a' -- so every root-level child fails
-// the check and the whole subtree sweep silently matches nothing but the
-// literal "\" itself. The trailing separator the root shares with the
-// first character of every path beneath it is the special case: for
-// "\media" the same index lands on the separator *between* the directory
-// and the leaf, which is why every non-root directory works.
-//
-// Consequence in the driver: the stale-negative protection
-// DirCtrlComplete documents ("a stale not-found memoized before the
-// file appeared on the backend would otherwise shadow the new listing
-// until its TTL lapses") does not apply to files in the volume root. A
-// file created on the backend after a failed open stays unopenable --
-// visible in the directory listing, STATUS_OBJECT_NAME_NOT_FOUND on
-// open -- until the TTL expires on its own.
-//
 TEST_F(PathCacheTest, RootPrefixInvalidationRemovesItsChildren)
 {
     UNICODE_STRING root = RTL_CONSTANT_STRING(L"\\");
@@ -246,12 +181,6 @@ TEST_F(PathCacheTest, RootPrefixInvalidationRemovesItsChildren)
         << "the root's subtree is the whole volume, so deeper paths must go too";
 }
 
-//
-// The non-root case, as a control: identical shape, one path component
-// deeper. This one passes both before and after the PathCacheIsUnder fix,
-// which is what localizes the defect above to the root specifically
-// rather than to prefix invalidation generally.
-//
 TEST_F(PathCacheTest, NonRootPrefixInvalidationRemovesItsChildren)
 {
     UNICODE_STRING dir = RTL_CONSTANT_STRING(L"\\media");
@@ -265,12 +194,6 @@ TEST_F(PathCacheTest, NonRootPrefixInvalidationRemovesItsChildren)
     EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&child, nullptr));
 }
 
-//
-// Every bucket caps its own occupancy and evicts FIFO once full (see
-// PathCache.c's PATH_CACHE_MAX_PER_BUCKET). Driving far more distinct
-// paths than any plausible cap through the public API proves the cache
-// stays bounded without depending on that constant's exact value.
-//
 TEST_F(PathCacheTest, InsertUnderPressureEvictsRatherThanGrowingUnbounded)
 {
     const int kPaths = 8000;
@@ -311,16 +234,6 @@ TEST_F(PathCacheTest, InsertUnderPressureEvictsRatherThanGrowingUnbounded)
            "eviction under the per-bucket cap did not fire";
 }
 
-//
-// BlorgPathCacheSeedListing: a published listing becomes the path cache's
-// answer for the directory's children. Before it, DirCtrlComplete only
-// invalidated, and since a DCB frees its listing when its last handle
-// closes, every open after a `dir` paid a fileinfo GET (measured: 300 opens
-// after a listing, 300 GETs, 0 path-cache hits). Nothing in the dispatch
-// sandbox drives DirCtrlComplete's success path, so the contract is pinned
-// here, on the cache, where a regression to "invalidate only" shows up as a
-// miss.
-//
 class PathCacheSeedTest : public PathCacheTest
 {
 protected:
@@ -365,11 +278,6 @@ TEST_F(PathCacheSeedTest, SeededChildrenHitWithTheListingsMetadata)
         << "only names the listing contains may be seeded";
 }
 
-//
-// The listing is authoritative for its children and for the directory's own
-// existence, and says nothing about anything deeper: a child directory may
-// have been replaced since its own entries were cached.
-//
 TEST_F(PathCacheSeedTest, KeepsTheDirectoryReplacesStaleChildrenDropsDeeperEntries)
 {
     UNICODE_STRING dir = RTL_CONSTANT_STRING(L"\\seed\\keep");
@@ -392,10 +300,6 @@ TEST_F(PathCacheSeedTest, KeepsTheDirectoryReplacesStaleChildrenDropsDeeperEntri
         << "entries below a child are not covered by this listing";
 }
 
-//
-// The volume root's FullPath already ends in its separator; joining it
-// naively would seed "\\file0.bin", which no open ever looks up.
-//
 TEST_F(PathCacheSeedTest, RootListingSeedsSingleSeparatorPaths)
 {
     Seed(L"\\", BuildSyntheticListingNamed(L"seedroot.bin", L"seedrootdir"));
@@ -405,13 +309,6 @@ TEST_F(PathCacheSeedTest, RootListingSeedsSingleSeparatorPaths)
     EXPECT_EQ(PathCacheMiss, Lookup(L"\\\\seedroot.bin"));
 }
 
-//
-// On a case-sensitive backend a file and a subdirectory can differ only in
-// case. Create.c's listing scan (CreateFindEntryByName) is case-insensitive and
-// returns the file, so the seeded entry -- which stands in for that scan
-// once the DCB is gone -- must say file too, or the same open would get a
-// directory or a file depending on whether the DCB happened to be alive.
-//
 TEST_F(PathCacheSeedTest, CaseCollisionResolvesToTheFileAsTheListingScanDoes)
 {
     Seed(L"\\seed\\case", BuildSyntheticListingNamed(L"Clip", L"clip"));
@@ -422,11 +319,6 @@ TEST_F(PathCacheSeedTest, CaseCollisionResolvesToTheFileAsTheListingScanDoes)
     EXPECT_EQ(2048u, out.Size);
 }
 
-//
-// A name is one component. A Linux host allows a file named "a\b", and
-// seeding it would answer an open of \seed\slash\a\b whether a exists or
-// not.
-//
 TEST_F(PathCacheSeedTest, ANameHoldingABackslashIsNotSeeded)
 {
     Seed(L"\\seed\\slash", BuildSyntheticListingNamed(L"a\\b", L"c"));
@@ -435,11 +327,6 @@ TEST_F(PathCacheSeedTest, ANameHoldingABackslashIsNotSeeded)
     EXPECT_EQ(PathCacheExists, Lookup(L"\\seed\\slash\\c"));
 }
 
-//
-// A listing admits names of up to MAX_NAME_LEN - 1 characters, and the
-// seed takes the same bound as a subtree answer's component check: the
-// longest name a listing can carry is seeded, one character more is not.
-//
 TEST_F(PathCacheSeedTest, ANameLongerThanAListingAdmitsIsNotSeeded)
 {
     const std::wstring longest(MAX_NAME_LEN - 1, L'f');
@@ -451,13 +338,6 @@ TEST_F(PathCacheSeedTest, ANameLongerThanAListingAdmitsIsNotSeeded)
     EXPECT_EQ(PathCacheMiss, Lookup(L"\\seed\\long\\" + tooLong));
 }
 
-//
-// The cache evicts FIFO per bucket, so seeding a huge directory in full
-// would flush every other entry for names that are mostly never opened.
-// Seeding stops at PATH_CACHE_SEED_MAX, keeping the first entries in
-// listing order. Two thousand files is past any cap that leaves room for
-// the rest of the cache, so this does not depend on the constant's value.
-//
 TEST_F(PathCacheSeedTest, VeryLargeListingSeedsOnlyItsFirstEntries)
 {
     Seed(L"\\seed\\huge", BuildSyntheticListing(2000, 0));
@@ -467,13 +347,6 @@ TEST_F(PathCacheSeedTest, VeryLargeListingSeedsOnlyItsFirstEntries)
         << "a 2000-entry listing was seeded in full, flushing the rest of the cache";
 }
 
-//
-// The listing cache (BlorgPathCacheLookupListing/PublishListing): what lets a
-// re-list skip its dirinfo GET, and the ticket protocol that keeps a listing
-// fetched before a change from being served after it. DirCtrlTest.cpp drives
-// it through real queries; the time windows and the races are pinned here,
-// where the clock can be jumped and each verdict read directly.
-//
 class PathCacheListingTest : public PathCacheSeedTest
 {
 protected:
@@ -517,13 +390,6 @@ TEST_F(PathCacheListingTest, FreshListingIsServedWithoutOwingARefresh)
     BlorgReleaseDirectoryInfo(listing);
 }
 
-//
-// Past the TTL a listing still answers a directory query (AllowStale) and
-// never an open's not-found (Create.c passes FALSE), and of every query that
-// sees it stale exactly one is told to refetch. A refresh per query would
-// put the request back on every re-list of a busy directory, which is what
-// the cache exists to remove.
-//
 TEST_F(PathCacheListingTest, StaleListingAnswersOnlyQueriesAndOwesOneRefresh)
 {
     Publish(L"\\lst\\stale", BuildSyntheticListing(1, 0), nullptr, TRUE);
@@ -548,10 +414,6 @@ TEST_F(PathCacheListingTest, StaleListingAnswersOnlyQueriesAndOwesOneRefresh)
     BlorgReleaseDirectoryInfo(second);
 }
 
-//
-// The stale window is bounded: a directory nobody has listed for a while is
-// fetched in the foreground rather than shown as it was long ago.
-//
 TEST_F(PathCacheListingTest, ListingPastTheStaleWindowIsGone)
 {
     Publish(L"\\lst\\old", BuildSyntheticListing(1, 0), nullptr, TRUE);
@@ -560,13 +422,6 @@ TEST_F(PathCacheListingTest, ListingPastTheStaleWindowIsGone)
     EXPECT_EQ(nullptr, LookupListing(L"\\lst\\old", TRUE));
 }
 
-//
-// Two fetches of one directory can complete in either order. The one issued
-// later saw the newer directory, so an earlier-issued listing completing
-// after it must neither replace it nor seed the path cache (the FALSE
-// verdict). Without the IssueTime check the slower, older response would
-// win and roll the listing back.
-//
 TEST_F(PathCacheListingTest, LaterIssuedFetchWinsWhicheverCompletesFirst)
 {
     PATH_CACHE_TICKET older;
@@ -585,13 +440,6 @@ TEST_F(PathCacheListingTest, LaterIssuedFetchWinsWhicheverCompletesFirst)
     BlorgReleaseDirectoryInfo(listing);
 }
 
-//
-// A result read before an invalidation must not be cached after it. The
-// invalidation here is of a different path than the one inserted, which is
-// the conservative side of the protocol (see BlorgPathCacheTakeTicket): an
-// insert cannot know which invalidations covered what it read, so it yields
-// to any.
-//
 TEST_F(PathCacheListingTest, TicketTakenBeforeAnInvalidationIsRefused)
 {
     PATH_CACHE_TICKET ticket;
@@ -617,16 +465,6 @@ TEST_F(PathCacheListingTest, TicketTakenBeforeAnInvalidationIsRefused)
     EXPECT_NE(nullptr, LookupListing(L"\\lst\\raced", FALSE));
 }
 
-//
-// An open resolved from a cached listing inserts what the listing says, so
-// it must insert under the listing's own ticket, not one taken at the
-// lookup. An invalidation advances the sequence before it sweeps, and the
-// listing can still be cached in between; a fresh ticket would then pass
-// for newer than the invalidation and its insert would never be swept.
-// Here the invalidation is of another path and has finished, which is the
-// conservative side of the same rule: the insert cannot tell which paths
-// the invalidations since the listing's fetch covered, so it yields to any.
-//
 TEST_F(PathCacheListingTest, AnEntryReadFromACachedListingCarriesItsFetchTicket)
 {
     PATH_CACHE_TICKET fetched;
@@ -655,11 +493,6 @@ TEST_F(PathCacheListingTest, AnEntryReadFromACachedListingCarriesItsFetchTicket)
         << "an entry from a listing older than an invalidation was cached under a newer ticket";
 }
 
-//
-// A change to a path is a change to the listing of the directory it sits
-// in, so invalidating the path must drop that listing too; otherwise a
-// re-list would keep showing a file that was just found to be gone.
-//
 TEST_F(PathCacheListingTest, InvalidatingAChildDropsTheParentsListing)
 {
     Publish(L"\\lst\\parent", BuildSyntheticListing(1, 0), nullptr, TRUE);
@@ -678,14 +511,6 @@ TEST_F(PathCacheListingTest, InvalidatingAChildDropsTheParentsListing)
     BlorgReleaseDirectoryInfo(sibling);
 }
 
-//
-// A repeat `dir /s` answers every directory from the listing cache, which
-// holds only if sibling paths spread across its buckets. The kernel's path
-// hash does not spread them on its own (see BlorgHashPath): this tree, the
-// shape of the guest measurement, packed up to 12 listings into one bucket
-// of 8, and two thirds of a repeat walk went back to the server. The shim
-// hashes with the kernel's algorithm so the clustering is real here.
-//
 TEST_F(PathCacheListingTest, EveryListingOfADeepTreeStaysCached)
 {
     std::vector<std::wstring> dirs = { L"\\prof\\r1\\tree" };
@@ -720,16 +545,6 @@ TEST_F(PathCacheListingTest, EveryListingOfADeepTreeStaysCached)
     EXPECT_EQ(0, missing) << "of " << dirs.size() << " listings published back to back";
 }
 
-//
-// The byte budget is enforced only within the bucket a listing is published
-// to, and expiry is only noticed in a bucket that takes a publish. So once
-// the budget filled, listings that had expired in quiet buckets went on
-// holding it, and a new listing whose bucket had nothing to give up was
-// refused, until each of those buckets happened to take a publish. A
-// publish over budget now reaps every bucket's dead listings first. The
-// test fills the budget until a listing is refused room, lets everything
-// expire, and publishes once more.
-//
 TEST_F(PathCacheListingTest, DeadListingsDoNotHoldTheByteBudget)
 {
     int published = 0;
@@ -762,11 +577,6 @@ TEST_F(PathCacheListingTest, DeadListingsDoNotHoldTheByteBudget)
     BlorgReleaseDirectoryInfo(listing);
 }
 
-//
-// A handle enumerates the snapshot it took; the cache dropping its own
-// reference must not free it underneath. ASan turns a regression here into
-// a use-after-free report at the FileCount read.
-//
 TEST_F(PathCacheListingTest, SnapshotOutlivesItsCacheEntry)
 {
     Publish(L"\\lst\\held", BuildSyntheticListing(3, 0), nullptr, TRUE);
@@ -784,12 +594,6 @@ TEST_F(PathCacheListingTest, SnapshotOutlivesItsCacheEntry)
     BlorgReleaseDirectoryInfo(held);
 }
 
-//
-// A listing larger than the whole byte budget can never be kept, and
-// evicting its bucket's live listings to try only loses them. A thousand
-// small listings leave nearly every bucket holding some; whichever were
-// kept must all still be there after the large one is refused.
-//
 TEST_F(PathCacheListingTest, AListingTheBudgetCannotHoldEvictsNothing)
 {
     std::vector<std::wstring> kept;
@@ -834,13 +638,6 @@ TEST_F(PathCacheListingTest, AListingTheBudgetCannotHoldEvictsNothing)
     EXPECT_EQ(0, missing) << "of " << kept.size() << " listings kept before the large one";
 }
 
-//
-// A subtree answer (DirCtrlPublish): the listings beneath the one fetched
-// are cached under the paths their parents' listings name, so a walk of the
-// tree finds each already there. Descendants holds (listing, parent,
-// subdirectory) as Client.c decodes them; the root listing itself is
-// published by the caller, not here.
-//
 class PathCacheSubtreeTest : public PathCacheListingTest
 {
 protected:
@@ -896,10 +693,6 @@ TEST_F(PathCacheSubtreeTest, DescendantsOfTheVolumeRootTakeSingleSeparatorPaths)
     EXPECT_EQ(5u, CachedFileCount(L"\\dir0"));
 }
 
-//
-// The whole answer was read under one ticket, so an invalidation that
-// overtook it refuses every listing in it, as it would the one asked for.
-//
 TEST_F(PathCacheSubtreeTest, AnInvalidationThatOvertookTheAnswerRefusesEveryDescendant)
 {
     PATH_CACHE_TICKET ticket;
@@ -916,12 +709,6 @@ TEST_F(PathCacheSubtreeTest, AnInvalidationThatOvertookTheAnswerRefusesEveryDesc
     EXPECT_EQ(kNotCached, CachedFileCount(L"\\sub\\raced\\dir0"));
 }
 
-//
-// A name that cannot be one path component (here one holding a separator,
-// which a unix server could list) would cache a listing under some other
-// directory's path; it is skipped, and so is everything beneath it, since
-// their paths are built from it.
-//
 TEST_F(PathCacheSubtreeTest, ADescendantWithAnUnusableNameIsSkippedWithEverythingBeneathIt)
 {
     PDIRECTORY_INFO root = BuildListing({}, { L"a\\b", L"dir1" });
@@ -938,13 +725,6 @@ TEST_F(PathCacheSubtreeTest, ADescendantWithAnUnusableNameIsSkippedWithEverythin
     EXPECT_EQ(3u, CachedFileCount(L"\\sub\\named\\dir1"));
 }
 
-//
-// What the server marked no-store (Client.c's HttpForbidsStoring) is refused
-// by both caches. The server sends it for an answer it could not vouch for
-// against its own change feed -- a load an invalidation overtook, or a path
-// reached through a link -- so caching it could outlive a change the feed
-// has already reported, and nothing would ever invalidate it again.
-//
 TEST_F(PathCacheListingTest, NoStoreResultsAreNeverCached)
 {
     UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\lst\\nostore\\file0.bin");
@@ -964,11 +744,6 @@ TEST_F(PathCacheListingTest, NoStoreResultsAreNeverCached)
         << "a refused listing must not seed its children either";
 }
 
-//
-// BlorgPathCacheFollowFeed: what the change feed changes about how long an
-// entry is trusted. Each test leaves the feed down, so the short TTL every
-// other test assumes is back for the next one.
-//
 class PathCacheFeedTest : public PathCacheListingTest
 {
 protected:
@@ -978,11 +753,6 @@ protected:
     }
 };
 
-//
-// With the feed live, every change is invalidated as it is reported, so an
-// entry outlives the short TTL. Inserted after the feed came up, as the
-// ordering in BlorgPathCacheFollowFeed requires.
-//
 TEST_F(PathCacheFeedTest, LiveFeedKeepsEntriesPastTheShortTtl)
 {
     BlorgPathCacheFollowFeed(TRUE);
@@ -1003,10 +773,6 @@ TEST_F(PathCacheFeedTest, LiveFeedKeepsEntriesPastTheShortTtl)
     BlorgReleaseDirectoryInfo(listing);
 }
 
-//
-// The feed's lifetime is still a bound: a change the server's watcher never
-// sees is never reported, and only expiry would ever correct it.
-//
 TEST_F(PathCacheFeedTest, LiveFeedLifetimeIsStillBounded)
 {
     BlorgPathCacheFollowFeed(TRUE);
@@ -1020,11 +786,6 @@ TEST_F(PathCacheFeedTest, LiveFeedLifetimeIsStillBounded)
     EXPECT_EQ(PathCacheMiss, Lookup(L"\\feed\\bounded\\file.bin"));
 }
 
-//
-// A not-found keeps the short TTL with the feed live: a 404 reached through a
-// symlink is not marked no-store, and a create behind the link is reported by
-// the target's path, so nothing would ever invalidate it.
-//
 TEST_F(PathCacheFeedTest, LiveFeedKeepsANotFoundOnlyForTheShortTtl)
 {
     BlorgPathCacheFollowFeed(TRUE);
@@ -1041,11 +802,6 @@ TEST_F(PathCacheFeedTest, LiveFeedKeepsANotFoundOnlyForTheShortTtl)
     EXPECT_EQ(PathCacheExists, Lookup(L"\\feed\\link\\file.bin"));
 }
 
-//
-// Lifetime is applied when an entry is read, so the feed going down shortens
-// every entry already held at once. Fixing expiry at insert instead would
-// leave entries trusted for minutes with nothing reporting changes to them.
-//
 TEST_F(PathCacheFeedTest, FeedGoingDownShortensEntriesAlreadyHeld)
 {
     BlorgPathCacheFollowFeed(TRUE);
@@ -1069,11 +825,6 @@ TEST_F(PathCacheFeedTest, FeedGoingDownShortensEntriesAlreadyHeld)
     BlorgReleaseDirectoryInfo(listing);
 }
 
-//
-// Going live drops everything held before: those entries were read when no
-// feed covered them, and the long lifetime must not apply to them. A ticket
-// taken before the flush is refused for the same reason.
-//
 TEST_F(PathCacheFeedTest, GoingLiveDropsWhatWasReadBeforeIt)
 {
     UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\before\\file.bin");
@@ -1095,15 +846,6 @@ TEST_F(PathCacheFeedTest, GoingLiveDropsWhatWasReadBeforeIt)
         << "a read ticketed before the feed came up was cached under it";
 }
 
-//
-// With the feed live, a listing keeps what is cached below its children:
-// the feed reports a child directory that is replaced or removed and drops
-// its subtree itself. Dropping it on every listing too emptied the path
-// cache beneath a directory each time it was re-listed, the whole volume's
-// when it was the root. Its own children are still replaced by the listing,
-// and one it no longer names is gone. With the feed down the deeper entries
-// go, as KeepsTheDirectoryReplacesStaleChildrenDropsDeeperEntries pins.
-//
 TEST_F(PathCacheFeedTest, LiveFeedListingKeepsEntriesBelowItsChildren)
 {
     BlorgPathCacheFollowFeed(TRUE);
@@ -1123,12 +865,6 @@ TEST_F(PathCacheFeedTest, LiveFeedListingKeepsEntriesBelowItsChildren)
     EXPECT_EQ(PathCacheExists, Lookup(L"\\feed\\keep\\file0.bin"));
 }
 
-//
-// A ticket held outside the caches (a resident FCB's stamp, Create.c) is
-// judged by the same rule an entry is: any invalidation fails it, and so
-// does age past the lifetime in force when it is asked. A ticket never
-// taken is never current.
-//
 TEST_F(PathCacheFeedTest, TicketStaysCurrentUntilAnInvalidationOrTheLifetime)
 {
     PATH_CACHE_TICKET never = {};
@@ -1156,13 +892,6 @@ TEST_F(PathCacheFeedTest, TicketStaysCurrentUntilAnInvalidationOrTheLifetime)
     EXPECT_FALSE(BlorgPathCacheTicketCurrent(&ticket)) << "the feed going down shortens a held stamp at once";
 }
 
-//
-// A lookup that resolves an open hands back the ticket its entry was read
-// under, and that is what a resident FCB is stamped with: the stamp
-// vouches for the read, not the lookup. So an invalidation anywhere since
-// the read fails the stamp at once, as it fails every other ticket from
-// before it, and the FCB is checked against the cache again.
-//
 TEST_F(PathCacheFeedTest, ALookupHandsBackTheTicketItsEntryWasReadUnder)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\feed\\dated\\resident.bin");
@@ -1185,4 +914,4 @@ TEST_F(PathCacheFeedTest, ALookupHandsBackTheTicketItsEntryWasReadUnder)
         << "a stamp from an entry read before an invalidation passed for current";
 }
 
-} // namespace
+}

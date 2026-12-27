@@ -1,8 +1,3 @@
-//
-// Implementation of the kernel rule model. See KernelModel.h for what it
-// enforces and why each rule is worth enforcing.
-//
-
 #include "KernelModel.h"
 #include "Scheduler.h"
 
@@ -17,47 +12,19 @@
 #define KM_MAX_LOCKS      2048
 #define KM_MAX_HELD       16
 
-///////////////////////////////////////////////////////////////////////////
-// Per-thread state
-///////////////////////////////////////////////////////////////////////////
-
-//
-// One of these per modelled thread. IRQL and the held-lock stack are
-// per-thread because that is what they are in the kernel: a completion
-// running at DISPATCH on another processor must not observe the issuing
-// thread's PASSIVE.
-//
 typedef struct _KM_THREAD_STATE
 {
     unsigned char Irql;
     int HeldLocks[KM_MAX_HELD];
     int HeldCount;
 
-    //
-    // Generic per-modelled-thread slots for shim state that NT keeps
-    // per thread (the top-level IRP). Follows whatever identity scheme
-    // is active -- see KmThreadState.
-    //
     void* Scratch[2];
 } KM_THREAD_STATE;
 
-//
-// volatile because the init handshake below spins on it from other
-// threads with nothing but Sleep(0) in the loop, and its address never
-// escapes -- a release optimizer is entitled to hoist that load out of
-// the loop and turn a rare race into an infinite spin. Debug builds
-// mask this; release builds would hang.
-//
+// volatile: a release build would hoist the load out of the spin.
 static volatile DWORD ThreadStateSlot = TLS_OUT_OF_INDEXES;
 static long ThreadStateSlotInit = 0;
 
-//
-// Under the fiber executor every modelled thread -- including the
-// explorer itself during Setup and Teardown -- has a slot in this plain
-// array, keyed by logical index. Fibers share one OS thread, so TLS
-// would alias them all onto a single state; see Scheduler.c's identity
-// notes. Slot KM_SCHED_MAX_THREADS is the explorer's own.
-//
 static KM_THREAD_STATE SchedThreadStates[KM_SCHED_MAX_THREADS + 1];
 
 static KM_THREAD_STATE* KmThreadState(void)
@@ -68,7 +35,6 @@ static KM_THREAD_STATE* KmThreadState(void)
         return &SchedThreadStates[(me >= 0) ? me : KM_SCHED_MAX_THREADS];
     }
 
-    // Real-thread tests: one state per OS thread via TLS, as before.
     if (0 == InterlockedCompareExchange(&ThreadStateSlotInit, 1, 0))
     {
         ThreadStateSlot = TlsAlloc();
@@ -103,17 +69,8 @@ void KmSetThreadScratch(int Slot, void* Value)
 
 void KmResetPerThreadModelState(void)
 {
-    //
-    // Fibers are pooled across replays, so their state must be zeroed
-    // at each replay boundary. Real-thread TLS state belongs to live
-    // threads in non-exploration tests and is deliberately untouched.
-    //
     ZeroMemory(SchedThreadStates, sizeof(SchedThreadStates));
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Violations
-///////////////////////////////////////////////////////////////////////////
 
 static KM_VIOLATION ExpectedViolation = KmViolationNone;
 static KM_VIOLATION RecordedViolation = KmViolationNone;
@@ -153,10 +110,6 @@ void KmReportViolation(KM_VIOLATION Kind, const char* Format, ...)
 
     abort();
 }
-
-///////////////////////////////////////////////////////////////////////////
-// IRQL
-///////////////////////////////////////////////////////////////////////////
 
 unsigned char KmGetIrql(void)
 {
@@ -207,40 +160,16 @@ void KmRequireIrqlAtMost(unsigned char Max, const char* Api)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Locks and order tracking
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Adjacency matrix over lock ids: Order[a][b] means some thread has been
-// observed acquiring b while holding a. A new edge whose reverse already
-// exists is an AB/BA inversion -- a deadlock that has not happened yet
-// but can. Reporting it at the moment the inversion is created is the
-// whole value: the deadlock itself may need a one-in-a-million
-// interleaving to actually occur.
-//
 static unsigned char LockOrder[KM_MAX_LOCKS][KM_MAX_LOCKS];
 static const char* LockNames[KM_MAX_LOCKS];
 static long NextLockId = 0;
 
-//
-// The ids each id shares an edge with, in either direction, so clearing an
-// id's edges touches only the edges it has. Clearing a full row and column
-// instead walks a 2 KB-strided column through all 4 MB of LockOrder, and an
-// exploration whose Setup re-initialises a 256-bucket table does that 256
-// times per replay -- 2 ms of every replay spent zeroing entries that were
-// already zero. An id with more partners than fit is marked overflowed and
-// cleared the full way, so a short list costs speed, never an edge.
-//
 #define KM_MAX_LOCK_PARTNERS 32
 
 static unsigned short LockPartners[KM_MAX_LOCKS][KM_MAX_LOCK_PARTNERS];
 static unsigned char LockPartnerCount[KM_MAX_LOCKS];
 static unsigned char LockPartnerOverflow[KM_MAX_LOCKS];
 
-//
-// Ids returned by KmReleaseLockId, reused before any new one is minted.
-//
 static int FreeLockIds[KM_MAX_LOCKS];
 static int FreeLockIdCount = 0;
 static int LockIdRecycling = 1;
@@ -298,9 +227,6 @@ static void KmRemoveLockPartner(int Id, int Partner)
     }
 }
 
-//
-// Removes every edge into and out of Id. Called under OrderCs.
-//
 static void KmClearLockEdges(int Id)
 {
     if (LockPartnerOverflow[Id])
@@ -332,22 +258,12 @@ static void KmClearLockEdges(int Id)
     LockPartnerCount[Id] = 0;
 }
 
-//
-// Clears the observed-order edges. Deliberately does NOT reset the id
-// counter: locks created by an earlier test are still live and still hold
-// their ids, so handing id 1 out again would give two live locks one
-// identity in the graph. Ids come back through KmReleaseLockId instead,
-// when a lock is destroyed or re-initialised.
-//
+// Not the id counter: earlier locks still hold their ids.
 void KmResetLockOrder(void)
 {
     KmEnsureOrderCs();
     EnterCriticalSection(&OrderCs);
 
-    //
-    // Every id with an edge was handed out by KmAllocateLockId, which
-    // never returns one above NextLockId, so that bound covers the graph.
-    //
     const long minted = (NextLockId < KM_MAX_LOCKS) ? NextLockId : KM_MAX_LOCKS - 1;
 
     for (int id = 1; id <= minted; ++id)
@@ -370,13 +286,6 @@ void KmInitializeLock(KM_LOCK* Lock, const char* Name)
     Lock->Initialized = 1;
     Lock->Name = Name ? Name : "unnamed";
 
-    //
-    // Through KmRenewLockId, never straight off the counter: ids are
-    // recycled when a lock is destroyed, and a second source would hand
-    // the same id to two live locks. They would then share a row in the
-    // order graph, and the inversions reported against them would be
-    // about a lock pairing that never existed.
-    //
     Lock->Id = KmRenewLockId(previousId);
 
     if (Lock->Id <= 0 || Lock->Id >= KM_MAX_LOCKS)
@@ -390,11 +299,6 @@ void KmInitializeLock(KM_LOCK* Lock, const char* Name)
     LeaveCriticalSection(&OrderCs);
 }
 
-//
-// Records the edges from every lock this thread already holds to the one
-// it is about to take, and reports an inversion if the reverse edge is
-// already known.
-//
 static void KmRecordOrder(int AcquiringId)
 {
     KM_THREAD_STATE* state = KmThreadState();
@@ -433,11 +337,6 @@ static void KmRecordOrder(int AcquiringId)
         {
             LockOrder[heldId][AcquiringId] = 1;
 
-            //
-            // Both ends record the edge, so it goes when either id does.
-            // An edge already recorded the other way round is already in
-            // both lists.
-            //
             if (!LockOrder[AcquiringId][heldId])
             {
                 KmAddLockPartner(heldId, AcquiringId);
@@ -461,15 +360,6 @@ static void KmPushHeld(int Id)
     state->HeldCount++;
 }
 
-//
-// Removes the most recent hold of Id, not whatever is on top. Locks are not
-// always released in reverse order of acquisition, and popping the top on
-// an out-of-order release would leave the released lock on the stack and
-// drop the one still held: later acquisitions would then record edges from
-// a lock nobody holds and miss edges from one that is held, which is an
-// AB/BA deadlock the model never reports. Past KM_MAX_HELD the entries are
-// not stored, so the top is all there is to drop.
-//
 static void KmPopHeld(int Id)
 {
     KM_THREAD_STATE* state = KmThreadState();
@@ -516,11 +406,6 @@ int KmHoldsLock(int Id)
     return 0;
 }
 
-//
-// Records an acquisition of a lock the model does not own. The id space
-// is shared with KM_LOCK's, so a spin lock and a push lock taken in both
-// orders is detected exactly like two spin locks would be.
-//
 void KmNoteLockAcquire(int Id, const char* Name)
 {
     if (Id > 0 && Id < KM_MAX_LOCKS)
@@ -554,11 +439,6 @@ void KmReleaseLockId(int Id)
     KmEnsureOrderCs();
     EnterCriticalSection(&OrderCs);
 
-    //
-    // The order edges go with the id. A reused id inheriting the previous
-    // lock's edges would invent inversions between locks that never
-    // coexisted.
-    //
     KmClearLockEdges(Id);
 
     LockNames[Id] = NULL;
@@ -571,16 +451,6 @@ void KmReleaseLockId(int Id)
     LeaveCriticalSection(&OrderCs);
 }
 
-//
-// Re-initialising a lock keeps its id, with the edges and name the id had
-// cleared, whether or not ids are being recycled. The lock is the same
-// object, so no other lock can be using the identity, and this is what a
-// release followed by an allocation does while recycling is on. While it
-// is off, the release was dropped and every re-initialisation minted a
-// fresh id: DiskCacheTest re-initialises the path cache's 512 bucket
-// locks in each SetUp, and ran out of ids in the third test after its own
-// exploration had switched recycling off.
-//
 int KmRenewLockId(int Id)
 {
     if (Id <= 0 || Id >= KM_MAX_LOCKS)
@@ -604,10 +474,6 @@ int KmRenewLockId(int Id)
 
 int KmAllocateLockId(void)
 {
-    //
-    // Which id a lock gets depends on the order locks were minted and
-    // retired in, so the steps that do either do not commute.
-    //
     KmSchedNoteFootprint(&NextLockId, sizeof(NextLockId), 1);
 
     KmEnsureOrderCs();
@@ -643,13 +509,6 @@ static int KmLockSharablePredicate(void* Context)
     return ((KM_LOCK*)Context)->SchedState >= 0;
 }
 
-//
-// Runs inside KmSchedWaitUntilClaim while the caller still holds the
-// baton, so no other modelled thread can run between the free-check and
-// this claim. Claiming anywhere else -- in particular on return from a
-// wait that has already yielded the baton -- is how two threads ended up
-// holding one spin lock.
-//
 static void KmSpinLockClaim(void* Context)
 {
     KM_LOCK* lock = (KM_LOCK*)Context;
@@ -660,13 +519,6 @@ static void KmSpinLockClaim(void* Context)
     lock->OwnerThread = KmSchedThreadId();
 }
 
-//
-// Runs inside KmSchedWaitUntilClaim under the baton, same argument as
-// KmSpinLockClaim. Without this branch a shared acquire took the
-// CRITICAL_SECTION even under exploration, where an OS-blocking enter on
-// a lock another fiber holds across its yield parks the only host thread
-// forever.
-//
 static void KmSpinLockSharedClaim(void* Context)
 {
     KmSchedNoteAcquire(Context);
@@ -688,14 +540,6 @@ unsigned char KmAcquireLock(KM_LOCK* Lock)
 
     KmRecordOrder(Lock->Id);
 
-    //
-    // Under exploration the spin lock is a flag and a yield, so a waiter
-    // is simply not scheduled until the holder releases -- and, more to
-    // the point, every acquire and release becomes a scheduling point, so
-    // the explorer can preempt inside a critical section rather than only
-    // between whole threads. The claim runs under the baton, immediately
-    // after the free-check: see KmSpinLockClaim for why it must not move.
-    //
     if (KmSchedActive())
     {
         KmSchedWaitUntilClaim(KmLockFreePredicate, Lock, KmSpinLockClaim, Lock, "spin lock");
@@ -707,11 +551,6 @@ unsigned char KmAcquireLock(KM_LOCK* Lock)
 
     unsigned char old = state->Irql;
 
-    //
-    // A spin lock raises to DISPATCH for as long as it is held. Modelling
-    // that is what makes "took a paged resource under a spin lock"
-    // detectable rather than invisible.
-    //
     if (state->Irql < KM_DISPATCH_LEVEL)
     {
         state->Irql = KM_DISPATCH_LEVEL;
@@ -754,11 +593,6 @@ void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql)
 
 void KmAcquireLockShared(KM_LOCK* Lock)
 {
-    //
-    // Push locks are APC_LEVEL-or-below and must be held inside a
-    // critical region; the IRQL check is what catches the classic
-    // "guarded a paged structure from a DISPATCH path" mistake.
-    //
     KmRequireIrqlAtMost(KM_APC_LEVEL, "ExAcquirePushLockShared");
 
     KmRecordOrder(Lock->Id);
@@ -798,10 +632,6 @@ void KmReleaseLockShared(KM_LOCK* Lock)
     LeaveCriticalSection(&Lock->Cs);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// DPCs
-///////////////////////////////////////////////////////////////////////////
-
 static KM_DPC* DpcQueueHead = NULL;
 static KM_DPC* DpcQueueTail = NULL;
 static CRITICAL_SECTION DpcCs;
@@ -828,12 +658,6 @@ void KmInitializeDpc(KM_DPC* Dpc, PKM_DPC_ROUTINE Routine, void* Context)
     Dpc->Context = Context;
 }
 
-//
-// The kernel allows only one queued instance of a given DPC object; a
-// second insert while the first is pending returns FALSE and does
-// nothing. Drivers rely on that for dedup, so the model has to reproduce
-// it rather than queueing twice.
-//
 BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2)
 {
     (void)Arg1;
@@ -936,11 +760,6 @@ int KmDrainDpcs(void)
             return ran;
         }
 
-        //
-        // DPCs run at DISPATCH_LEVEL by definition. Running them at the
-        // caller's level would let a DPC routine take a paged lock and
-        // the model would say nothing.
-        //
         KM_THREAD_STATE* state = KmThreadState();
         unsigned char saved = state->Irql;
         state->Irql = KM_DISPATCH_LEVEL;
@@ -951,10 +770,6 @@ int KmDrainDpcs(void)
         ran++;
     }
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Virtual clock and timers
-///////////////////////////////////////////////////////////////////////////
 
 static volatile long long VirtualNow = 0;
 static KM_TIMER* TimerListHead = NULL;
@@ -985,11 +800,6 @@ BOOLEAN KmSetTimer(KM_TIMER* Timer, long long DueTime, KM_DPC* Dpc)
 
     BOOLEAN wasArmed = Timer->Armed ? TRUE : FALSE;
 
-    //
-    // Negative due times are relative to now, positive absolute -- the
-    // kernel's convention, which the driver's SocketArmTimeout relies on
-    // (it passes a negative 100ns count).
-    //
     Timer->DueTime = (DueTime < 0) ? (VirtualNow - DueTime) : DueTime;
     Timer->Dpc = Dpc;
 
@@ -1077,23 +887,8 @@ int KmAdvanceTime(long long Milliseconds)
     return fired;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Lifetime accounting
-///////////////////////////////////////////////////////////////////////////
-
 static volatile long ObjectCounts[KmObjectMax];
 
-//
-// The floor KmResetObjects() and KmAssertQuiescent() compare against
-// instead of zero. Exists for objects a ::testing::Environment allocates
-// once for the whole binary's lifetime (StatisticsEnvironment's counter
-// table, PathCacheEnvironment's cache state) -- those are legitimately
-// still live through every individual test's reset and teardown, and
-// without a floor a per-test ShimReset() would silently drop them from
-// the ledger, then the first later call that frees one trips "destroyed
-// more times than created" for an object the model no longer remembers
-// creating.
-//
 static long ObjectFloor[KmObjectMax];
 
 static const char* const ObjectNames[KmObjectMax] =
@@ -1153,10 +948,6 @@ void KmAbsorbBaseline(void)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Threads
-///////////////////////////////////////////////////////////////////////////
-
 struct _KM_THREAD
 {
     HANDLE Handle;
@@ -1168,10 +959,6 @@ static DWORD WINAPI KmThreadTrampoline(LPVOID Parameter)
 {
     KM_THREAD* thread = (KM_THREAD*)Parameter;
 
-    //
-    // A fresh thread starts at PASSIVE, like any kernel thread. Its own
-    // TLS state is created on first use inside the routine.
-    //
     KmThreadState()->Irql = KM_PASSIVE_LEVEL;
 
     thread->Routine(thread->Context);
@@ -1183,10 +970,6 @@ KM_THREAD* KmStartThread(PKM_THREAD_ROUTINE Routine, void* Context)
 {
     if (KmSchedActive())
     {
-        //
-        // A real thread inside an exploration breaks the one-runner
-        // model: nothing schedules it, and its writes race the baton.
-        //
         KmReportViolation(KmViolationLifetime,
             "KmStartThread under systematic exploration -- use KmSchedSpawn");
         return NULL;
@@ -1235,22 +1018,11 @@ void KmBarrierWait(KM_BARRIER* Barrier)
     {
         if (KmSchedActive())
         {
-            //
-            // A spinning fiber never yields the host thread, so the
-            // thread being waited for could never run; wait
-            // cooperatively instead. The re-read starts a new step.
-            //
             KmSchedYield();
             KmSchedNoteFootprint(&Barrier->Count, sizeof(Barrier->Count), 0);
         }
         else
         {
-            //
-            // Pause rather than burn the whole slice: on a hyperthread
-            // sibling the thread being waited for shares this core's
-            // execution resources, and a tight spin starves exactly the
-            // thread whose progress would end the spin.
-            //
             YieldProcessor();
         }
     }
@@ -1260,28 +1032,12 @@ void KmJitter(void)
 {
     if (KmSchedActive())
     {
-        //
-        // Jitter exists to widen race windows; under the executor the
-        // equivalent of giving up the processor is handing another
-        // modelled thread the baton here.
-        //
         KmSchedYield();
         return;
     }
 
-    //
-    // SwitchToThread rather than a spin: it actually gives up the
-    // remainder of the quantum to another runnable thread on this
-    // processor, which is what widens a race window. A spin on a
-    // many-core box just burns one core while the other thread runs
-    // undisturbed on another.
-    //
     SwitchToThread();
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Lifecycle
-///////////////////////////////////////////////////////////////////////////
 
 void KmReset(void)
 {

@@ -1,73 +1,4 @@
-﻿//
-// Exhaustive interleaving proof of concurrent dispatch, through the real
-// public IRP_MJ entry points -- BlorgCreate -- rather than through an
-// internal function called directly.
-//
-// Every proof before this one in the project tested a function BELOW
-// dispatch: BlorgNodeTableLookupPin, the socket
-// watchdog's completion routine. This one tests the thing a real I/O
-// request actually goes through first: two threads opening the SAME file
-// at the same time, both landing in BlorgVolumeCreate's warm-node branch,
-// both taking Fcb->Header.Resource exclusive around the composite
-// RefCount-increment-plus-CreateApplyShareAccess mutation Create.c's own
-// comment calls out as needing to be atomic.
-//
-// The claim under proof: no interleaving of two concurrent opens
-// - corrupts Header.Resource (double release, wrong-owner release,
-//   recursive acquisition -- each already a fatal model violation, so a
-//   run that hits one aborts rather than reporting a count),
-// - leaves ShareAccess.OpenCount or the FCB's RefCount inconsistent with
-//   the number of opens that actually reported success.
-//
-// CreateOpenExistingFcb and CreateApplyShareAccess are `static inline` in
-// Create.c, so they are not reachable from a different translation unit --
-// which is exactly why this drives BlorgCreate itself rather than them: the
-// alternative would be re-declaring driver internals as external, testing
-// a copy of the contract rather than the contract.
-//
-// BLIND SPOT, FOUND BY MUTATION, NOT CLOSED. Deleting
-// ExAcquireResourceExclusiveLite(Fcb->Header.Resource, TRUE) /
-// ExReleaseResourceLite from CreateOpenExistingFcb -- removing the lock
-// entirely, the exact class of bug "concurrent dispatch synchronisation"
-// names -- does NOT fail this test. It runs FEWER schedules (252 vs the
-// real code's 3432) and passes clean.
-//
-// The reason is structural, not a bug in this test to fix: this scheduler
-// only creates a scheduling point at a lock acquire/release or an
-// interlocked op. CreateApplyShareAccess's actual field mutations
-// (ShareAccess->OpenCount++ and friends) are PLAIN increments, not
-// Interlocked ones -- they were never scheduling points even with the lock
-// present; the lock's acquire/release were the only scheduling points in
-// this whole function. Delete the lock and the entire open sequence
-// becomes one uninterrupted block per thread, so two threads either run it
-// fully serialized or not at all as far as this scheduler can arrange --
-// it cannot preempt mid-instruction the way real hardware can, because it
-// only preempts where the code itself calls out a synchronization
-// primitive. A missing lock removes the only hook the scheduler had.
-//
-// ASan does not help either: nothing here is out-of-bounds, freed, or
-// double-freed -- the corruption this mutant causes is a lost update on
-// live, valid memory, which is a data-race class ASan does not detect.
-// And there is no TSan on Windows to fall back to (verified earlier this
-// project). So this specific bug class -- a lock removed entirely, as
-// opposed to a lock present but raced around it -- currently has NO
-// exhaustive or sanitizer-backed detector in this toolchain. A real-thread
-// stress version could catch it on some run, given enough iterations and
-// luck, the same way the ORIGINAL vacuous node-table stress test could
-// have caught its bug on a lucky run and did not. That is not a
-// substitute for what this file's name promises.
-//
-// What this test DOES prove, honestly: no interleaving of the real
-// BlorgCreate/BlorgCleanup/BlorgClose -- AS WRITTEN, with the
-// synchronization primitives the driver actually calls -- corrupts
-// Header.Resource (double release, wrong-owner release, recursive
-// acquisition) or leaves the counters inconsistent GIVEN those primitives
-// are present and are the only things guarding the mutation. It is a real
-// result. It is not the stronger claim "no synchronization bug can exist
-// here", and the mutant above is the proof that the two are different.
-//
-
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 extern "C" {
 #include "..\..\src\Driver.h"
@@ -81,15 +12,6 @@ NTSTATUS BlorgVolumeDirectoryControl(PIRP Irp, PIO_STACK_LOCATION IrpSp);
 namespace
 {
 
-//
-// Three separate IRPs sharing one FILE_OBJECT, the way real I/O traffic
-// does: the kernel never reuses one IRP across IRP_MJ_CREATE, CLEANUP and
-// CLOSE, so a test that did would exercise a shape no real request ever
-// takes. Reusing the Create IRP for Cleanup was the first version of this
-// test's own bug -- it tripped "IoCompleteRequest on an already-completed
-// IRP" because the Completed flag from Create's own completion was still
-// set, which is a defect in the test's IRP plumbing, not in BlorgFS.
-//
 struct OpenerState
 {
     FILE_OBJECT FileObject;
@@ -116,15 +38,6 @@ struct DispatchProof
     UNICODE_STRING Path;
     wchar_t PathBuffer[24];
 
-    //
-    // The B: symlink's backing disk device object, normally set once by
-    // DriverCreateDiskDeviceObject at mount and read by CreateOpenExistingFcb
-    // to wire FileObject->Vpb on a successful open. Modelled here as a bare
-    // DEVICE_OBJECT with a VPB, not through the real disk-device creation
-    // path -- BlorgVolumeCreate never touches its contents beyond this one
-    // pointer chase, so building the real DDO would add setup with nothing
-    // under test.
-    //
     DEVICE_OBJECT DiskDevice;
     VPB DiskVpb;
 
@@ -134,12 +47,6 @@ struct DispatchProof
     volatile long Violations;
 };
 
-//
-// Builds one real CREATE IRP the way the I/O manager would for
-// FILE_OPEN, generous sharing, read access -- nothing about this opener
-// is unusual, which is the point: the race is ordinary concurrent access
-// to one file, not a crafted edge case.
-//
 void PrepareOpener(OpenerState* opener, DispatchProof* proof)
 {
     memset(opener, 0, sizeof(*opener));
@@ -195,11 +102,6 @@ void DispatchProofSetup(void* Parameter)
 
     proof->Volume = StructsModelCreateVolume();
 
-    //
-    // BlorgCreate's device-type switch reads this to route to
-    // BlorgVolumeCreate; StructsModelCreateVolume does not set it; a test
-    // that forgot this would silently exercise nothing.
-    //
     global.VolumeDeviceObject = proof->Volume;
 
     memset(&proof->DiskDevice, 0, sizeof(proof->DiskDevice));
@@ -225,14 +127,6 @@ void DispatchProofSetup(void* Parameter)
     proof->Path.Length = (USHORT)(wcslen(proof->PathBuffer) * sizeof(wchar_t));
     proof->Path.MaximumLength = proof->Path.Length;
 
-    //
-    // Published, idle, zero handles: the file exists and is warm-findable
-    // before either opener runs, which is what makes this a race between
-    // two opens rather than a race with the cold-open path (already a
-    // different, and already node-table-proven, concern). Stamped as just
-    // read, so the warm path trusts it without a lookup
-    // (CreateFcbIsCurrent).
-    //
     DIRECTORY_ENTRY_METADATA meta = {};
     meta.Size = 4096;
 
@@ -253,13 +147,6 @@ void DispatchProofTeardown(void* Parameter)
 {
     DispatchProof* proof = (DispatchProof*)Parameter;
 
-    //
-    // Both threads have already been joined by the time teardown runs, so
-    // this reads IoStatus.Status and the node's counters single-threaded --
-    // safe, and it is the only point in the replay where "how many opens
-    // actually succeeded" and "what the node's own counters say" can be
-    // compared without racing either.
-    //
     const bool succeededA = NT_SUCCESS(proof->OpenerA.CreateIrp.IoStatus.Status);
     const bool succeededB = NT_SUCCESS(proof->OpenerB.CreateIrp.IoStatus.Status);
     const LONG expectedOpens = (succeededA ? 1 : 0) + (succeededB ? 1 : 0);
@@ -278,12 +165,6 @@ void DispatchProofTeardown(void* Parameter)
             InterlockedIncrement(&proof->Violations);
         }
 
-        //
-        // Close whatever succeeded, through the real dispatch entries, so
-        // the node returns to idle for the next replay -- BlorgCleanup
-        // removes share access under Header.Resource, BlorgClose drops
-        // the node-table reference the node-table proof already covers.
-        //
         if (succeededA)
         {
             BlorgCleanup(proof->Volume, &proof->OpenerA.CleanupIrp);
@@ -299,14 +180,6 @@ void DispatchProofTeardown(void* Parameter)
         ShimDrainWorkItems();
     }
 
-    //
-    // Root DCB, VCB and the volume device object itself are rebuilt fresh
-    // every replay in Setup, so they must be torn down here or their
-    // resources' lock identities leak one per replay -- exactly the
-    // "more than 2048 locks modelled" the model reports, correctly, when
-    // this was missing. BlorgFreeFileContext is what calls
-    // ExDeleteResourceLite, which is what returns the id.
-    //
     BlorgNodeTableTeardown();
 
     if (proof->Root)
@@ -352,10 +225,6 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
         << "an interleaving left ShareAccess/RefCount inconsistent with "
            "the opens that actually succeeded";
 
-    //
-    // ASSERT, not EXPECT: a deadlocked schedule abandons its replay, so any
-    // assertion after this one would run against corrupted state.
-    //
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
 
     EXPECT_EQ(0, result.Truncated)
@@ -367,25 +236,6 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
-//
-// Two queries on one directory handle: a first query, and a restart scan
-// issued before the first one has set the handle's pattern. The restart
-// sees no pattern, so it takes the resource exclusive as an initial query
-// would, and when the first query gets in ahead of it, finds the pattern
-// set on taking it. It must still replace the handle's snapshot under the
-// resource exclusive: converting to shared there, as it once did, let a
-// query holding the resource shared enumerate a snapshot the restart was
-// freeing. DirCtrl.c asserts the exclusive hold before any replace, and
-// the model's conversion is real under the scheduler, so the interleaving
-// that converts fails that assertion.
-//
-// The directory's listing is cached, so neither query reaches the network.
-// Both carry IN_FSP and WAIT, as DirCtrlTest's do, so a query that sets
-// the pattern runs inline rather than posting to an FSP queue that is not
-// running here. The restart always enumerates from the start; the first
-// query finds nothing left when the restart ran ahead of it and took every
-// entry, which is the one other answer either order allows.
-//
 struct QueryState
 {
     FILE_OBJECT FileObject;
@@ -518,4 +368,4 @@ TEST_F(DispatchSchedTest, RestartScanReplacesTheHandlesSnapshotOnlyWhileExclusiv
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
-} // namespace
+}

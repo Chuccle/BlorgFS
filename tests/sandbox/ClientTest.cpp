@@ -1,18 +1,4 @@
-﻿//
-// Dispatch-handling tests for the HTTP client: given what the peer sent,
-// does the driver return the right thing?
-//
-// The real Client.c is compiled into usermode (see SandboxDriver.h), so
-// the object under test is the shipping translation unit rather than a
-// copy of it. Each test scripts a peer, issues a request, drains, and
-// asserts on the answer the caller got, where the bytes landed, whether
-// the connection was pooled or closed, and whether anything leaked.
-//
-// The interesting cases are all shapes a well-behaved server never
-// produces -- which is exactly why they had never been exercised.
-//
-
-#include "SubtreeResponse.h"
+﻿#include "SubtreeResponse.h"
 
 #include <gtest/gtest.h>
 
@@ -138,12 +124,6 @@ protected:
         LastDirInfo = {};
     }
 
-    //
-    // Every test ends the same way: drain, then assert nothing leaked. A
-    // leak in an error path is the most likely defect in code shaped like
-    // this, and checking it per-test attributes the leak to the scenario
-    // that caused it.
-    //
     void TearDown() override
     {
         SandboxDrainCompletions();
@@ -155,10 +135,6 @@ protected:
         EXPECT_EQ(0u, ShimPoolOutstanding()) << "pool allocation(s) leaked";
     }
 
-    //
-    // A work item can issue more I/O (a retry's fresh connect does), so
-    // this runs until neither side has anything left.
-    //
     void Drain()
     {
         do
@@ -167,7 +143,6 @@ protected:
         } while (ShimDrainWorkItems() > 0);
     }
 
-    // Issues a ranged read against the current script.
     NTSTATUS Read(unsigned char* target, SIZE_T length, SIZE_T offset = 0)
     {
         Mdl = ShimCreateMdl(target, length);
@@ -178,12 +153,6 @@ protected:
         return BlorgHttpGetFileMdl(&pathString, offset, length, Mdl, OnFileRead, nullptr);
     }
 
-    //
-    // Scripts a peer that answers with Headers and then Length bytes of
-    // Body, delivered in one burst. Content-Length is the caller's to write,
-    // so a test can lie in it. The response is kept on the fixture because
-    // the script refers to it until the test drains.
-    //
     void Respond(const char* Headers, const void* Body, SIZE_T Length)
     {
         SIZE_T headerLength = strlen(Headers);
@@ -209,10 +178,6 @@ protected:
     SANDBOX_STEP Step = {};
 };
 
-///////////////////////////////////////////////////////////////////////////
-// Dispatch handling -- the response the caller gets for what arrived
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(HttpClientTest, RangedReadSucceeds)
 {
     static const SANDBOX_STEP script[] =
@@ -237,12 +202,6 @@ TEST_F(HttpClientTest, RangedReadSucceeds)
     FreeMdl();
 }
 
-//
-// The disk cache keeps a fetched block only under the version the
-// response's entity tag names, so the tag has to come back as the same
-// size and 100-ns time since 1601 a listing reports: 0x5f5e1000 seconds
-// since 1970 is 1600000000, and 0x3e8 nanoseconds is 10 ticks.
-//
 TEST_F(HttpClientTest, AFileReadCarriesTheVersionItsEntityTagNames)
 {
     static const SANDBOX_STEP script[] =
@@ -266,11 +225,6 @@ TEST_F(HttpClientTest, AFileReadCarriesTheVersionItsEntityTagNames)
     FreeMdl();
 }
 
-//
-// Weak, out of range, missing a part, or another server's spelling
-// entirely: none names a version, and the read itself still succeeds. One
-// pooled connection answers all four in turn.
-//
 TEST_F(HttpClientTest, AWeakOrForeignEntityTagNamesNoVersion)
 {
     static const SANDBOX_STEP script[] =
@@ -302,26 +256,6 @@ TEST_F(HttpClientTest, AWeakOrForeignEntityTagNamesNoVersion)
     EXPECT_EQ(1u, SandboxSocketsCreated()) << "every response should have come over the one pooled connection";
 }
 
-//
-// The dangerous variant of the shape below: Content-Length agrees with the
-// Range asked for -- so every length check the client makes is satisfied --
-// but the peer then puts *more* body bytes than that on the wire, inside
-// the same burst that carried the headers.
-//
-// In zero-copy mode the client drains headers into its own 2 KB-ish
-// scratch buffer (grown a page at a time), and on the receive that finally
-// completes the headers it copies whatever body bytes arrived alongside
-// them -- the "spill" -- straight into the caller's MDL. That spill is
-// sized from what *arrived*, so a peer that over-sends makes it exceed the
-// caller's buffer, which is only as large as the range it asked for. The
-// declared Content-Length being honest is exactly what gets the request
-// past the earlier checks.
-//
-// The MDL here deliberately describes only the first 4 bytes of a much
-// larger array, so anything written past the caller's buffer lands in the
-// canary rather than in unrelated memory, and shows up as a deterministic
-// assertion instead of depending on the allocator.
-//
 TEST_F(HttpClientTest, PeerSendingMoreBodyThanContentLengthMustNotOverrunTheCallerBuffer)
 {
     static const SANDBOX_STEP script[] =
@@ -343,14 +277,6 @@ TEST_F(HttpClientTest, PeerSendingMoreBodyThanContentLengthMustNotOverrunTheCall
     Read(canaried, requested);
     Drain();
 
-    //
-    // The driver's contract for a peer that sends more body than its
-    // declared Content-Length is REJECTION: the response is a protocol
-    // violation, reported as STATUS_INVALID_PARAMETER with the caller's
-    // buffer left untouched. That is stronger than "did not overrun" --
-    // these assertions equally catch a client that copies some or all of
-    // the over-sent bytes before failing, which a canary alone would not.
-    //
     ASSERT_EQ(1, LastRead.Calls);
     ASSERT_EQ(STATUS_INVALID_PARAMETER, LastRead.Status);
 
@@ -365,12 +291,6 @@ TEST_F(HttpClientTest, PeerSendingMoreBodyThanContentLengthMustNotOverrunTheCall
     FreeMdl();
 }
 
-//
-// A 206 whose Content-Length disagrees with the Range asked for. Checked
-// independently of the general size ceiling, because a value can be well
-// under the ceiling and still be wrong for this request -- a server that
-// ignored Range and returned the whole file.
-//
 TEST_F(HttpClientTest, ContentLengthNotMatchingRangeIsRejected)
 {
     static const SANDBOX_STEP script[] =
@@ -392,11 +312,6 @@ TEST_F(HttpClientTest, ContentLengthNotMatchingRangeIsRejected)
     FreeMdl();
 }
 
-//
-// Rejected outright rather than truncated: truncating would let a peer
-// make the client read a body shorter than what was actually sent, which
-// desyncs a length-prefixed protocol on a keep-alive connection.
-//
 TEST_F(HttpClientTest, ContentLengthOverPolicyCeilingIsRejected)
 {
     static const SANDBOX_STEP script[] =
@@ -417,18 +332,6 @@ TEST_F(HttpClientTest, ContentLengthOverPolicyCeilingIsRejected)
     FreeMdl();
 }
 
-//
-// A response with more headers than the parser was given room for is not
-// truncated, it is rejected outright -- picohttpparser answers -1, the same
-// as for a malformed status line, so the response looks broken rather than
-// oversized. At 16 entries that was reachable by ordinary servers: a plain
-// nginx 206 already spends five or six, and anything behind a CDN or
-// carrying the usual security and CORS headers passes 16 without trying.
-//
-// Twenty filler headers around a valid 206, which fails on a 16-entry array
-// and parses on the current one. The body still has to arrive intact, since
-// the point is that the response is USED, not merely accepted.
-//
 TEST_F(HttpClientTest, ResponseWithManyHeadersIsStillParsed)
 {
     std::string response = "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\n";
@@ -461,19 +364,6 @@ TEST_F(HttpClientTest, ResponseWithManyHeadersIsStillParsed)
     FreeMdl();
 }
 
-//
-// Two Content-Length headers. Taking the first and ignoring the second is
-// how a client ends up framing a response differently from whatever proxy
-// or origin produced it -- and because this driver pools keep-alive
-// connections, the bytes it did not consume do not vanish, they become the
-// head of the next response read on the same socket. That is response
-// smuggling, read from the client side: one request's body served as
-// another's answer.
-//
-// Both orderings are checked. A short-then-long pair leaves the tail on the
-// wire; long-then-short over-reads into whatever follows. Neither may be
-// accepted, so the assertion is the status rather than the byte count.
-//
 TEST_F(HttpClientTest, DuplicateContentLengthIsRejected)
 {
     static const SANDBOX_STEP shortFirst[] =
@@ -507,24 +397,6 @@ TEST_F(HttpClientTest, DuplicateContentLengthIsRejected)
     }
 }
 
-//
-// The pool-exhaustion shape: a peer that sends header bytes and never
-// terminates them. picohttpparser answers "incomplete" for as long as this
-// goes on, which is the signal that makes the client post another receive
-// and grow its NonPagedPoolNx buffer again -- so before HTTP_MAX_HEADER_BYTES
-// the only limit was HttpGrowBufferIfNeeded's MAXULONG, close to 4 GB of
-// non-paged pool per in-flight request from a peer that has sent no valid
-// response at all.
-//
-// One unterminated header line rather than many short ones, because many
-// short ones hit HTTP_MAX_HEADERS first and fail as a parse error -- a
-// different bound that was already there, and not the one under test.
-//
-// The exact status is the assertion. A run without the cap also fails this
-// request eventually, once the peer runs out of script, so "did it fail"
-// does not distinguish the two; STATUS_INVALID_NETWORK_RESPONSE is reachable
-// only through the ceiling.
-//
 TEST_F(HttpClientTest, UnterminatedHeadersAreRejectedRatherThanGrownWithoutLimit)
 {
     std::string flood = "HTTP/1.1 206 Partial Content\r\nX-Endless: ";
@@ -549,11 +421,6 @@ TEST_F(HttpClientTest, UnterminatedHeadersAreRejectedRatherThanGrownWithoutLimit
     FreeMdl();
 }
 
-//
-// The peer closes mid-body. Response bytes were already consumed, so this
-// is NOT the idle-close race and must not be retried -- a retry would
-// re-read a partial body onto itself.
-//
 TEST_F(HttpClientTest, TruncatedBodyFailsWithoutRetry)
 {
     static const SANDBOX_STEP script[] =
@@ -576,11 +443,6 @@ TEST_F(HttpClientTest, TruncatedBodyFailsWithoutRetry)
     FreeMdl();
 }
 
-//
-// 404 maps to a specific status, not a generic failure: that is what lets
-// the create path cache a negative result instead of surfacing a
-// confusing error to the caller.
-//
 TEST_F(HttpClientTest, NotFoundMapsToObjectNameNotFound)
 {
     static const SANDBOX_STEP script[] =
@@ -601,11 +463,6 @@ TEST_F(HttpClientTest, NotFoundMapsToObjectNameNotFound)
     FreeMdl();
 }
 
-//
-// 403 is the server refusing the path (host permissions, or a path that
-// escapes its root): the caller should see "access denied", not "the
-// parameter is incorrect".
-//
 TEST_F(HttpClientTest, ForbiddenMapsToAccessDenied)
 {
     static const SANDBOX_STEP script[] =
@@ -626,10 +483,6 @@ TEST_F(HttpClientTest, ForbiddenMapsToAccessDenied)
     FreeMdl();
 }
 
-//
-// 416 means the read started at or past the file's current end on the
-// server -- the file shrank under a cached size. That is end of file.
-//
 TEST_F(HttpClientTest, RangeNotSatisfiableMapsToEndOfFile)
 {
     static const SANDBOX_STEP script[] =
@@ -667,10 +520,6 @@ TEST_F(HttpClientTest, MalformedStatusLineIsRejected)
     FreeMdl();
 }
 
-//
-// No Content-Length and no chunked support means no framing at all. The
-// client has to fail rather than guess how much to read.
-//
 TEST_F(HttpClientTest, MissingContentLengthIsRejected)
 {
     static const SANDBOX_STEP script[] =
@@ -691,15 +540,6 @@ TEST_F(HttpClientTest, MissingContentLengthIsRejected)
     FreeMdl();
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Reassembly and reentrancy
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A response dribbled in six pieces, with the stack budget squeezed so
-// the expand-and-continue path is on the table. This is the shape the
-// client's stack-safety logic exists for.
-//
 TEST_F(HttpClientTest, DribbledResponseReassembles)
 {
     static const SANDBOX_STEP script[] =
@@ -727,21 +567,6 @@ TEST_F(HttpClientTest, DribbledResponseReassembles)
     FreeMdl();
 }
 
-//
-// The keep-alive idle-close race: a pooled connection the peer already
-// dropped. A close before any response byte is retryable exactly once on
-// a fresh connection -- without that, every keep-alive race would surface
-// as a user-visible read failure.
-//
-// The stale connection needs no scripted CLOSE: its warmup script is
-// exhausted after the first read, and the peer treats an exhausted script
-// as a close -- which is classified identically to an idle-close for
-// retry purposes. Scripts bind at socket CREATION, so the step list set
-// before the second read is inherited only by the RETRY's fresh socket;
-// putting a CLOSE_STEP there would close the retry connection instead of
-// the stale one, which is exactly what an earlier version of this test
-// did without noticing.
-//
 TEST_F(HttpClientTest, IdleClosedPooledConnectionIsRetriedOnce)
 {
     static const SANDBOX_STEP warmup[] =
@@ -775,11 +600,6 @@ TEST_F(HttpClientTest, IdleClosedPooledConnectionIsRetriedOnce)
     EXPECT_GT(SandboxSocketsCreated(), createdBefore) << "the retry did not open a fresh connection";
     EXPECT_EQ(1, LastRead.Calls);
 
-    //
-    // A fresh connection plus a callback proves the retry machinery ran,
-    // not that it worked: only the delivered status and bytes say whether
-    // the retried read actually succeeded or failed after reconnecting.
-    //
     ASSERT_EQ(STATUS_SUCCESS, LastRead.Status)
         << "the retry reconnected but the read still failed";
     ASSERT_EQ(sizeof(second), LastRead.Bytes);
@@ -789,14 +609,6 @@ TEST_F(HttpClientTest, IdleClosedPooledConnectionIsRetriedOnce)
     FreeMdl();
 }
 
-//
-// A pooled connection that never completed a handshake -- a pre-warmed one,
-// which enters the pool straight from its connect -- may have been dropped
-// by a server that times out silent clients, and its handshake then fails.
-// That is the idle-close race again, so it is retried once on a fresh
-// connection. The stub fails both handshakes, which pins the one retry: a
-// second fresh connection, or a success, would mean a retry loop or none.
-//
 TEST_F(HttpClientTest, APooledConnectionWhoseHandshakeFailsIsRetriedOnceOnAFreshOne)
 {
     static const SANDBOX_STEP warmup[] =
@@ -830,10 +642,6 @@ TEST_F(HttpClientTest, APooledConnectionWhoseHandshakeFailsIsRetriedOnceOnAFresh
     FreeMdl();
 }
 
-//
-// On a fresh connection a failed handshake is the server's answer, not a
-// stale socket, so it fails the read at once.
-//
 TEST_F(HttpClientTest, AFreshConnectionWhoseHandshakeFailsIsNotRetried)
 {
     global.TlsEnabled = TRUE;
@@ -850,15 +658,6 @@ TEST_F(HttpClientTest, AFreshConnectionWhoseHandshakeFailsIsNotRetried)
     FreeMdl();
 }
 
-//
-// A connect that times out is replaced by a new one rather than failing the
-// read. The connect watchdog used to be a single 15 s attempt, and one lost
-// connect cost a reader all of it (a measured 15,001 ms app read). The
-// sandbox completes acquisitions inline, so these pin the client's decision
-// -- retry on STATUS_IO_TIMEOUT, how many times, and nothing else -- not
-// the watchdog timing, which lives in Socket.c. HTTP_CONNECT_ATTEMPTS is
-// 4: three timeouts are survivable, a fourth is not.
-//
 TEST_F(HttpClientTest, TimedOutConnectIsRetriedOnANewSocket)
 {
     static const SANDBOX_STEP script[] =
@@ -884,12 +683,6 @@ TEST_F(HttpClientTest, TimedOutConnectIsRetriedOnANewSocket)
     FreeMdl();
 }
 
-//
-// The budget is what keeps a dead backend failing in bounded time. The
-// follow-up read proves the failed one stopped after exactly four
-// attempts: had it made fewer, a scripted failure would still be pending
-// and would fail the second read too.
-//
 TEST_F(HttpClientTest, ConnectThatKeepsTimingOutFailsAfterTheAttemptBudget)
 {
     static const SANDBOX_STEP script[] =
@@ -919,11 +712,6 @@ TEST_F(HttpClientTest, ConnectThatKeepsTimingOutFailsAfterTheAttemptBudget)
     FreeMdl();
 }
 
-//
-// Only a timeout is retried. A refused or reset connect is an answer from
-// the peer, and asking again at once would get the same one, so it must
-// fail on the first attempt as it always has.
-//
 TEST_F(HttpClientTest, RefusedConnectIsNotRetried)
 {
     static const SANDBOX_STEP script[] =
@@ -944,15 +732,6 @@ TEST_F(HttpClientTest, RefusedConnectIsNotRetried)
     FreeMdl();
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Request shaping
-///////////////////////////////////////////////////////////////////////////
-
-//
-// The URL encoding and the Range arithmetic are the two places a silent
-// off-by-one would send a subtly wrong request and still parse the reply
-// happily -- so the bytes on the wire are asserted directly.
-//
 TEST_F(HttpClientTest, RequestLineAndRangeAreWellFormed)
 {
     static const SANDBOX_STEP script[] =
@@ -985,17 +764,6 @@ TEST_F(HttpClientTest, RequestLineAndRangeAreWellFormed)
     FreeMdl();
 }
 
-//
-// Non-ASCII in a path, which is where the encoding actually has to be
-// UTF-8 rather than merely "not ASCII-clean". Each of these characters is
-// two UTF-8 bytes, so each becomes two percent-escapes -- a byte-per-byte
-// encoder gets this right and a character-per-character one does not.
-//
-// Worth pinning independently of the space/slash case above because the
-// encoder writes ANSI directly now instead of building UTF-16 for the
-// formatter to narrow again. The wire bytes are the only place that
-// change is observable, and they must not have moved.
-//
 TEST_F(HttpClientTest, NonAsciiPathIsPercentEncodedFromItsUtf8Bytes)
 {
     static const SANDBOX_STEP script[] =
@@ -1026,28 +794,6 @@ TEST_F(HttpClientTest, NonAsciiPathIsPercentEncodedFromItsUtf8Bytes)
     FreeMdl();
 }
 
-//
-// The buffer-mode twin of PeerSendingMoreBodyThanContentLength..., and a
-// far worse one: there the over-send is caught before anything is copied,
-// here it is copied first and checked afterwards.
-//
-// A metadata response (file-info/dir-info, not a file read) has its body
-// deserialized by flatcc, which requires 8-byte alignment, so when the
-// headers end on an odd offset HttpReadResponse slides the body down to
-// the next multiple of 8. The slide's length is "everything received past
-// the headers" -- what the peer actually sent -- while the buffer was
-// grown only to hold the aligned offset plus what the peer *declared*.
-// A peer that declares a small Content-Length and then sends enough body
-// to fill the receive buffer therefore slides bytes off the end of the
-// pool block. The "server sent data beyond declared Content-Length" test
-// that would reject this response runs after the slide, not before it.
-//
-// The response is built to land exactly on the boundary: headers of a
-// length congruent to 1 mod 8 (the maximum 7-byte slide) followed by
-// enough body to fill the file-info context's whole initial capacity, so
-// the move ends 7 bytes past the allocation and lands in the shim pool's
-// tail guard rather than in whatever the allocator put next.
-//
 TEST_F(HttpClientTest, OverSentMetadataBodyMustNotSlidePastTheReceiveBuffer)
 {
     const char* headers =
@@ -1062,12 +808,6 @@ TEST_F(HttpClientTest, OverSentMetadataBodyMustNotSlidePastTheReceiveBuffer)
         << "this scenario needs headers ending 1 past a multiple of 8 so the "
            "body slides the maximum 7 bytes";
 
-    //
-    // PAGE_SIZE is the initial receive capacity BlorgHttpGetFileInformation
-    // asks for, and the header-phase receive posts all of it, so a single
-    // burst of exactly this size leaves Length == Capacity with the headers
-    // still unaligned.
-    //
     std::vector<unsigned char> response(PAGE_SIZE);
     memcpy(response.data(), headers, headerLength);
     memset(response.data() + headerLength, 'B', response.size() - headerLength);
@@ -1091,17 +831,6 @@ TEST_F(HttpClientTest, OverSentMetadataBodyMustNotSlidePastTheReceiveBuffer)
         << "a body longer than the declared Content-Length must be rejected";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// The change feed and no-store
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A ChangeBatch as server-rs encodes one (bytes produced by its schema with
-// the reference flatbuffers builder): epoch 7, generation 42, modified
-// "media/a.bin" and "" (the root), created "media/new dir" and "m\u00E9dia",
-// removed "old.bin". Paths are the server's keys -- relative, '/'-separated
-// UTF-8 -- which is what the conversion below is checked against.
-//
 static const char kChangeBatch[] =
     "\x18\x00\x00\x00\x00\x00\x00\x00\x10\x00\x24\x00\x18\x00\x10\x00"
     "\x00\x00\x0c\x00\x08\x00\x04\x00\x10\x00\x00\x00\x20\x00\x00\x00"
@@ -1114,10 +843,6 @@ static const char kChangeBatch[] =
     "\x10\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     "\x0b\x00\x00\x00\x6d\x65\x64\x69\x61\x2f\x61\x2e\x62\x69\x6e\x00";
 
-//
-// A reset (epoch 9, generation 3) that also lists a path, which a reset
-// never needs: the driver drops everything on one anyway.
-//
 static const char kResetBatch[] =
     "\x14\x00\x00\x00\x10\x00\x24\x00\x1c\x00\x14\x00\x13\x00\x0c\x00"
     "\x08\x00\x04\x00\x10\x00\x00\x00\x20\x00\x00\x00\x20\x00\x00\x00"
@@ -1125,9 +850,6 @@ static const char kResetBatch[] =
     "\x09\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     "\x01\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x78\x00\x00\x00";
 
-//
-// A DirectoryEntryMetadata for a 4096-byte file, encoded the same way.
-//
 static const char kFileInfo[] =
     "\x14\x00\x00\x00\x00\x00\x00\x00\x0c\x00\x24\x00\x1c\x00\x14\x00"
     "\x0c\x00\x04\x00\x0c\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00"
@@ -1139,13 +861,6 @@ std::wstring EntryPath(const CHANGE_ENTRY& Entry)
     return std::wstring(Entry.Path.Buffer, Entry.Path.Length / sizeof(WCHAR));
 }
 
-//
-// The poll's request line carries where the follower is, and the answer
-// comes back as this volume spells paths: a leading backslash, backslashes
-// between components, UTF-16 from the server's UTF-8, and the root as a
-// lone backslash. Spelled any other way a change would invalidate a key no
-// cache entry has, and be silently lost.
-//
 TEST_F(HttpClientTest, ChangeBatchArrivesInTheVolumesOwnSpelling)
 {
     char headers[128];
@@ -1183,11 +898,6 @@ TEST_F(HttpClientTest, ChangeBatchArrivesInTheVolumesOwnSpelling)
     EXPECT_EQ(ChangeRemoved, batch->Entries[4].Kind);
 }
 
-//
-// A reset is acted on wholesale, so whatever paths it lists are not
-// delivered: the follower would only spend time invalidating entries the
-// reset drops anyway.
-//
 TEST_F(HttpClientTest, ResetBatchCarriesNoEntries)
 {
     char headers[128];
@@ -1206,17 +916,6 @@ TEST_F(HttpClientTest, ResetBatchCarriesNoEntries)
     EXPECT_EQ(0u, LastChanges.Batch->Count);
 }
 
-//
-// A batch past CHANGE_BATCH_MAX_ENTRIES is delivered as a reset rather than
-// allocated in full or failed. Failing it would take the feed down and leave
-// the caches on their short TTL until the server answered something smaller,
-// which a burst that large never makes it do.
-//
-// The buffer is built by hand because no literal of that size is worth
-// embedding: one vector of CHANGE_BATCH_MAX_ENTRIES + 1 offsets that all
-// name the same empty string, which the format allows and the verifier
-// accepts.
-//
 TEST_F(HttpClientTest, BatchPastTheEntryCapArrivesAsAReset)
 {
     const ULONG count = CHANGE_BATCH_MAX_ENTRIES + 1;
@@ -1255,10 +954,6 @@ TEST_F(HttpClientTest, BatchPastTheEntryCapArrivesAsAReset)
     EXPECT_EQ(0u, LastChanges.Batch->Count);
 }
 
-//
-// A feed that is not live answers 503, which must reach the follower as a
-// failure so it takes the feed down rather than trusting the caches.
-//
 TEST_F(HttpClientTest, FeedThatIsNotLiveFailsThePoll)
 {
     static const SANDBOX_STEP script[] =
@@ -1277,14 +972,6 @@ TEST_F(HttpClientTest, FeedThatIsNotLiveFailsThePoll)
     EXPECT_EQ(nullptr, LastChanges.Batch);
 }
 
-//
-// Cache-Control: no-store is what the server sends for an answer it could
-// not vouch for against its own feed, and NoStore is how the path cache
-// learns not to keep it. The directive is found case-insensitively among
-// others, on any Cache-Control header, and not mistaken for a longer token
-// that merely starts with it. One fixture per case, because a pooled
-// connection keeps its place in the script it was acquired under.
-//
 struct NoStoreCase
 {
     const char* Header;
@@ -1325,14 +1012,6 @@ INSTANTIATE_TEST_SUITE_P(
         NoStoreCase{ "Cache-Control: private\r\nCache-Control: no-store\r\n", TRUE },
         NoStoreCase{ "Cache-Control: no-store-later, no-cache\r\n", FALSE }));
 
-///////////////////////////////////////////////////////////////////////////
-// Subtree answers
-///////////////////////////////////////////////////////////////////////////
-
-//
-// kSubtreeOutOfOrder with a fourth that names subdirectory 1 of a, which has
-// only one.
-//
 static const char kSubtreeOutOfRange[] =
     "\x04\x00\x00\x00\x82\xff\xff\xff\x0c\x00\x00\x00\x28\x00\x00\x00"
     "\x18\x00\x00\x00\x04\x00\x00\x00\x40\x01\x00\x00\xf4\x00\x00\x00"
@@ -1366,10 +1045,6 @@ static const char kSubtreeOutOfRange[] =
 class HttpClientSubtreeTest : public HttpClientTest
 {
 protected:
-    //
-    // Asks for /r's listing with SubtreeEntries and answers with Body.
-    // Returns the listing, which the fixture releases.
-    //
     PDIRECTORY_INFO List(ULONG SubtreeEntries, const char* Body, SIZE_T Length)
     {
         char headers[128];
@@ -1389,12 +1064,6 @@ protected:
     }
 };
 
-//
-// Each listing is attached in the answer's order with the parent and
-// subdirectory it names, and decoding stops at the first descendant whose
-// parent is not yet decoded: what came before is still every listing
-// nearer the root than the rest.
-//
 TEST_F(HttpClientSubtreeTest, ListingsArriveInOrderUpToAParentNotYetDecoded)
 {
     PDIRECTORY_INFO root = List(64, kSubtreeOutOfOrder, sizeof(kSubtreeOutOfOrder) - 1);
@@ -1429,11 +1098,6 @@ TEST_F(HttpClientSubtreeTest, ADescendantNamingASubdirectoryItsParentLacksEndsTh
     EXPECT_EQ(3u, root->DescendantCount);
 }
 
-//
-// SubtreeEntries bounds what is decoded as well as what is asked for: a
-// listing that would take the total past it is not attached. a's two
-// entries and b's one fit in three; c's would make four.
-//
 TEST_F(HttpClientSubtreeTest, ListingsPastTheEntriesAskedForAreNotDecoded)
 {
     PDIRECTORY_INFO root = List(3, kSubtreeOutOfOrder, sizeof(kSubtreeOutOfOrder) - 1);
@@ -1442,10 +1106,6 @@ TEST_F(HttpClientSubtreeTest, ListingsPastTheEntriesAskedForAreNotDecoded)
     EXPECT_EQ(2u, root->DescendantCount);
 }
 
-//
-// A listing asked for without its subtree (a refresh) keeps none the
-// server sent anyway.
-//
 TEST_F(HttpClientSubtreeTest, ARequestThatAskedForNoSubtreeDecodesNone)
 {
     PDIRECTORY_INFO root = List(0, kSubtreeOutOfOrder, sizeof(kSubtreeOutOfOrder) - 1);
@@ -1461,11 +1121,6 @@ TEST_F(HttpClientSubtreeTest, ARequestThatAskedForNoSubtreeDecodesNone)
     EXPECT_EQ(nullptr, root->Descendants);
 }
 
-//
-// The subtree query is written after the encoded path in the room the
-// encoder left, so the path keeps its escapes and the suffix follows the
-// last of them.
-//
 TEST_F(HttpClientSubtreeTest, TheSubtreeQueryFollowsTheEncodedPath)
 {
     char headers[128];
@@ -1488,11 +1143,6 @@ TEST_F(HttpClientSubtreeTest, TheSubtreeQueryFollowsTheEncodedPath)
     EXPECT_NE(nullptr, strstr(text, "GET /get_dir_info?path=%2Fa%20b%2Fm%C3%A9dia&subtree=64 HTTP/1.1\r\n"));
 }
 
-//
-// A path whose encoding fits a request but leaves no room for the subtree
-// query is refused before anything is sent: 21,840 spaces encode to
-// 65,520 bytes, and the query's room would take the buffer past 64 KB.
-//
 TEST_F(HttpClientSubtreeTest, APathWithNoRoomForTheSubtreeQueryIsRefused)
 {
     std::wstring path(21840, L' ');
@@ -1503,14 +1153,6 @@ TEST_F(HttpClientSubtreeTest, APathWithNoRoomForTheSubtreeQueryIsRefused)
     EXPECT_EQ(0, LastDirInfo.Calls);
 }
 
-//
-// A decoded listing keeps each name once, after its entries and its name
-// index, NUL-terminated because DirCtrl enumerates it so, and finds every
-// one through the index whatever its case, files first. The root of
-// kSubtreeOutOfOrder lists the file r.bin and the subdirectories a and b.
-// Names laid over one another, a terminator left out, or an index that
-// misses or answers for the wrong entry each fail one of these.
-//
 TEST_F(HttpClientSubtreeTest, ADecodedListingsNamesStandApartAndAreFoundThroughItsIndex)
 {
     PDIRECTORY_INFO root = List(0, kSubtreeOutOfOrder, sizeof(kSubtreeOutOfOrder) - 1);
@@ -1570,17 +1212,6 @@ TEST_F(HttpClientSubtreeTest, ADecodedListingsNamesStandApartAndAreFoundThroughI
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Resource exhaustion
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Allocation failure at each position in turn. Every run must deliver
-// exactly one outcome -- either the issue fails synchronously and the
-// caller owns the error, or it returns pending and the callback fires
-// once -- and must leave nothing behind. Both/neither would be a lost or
-// double-completed IRP in the driver.
-//
 class HttpClientAllocationFailureTest : public HttpClientTest,
                                         public ::testing::WithParamInterface<LONG>
 {
@@ -1619,17 +1250,6 @@ INSTANTIATE_TEST_SUITE_P(
     HttpClientAllocationFailureTest,
     ::testing::Range<LONG>(0, 12));
 
-//
-// A zero-copy read's header buffer is 2 KB, which holds any real 206's
-// headers. Growing it a page ahead of every header receive reallocated it
-// on every read before a byte had arrived, and only made room for body
-// bytes the read then copied out again. It grows once headers fill it.
-//
-// The reference is the same read with 3 KB of headers, which must grow
-// exactly once: a buffer grown ahead of its first receive takes those
-// headers without growing again, so both reads cost the same, and a buffer
-// that never grows could not parse them at all.
-//
 TEST_F(HttpClientTest, AZeroCopyReadGrowsItsHeaderBufferOnlyOnceHeadersFillIt)
 {
     std::vector<unsigned char> body(64 * 1024);
@@ -1692,13 +1312,6 @@ void OnBufferedFileRead(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerCo
     }
 }
 
-//
-// A buffered fetch lands in the client's own buffer, sized for its headers
-// and the body the 206 must match exactly. It was floored at 256 KB too, so
-// every small fetch the disk cache or a fair-share refetch issued held
-// 256 KB of nonpaged pool while it was in flight: 8 MB at the 32-fetch
-// limit for what needed a few hundred KB.
-//
 TEST_F(HttpClientTest, ABufferedFetchHoldsOnlyItsHeadersAndBody)
 {
     static const SANDBOX_STEP script[] =
@@ -1723,21 +1336,6 @@ TEST_F(HttpClientTest, ABufferedFetchHoldsOnlyItsHeadersAndBody)
     EXPECT_GE(8u + 4096u, BufferedReadBlock) << "a buffered fetch is floored past its own headers and body";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// The TLS record layer
-///////////////////////////////////////////////////////////////////////////
-
-//
-// A plaintext alert record arriving where the reply should be ends the
-// connection, and on a pooled connection before any response byte that is
-// the idle-close race: a server closing a keep-alive connection it timed
-// out. Every other framing failure on a reused connection is retried once
-// on a fresh one; the alert failed the read outright. The first read is
-// plaintext and leaves its connection pooled with the alert still to come;
-// the second runs over TLS, the stub's handshake keying the record layer
-// so the request can be sent, and the fresh connection the retry opens
-// answers with an alert too, which pins the single retry.
-//
 TEST_F(HttpClientTest, AnAlertOnAPooledTlsConnectionIsRetriedOnceOnAFreshOne)
 {
     ASSERT_EQ(STATUS_SUCCESS, BlorgTlsGlobalInit());
@@ -1793,14 +1391,6 @@ const UCHAR kServerWriteKey[TLS_KEY_LEN] =
 const UCHAR kServerWriteIv[TLS_IV_LEN] =
     { 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b };
 
-//
-// The client with TLS on and the handshake stub installing known traffic
-// keys, so everything after the handshake is the real record layer: the
-// request sealed by HttpEncryptRequestRecord and the response opened by
-// HttpIssueTlsReceive. The server's side is played here with Tls.c's own
-// AEAD -- records sealed under the server's key, the client's opened
-// under the client's.
-//
 class HttpClientTlsTest : public HttpClientTest
 {
 protected:
@@ -1828,10 +1418,6 @@ protected:
         BlorgTlsGlobalCleanup();
     }
 
-    //
-    // One application_data record as the server sends it: Content, then
-    // InnerType, then Padding zero bytes, sealed at Seq.
-    //
     static std::vector<unsigned char> SealRecord(ULONGLONG Seq, UCHAR InnerType, const std::string& Content, size_t Padding = 0)
     {
         std::vector<unsigned char> inner(Content.begin(), Content.end());
@@ -1857,10 +1443,6 @@ protected:
         return record;
     }
 
-    //
-    // Each piece becomes one Deliver step, so one bulk receive takes one
-    // piece however the records fall across them.
-    //
     void DeliverInPieces(const std::vector<std::vector<unsigned char>>& NewPieces)
     {
         Pieces = NewPieces;
@@ -1893,11 +1475,6 @@ protected:
         return joined;
     }
 
-    //
-    // Opens the Index-th record the client sent on its latest connection.
-    // Each is sealed at its own place in the client's sequence, so record
-    // Index opens only at sequence Index.
-    //
     static ::testing::AssertionResult OpenClientRecord(size_t Index, std::string* Request, UCHAR* InnerType)
     {
         SIZE_T sentLength = 0;
@@ -1962,13 +1539,6 @@ protected:
     ULONG SavedRecvCapacity = 0;
 };
 
-//
-// Two requests over one kept-alive connection. Each goes out as a single
-// application_data record sealed under the client's write key, with the
-// request whole inside and 0x17 as its inner type, and the second one a
-// sequence number on from the first; each answer opens at the server's
-// next sequence number.
-//
 TEST_F(HttpClientTlsTest, RequestsAreSealedInSequenceOnAKeptAliveConnection)
 {
     DeliverInPieces({ SealRecord(0, 0x17, FileInfoResponse()), SealRecord(1, 0x17, FileInfoResponse()) });
@@ -1996,16 +1566,6 @@ TEST_F(HttpClientTlsTest, RequestsAreSealedInSequenceOnAKeptAliveConnection)
     }
 }
 
-//
-// Records do not line up with receives. Here the first receive ends three
-// bytes into the first record's header, the second ends inside the second
-// record, and the third carries the rest of it and two more whole records,
-// all of which the drain loop opens without another receive. The body
-// lands in the caller's buffer in order. The last record's inner content
-// type is the one byte that overhangs the buffer, so it too goes through
-// the scratch, and the canary after the buffer checks that byte was not
-// written in place.
-//
 TEST_F(HttpClientTlsTest, RecordsSplitAcrossReceivesAndPackedTogetherAreReassembled)
 {
     const std::vector<unsigned char> stream = Join({
@@ -2044,12 +1604,6 @@ TEST_F(HttpClientTlsTest, RecordsSplitAcrossReceivesAndPackedTogetherAreReassemb
     FreeMdl();
 }
 
-//
-// The record that ends the body carries its inner content type and any
-// padding past the end of the caller's buffer, so it is opened into the
-// socket's scratch and only its content copied out. Nothing past the
-// buffer may be written, which the canary after it checks.
-//
 TEST_F(HttpClientTlsTest, FinalRecordOverhangingTheBufferIsCopiedFromScratch)
 {
     DeliverInPieces({ Join({
@@ -2074,11 +1628,6 @@ TEST_F(HttpClientTlsTest, FinalRecordOverhangingTheBufferIsCopiedFromScratch)
     FreeMdl();
 }
 
-//
-// A final record whose real content is longer than the room left is a
-// server sending more than the Content-Length it declared. The read fails
-// and nothing past the buffer is written.
-//
 TEST_F(HttpClientTlsTest, FinalRecordWithMoreContentThanRoomFailsTheRead)
 {
     DeliverInPieces({ Join({
@@ -2102,12 +1651,6 @@ TEST_F(HttpClientTlsTest, FinalRecordWithMoreContentThanRoomFailsTheRead)
     FreeMdl();
 }
 
-//
-// A server sends NewSessionTicket after the handshake, as an encrypted
-// record whose inner type is 0x16. There is no resumption cache to keep it
-// in, so it is opened and dropped, and the response behind it is read as if
-// it were not there.
-//
 TEST_F(HttpClientTlsTest, PostHandshakeMessageIsDiscarded)
 {
     DeliverInPieces({ Join({
@@ -2123,12 +1666,6 @@ TEST_F(HttpClientTlsTest, PostHandshakeMessageIsDiscarded)
     EXPECT_EQ(1u, SandboxSocketsCreated()) << "the ticket was taken for a broken connection";
 }
 
-//
-// A kept-alive connection the server closed with no close_notify: the next
-// request on the pooled socket sees the connection end before any of its
-// answer. That is the idle-close race, so it is retried once on a fresh
-// connection, which handshakes again and restarts both sequences at zero.
-//
 TEST_F(HttpClientTlsTest, PooledConnectionThePeerClosedIsRetriedWithAFreshHandshake)
 {
     DeliverInPieces({ SealRecord(0, 0x17, FileInfoResponse()) }, CLOSE_STEP);
@@ -2155,14 +1692,6 @@ TEST_F(HttpClientTlsTest, PooledConnectionThePeerClosedIsRetriedWithAFreshHandsh
         << "the retried request must be sealed from the fresh connection's first sequence number";
 }
 
-//
-// A server that idle-closes a kept-alive connection the way RFC 8446 6.1
-// asks sends close_notify first: an alert, so outer type 0x17 with inner
-// type 0x15 once opened. The next request on the pooled socket opens that
-// before any of its answer, which is the same race as a bare close and is
-// retried the same way. Taking the alert's two bytes as response, or
-// failing outright, would fail a read the server was willing to answer.
-//
 TEST_F(HttpClientTlsTest, PooledConnectionClosedWithCloseNotifyIsRetriedOnAFreshOne)
 {
     DeliverInPieces({ SealRecord(0, 0x17, FileInfoResponse()), SealRecord(1, 0x15, std::string("\x01\x00", 2)) },
@@ -2185,17 +1714,6 @@ TEST_F(HttpClientTlsTest, PooledConnectionClosedWithCloseNotifyIsRetriedOnAFresh
     EXPECT_EQ(2u, SandboxHandshakesStarted());
 }
 
-//
-// Once the accumulator's free tail can no longer take a whole maximum-size
-// record, the partial record left in it is moved to the front before the
-// next receive. The accumulator here is one maximum-size record plus 2000
-// bytes, and the first receive brings a 3000-byte record and the first
-// 1000 bytes of a maximum-size one: the 15406 bytes still to come fit only
-// once the 1000 have been moved down and the cursors reset. Without the
-// move the receive is offered too little room and the read never
-// finishes; a move that got the length or the cursors wrong breaks the
-// record's tag.
-//
 TEST_F(HttpClientTlsTest, PartialRecordIsMovedToTheFrontWhenTheTailCannotTakeAWholeRecord)
 {
     const ULONG maxRecord = 5 + TLS_RECORD_CIPHERTEXT_MAX;
@@ -2230,21 +1748,6 @@ TEST_F(HttpClientTlsTest, PartialRecordIsMovedToTheFrontWhenTheTailCannotTakeAWh
     FreeMdl();
 }
 
-//
-// Over TLS the record that ends a buffered body decrypts its inner
-// content-type byte after the body's last byte, before the record layer
-// strips it. A buffer pre-grown to end exactly at the body was reallocated
-// for that byte, and the whole body copied again: every TLS listing,
-// subtree and feed answer longer than its first buffer paid for it.
-//
-// The reference is the same answer short enough to land in the first
-// buffer, which grows nothing; the long one, 2 KB records of a 20 KB body,
-// grows once, for its body, when its headers are parsed -- whether its body
-// starts on the 8-byte boundary flatcc wants or has to slide to one, since
-// the two grow it in different places. A file-information answer is the
-// buffered metadata the sandbox can encode, so the long one is the short
-// one padded, which the verifier ignores.
-//
 TEST_F(HttpClientTlsTest, ABufferedBodyIsGrownOnceAndNotAgainForItsLastRecordsTypeByte)
 {
     auto fetch = [this](const std::string& Body, SIZE_T Misalignment) -> LONG
@@ -2302,4 +1805,4 @@ TEST_F(HttpClientTlsTest, ABufferedBodyIsGrownOnceAndNotAgainForItsLastRecordsTy
     }
 }
 
-} // namespace
+}

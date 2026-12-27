@@ -85,17 +85,6 @@
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
   <Target Name="CopyAsanRuntime" AfterTargets="Build">
-    <!--
-      ASan links against clang_rt.asan_dynamic and the loader needs the DLL
-      beside the binary; without it the exe fails to start at all, exiting
-      0xC0000135 before main runs.
-
-      This project had no such target and only ever worked by accident: a
-      solution build puts every binary in one directory, so the sandbox
-      projects deposited the DLL where this exe happened to be. A
-      per-project build, which is what tools\Invoke-BlorgChecks.ps1 does,
-      produces a project-local copy with no DLL beside it.
-    -->
     <ItemGroup>
       <AsanRuntime Include="$(VCToolsInstallDir)bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll" />
     </ItemGroup>

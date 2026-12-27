@@ -1,14 +1,3 @@
-//
-// Negative controls for the kernel model itself, plus the multithreaded
-// synchronisation tests that need real threads.
-//
-// A model that enforces nothing passes everything. These tests commit
-// each violation deliberately and assert the model reports it -- so a
-// green run of the Socket suite means the rules were checked, not that
-// the checker was asleep. Without this file the rest of the sandbox is
-// unfalsifiable.
-//
-
 #include <gtest/gtest.h>
 
 extern "C" {
@@ -34,15 +23,6 @@ protected:
     }
 };
 
-///////////////////////////////////////////////////////////////////////////
-// IRQL enforcement
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Paged pool cannot be touched above APC_LEVEL. This is the mistake that
-// produces an IRQL_NOT_LESS_OR_EQUAL bugcheck far from its cause, so the
-// model has to catch it at the allocation.
-//
 TEST_F(KernelModelTest, PagedAllocationAtDispatchIsRejected)
 {
     KmSetIrql(DISPATCH_LEVEL);
@@ -60,11 +40,6 @@ TEST_F(KernelModelTest, PagedAllocationAtDispatchIsRejected)
     }
 }
 
-//
-// Non-paged pool at DISPATCH is legal and must NOT be flagged -- a model
-// that cried wolf here would make the driver's whole completion path
-// untestable.
-//
 TEST_F(KernelModelTest, NonPagedAllocationAtDispatchIsAllowed)
 {
     KmSetIrql(DISPATCH_LEVEL);
@@ -78,11 +53,6 @@ TEST_F(KernelModelTest, NonPagedAllocationAtDispatchIsAllowed)
     KmAssertQuiescent("NonPagedAllocationAtDispatchIsAllowed");
 }
 
-//
-// KeWaitForSingleObject is PASSIVE-only. Blocking at DISPATCH is a
-// deadlock of the whole processor, which is exactly the sort of thing a
-// drain path could acquire by accident.
-//
 TEST_F(KernelModelTest, BlockingAtDispatchIsRejected)
 {
     KEVENT event;
@@ -98,14 +68,6 @@ TEST_F(KernelModelTest, BlockingAtDispatchIsRejected)
     KmSetIrql(PASSIVE_LEVEL);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Lock rules
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Taking a spin lock you already hold is an unconditional self-deadlock
-// in the kernel; there is no recursive acquisition.
-//
 TEST_F(KernelModelTest, RecursiveSpinLockAcquisitionIsRejected)
 {
     KM_LOCK lock;
@@ -121,12 +83,6 @@ TEST_F(KernelModelTest, RecursiveSpinLockAcquisitionIsRejected)
     KmReleaseLock(&lock, irql);
 }
 
-//
-// The one that finds real bugs. Two locks taken in both orders by
-// different paths is a latent AB/BA deadlock; it may never actually
-// deadlock in testing, so detecting the *inversion* rather than waiting
-// for the hang is the only practical way to find it.
-//
 TEST_F(KernelModelTest, LockOrderInversionIsDetected)
 {
     KM_LOCK a;
@@ -135,13 +91,11 @@ TEST_F(KernelModelTest, LockOrderInversionIsDetected)
     KmInitializeLock(&a, "lock-A");
     KmInitializeLock(&b, "lock-B");
 
-    // Establish A -> B as the order.
     unsigned char irqlA = KmAcquireLock(&a);
     unsigned char irqlB = KmAcquireLock(&b);
     KmReleaseLock(&b, irqlB);
     KmReleaseLock(&a, irqlA);
 
-    // Now take them B -> A. Same two locks, opposite order.
     irqlB = KmAcquireLock(&b);
 
     KmExpectViolation(KmViolationLockOrder);
@@ -154,10 +108,6 @@ TEST_F(KernelModelTest, LockOrderInversionIsDetected)
     KmReleaseLock(&b, irqlB);
 }
 
-//
-// A consistent order across many acquisitions must stay silent, or the
-// detector is useless in a driver that legitimately nests locks.
-//
 TEST_F(KernelModelTest, ConsistentLockOrderIsNotFlagged)
 {
     KM_LOCK a;
@@ -182,11 +132,6 @@ TEST_F(KernelModelTest, ConsistentLockOrderIsNotFlagged)
     SUCCEED();
 }
 
-//
-// Releasing out of acquisition order must drop the lock released, not the
-// one on top. Holding B after releasing A, taking C records B -> C, and
-// taking them C -> B afterwards is an inversion the model has to see.
-//
 TEST_F(KernelModelTest, OutOfOrderReleaseKeepsTheStillHeldLock)
 {
     EX_PUSH_LOCK a = {};
@@ -219,12 +164,6 @@ TEST_F(KernelModelTest, OutOfOrderReleaseKeepsTheStillHeldLock)
     EXPECT_EQ(0, KmLocksHeld());
 }
 
-//
-// A recycled id is a new lock. It must not inherit the edges of the lock
-// that held the id before it, or the model reports inversions between
-// locks that never coexisted (an unexpected violation aborts the run) --
-// and edges recorded after the reuse must still catch a real inversion.
-//
 TEST_F(KernelModelTest, RecycledLockIdStartsWithNoOrderEdges)
 {
     KmSetLockIdRecycling(1);
@@ -263,11 +202,6 @@ TEST_F(KernelModelTest, RecycledLockIdStartsWithNoOrderEdges)
     KmSetLockIdRecycling(0);
 }
 
-//
-// The same, for an id with more partners than its edge list holds. That
-// id falls back to clearing its whole row and column, and must still
-// leave nothing behind on either side.
-//
 TEST_F(KernelModelTest, RecycledLockIdWithManyPartnersStartsWithNoOrderEdges)
 {
     KmSetLockIdRecycling(1);
@@ -316,12 +250,6 @@ TEST_F(KernelModelTest, RecycledLockIdWithManyPartnersStartsWithNoOrderEdges)
     KmSetLockIdRecycling(0);
 }
 
-//
-// Re-initialising a lock keeps its id even with recycling off, and drops
-// the edges the id had. A fixture that re-initialises the path cache's 512
-// bucket locks per test otherwise mints 512 ids a test once an exploration
-// has switched recycling off, and runs the model out of ids in three.
-//
 TEST_F(KernelModelTest, ReinitialisingALockKeepsItsIdWithRecyclingOff)
 {
     KmSetLockIdRecycling(0);
@@ -367,12 +295,6 @@ TEST_F(KernelModelTest, ReinitialisingALockKeepsItsIdWithRecyclingOff)
     ExDeleteResourceLite(&resource);
 }
 
-//
-// Holding a spin lock raises to DISPATCH and releasing restores. The
-// driver's IRQL reasoning depends on this, and so does the paged-pool
-// check above -- if the raise did not happen, an allocation under a lock
-// would look legal.
-//
 TEST_F(KernelModelTest, SpinLockRaisesAndRestoresIrql)
 {
     KM_LOCK lock;
@@ -389,16 +311,11 @@ TEST_F(KernelModelTest, SpinLockRaisesAndRestoresIrql)
     EXPECT_EQ(PASSIVE_LEVEL, KmGetIrql()) << "IRQL was not restored on release";
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Pool rules
-///////////////////////////////////////////////////////////////////////////
-
 TEST_F(KernelModelTest, PoolOverrunIsDetected)
 {
     unsigned char* block = (unsigned char*)ExAllocatePoolUninitialized(NonPagedPoolNx, 16, 'tseT');
     ASSERT_NE(nullptr, block);
 
-    // One byte past the end -- the classic off-by-one.
     block[16] = 0x41;
 
     KmExpectViolation(KmViolationPool);
@@ -433,10 +350,6 @@ TEST_F(KernelModelTest, LeakIsDetected)
     ExFreePool(block);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// DPC and timer rules
-///////////////////////////////////////////////////////////////////////////
-
 namespace
 {
     int DpcRunCount = 0;
@@ -451,11 +364,6 @@ namespace
     }
 }
 
-//
-// The kernel queues a given DPC object at most once. Drivers rely on that
-// for dedup, so a model that queued twice would hide a real double-run
-// bug.
-//
 TEST_F(KernelModelTest, DpcQueuesAtMostOnce)
 {
     DpcRunCount = 0;
@@ -487,11 +395,6 @@ TEST_F(KernelModelTest, DpcRunsAtDispatchLevel)
     EXPECT_EQ(PASSIVE_LEVEL, KmGetIrql()) << "IRQL was not restored after the DPC";
 }
 
-//
-// The virtual clock is what makes a 30-second watchdog testable at all,
-// so its boundary behaviour has to be exact: a timer due at T fires when
-// the clock reaches T, not before.
-//
 TEST_F(KernelModelTest, TimerFiresExactlyAtItsDueTime)
 {
     DpcRunCount = 0;
@@ -502,7 +405,6 @@ TEST_F(KernelModelTest, TimerFiresExactlyAtItsDueTime)
     KmInitializeDpc(&dpc, CountingDpc, nullptr);
     KmInitializeTimer(&timer);
 
-    // Negative is relative, in 100ns units: 1000ms.
     KmSetTimer(&timer, -1000LL * 10000LL, &dpc);
 
     EXPECT_EQ(0, KmAdvanceTime(999));
@@ -528,14 +430,8 @@ TEST_F(KernelModelTest, CancelledTimerNeverFires)
     EXPECT_EQ(0, KmAdvanceTime(10000));
     EXPECT_EQ(0, DpcRunCount);
 
-    // Cancelling again reports it was not armed, which is how the
-    // driver's refcount protocol decides who owns the free.
     EXPECT_FALSE(KmCancelTimer(&timer));
 }
-
-///////////////////////////////////////////////////////////////////////////
-// Concurrency against the real connection pool
-///////////////////////////////////////////////////////////////////////////
 
 namespace
 {
@@ -556,12 +452,6 @@ namespace
         *out = NT_SUCCESS(Status) ? Socket : nullptr;
     }
 
-    //
-    // Hammers acquire/release from several threads at once. The pool is a
-    // spinlock-guarded list, so this is where a missing lock, a wrong
-    // release, or an inconsistent order would show up -- and the model is
-    // watching all three while it runs.
-    //
     void PoolStressThread(void* Parameter)
     {
         PoolStressContext* context = (PoolStressContext*)Parameter;
@@ -593,13 +483,6 @@ namespace
     }
 }
 
-//
-// The pool under real contention. What is being checked is not throughput
-// but that nothing in the model fires: no lock-order inversion, no
-// recursive acquisition, no release by the wrong thread, no pool
-// corruption, and -- via the final drain -- no socket lost or
-// double-counted.
-//
 TEST_F(KernelModelTest, ConnectionPoolSurvivesConcurrentAcquireRelease)
 {
     ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
@@ -636,12 +519,6 @@ TEST_F(KernelModelTest, ConnectionPoolSurvivesConcurrentAcquireRelease)
     KmAssertQuiescent("ConnectionPoolSurvivesConcurrentAcquireRelease");
 }
 
-//
-// Concurrent watchdog arm/disarm. Every thread issues an operation that
-// completes normally, so every watchdog must be disarmed by its own
-// completion -- with the timer list being mutated from several threads at
-// once. A shared or mis-scoped timer shows up as a stray fire afterwards.
-//
 TEST_F(KernelModelTest, ConcurrentWatchdogArmAndDisarmIsClean)
 {
     ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
@@ -707,14 +584,10 @@ TEST_F(KernelModelTest, ConcurrentWatchdogArmAndDisarmIsClean)
 
     EXPECT_EQ(kThreads * 100, completions);
 
-    //
-    // Every watchdog should have been disarmed by its completion. Any
-    // timer still armed fires here, on a context that is long gone.
-    //
     EXPECT_EQ(0, KmAdvanceTime(120000)) << "a watchdog outlived its operation";
 
     BlorgCleanupWskClient();
     KmAssertQuiescent("ConcurrentWatchdogArmAndDisarmIsClean");
 }
 
-} // namespace
+}

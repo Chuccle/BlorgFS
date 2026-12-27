@@ -1,35 +1,4 @@
-﻿//
-// BlorgFS performance harness.
-//
-// Runs a defined workload against the mounted volume, then reports what
-// the driver's own counters say happened underneath it (Statistics.h).
-// The point is to replace "playback stutters" and "that felt faster" with
-// numbers that identify *which* stage is the bottleneck -- a workload
-// timer alone cannot tell a slow backend from a read path that never
-// reached it, and those two want opposite fixes.
-//
-// Two surfaces are read:
-//  - The standard FSCTL_FILESYSTEM_GET_STATISTICS_EX on the volume
-//    handle, which is also what `fsutil fsinfo statistics B:` reads.
-//  - IOCTL_BLORGFS_QUERY_STATISTICS on \\.\BlorgFS, for the counters no
-//    standard type has a field for.
-//
-// Elevation: the query IOCTL is FILE_READ_ACCESS and works unelevated,
-// but the reset is FILE_WRITE_ACCESS, so every workload subcommand (which
-// resets to open a measurement window) needs an admin prompt. `stats` and
-// `fsstats` alone do not.
-//
-// Machine-readable output: --report <path> writes every metric as flat
-// key=value lines alongside the human-readable dump. Deliberately not
-// JSON -- the consumer is Compare-BlorgMetrics.ps1, PowerShell parses
-// this format with a single ConvertFrom-StringData, and hand-rolling a
-// JSON reader here would add a few hundred lines of parser to a harness
-// whose whole job is to be trustworthy. It is greppable and diffable as a
-// side benefit. Comparison thresholds live in the script, not here, so
-// tuning them does not mean rebuilding.
-//
-
-#include <windows.h>
+﻿#include <windows.h>
 #include <winioctl.h>
 #include <cstdio>
 #include <cstdlib>
@@ -40,32 +9,16 @@
 
 #include "..\..\src\Statistics.h"
 
-//
-// Workload read size. Deliberately what an application issues, letting Cc
-// cluster it into whatever paging reads the driver actually sees -- pinning
-// it to any internal size would measure a path no real reader takes.
-//
 static const DWORD kWorkloadReadSize = 64 * 1024;
 
-//
-// Unbuffered reads must be sector-aligned in size, offset, and buffer
-// address. 4096 covers every sector size this volume reports.
-//
 static const DWORD kSectorAlignment = 4096;
 
 struct HandlePair
 {
-    HANDLE Control;   // \\.\BlorgFS, for the vendor IOCTLs
-    HANDLE Volume;    // \\.\<drive>:, for the standard statistics FSCTLs
+    HANDLE Control;
+    HANDLE Volume;
 };
 
-//
-// Percentile readout derived from the base-2 microsecond histogram. The
-// bucket boundaries are all the resolution there is, so a percentile is
-// reported as the upper bound of the bucket it falls in -- stating a
-// precise-looking interpolated microsecond figure would imply precision
-// the histogram does not carry.
-//
 struct LatencyPercentiles
 {
     unsigned long long P50UpperUs;
@@ -80,15 +33,6 @@ static void PrintLastError(const char* what)
     printf("  [FAIL] %s: error %lu\n", what, error);
 }
 
-//
-// Opens whichever handles the command actually needs, and only those. The
-// two are independent: the driver's own counters live on the control
-// device and are readable whenever the driver is loaded, mounted volume
-// or not, while the standard statistics FSCTL is a property of the
-// volume. Requiring both for every command would make `stats` fail on an
-// unmounted volume for no reason, which is exactly when the counters are
-// worth looking at.
-//
 static bool OpenHandles(const wchar_t* driveLetter, bool needControl, bool needWrite, bool needVolume, HandlePair* out)
 {
     out->Control = nullptr;
@@ -165,12 +109,6 @@ static void CloseHandles(HandlePair* handles)
     }
 }
 
-//
-// The driver validates Version and SizeOfStruct on the way in, so they
-// are stamped by the caller rather than returned -- a harness built
-// against a different revision of the counter block is rejected instead
-// of silently reading the wrong fields out of the tail.
-//
 static bool QueryDriverStatistics(HANDLE control, BLORGFS_STATISTICS_RESPONSE* out)
 {
     if (!control)
@@ -232,11 +170,6 @@ static bool ResetDriverStatistics(HANDLE control)
     return true;
 }
 
-//
-// Walks the histogram to the first bucket whose cumulative count crosses
-// each target fraction. Bucket i's upper bound is 2^i microseconds, and
-// bucket 0 means "under 1 us".
-//
 static LatencyPercentiles ComputePercentiles(const ULONG64* buckets)
 {
     LatencyPercentiles result = {};
@@ -287,28 +220,6 @@ static double SafeRatio(unsigned long long numerator, unsigned long long denomin
     return (0 == denominator) ? 0.0 : (100.0 * static_cast<double>(numerator) / static_cast<double>(denominator));
 }
 
-//
-// Renders the histogram as one line per non-empty bucket, so the shape --
-// which is the whole reason for keeping a distribution -- is visible
-// without post-processing. A bimodal distribution -- a fast mode from
-// requests the backend served warm and a slow mode from cold ones -- is
-// invisible in any single summary number.
-//
-// The individual fetches that ran long, newest last.
-//
-// The histogram above says how many fetches were slow; it cannot say why
-// any one of them was, because a sum and a max cannot distinguish a fetch
-// that was slow in every phase from one that stalled in a single phase.
-// That is the open question about this driver's tail: contention between
-// concurrent fetches explains the spread up to roughly four times the base
-// latency and does not explain the far tail, where usermode driving the
-// same server over matched runs caps at ~100 ms and the driver reaches
-// ~900 ms.
-//
-// So read these by comparing "active" against "body". Several fetches in
-// flight with a long body is the link being shared and is expected. One
-// fetch in flight with a long body is the thing we are looking for.
-//
 static void PrintSlowFetches(const BLORGFS_STATISTICS_RESPONSE& stats)
 {
     if (0 == stats.SlowFetchesSeen)
@@ -334,11 +245,6 @@ static void PrintSlowFetches(const BLORGFS_STATISTICS_RESPONSE& stats)
     printf("      %6s %9s %8s %8s %8s %8s %9s %6s %5s\n",
         "seq", "total us", "acquire", "send", "wait", "ttfb", "body us", "KB", "activ");
 
-    //
-    // Ascending by sequence, so the ring reads in completion order however
-    // it happens to have wrapped. A zeroed slot is one the driver dropped
-    // as torn, or one never filled; either way it has nothing to say.
-    //
     for (unsigned long long want = (stats.SlowFetchesSeen > kept)
              ? (stats.SlowFetchesSeen - kept + 1) : 1;
          want <= stats.SlowFetchesSeen;
@@ -362,7 +268,6 @@ static void PrintSlowFetches(const BLORGFS_STATISTICS_RESPONSE& stats)
     }
 }
 
-//
 static void PrintLatencyHistogram(const ULONG64* buckets)
 {
     unsigned long long peak = 0;
@@ -415,11 +320,6 @@ static void PrintLatencyHistogram(const ULONG64* buckets)
     }
 }
 
-//
-// The interpretation layer, and the reason this harness exists rather
-// than a raw counter dump: each block pairs a raw count with the ratio
-// that makes it actionable, so the output says which stage to look at.
-//
 static void PrintDriverStatistics(const BLORGFS_STATISTICS_RESPONSE& stats)
 {
     const BLORGFS_STATISTICS& t = stats.Totals;
@@ -433,10 +333,6 @@ static void PrintDriverStatistics(const BLORGFS_STATISTICS_RESPONSE& stats)
 
     printf("\n=== driver counters (window %.3f s, %lu processors) ===\n", windowSeconds, stats.ProcessorCount);
 
-    //
-    // Said before any number, not after, because a reader who has already
-    // read the throughput figure has already been misled.
-    //
     if (stats.Flags & BLORGFS_STATS_FLAG_CHECKED_BUILD)
     {
         printf("\n  *** CHECKED (Debug) DRIVER -- these are not performance numbers ***\n");
@@ -447,12 +343,6 @@ static void PrintDriverStatistics(const BLORGFS_STATISTICS_RESPONSE& stats)
     printf("    cached                %12llu\n", t.ReadsCached);
     printf("    paging (inline)       %12llu\n", t.ReadsPagingInline);
     printf("    posted to FSP         %12llu\n", t.ReadsPosted);
-    //
-    // Clamped, for the reason BlorgStatisticsFetchesActive clamps: the merge
-    // walks processors in order, so a post counted on one and its dispatch
-    // counted on another read later makes dispatches exceed posts globally.
-    // Unsigned subtraction would print that as 2^64.
-    //
     const unsigned long long queued =
         (t.FspPosts > t.FspDispatches) ? (t.FspPosts - t.FspDispatches) : 0;
 
@@ -484,17 +374,6 @@ static void PrintDriverStatistics(const BLORGFS_STATISTICS_RESPONSE& stats)
     printf("    user bytes            %12llu\n", t.UserFileReadBytes);
     printf("    non-cached bytes      %12llu\n", t.NonCachedReadBytes);
 
-
-    //
-    // What the application waited, as opposed to what the driver did.
-    //
-    // This is the only latency here a user can feel. Every figure in the
-    // chunk-fetch block below is behind the cache manager, which exists to
-    // hide exactly those numbers and demonstrably does: at playback rate
-    // the driver issued 67 ms fetches while the reader saw 0.11 ms. Read
-    // this section first, and treat the fetch block as the explanation for
-    // whatever this one shows rather than as a symptom in its own right.
-    //
     if (t.UserReadSamples > 0)
     {
         printf("\n  application-visible read latency (non-paging reads only)\n");
@@ -511,10 +390,6 @@ static void PrintDriverStatistics(const BLORGFS_STATISTICS_RESPONSE& stats)
                 u.P50UpperUs, u.P90UpperUs, u.P99UpperUs);
         }
 
-        //
-        // A read that took longer than a frame interval is a read a viewer
-        // could have seen. At 24 fps a frame is 41667 us.
-        //
         unsigned long long overFrame = 0;
 
         for (int i = 0; i < BLORGFS_STATISTICS_LATENCY_BUCKETS; ++i)
@@ -668,11 +543,6 @@ static void PrintDriverStatistics(const BLORGFS_STATISTICS_RESPONSE& stats)
     }
 }
 
-//
-// Reads the standard statistics FSCTL. Sized by probing: these FSCTLs
-// return one entry per processor, so the buffer is grown until the call
-// stops reporting overflow rather than assuming a processor count.
-//
 static bool PrintFilesystemStatistics(HANDLE volume)
 {
     std::vector<unsigned char> buffer(64 * 1024);
@@ -760,22 +630,12 @@ static bool PrintFilesystemStatistics(HANDLE volume)
     return true;
 }
 
-//
-// One file the stream workload could run against. The size rides along
-// because the find walk already paid for it and the largest-first ordering
-// in CollectStreamFiles needs it; querying each path again afterwards
-// would spend a metadata round trip relearning what was just in hand.
-//
 struct StreamFileCandidate
 {
     std::wstring Path;
     unsigned long long Bytes;
 };
 
-//
-// Distinct files for the stream workload. Recursive, because the media
-// layout that motivates this puts one file per directory.
-//
 static void CollectStreamFilesInto(
     const std::wstring& directory,
     unsigned long long minimumBytes,
@@ -832,11 +692,6 @@ static bool CollectStreamFiles(
     unsigned long streamCount,
     std::vector<std::wstring>* files)
 {
-    //
-    // Big enough that a stream spends the run reading rather than opening,
-    // and comfortably past Cc's read-ahead window so the read reaches steady
-    // state instead of measuring its spin-up.
-    //
     const unsigned long long minimumBytes = 64ull * 1024 * 1024;
 
     std::vector<StreamFileCandidate> candidates;
@@ -849,13 +704,6 @@ static bool CollectStreamFiles(
         CollectStreamFilesInto(directory, 8ull * 1024 * 1024, &candidates);
     }
 
-    //
-    // Largest-first, so the first streamCount files never include one that
-    // hits EOF partway through the window: a stream that ends early shrinks
-    // its own share of the aggregate and drags the fairness ratio around as
-    // a side effect of directory enumeration order rather than of the
-    // driver.
-    //
     std::sort(candidates.begin(), candidates.end(), StreamFileIsLarger);
 
     files->clear();
@@ -867,57 +715,12 @@ static bool CollectStreamFiles(
 
     return !files->empty();
 }
-//
-// Concurrent-stream workload: the shape this driver actually has to survive.
-//
-// Every other workload here drives one file. That measures the pipeline but
-// says nothing about what happens when several readers want it at once,
-// which is the normal case -- a video and its subtitle track, a game
-// streaming assets while its own data file is open, a library browse
-// overlapping playback. Aggregate throughput alone is not the answer
-// either: a stream that stalls for a second has failed even if the total
-// looks healthy, so this records per-read latency and reports the tail.
-//
-// Each stream gets its own file and its own thread, reads buffered and
-// sequentially (the playback shape, and the only one Cc reads ahead for --
-// see BlorgVolumeRead), and runs until the deadline or EOF.
-// Latency is per ReadFile of kWorkloadReadSize, which is the stall a player
-// actually feels.
-//
-// Fairness is reported as the spread between the slowest and fastest
-// stream. Equal aggregate throughput split unequally is a different system
-// from one that shares, and only the second one plays video without
-// stuttering.
-//
-//
-// A consumer's schedule, and what it missed.
-//
-// Reading flat out and reading to a deadline are different workloads, and
-// the difference is not a detail of the reader: a reader going flat out sits
-// permanently at the read-ahead frontier, taking each granule the instant Cc
-// produces it, while one on a schedule spends nearly all of its time asking
-// for nothing. Only the second can miss a deadline, and only the second is
-// what a player does.
-//
-// Block n is due at `start + (n+1) * interval` and the schedule is absolute,
-// so a consumer that falls behind accumulates lateness rather than quietly
-// dropping to whatever the link will give it. That is the point: a player
-// that cannot keep up stutters, it does not renegotiate its bitrate.
-//
-// Shared by play, demux and streams so that "paced" means one thing across
-// all three, and so a workload gains a deadline by holding one of these
-// rather than by growing its own copy of the arithmetic.
-//
 struct Pacer
 {
     HANDLE Timer;
     LARGE_INTEGER Frequency;
     LARGE_INTEGER Start;
 
-    //
-    // Seconds between block due times. Zero means unpaced, in which case
-    // every call below is a no-op and the workload reads flat out.
-    //
     double Interval;
 
     unsigned long long Blocks;
@@ -926,21 +729,6 @@ struct Pacer
     double LatenessSum;
 };
 
-//
-// A high-resolution timer where the platform has one, because the default
-// timer granularity is ~15.6 ms against frame intervals of 15-42 ms. Falling
-// back to an ordinary timer keeps the workload runnable rather than exact;
-// the reported lateness shows when that has happened.
-//
-// Phase shifts this schedule within its own interval, so that N paced
-// readers started together do not all come due at the same instant.
-//
-// Eight streams in lockstep are not eight players: they are one burst of
-// eight demands every interval, with the transport idle between. Measured
-// in phase, eight streams at 1536 KB/s each missed 7.33% of their deadlines
-// with a 500 ms worst case while asking for 12 MB/s of a link that had just
-// delivered 21.7 -- a queueing artifact of the harness, not of the driver.
-//
 static bool PacerInit(Pacer* pacer, DWORD blockSize, unsigned long kbPerSecond, double phase)
 {
     ZeroMemory(pacer, sizeof(*pacer));
@@ -995,10 +783,6 @@ static double PacerElapsed(const Pacer* pacer)
            static_cast<double>(pacer->Frequency.QuadPart);
 }
 
-//
-// When the block about to be read is due. Meaningless for an unpaced run,
-// which is why PacerComplete ignores it there.
-//
 static double PacerDue(const Pacer* pacer)
 {
     return static_cast<double>(pacer->Blocks + 1) * pacer->Interval;
@@ -1027,11 +811,6 @@ static void PacerComplete(Pacer* pacer, double due)
     ++pacer->Blocks;
 }
 
-//
-// Sleeps until the next block's slot. Returns immediately when unpaced, and
-// when the reader is already late -- a consumer behind schedule does not get
-// to skip ahead, it just stops idling.
-//
 static void PacerWait(Pacer* pacer)
 {
     if (0.0 == pacer->Interval || nullptr == pacer->Timer)
@@ -1079,15 +858,6 @@ static void PacerReport(const Pacer* pacer, unsigned long kbPerSecond, DWORD blo
             : 0.0);
 }
 
-//
-// Reads a `pace=<KBps>` token from anywhere in the trailing arguments,
-// yielding 0 when there is none.
-//
-// Scanned by name rather than taken as another positional, because both
-// demux and streams already end in name-matched flags at fixed indices and
-// Measure-BlorgReadAhead.ps1 passes --report into one of those slots.
-// Inserting a positional would silently re-map what existing callers mean.
-//
 static unsigned long ParsePaceKbPerSecond(int argc, wchar_t** argv, int from)
 {
     for (int i = from; i < argc; ++i)
@@ -1117,31 +887,10 @@ static double Percentile(std::vector<double>& sorted, double fraction)
     return sorted[index];
 }
 
-//
-// Exact percentiles for one workload's reads, and for its throughput over
-// time, which a single mean cannot show.
-//
-// The driver's own histogram answers latency in power-of-two buckets, so a
-// p99 reported as "<=32768 us" means somewhere between 16 and 32 ms. That is
-// wide enough to hide the difference between two arms that differ by a fifth,
-// which is the size of most differences measured here. These are exact.
-//
-// Throughput had no distribution at all: every figure was bytes over the
-// whole run. A workload that stalls for two seconds and then races reads
-// identically to one that runs evenly, and the two are not the same thing to
-// anyone waiting. Bytes are stamped into fixed intervals and each interval's
-// rate is a sample, so a p1 says what the worst moments looked like rather
-// than what the average hid.
-//
-// p1 is reported alongside p50 and p99 because for throughput the interesting
-// tail is the LOW one, and for latency it is the high one; carrying both ends
-// on both metrics costs nothing and stops the wrong end being quoted.
-//
 struct Sampler
 {
     std::vector<double> LatenciesMs;
 
-    // Bytes accumulated in the interval currently open, and the closed ones.
     std::vector<double> IntervalMbPerSec;
     double IntervalSeconds;
     unsigned long long IntervalBytes;
@@ -1160,11 +909,6 @@ static void SamplerInit(Sampler* s, double intervalSeconds)
     s->LatenciesMs.reserve(65536);
 }
 
-//
-// Files one read and closes any intervals it completed. A read longer than
-// an interval closes several, and the empty ones are real: no bytes moved in
-// them, and that is exactly what a throughput p1 should see.
-//
 static void SamplerRecord(Sampler* s, double latencyMs, DWORD bytes, LARGE_INTEGER now)
 {
     s->LatenciesMs.push_back(latencyMs);
@@ -1212,10 +956,6 @@ static void SamplerReport(Sampler* s, const char* what)
     }
 }
 
-//
-// One timed read. Wrapping ReadFile is what lets every workload report the
-// same exact percentiles without each loop growing its own stopwatch.
-//
 static bool SamplerRead(
     Sampler* s,
     HANDLE file,
@@ -1247,10 +987,6 @@ struct StreamResult
     std::vector<double> LatenciesMs;
     bool Ok;
 
-    //
-    // The stream's own schedule, so each reader is a player in its own
-    // right rather than N readers sharing one clock. Zeroed when unpaced.
-    //
     unsigned long long Blocks;
     unsigned long long Missed;
     double WorstLateness;
@@ -1264,23 +1000,10 @@ struct StreamContext
     LARGE_INTEGER Start;
     StreamResult* Result;
 
-    //
-    // Opens the stream with FILE_FLAG_NO_BUFFERING, so every read goes to
-    // the driver instead of being served by Cc. Buffered numbers measure
-    // the filesystem; unbuffered ones measure the transport, which is what
-    // a comparison against a usermode HTTP client is actually asking about.
-    //
     bool Unbuffered;
 
-    //
-    // Bytes per second this stream reads at, or zero to read flat out.
-    //
     unsigned long PaceKbPerSecond;
 
-    //
-    // Where in the interval this stream's schedule sits, so concurrent
-    // readers are independent players rather than one synchronised burst.
-    //
     double PacePhase;
 };
 
@@ -1306,13 +1029,6 @@ static DWORD WINAPI StreamWorker(LPVOID parameter)
         return 0;
     }
 
-    //
-    // Unbuffered streams read 512 KB blocks rather than the 64 KB an
-    // application would issue. With Cc bypassed there is no read-ahead to
-    // cluster small reads, so 64 KB would leave only 64 KB per stream in
-    // flight and measure request overhead instead of transport -- and the
-    // usermode client this is compared against issues 512 KB.
-    //
     const DWORD streamReadSize = ctx->Unbuffered
         ? ((512u * 1024u + kSectorAlignment - 1) & ~(kSectorAlignment - 1))
         : kWorkloadReadSize;
@@ -1534,11 +1250,6 @@ static bool RunStreams(
     return true;
 }
 
-//
-// Sequential read of one file. Unbuffered mode is what exercises the HTTP
-// path honestly -- a buffered re-read of a file already resident in Cc
-// measures memcpy, not this filesystem.
-//
 static bool RunSequential(const wchar_t* path, bool unbuffered, unsigned long long* bytesOut, double* secondsOut)
 {
     DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN;
@@ -1613,26 +1324,6 @@ static bool RunSequential(const wchar_t* path, bool unbuffered, unsigned long lo
     return true;
 }
 
-//
-// Random reads at a fixed block size.
-//
-// Unbuffered is the default and answers "what does one backend round trip
-// cost": Cc is out of the path entirely, every read becomes exactly one
-// fetch of the requested size, and the fetch-latency distribution is the
-// raw round trip with no lookahead hiding any of it.
-//
-// Buffered is a different question and the reason the mode exists. A
-// demuxer picking at a file -- the subtitle case -- reads small and
-// scattered through an ordinary buffered handle, so Cc sits in front of it
-// and every small read drags a full read-ahead granule across the network.
-// That amplification is invisible to the unbuffered mode, which by
-// construction fetches exactly what was asked for.
-//
-// FILE_FLAG_RANDOM_ACCESS is deliberately not passed in buffered mode. It
-// is a hint to Cc to suppress read-ahead, which would switch off the very
-// behaviour being measured and report a granularity sweep as a flat line.
-// Media Foundation does not pass it either.
-//
 static bool RunRandom(
     const wchar_t* path,
     DWORD blockSize,
@@ -1737,66 +1428,6 @@ static bool RunRandom(
     return true;
 }
 
-//
-// Several sequential cursors interleaved through one buffered handle --
-// a demuxer reading a container.
-//
-// This exists because neither of the other read workloads can see what
-// read-ahead granularity costs. `seq` is one cursor walking forwards, which
-// is the case a large granule is chosen for and always wins. `rand` is
-// uniformly random, and Cc's read-ahead is pattern-triggered: with no two
-// consecutive reads adjacent, no lookahead is ever armed, so granularity
-// is not merely unhelpful there, it is inert -- measured amplification of
-// exactly 1.0 at every setting.
-//
-// The playback case is neither. A container holds a video track, an audio
-// track and a subtitle track, and the demuxer advances all of them through
-// one file object, so each cursor is locally sequential while the merged
-// request stream jumps between regions far apart. That is the pattern that
-// arms read-ahead on every cursor and then abandons most of what it fetched
-// when the next read lands in a different track -- which is where a 512 KB
-// granule turns a 4 KB subtitle read into half a megabyte over the network.
-//
-// Tracks are spread evenly across the file rather than packed, because a
-// real container interleaves at a fine grain but its tracks span the whole
-// duration; cursors a few kilobytes apart would be one sequential stream
-// wearing a disguise and would measure `seq` again.
-//
-// Stride is the parameter that decides whether this is a measurement or a
-// restatement of `seq`, and it is worth being explicit about why. A track's
-// consecutive packets are not adjacent on disk: the other tracks' packets
-// sit between them, so a cursor advances by much more than it reads. With
-// stride equal to block -- the first version of this workload -- each cursor
-// walks a contiguous run, read-ahead consumes everything it fetches, and the
-// measured amplification was 1.002 at 99.8% sequential. That is read-ahead
-// working perfectly, which is the answer for a dense track and not the
-// question. With stride well above block, each granule serves only
-// block/stride of its own fetch before the cursor jumps past the rest, which
-// is where a large granule becomes a tax and what the real trace's 70%
-// sequential share and 22x amplification look like.
-//
-// Burst is the third knob and the one that makes the other two describe a
-// real trace rather than a corner of one. A demuxer does not alternate
-// tracks every read: it pulls a whole frame -- several adjacent blocks --
-// then switches. Without that, every read lands somewhere new, the driver's
-// sequential test (which is exact adjacency) reports ~1%, and Cc never arms
-// read-ahead at all. With it, each burst is adjacent enough to arm
-// read-ahead and short enough to abandon most of the granule at the jump.
-//
-// Calibration target is the captured playback trace: 70.4% sequential and
-// 22x amplification. Bursts of B blocks give (B-1)/B sequential by
-// construction, so B=4 is 75% -- and the granule wasted is what the sweep
-// is there to measure.
-//
-// SuppressReadAhead passes FILE_FLAG_RANDOM_ACCESS, which asks Cc not to
-// read ahead on this handle. Every other mode here deliberately withholds
-// that flag, because suppressing read-ahead switches off the behaviour a
-// granularity sweep exists to measure. It is offered as an explicit mode
-// because it is the controlled way to ask whether read-ahead is what an
-// application is actually waiting on: if the tail collapses to the demand
-// latency when read-ahead is suppressed, the tail was read-ahead's, and if
-// it does not, it was never read-ahead's to begin with.
-//
 static bool RunDemux(
     const wchar_t* path,
     unsigned long tracks,
@@ -1877,19 +1508,9 @@ static bool RunDemux(
     {
         const double due = PacerDue(&pacer);
 
-        //
-        // Track switches every `burst` reads, not every read: the reads
-        // within a burst are adjacent, and the jump happens between bursts.
-        //
         const unsigned long track = (i / burst) % tracks;
         const bool lastOfBurst = ((i % burst) == (burst - 1));
 
-        //
-        // A cursor that runs off the end of its own span wraps within that
-        // span rather than walking into the next track's region, which
-        // would quietly merge two cursors into one and reduce the track
-        // count the run is labelled with.
-        //
         if (cursor[track] + stride > span * (track + 1))
         {
             cursor[track] = span * track;
@@ -1913,13 +1534,6 @@ static bool RunDemux(
             }
         }
 
-        //
-        // Inside a burst the cursor advances by exactly the block, so the
-        // next read is adjacent and the driver counts it sequential. Only
-        // the last read of a burst pays the stride, which is what skips
-        // over the other tracks' packets and abandons the rest of whatever
-        // read-ahead fetched.
-        //
         cursor[track] += lastOfBurst ? stride : blockSize;
         total += read;
 
@@ -1942,29 +1556,6 @@ static bool RunDemux(
     return true;
 }
 
-//
-// A consumer with a deadline, which is the workload this harness did not
-// have. Every other mode here reads flat out, and a reader going flat out
-// is permanently at the read-ahead frontier: it consumes each granule the
-// instant Cc produces it, so it is maximally exposed to fetch latency and
-// the "over one frame" figure reported for it is hypothetical. A player is
-// normally behind the frontier, which is the condition under which the
-// driver was seen issuing 67 ms fetches while the reader saw 0.11 ms.
-//
-// Blocks are read on a fixed schedule rather than as fast as they arrive.
-// Block n is due at start + (n+1) * blockSize / rate, and the metric is how
-// many blocks missed their due time and by how much -- a viewer's hitch,
-// measured against a deadline that exists, rather than a read that happened
-// to take longer than a frame interval on a reader with no deadline.
-//
-// Choose blockSize and rate together so the interval is a frame: 64 KB at
-// 1536 KB/s is 41.67 ms, which is 24 fps at roughly a Blu-ray bitrate.
-//
-// A player that falls behind does not skip forward to catch up, and neither
-// does this: the schedule is absolute from the start, so sustained lateness
-// accumulates and shows up as a growing miss count instead of being hidden
-// by a reader that quietly drops its rate to whatever the link can deliver.
-//
 static bool RunPlayback(
     const wchar_t* path,
     unsigned long kbPerSecond,
@@ -2070,26 +1661,6 @@ static bool RunPlayback(
     return true;
 }
 
-//
-// Two handles on ONE file, with patterns that want opposite granules.
-//
-// The read-ahead policy keeps its state on the FCB, which every handle to a
-// file shares, while Cc keeps the granularity itself in each handle's
-// PrivateCacheMap. The reasoning for that split is in Structs.h; what it
-// predicts is a hazard this workload exists to look for. One handle's
-// verdict is applied to whichever file object closed the window, so a copy
-// that grows the shared verdict and a seeking reader that shrinks it are
-// writing to one number and reading it back for different consumers.
-//
-// The greedy half is always a sequential reader going flat out -- the copy.
-// The other half is the argument: another copy (same workload, so the two
-// should agree), a bursty demuxer (opposite, and the pattern a large
-// granule punishes), or a paced player (opposite, and the one with a
-// deadline to miss).
-//
-// Each half reports its own throughput, and the driver's grow and shrink
-// counts say whether the shared verdict moved at all.
-//
 enum class CompeteMode
 {
     Sequential,
@@ -2105,10 +1676,8 @@ struct CompeteContext
     LARGE_INTEGER Start;
     CompeteMode Mode;
 
-    // Which half of the file this handle owns, so the two do not share data.
     long long Half;
 
-    // Bytes this half actually consumed, and what it missed if it was paced.
     unsigned long long Bytes;
     unsigned long long Blocks;
     unsigned long long Missed;
@@ -2159,12 +1728,6 @@ static DWORD WINAPI CompeteWorker(LPVOID parameter)
         return 0;
     }
 
-    //
-    // Each handle owns half the file, so neither is reading what the other
-    // just pulled into the cache. Sharing a range made both halves run at
-    // thousands of MB/s and never touched the fetch path, which is where the
-    // shared-FCB hazard this workload exists for actually lives.
-    //
     const long long half = (fileSize.QuadPart - static_cast<long long>(block) - 1) / 2;
     const long long base = ctx->Half * half;
     const long long span = half;
@@ -2340,24 +1903,6 @@ static bool RunCompete(
     return true;
 }
 
-//
-// A reader that changes its mind: sequential, then seeking, on one handle.
-//
-// Every other workload here holds one pattern for its whole run, so nothing
-// measured what the adaptive policy costs while it is catching up. That is
-// the interesting moment: a granule grown for a file copy is exactly wrong
-// for the seek that follows it, and the policy only unwinds on evidence --
-// two agreeing windows per halving, and a window is two granules wide, so
-// the bytes it takes to come back down scale with how far it went up.
-//
-// The phases are counted separately against the driver's own counters,
-// snapshotted between them, because the question is not the wall clock of
-// either half but what the seeking half fetched against what it consumed
-// while the granule was still large.
-//
-// Offsets come from a fixed linear congruential sequence rather than rand(),
-// so the same run is comparable across arms.
-//
 static bool RunMixed(
     const wchar_t* path,
     unsigned long sequentialMb,
@@ -2539,12 +2084,6 @@ static bool RunMixed(
     return true;
 }
 
-//
-// Metadata storm: enumerate a directory and open/close every entry,
-// repeated. This is the workload the path cache and the listing cache
-// exist for, so the number that matters in the report is the path cache
-// hit rate and the dir-listing request count, not the wall clock.
-//
 static bool RunMetadata(
     const wchar_t* directory,
     unsigned long passes,
@@ -2628,12 +2167,6 @@ static void PrintThroughput(const char* label, unsigned long long bytes, double 
     printf("    throughput            %12.2f MB/s\n", (seconds > 0.0) ? (megabytes / seconds) : 0.0);
 }
 
-//
-// Writes the flat key=value report. Every counter goes out raw, plus the
-// derived ratios, because a baseline is only useful if the thing that
-// regressed is actually in it -- recomputing a ratio from two raw
-// counters is easy, but a counter that was never recorded is gone.
-//
 static bool WriteReport(
     const wchar_t* path,
     const char* workload,
@@ -2683,18 +2216,6 @@ static bool WriteReport(
     fprintf(f, "UserFileReads=%llu\n", t.UserFileReads);
     fprintf(f, "UserFileReadBytes=%llu\n", t.UserFileReadBytes);
 
-    //
-    // What the application waited, in the machine-readable form. The human
-    // table has carried these since they were added and the report did not,
-    // so any sweep driven off this file compared throughput and inferred
-    // the viewer's experience from it -- the exact substitution the
-    // application-visible measurement exists to stop.
-    //
-    // UserReadsOverFrame counts reads longer than a 24 fps frame interval
-    // (41667 us), by the same bucket walk the table prints, because the
-    // number that decides whether playback stutters is not the mean but
-    // how many reads a viewer could have seen.
-    //
     const LatencyPercentiles u = ComputePercentiles(t.UserReadLatencyBuckets);
 
     unsigned long long overFrame = 0;
@@ -2725,7 +2246,6 @@ static bool WriteReport(
     fprintf(f, "NonCachedReads=%llu\n", t.NonCachedReads);
     fprintf(f, "NonCachedReadBytes=%llu\n", t.NonCachedReadBytes);
 
-
     fprintf(f, "FetchesIssued=%llu\n", t.FetchesIssued);
     fprintf(f, "FetchesCompleted=%llu\n", t.FetchesCompleted);
     fprintf(f, "FetchesFailed=%llu\n", t.FetchesFailed);
@@ -2739,13 +2259,6 @@ static bool WriteReport(
     fprintf(f, "FetchLatencySamples=%llu\n", p.Samples);
     fprintf(f, "FetchesActive=%lld\n", stats.FetchesActive);
 
-    //
-    // The per-phase split, in the machine-readable form. The human table has
-    // printed these since they were added and the report did not, so every
-    // comparison driven off this file could see that a fetch was slow and
-    // not where the time went -- which is the difference between tuning the
-    // granule and finding out that most of a small fetch is fixed overhead.
-    //
     fprintf(f, "FetchPhaseSamples=%llu\n", t.FetchSplitSamples);
     fprintf(f, "FetchAcquireMeanUs=%llu\n",
         (t.FetchSplitSamples > 0) ? (t.FetchAcquireSumUs / t.FetchSplitSamples) : 0ull);
@@ -2887,19 +2400,6 @@ static void PrintUsage(void)
     printf("Default drive is B:.\n");
 }
 
-//
-// A workload command is always reset -> run -> report, because a counter
-// window that spans unrelated activity cannot be attributed to the
-// workload, and attribution is the entire point.
-//
-//
-// Lifts --report <path> out of the argument vector and returns the
-// remaining arguments, so the positional parsing below can stay index
-// based. Removing the flag rather than requiring it last matters: the
-// workload commands read argv[3] and argv[4] by position, and a stray
-// flag shifting those by one would yield a plausible-looking measurement
-// of the wrong thing rather than an error.
-//
 static const wchar_t* ExtractReportPath(std::vector<wchar_t*>* args)
 {
     const wchar_t* reportPath = nullptr;
@@ -2964,12 +2464,6 @@ static int RunWorkloadCommand(int argc, wchar_t** argv, const wchar_t* drive, co
             return 1;
         }
 
-        //
-        // _wtoi yields 0 for anything unparsable, and a zero block size or
-        // count would otherwise run a "workload" that reads nothing and
-        // reports a confident 0.00 MB/s -- a plausible-looking measurement
-        // of a typo.
-        //
         const int parsedBlockKb = _wtoi(argv[3]);
         const int parsedCount = _wtoi(argv[4]);
 
@@ -3166,11 +2660,6 @@ static int RunWorkloadCommand(int argc, wchar_t** argv, const wchar_t* drive, co
             return 1;
         }
 
-        //
-        // _wtof yields 0.0 for unparsable text, and a zero deadline ends
-        // the loop before the first read: a valid-looking report carrying
-        // ThroughputMBs=0 would be written and exit 0.
-        //
         if (!(runSeconds > 0.0))
         {
             fprintf(stderr, "  [FAIL] duration must be a positive number of seconds (got '%ws')\n", argc > 4 ? argv[4] : L"");
@@ -3237,13 +2726,6 @@ static int RunWorkloadCommand(int argc, wchar_t** argv, const wchar_t* drive, co
     {
         PrintDriverStatistics(stats);
 
-        //
-        // Amplification against what the WORKLOAD consumed, not against the
-        // driver's UserFileReadBytes. That counter sees only reads that reach
-        // it as an IRP, and buffered reads of a cached file are served by fast
-        // I/O and never become one -- it reads 64 KB whatever the workload did,
-        // which made a first attempt at this report 6909x.
-        //
         printf("    amplification         %12.2fx  (%llu fetched / %llu consumed)\n",
             (bytes > 0)
                 ? (static_cast<double>(stats.Totals.NonCachedReadBytes) / static_cast<double>(bytes))
@@ -3262,13 +2744,6 @@ static int RunWorkloadCommand(int argc, wchar_t** argv, const wchar_t* drive, co
 
     CloseHandles(&handles);
 
-    //
-    // Exit nonzero when the counters could not be read or the report could
-    // not be written, even though the workload itself ran. The gate checks
-    // this exit code AND the presence of a fresh report; a silent success
-    // here is precisely what lets the previous session's report pose as
-    // this run's.
-    //
     return reported ? 0 : 1;
 }
 

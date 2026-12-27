@@ -1,17 +1,4 @@
-﻿//
-// Tests for ChangeFeed.c: what one poll's answer does to the path and
-// listing caches, and what it reports to directory-change notification.
-// BlorgChangeFeedReceive is driven directly with hand-built batches, and
-// BlorgChangeFeedPoll, the feed thread's loop body, against a scripted
-// server; the sandbox's PsCreateSystemThread runs nothing. What a batch
-// looks like on the wire is ClientTest.cpp's concern.
-//
-// These live beside PathCacheTest.cpp, in the binary whose global test
-// environment initialises the path cache, because every verdict here is a
-// cache lookup.
-//
-
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
@@ -59,11 +46,6 @@ protected:
         StructsModelDestroyVolume(Volume);
     }
 
-    //
-    // One allocation holding the batch, its entries and their paths, as
-    // HttpDeserializeChangeBatch builds it, so BlorgChangeFeedReceive frees
-    // it with BlorgFreeChangeBatch exactly as it frees a real one.
-    //
     static PCHANGE_BATCH MakeBatch(ULONG64 Epoch, ULONG64 Generation, BOOLEAN Reset,
         const std::vector<std::pair<std::wstring, CHANGE_KIND>>& Changes = {})
     {
@@ -106,10 +88,6 @@ protected:
         return batch;
     }
 
-    //
-    // The first answer a fresh follower gets is a reset; this is what brings
-    // the feed live before a test applies anything precise.
-    //
     static void GoLive(ULONG64 Generation = 1)
     {
         BlorgChangeFeedReceive(STATUS_SUCCESS, MakeBatch(kEpoch, Generation, TRUE));
@@ -176,21 +154,11 @@ protected:
     BOOLEAN SavedSwitch = FALSE;
 };
 
-//
-// The follower is started from a mount, in whatever process triggered it,
-// and waited for from System at unload, so its handle must not live in the
-// mounting process's table.
-//
 TEST_F(ChangeFeedTest, TheFollowerIsStartedWithAKernelHandle)
 {
     EXPECT_NE(0u, ShimSystemThreadAttributes & OBJ_KERNEL_HANDLE);
 }
 
-//
-// The first reset brings the feed live, and only after dropping what was
-// cached before it: nothing read then is covered by the feed, so the long
-// lifetime must not apply to it (BlorgPathCacheFollowFeed).
-//
 TEST_F(ChangeFeedTest, FirstResetBringsTheFeedLiveFromAnEmptyCache)
 {
     Exists(L"\\cf\\reset\\before.bin");
@@ -206,11 +174,6 @@ TEST_F(ChangeFeedTest, FirstResetBringsTheFeedLiveFromAnEmptyCache)
         << "an entry read after the feed came up is trusted past the short TTL";
 }
 
-//
-// A modification drops the path and the parent listing that quotes its
-// size, and nothing else: its siblings did not change, and dropping them
-// would cost a request each for nothing.
-//
 TEST_F(ChangeFeedTest, ModifiedDropsThePathAndItsParentListingOnly)
 {
     GoLive();
@@ -227,11 +190,6 @@ TEST_F(ChangeFeedTest, ModifiedDropsThePathAndItsParentListingOnly)
     EXPECT_EQ(1, global.ChangeFeedLive);
 }
 
-//
-// A created directory may replace a cached "not found" for anything beneath
-// it, not only for itself -- an open of a file inside it would otherwise be
-// refused from the cache until expiry, minutes with the feed live.
-//
 TEST_F(ChangeFeedTest, CreatedDropsCachedNotFoundsBeneathIt)
 {
     GoLive();
@@ -247,9 +205,6 @@ TEST_F(ChangeFeedTest, CreatedDropsCachedNotFoundsBeneathIt)
     EXPECT_FALSE(HasListing(L"\\cf")) << "the parent listing now lacks the new entry";
 }
 
-//
-// A removed directory takes its subtree and its own listing with it.
-//
 TEST_F(ChangeFeedTest, RemovedDirectoryTakesItsSubtree)
 {
     GoLive();
@@ -267,11 +222,6 @@ TEST_F(ChangeFeedTest, RemovedDirectoryTakesItsSubtree)
     EXPECT_EQ(PathCacheExists, Lookup(L"\\cf\\kept\\file.bin"));
 }
 
-//
-// Past CHANGE_FEED_PRECISE_STRUCTURAL_MAX created or removed paths the
-// batch flushes everything instead of sweeping every bucket per path. At
-// the limit it stays precise. The bystander is what tells the two apart.
-//
 TEST_F(ChangeFeedTest, LargeStructuralBatchFlushesWhatASmallerOneKeeps)
 {
     GoLive();
@@ -297,12 +247,6 @@ TEST_F(ChangeFeedTest, LargeStructuralBatchFlushesWhatASmallerOneKeeps)
     EXPECT_EQ(1, global.ChangeFeedLive) << "a flush is not a reset; the feed stays live";
 }
 
-//
-// A failed poll takes the feed down at once: entries already held fall back
-// to the short TTL rather than living out the long one with nothing
-// reporting changes to them. The follower also forgets where it was, so the
-// next answer, whatever it says, is acted on as a reset.
-//
 TEST_F(ChangeFeedTest, FailedPollTakesTheFeedDownAndTheNextAnswerResets)
 {
     GoLive();
@@ -324,11 +268,6 @@ TEST_F(ChangeFeedTest, FailedPollTakesTheFeedDownAndTheNextAnswerResets)
         << "an entry read while the feed was down was carried onto the long lifetime";
 }
 
-//
-// A batch from another server process is a reset even if it does not say
-// so: its generation is not comparable with the one applied so far, so what
-// it lists is not everything that changed since.
-//
 TEST_F(ChangeFeedTest, BatchFromAnotherEpochIsActedOnAsAReset)
 {
     GoLive();
@@ -341,12 +280,6 @@ TEST_F(ChangeFeedTest, BatchFromAnotherEpochIsActedOnAsAReset)
     EXPECT_EQ(1, global.ChangeFeedLive);
 }
 
-//
-// Every change is reported into its parent directory, so an Explorer window
-// open on it refreshes: the offset splits the parent from the name, and the
-// filter and action are what a watcher on that kind of change asked for.
-// The root has no parent to report into and is skipped.
-//
 TEST_F(ChangeFeedTest, ChangesAreReportedIntoTheirParentDirectory)
 {
     GoLive();
@@ -376,14 +309,6 @@ TEST_F(ChangeFeedTest, ChangesAreReportedIntoTheirParentDirectory)
     EXPECT_EQ(C_CAST(ULONG, FILE_ACTION_REMOVED), removed->Action);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// The follower's polls
-///////////////////////////////////////////////////////////////////////////
-
-//
-// An answer to the first poll: a reset to epoch 9, generation 3, as
-// ClientTest.cpp's kResetBatch encodes it.
-//
 #define RESET_ANSWER(Inline) \
     { SandboxStepDeliver, (const unsigned char*)(kResetAnswer), sizeof(kResetAnswer) - 1, STATUS_SUCCESS, Inline }
 
@@ -419,12 +344,6 @@ protected:
         ShimDrainWorkItems();
     }
 
-    //
-    // Runs BlorgChangeFeedPoll on a thread of its own, as the feed thread
-    // would, and answers the poll from this one once it is issued: the poll
-    // blocks until its answer arrives, and only a drain delivers it. It is
-    // issued once it has queued work for a drain or is parked on a Stall.
-    //
     void StartPoll()
     {
         Answered = false;
@@ -467,12 +386,6 @@ protected:
     ULONG Backoff = 0;
 };
 
-//
-// A poll that fails waits 1 s before the next, doubling while failures
-// continue and holding at 30 s, so a server that is down for an hour is
-// polled about twice a minute. One answer puts the next poll straight back
-// on the wire and starts the doubling over.
-//
 TEST_F(ChangeFeedPollTest, FailedPollsBackOffDoublingToTheCapAndAnAnswerResetsIt)
 {
     const ULONG expected[] = { 1000, 2000, 4000, 8000, 16000, 30000, 30000 };
@@ -495,10 +408,6 @@ TEST_F(ChangeFeedPollTest, FailedPollsBackOffDoublingToTheCapAndAnAnswerResetsIt
     EXPECT_EQ(0, global.ChangeFeedLive);
 }
 
-//
-// Each poll asks from where the last answer left the follower, so the
-// server sends only what changed since.
-//
 TEST_F(ChangeFeedPollTest, ThePollAfterAnAnswerAsksFromWhereItLeftOff)
 {
     static const SANDBOX_STEP answer[] = { RESET_ANSWER(TRUE) };
@@ -512,11 +421,6 @@ TEST_F(ChangeFeedPollTest, ThePollAfterAnAnswerAsksFromWhereItLeftOff)
     EXPECT_EQ("GET /get_changes?epoch=9&since=3 HTTP/1.1", LastRequestLine());
 }
 
-//
-// A poll the server holds open is waited out, never abandoned: its
-// completion writes the follower's state, so returning early would leave it
-// writing into a feed that had moved on, or into a driver being unloaded.
-//
 TEST_F(ChangeFeedPollTest, AHeldPollIsWaitedForUntilTheServerAnswers)
 {
     static const SANDBOX_STEP held[] =
@@ -539,11 +443,6 @@ TEST_F(ChangeFeedPollTest, AHeldPollIsWaitedForUntilTheServerAnswers)
     EXPECT_EQ(1, global.ChangeFeedLive);
 }
 
-//
-// A poll that cannot even be issued fails without waiting for an answer
-// that will never come, and is backed off and acted on like any other
-// failure. An unterminated Host makes the request impossible to build.
-//
 TEST_F(ChangeFeedPollTest, APollThatCannotBeIssuedFailsWithoutWaiting)
 {
     GoLive();
@@ -563,4 +462,4 @@ TEST_F(ChangeFeedPollTest, APollThatCannotBeIssuedFailsWithoutWaiting)
     EXPECT_EQ(0u, ShimPendingWorkItems()) << "nothing was sent";
 }
 
-} // namespace
+}

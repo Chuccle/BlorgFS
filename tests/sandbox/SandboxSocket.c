@@ -1,13 +1,4 @@
-﻿//
-// Scriptable peer, standing in for the WSK transport. See
-// SandboxSocket.h for why the script -- not the stub -- is the point.
-//
-
-//
-// This is scaffolding, not driver code: its atomics must not become
-// scheduling points (see NtShim.h).
-//
-#define BLORGFS_SHIM_INTERNAL
+﻿#define BLORGFS_SHIM_INTERNAL
 
 #include "SandboxSocket.h"
 
@@ -25,23 +16,8 @@ static NTSTATUS AcquireFailureStatus = STATUS_CONNECTION_DISCONNECTED;
 
 static SANDBOX_PEER LastPeer;
 
-//
-// The keep-alive pool, modelled at exactly the fidelity the client's
-// retry logic can observe: one slot, holding at most one idle socket.
-// That is enough to produce both cases the client distinguishes -- an
-// acquire that reuses a connection (Reused == TRUE, failures retryable)
-// and one that connects fresh -- without pretending to reproduce the
-// driver's real LIFO pool, which is not the code under test here.
-//
 static PKSOCKET PooledSocket = NULL;
 
-//
-// Per-socket sandbox bookkeeping, kept beside the socket rather than
-// inside it. KSOCKET is the driver's own struct now, so anything the model
-// wants to remember about a socket has to live here -- which is the point:
-// adding a field to the real KSOCKET can no longer be silently shadowed by
-// a sandbox copy that has different ones.
-//
 typedef struct _SANDBOX_SOCKET_STATE
 {
     PKSOCKET Socket;
@@ -93,11 +69,6 @@ static VOID SocketStateForget(PKSOCKET Socket)
     }
 }
 
-//
-// Deferred completions. A scripted step marked non-inline lands here and
-// runs when the scenario drains, which is what lets a test interleave
-// "the response arrives" with anything else it wants to assert first.
-//
 typedef struct _SANDBOX_DEFERRED
 {
     PKSOCKET_COMPLETION_ROUTINE Routine;
@@ -122,11 +93,6 @@ typedef struct _SANDBOX_ACQUIRE_DEFERRED
 
 static SANDBOX_ACQUIRE_DEFERRED* AcquireDeferredHead = NULL;
 
-//
-// Receives a Stall step parked, oldest first. Each keeps what it was asked
-// for, so SandboxResumeStalled can answer it from the step after the stall
-// as though the bytes had only now arrived.
-//
 typedef struct _SANDBOX_PARKED
 {
     PKSOCKET Socket;
@@ -236,12 +202,6 @@ static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NT
     DeferredTail = node;
 }
 
-//
-// Completions run at DISPATCH_LEVEL, because that is where WSK delivers
-// them and the whole point of the driver's bounce logic is to cope with
-// it. Running them at PASSIVE would silently excuse exactly the bugs
-// this sandbox exists to catch.
-//
 VOID SandboxDrainCompletions(VOID)
 {
     for (;;)
@@ -283,10 +243,6 @@ VOID SandboxDrainCompletions(VOID)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Accumulator
-///////////////////////////////////////////////////////////////////////////
-
 NTSTATUS BlorgEnsureTlsRecvBuffer(PKSOCKET Socket)
 {
     if (Socket->TlsRecvMdl)
@@ -324,10 +280,6 @@ NTSTATUS BlorgEnsureTlsRecvBuffer(PKSOCKET Socket)
     return STATUS_SUCCESS;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Send / receive
-///////////////////////////////////////////////////////////////////////////
-
 NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
 {
     (void)Flags;
@@ -342,22 +294,11 @@ NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, UL
 
     memcpy(&LastPeer, peer, sizeof(LastPeer));
 
-    //
-    // Sends always succeed inline. A send failure is not an interesting
-    // shape to script: the client treats it exactly like a receive
-    // failure, and the receive side can produce that case with far more
-    // control over where in the response it happens.
-    //
     CompletionRoutine(STATUS_SUCCESS, Length, CompletionContext);
 
     return STATUS_PENDING;
 }
 
-//
-// Pulls up to Length bytes out of the script into Destination. Returns
-// the step outcome; a Deliver that satisfies only part of the request is
-// still a success, which is what makes a short read testable.
-//
 static NTSTATUS SandboxConsume(
     SANDBOX_PEER* Peer,
     unsigned char* Destination,
@@ -374,11 +315,6 @@ static NTSTATUS SandboxConsume(
     {
         if (Peer->StepIndex >= Peer->StepCount)
         {
-            //
-            // Script exhausted. Treat as a peer that closed: a scenario
-            // that under-specifies its script gets a clean, diagnosable
-            // end rather than a hang.
-            //
             break;
         }
 
@@ -390,11 +326,6 @@ static NTSTATUS SandboxConsume(
 
             if (produced > 0)
             {
-                //
-                // Deliver what we have; the terminal step is seen by the
-                // next receive. This is how "half a response, then a
-                // reset" is expressed.
-                //
                 break;
             }
 
@@ -433,12 +364,6 @@ static NTSTATUS SandboxConsume(
             Peer->StepOffset = 0;
         }
 
-        //
-        // Without WAITALL a receive completes on whatever has arrived, so
-        // one Deliver step satisfies it and the rest waits for the next
-        // receive. With WAITALL the loop keeps pulling until the caller's
-        // buffer is full, matching the flag's contract.
-        //
         if (!WaitAll)
         {
             break;
@@ -471,7 +396,6 @@ static NTSTATUS SandboxReceiveCommon(
 
     if (STATUS_PENDING == status)
     {
-        // Stalled: nothing completes, the request stays parked.
         SANDBOX_PARKED* parked = (SANDBOX_PARKED*)calloc(1, sizeof(SANDBOX_PARKED));
 
         parked->Socket = Socket;
@@ -562,10 +486,6 @@ NTSTATUS BlorgReceiveWskAsyncMdl(PKSOCKET Socket, PMDL Mdl, ULONG Offset, ULONG 
         CompletionContext);
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Connection lifecycle
-///////////////////////////////////////////////////////////////////////////
-
 static PKSOCKET SandboxCreateSocket(void)
 {
     PKSOCKET socket = (PKSOCKET)calloc(1, sizeof(KSOCKET));
@@ -620,11 +540,6 @@ static VOID SandboxDestroySocket(PKSOCKET Socket)
     SocketsLive--;
 }
 
-//
-// A fresh socket is a WskSocketConnect, which the transport runs partly in
-// pageable code (see WskModelSocketConnect), so a fresh acquire is held to
-// the same IRQL limit as the real one.
-//
 NTSTATUS BlorgAcquireReusableWskSocketAsync(
     const SOCKADDR* RemoteAddress,
     BOOLEAN ForceFresh,
@@ -721,10 +636,6 @@ void BlorgCleanupWskClient(void)
     }
 }
 
-//
-// Address resolution is DNS, not driver logic, and the sandbox hands the
-// client a fixed loopback address at init instead.
-//
 NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
 {
     (void)NodeName;
@@ -740,16 +651,6 @@ void BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
     (void)AddrInfo;
 }
 
-///////////////////////////////////////////////////////////////////////////
-// Scenario lifecycle
-///////////////////////////////////////////////////////////////////////////
-
-//
-// Points the client at a scripted loopback backend and resets everything a
-// scenario can perturb. This lives with the peer model rather than in the
-// NT shim because it configures the subject of the test -- which host the
-// client dials, whether TLS is on -- not the kernel underneath it.
-//
 static SOCKADDR_IN SandboxRemoteAddress;
 static ADDRINFOEXW SandboxAddrInfo;
 static char SandboxHostAnsi[] = "sandbox.blorg.lan";
