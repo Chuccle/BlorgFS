@@ -684,6 +684,16 @@ TEST_F(DirCtrlTest, NotifyChangeDirectoryReturnsPending)
     EXPECT_EQ(STATUS_PENDING, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
 }
 
+TEST_F(DirCtrlTest, AWatchThereIsNoMemoryForIsRefused)
+{
+    QueryRequest* req = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation, nullptr, 0);
+    req->Stack.MinorFunction = IRP_MN_NOTIFY_CHANGE_DIRECTORY;
+
+    ShimRaiseNextNotify();
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+    EXPECT_EQ(1u, req->Irp.CompletionCount);
+}
+
 TEST_F(DirCtrlTest, NotifyChangeDirectoryOnWrongNodeTypeReturnsInvalidParameter)
 {
     QueryRequest* req = PrepareQuery(WrongTypeNode, Ccb, nullptr, FileBothDirectoryInformation, nullptr, 0);

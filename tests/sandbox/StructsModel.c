@@ -110,6 +110,8 @@ PDEVICE_OBJECT StructsModelCreateVolume(VOID)
 
     BlorgInitializeNodeLookasides((PDEVICE_OBJECT)ModelDevice);
     InitializeListHead(&ModelDevice->Extension.NotifyList);
+    ExInitializePushLock(&ModelDevice->Extension.NotifyLock);
+    ModelDevice->Extension.NotifyLosses = 1;
 
     return (PDEVICE_OBJECT)ModelDevice;
 }
@@ -124,6 +126,7 @@ VOID StructsModelDestroyVolume(PDEVICE_OBJECT VolumeDeviceObject)
     }
 
     BlorgDeleteNodeLookasides(VolumeDeviceObject);
+    KmReleaseLocksIn(device, sizeof(*device));
 
     free(device);
     ModelDevice = NULL;

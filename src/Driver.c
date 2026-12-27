@@ -197,6 +197,8 @@ NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJE
 
     FsRtlNotifyInitializeSync(&devExt->NotifySync);
     InitializeListHead(&devExt->NotifyList);
+    ExInitializePushLock(&devExt->NotifyLock);
+    devExt->NotifyLosses = 1;
 
     BlorgChangeFeedStart(volumeDeviceObject);
 
