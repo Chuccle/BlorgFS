@@ -695,6 +695,49 @@ public static class BlorgVolume {
             $true
         } | Out-Null
 
+        Invoke-Step 'names' -NeedsMount {
+            param($log)
+            $want = (Get-Content $corpusManifest -Raw -Encoding UTF8 | ConvertFrom-Json).files |
+                Where-Object { $_.path -like 'names\*' -or $_.path -like 'nested\*' }
+            $root = "${Drive}:\"
+            $twins = "$env:SystemDrive\blorgfs-names"   # MAX_PATH
+            foreach ($f in $want) {
+                $twin = Join-Path $twins $f.path
+                [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($twin)) | Out-Null
+                [System.IO.File]::WriteAllBytes($twin, [byte[]]@())
+            }
+            $folds = @{ 0xDF = 0x1E9E; 0x131 = 0x49; 0x17F = 0x53; 0x212A = 0x4B; 0x3C2 = 0x3A3; 0x1C6 = 0x1C5; 0xDC28 = 0xDC00 }
+            function Get-Hash([string]$Path) {
+                try { $s = [System.IO.File]::OpenRead($Path) } catch { return $null }
+                try {
+                    $sha = [System.Security.Cryptography.SHA256]::Create()
+                    [BitConverter]::ToString($sha.ComputeHash($s)).Replace('-', '').ToLowerInvariant()
+                } catch { "unreadable: $($_.Exception.Message)" } finally { $s.Dispose() }
+            }
+            $bad = @()
+            $found = 0; $absent = 0
+            foreach ($pass in 'cold', 'listed') {
+                foreach ($f in $want) {
+                    $folded = $f.path
+                    foreach ($from in $folds.Keys) { $folded = $folded.Replace([char]$from, [char]$folds[$from]) }
+                    foreach ($asked in $f.path.ToUpperInvariant(), $f.path.ToLowerInvariant(), $folded) {
+                        $expected = if ($null -ne (Get-Hash (Join-Path $twins $asked))) { $f.sha256 } else { $null }
+                        $actual = Get-Hash (Join-Path $root $asked)
+                        if ($expected) { ++$found } else { ++$absent }
+                        "$pass $asked expected=$expected actual=$actual" | Add-Content $log -Encoding UTF8
+                        if ($expected -ne $actual) { $bad += "$pass $asked" }
+                    }
+                }
+                foreach ($d in $want | ForEach-Object { Split-Path $_.path } | Select-Object -Unique) {
+                    [System.IO.Directory]::GetFileSystemEntries((Join-Path $root $d)) | Out-Null
+                }
+            }
+            Remove-Item -Recurse -LiteralPath $twins
+            if ($bad) { return "$($bad.Count) names answered otherwise than NTFS (first: $($bad[0]))" }
+            if (-not $found -or -not $absent) { return "nothing compared: $found found, $absent absent" }
+            $true
+        } | Out-Null
+
         Invoke-Step 'listing' -NeedsMount {
             param($log)
             $want = Get-Content $corpusManifest -Raw -Encoding UTF8 | ConvertFrom-Json

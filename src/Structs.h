@@ -55,10 +55,12 @@ typedef struct _CREATE_NET_RESULT
 {
     PATH_CACHE_TICKET        Ticket;
     DIRECTORY_ENTRY_METADATA Meta;
+    const UNICODE_STRING*    Path;
 } CREATE_NET_RESULT, * PCREATE_NET_RESULT;
 
 CHECK_PADDING_BETWEEN(CREATE_NET_RESULT, Ticket, Meta);
-CHECK_PADDING_END(CREATE_NET_RESULT, Meta);
+CHECK_PADDING_BETWEEN(CREATE_NET_RESULT, Meta, Path);
+CHECK_PADDING_END(CREATE_NET_RESULT, Path);
 
 #define MAX_NAME_LEN 260
 
@@ -493,12 +495,12 @@ VOID BlorgPathCacheInit(VOID);
 VOID BlorgPathCacheCleanup(VOID);
 VOID BlorgPathCacheTakeTicket(PPATH_CACHE_TICKET Ticket);
 BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket);
-PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket);
+PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket, _Out_writes_bytes_opt_(Path->Length) PWCH Spelling);
 VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result);
 VOID BlorgPathCacheInsertExists(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 
-PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN AllowStale, _Out_opt_ PBOOLEAN Stale, _Out_opt_ PBOOLEAN RefreshOwed, _Inout_opt_ PPATH_CACHE_TICKET Ticket);
+PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN AllowStale, _Out_opt_ PBOOLEAN Stale, _Out_opt_ PBOOLEAN RefreshOwed, _Inout_opt_ PPATH_CACHE_TICKET Ticket, _Out_writes_bytes_opt_(Dir->Length) PWCH Spelling);
 BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listing, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_INFO Root, const DIRECTORY_DESCENDANT* Descendants, SIZE_T Count, _In_opt_ const PATH_CACHE_TICKET* Ticket);
 

@@ -19,8 +19,10 @@ NTSTATUS BlorgHttpGetDirectoryInfo(
     PVOID CallerContext
 );
 
+// Path must last until CompletionRoutine runs. It is respelled in place as the
+// server has it.
 NTSTATUS BlorgHttpGetFileInformation(
-    const UNICODE_STRING* Path,
+    PUNICODE_STRING Path,
     PBLORG_FILEINFO_COMPLETION CompletionRoutine,
     PVOID CallerContext
 );

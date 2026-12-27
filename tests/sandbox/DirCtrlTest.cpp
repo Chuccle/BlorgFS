@@ -667,7 +667,7 @@ TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
     EXPECT_EQ(before + 3, BlorgStatisticsForCurrentProcessor()->ListingsPrefetched);
     UNICODE_STRING rootFile = Path(L"\\media\\r.bin");
     DIRECTORY_ENTRY_METADATA rootMeta = {};
-    ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&rootFile, &rootMeta, nullptr));
+    ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&rootFile, &rootMeta, nullptr, nullptr));
     EXPECT_EQ(4096u, rootMeta.Size);
 
     struct ExpectedListing
@@ -683,7 +683,7 @@ TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
     for (const ExpectedListing& item : expected)
     {
         UNICODE_STRING path = Path(item.Path);
-        PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&path, FALSE, nullptr, nullptr, nullptr);
+        PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&path, FALSE, nullptr, nullptr, nullptr, nullptr);
         ASSERT_NE(nullptr, listing) << item.Path;
         PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(listing, 0);
         EXPECT_NE(nullptr, file);
