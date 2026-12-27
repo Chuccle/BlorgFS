@@ -155,6 +155,37 @@ TEST_F(DirCtrlTest, WildcardPatternMatchesOnlyEntriesSatisfyingIt)
     EXPECT_EQ(0, memcmp(first->FileName, L"file0.bin", first->FileNameLength));
 }
 
+TEST_F(DirCtrlTest, AnEntryHasTheIndexItsFileHasWhenOpened)
+{
+    const CSHORT kind = Dcb->Header.NodeTypeCode;
+
+    for (const bool root : { false, true })
+    {
+        const UNICODE_STRING folder = Dcb->FullPath;
+        const UNICODE_STRING rootPath = Path(L"\\");
+
+        Dcb->FullPath = root ? rootPath : folder;
+        Dcb->Header.NodeTypeCode = root ? (CSHORT)BLORGFS_ROOT_DCB_SIGNATURE : kind;
+        SeedListing(1, 0);
+
+        const std::wstring file = root ? L"\\file0.bin" : std::wstring(folder.Buffer, folder.Length / sizeof(WCHAR)) + L"\\file0.bin";
+        const UNICODE_STRING path = Path(file.c_str());
+        const LONGLONG expected = (LONGLONG)BlorgFileIndex(BLORGFS_FILE_INDEX_SEED, &path);
+
+        unsigned char buffer[512] = {};
+        QueryRequest* both = PrepareQuery(Dcb, Ccb, nullptr, FileIdBothDirectoryInformation, buffer, sizeof(buffer), SL_RESTART_SCAN);
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &both->Irp));
+        EXPECT_EQ(expected, reinterpret_cast<PFILE_ID_BOTH_DIR_INFORMATION>(buffer)->FileId.QuadPart);
+
+        QueryRequest* full = PrepareQuery(Dcb, Ccb, nullptr, FileIdFullDirectoryInformation, buffer, sizeof(buffer), SL_RESTART_SCAN);
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &full->Irp));
+        EXPECT_EQ(expected, reinterpret_cast<PFILE_ID_FULL_DIR_INFORMATION>(buffer)->FileId.QuadPart);
+
+        Dcb->FullPath = folder;
+        Dcb->Header.NodeTypeCode = kind;
+    }
+}
+
 TEST_F(DirCtrlTest, APatternWithNoWildcardsFindsTheOneEntryItNames)
 {
     SeedListing(3, 1);
@@ -556,7 +587,7 @@ TEST_F(DirCtrlTest, EveryInformationClassFillsItsOwnLayout)
 {
     SeedListing(1, 1);
 
-    const auto check = [&](FILE_INFORMATION_CLASS cls, ULONG nameOffset, bool hasAttributes)
+    const auto check = [&](FILE_INFORMATION_CLASS cls, ULONG nameOffset, bool hasAttributes, ULONG idOffset = MAXULONG)
     {
         unsigned char buffer[512];
         memset(buffer, 0xCC, sizeof(buffer));
@@ -584,6 +615,11 @@ TEST_F(DirCtrlTest, EveryInformationClassFillsItsOwnLayout)
 
                 for (ULONG b = FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName); b < nameOffset; ++b)
                 {
+                    if (b - idOffset < sizeof(LONGLONG))
+                    {
+                        continue;
+                    }
+
                     EXPECT_EQ(0, buffer[offset + b]) << cls << " left byte " << b << " unwritten";
                 }
             }
@@ -603,9 +639,11 @@ TEST_F(DirCtrlTest, EveryInformationClassFillsItsOwnLayout)
 
     check(FileDirectoryInformation, FIELD_OFFSET(FILE_DIRECTORY_INFORMATION, FileName), true);
     check(FileFullDirectoryInformation, FIELD_OFFSET(FILE_FULL_DIR_INFORMATION, FileName), true);
-    check(FileIdFullDirectoryInformation, FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileName), true);
+    check(FileIdFullDirectoryInformation, FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileName), true,
+        FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileId));
     check(FileBothDirectoryInformation, FIELD_OFFSET(FILE_BOTH_DIR_INFORMATION, FileName), true);
-    check(FileIdBothDirectoryInformation, FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName), true);
+    check(FileIdBothDirectoryInformation, FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName), true,
+        FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileId));
     check(FileNamesInformation, FIELD_OFFSET(FILE_NAMES_INFORMATION, FileName), false);
 }
 
