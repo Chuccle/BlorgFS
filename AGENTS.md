@@ -1707,7 +1707,7 @@ remove them; both are in-memory only and both are lost on unload.
 
 | Cache | Answers | Kept for, feed down | Kept for, feed live |
 |---|---|---|---|
-| Path cache | An open's exists/not-found and metadata, without a fileinfo GET | 4 s (`PATH_CACHE_TTL_100NS`) | 5 min (`PATH_CACHE_FEED_TTL_100NS`); a not-found stays 4 s, since the feed reports a create behind a symlink by the target's path |
+| Path cache | An open's exists/not-found and metadata, without a fileinfo GET | 4 s (`PATH_CACHE_TTL_100NS`) | 5 min (`PATH_CACHE_FEED_TTL_100NS`); a not-found stays 4 s, since the server's watcher can miss a create |
 | Listing cache | A directory query, without a dirinfo GET; an open's not-found from its parent's listing | Fresh 4 s, then served stale 26 s more while one background refetch replaces it | Fresh 5 min, then the same 26 s of stale |
 
 A listing is an immutable, reference-counted snapshot. Each handle
@@ -1770,8 +1770,8 @@ Explorer window on the directory refreshes.
 
 **What makes the long lifetime correct is a contract on both sides.** The
 server bumps the generation before it invalidates its own cache, publishes
-after, and marks any answer whose load a bump overtook (or that went
-through a symlink) `Cache-Control: no-store`; the driver never caches
+after, and marks any answer whose load a bump overtook (or whose path is
+spelled otherwise on disk) `Cache-Control: no-store`; the driver never caches
 those (`NoStore` on the metadata and the listing). So an answer read after
 the driver applied generation `G` reflects every change up to `G`, and
 every later change arrives as an invalidation, which the ticket rule above
