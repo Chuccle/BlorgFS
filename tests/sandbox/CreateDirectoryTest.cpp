@@ -1261,6 +1261,20 @@ TEST_F(FcbReopenTest, AReadWhoseBufferCannotBeLockedIsNotPostedByAnOplock)
     CloseOpener(&opener);
 }
 
+TEST_F(FcbReopenTest, AFileTheCacheManagerRefusesFailsTheRead)
+{
+    CreateOpener opener;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&opener));
+    OpenerRead read;
+    PrepareOpenerRead(&read, &opener);
+
+    ShimRaiseNextIn("CcInitializeCacheMap");
+    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, ShimCallDriver(BlorgRead, Volume, &read.Irp));
+
+    ReleaseOpenerRead(&read);
+    CloseOpener(&opener);
+}
+
 TEST_F(FcbReopenTest, WhatCcPagesInDuringARefreshIsOfTheNewVersion)
 {
     CreateOpener opener;

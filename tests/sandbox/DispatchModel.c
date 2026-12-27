@@ -6,6 +6,7 @@
 VOID CcInitializeCacheMap(PFILE_OBJECT F, PCC_FILE_SIZES S, BOOLEAN P, PCACHE_MANAGER_CALLBACKS C, PVOID Ctx)
 {
     (void)S; (void)P; (void)C; (void)Ctx;
+    ShimMayRaise("CcInitializeCacheMap");
     KmSchedNoteAccess(&F->PrivateCacheMap, 1);
     F->PrivateCacheMap = F;
 }
