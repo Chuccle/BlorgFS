@@ -211,7 +211,16 @@ NTSTATUS BlorgQueryInformation(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject))
     {
-        result = FileInfoQuery(Irp, IoGetCurrentIrpStackLocation(Irp));
+        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+        const COMMON_CONTEXT* node = irpSp->FileObject->FsContext;
+
+        FsRtlEnterFileSystem();
+        ExAcquireResourceSharedLite(node->Header.PagingIoResource, TRUE);
+
+        result = FileInfoQuery(Irp, irpSp);
+
+        ExReleaseResourceLite(node->Header.PagingIoResource);
+        FsRtlExitFileSystem();
     }
 
     return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
