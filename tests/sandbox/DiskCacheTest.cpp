@@ -45,10 +45,7 @@ protected:
 
     void SetUp() override
     {
-        BlorgPathCacheCleanup();
-        BlorgPathCacheInit();
         SandboxInitialize();
-        BlorgReadInit();
         global.ReadFairFetches = READ_FAIR_FETCHES;
         DiskCacheModelReset();
 

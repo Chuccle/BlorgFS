@@ -12,23 +12,32 @@ extern "C" {
 namespace
 {
 
-class PathCacheEnvironment : public ::testing::Environment
+class FreshDriverState : public ::testing::EmptyTestEventListener
 {
 public:
-    void SetUp() override { BlorgPathCacheInit(); }
-    void TearDown() override { BlorgPathCacheCleanup(); }
+    void OnTestStart(const ::testing::TestInfo&) override
+    {
+        global = Settings;
+        BlorgPathCacheInit();
+        BlorgReadInit();
+        BlorgStatisticsReset();
+    }
+
+    void OnTestEnd(const ::testing::TestInfo& Test) override
+    {
+        BlorgPathCacheCleanup();
+        KmAssertQuiescent(Test.name());
+    }
+
+private:
+    const decltype(global) Settings = global;
 };
 
-::testing::Environment* const g_pathCacheEnvironment =
-    ::testing::AddGlobalTestEnvironment(new PathCacheEnvironment());
+const bool FreshDriverStateRegistered =
+    (::testing::UnitTest::GetInstance()->listeners().Append(new FreshDriverState), true);
 
 class PathCacheTest : public ::testing::Test
 {
-protected:
-    void SetUp() override
-    {
-        BlorgPathCacheInvalidateAll();
-    }
 };
 
 DIRECTORY_ENTRY_METADATA MakeMeta(ULONG64 Size, BOOLEAN IsDirectory)
@@ -462,7 +471,10 @@ TEST_F(PathCacheListingTest, TicketTakenBeforeAnInvalidationIsRefused)
     PATH_CACHE_TICKET after;
     BlorgPathCacheTakeTicket(&after);
     Publish(L"\\lst\\raced", BuildSyntheticListing(1, 0), &after, TRUE);
-    EXPECT_NE(nullptr, LookupListing(L"\\lst\\raced", FALSE));
+
+    PDIRECTORY_INFO listing = LookupListing(L"\\lst\\raced", FALSE);
+    ASSERT_NE(nullptr, listing);
+    BlorgReleaseDirectoryInfo(listing);
 }
 
 TEST_F(PathCacheListingTest, AnEntryReadFromACachedListingCarriesItsFetchTicket)

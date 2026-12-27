@@ -20,7 +20,6 @@ protected:
         DriverModelMountManager(TRUE, STATUS_SUCCESS);
 
         BlorgStatisticsCleanup();
-        BlorgPathCacheCleanup();
 
         Saved = global;
         memset(&global, 0, sizeof(global));
@@ -40,7 +39,6 @@ protected:
         RegistryModelReset();
 
         global = Saved;
-        BlorgPathCacheInit();
         ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsInitialize());
         ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseHttpClient());
 

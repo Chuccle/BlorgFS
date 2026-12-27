@@ -322,8 +322,6 @@ class ChangeFeedPollTest : public ChangeFeedTest
 protected:
     void SetUp() override
     {
-        BlorgPathCacheCleanup();
-        BlorgPathCacheInit();
         SandboxInitialize();
         ChangeFeedTest::SetUp();
         HeldLive = -1;
