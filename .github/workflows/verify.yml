@@ -1,4 +1,4 @@
-name: Exhaustive verification
+name: CBMC verification
 
 on:
   schedule:
@@ -54,64 +54,3 @@ jobs:
 
           & "$env:GITHUB_WORKSPACE\tools\Invoke-BlorgProofs.ps1" -CbmcPath $cbmc
           if ($LASTEXITCODE -ne 0) { throw "CBMC proofs failed with exit code $LASTEXITCODE" }
-
-  interleavings:
-    runs-on: windows-latest
-    name: ${{ matrix.suite.name }}
-    timeout-minutes: 30
-
-    strategy:
-      fail-fast: false
-      matrix:
-        suite:
-          - name: Node table proofs
-            project: NodeTableSandbox
-            filter: '*SchedTest.*'
-          - name: Dispatch proofs
-            project: DispatchSandbox
-            filter: '*SchedTest.*'
-          - name: Socket proofs
-            project: SocketSandbox
-            filter: '*SchedTest.*'
-          - name: Full fuzz corpus
-            project: ClientFuzz
-
-    steps:
-      - name: Checkout repository and submodules
-        uses: actions/checkout@v6
-        with:
-          submodules: recursive
-
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
-
-      - name: Generate the FlatBuffers reader
-        uses: ./.github/actions/flatbuffer-reader
-
-      - name: Build ${{ matrix.suite.project }}
-        shell: pwsh
-        run: |
-          $traced = '${{ matrix.suite.filter && 'Traced' }}'
-          msbuild 'tests\sandbox\${{ matrix.suite.project }}.vcxproj' /p:Configuration=Release /p:Platform=x64 "/p:TraceAccesses=$('' -ne $traced)" /m /v:minimal
-          if ($LASTEXITCODE -ne 0) { throw "${{ matrix.suite.project }} failed to build" }
-          "SUITE=$(Resolve-Path "tests\sandbox\x64\Release\${{ matrix.suite.project }}$traced.exe" -ErrorAction Stop)" >> $env:GITHUB_ENV
-
-      - name: Run interleaving proofs
-        if: matrix.suite.filter
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & $env:SUITE '--gtest_filter=${{ matrix.suite.filter }}' | Tee-Object -Variable log
-          if ($LASTEXITCODE -ne 0) { throw "interleaving proofs failed with exit code $LASTEXITCODE" }
-
-          # gtest passes a filter that matches nothing.
-          if (-not ($log -match '^\[       OK \]')) { throw "no proof matched the filter" }
-
-      - name: Run the full fuzz corpus
-        if: matrix.suite.project == 'ClientFuzz'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & $env:SUITE 50000
-          if ($LASTEXITCODE -ne 0) { throw "ClientFuzz failed with exit code $LASTEXITCODE" }
-

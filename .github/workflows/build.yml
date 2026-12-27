@@ -6,6 +6,8 @@ on:
     tags: [ 'v*' ]
   pull_request:
     branches: [ master ]
+  schedule:
+    - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       correlation_id:
@@ -98,6 +100,17 @@ jobs:
         & tools\Invoke-BlorgChecks.ps1 -Tier Fast -SkipBuild -Configuration ${{ matrix.config }}
         if ($LASTEXITCODE -ne 0) { throw "the Fast tier failed" }
 
+    - name: Build the proofs
+      if: matrix.config == 'Release'
+      run: msbuild ${{ env.SOLUTION_NAME }} '/t:SocketSandbox;NodeTableSandbox;DispatchSandbox' /m /p:UseMultiToolTask=true /p:EnforceProcessCountAcrossBuilds=true /p:TraceAccesses=true /p:Configuration=Release /p:Platform=${{ matrix.platform }} /v:minimal
+
+    - name: Run the Proof tier
+      if: matrix.config == 'Release'
+      shell: pwsh
+      run: |
+        & tools\Invoke-BlorgChecks.ps1 -Tier Proof -SkipBuild -Configuration Release
+        if ($LASTEXITCODE -ne 0) { throw "the Proof tier failed" }
+
     - name: Collect Debug line coverage
       if: inputs.coverage && matrix.config == 'Debug'
       shell: pwsh
@@ -117,7 +130,7 @@ jobs:
         if-no-files-found: error
 
     - name: Run TLS handshake test against openssl s_server
-      if: matrix.config == 'Release'
+      if: matrix.config == 'Release' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       shell: pwsh
       run: |
         $opensslExe = (Get-Command openssl -ErrorAction Stop).Source
@@ -308,6 +321,7 @@ jobs:
           --notes "Test-signed driver, and server-rs for Linux and Windows, built together. See manifest.json for the exact commits."
 
   guest:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/guest.yml
     with:
       package_run_id: ${{ github.run_id }}
