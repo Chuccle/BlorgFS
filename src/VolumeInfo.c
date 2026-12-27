@@ -70,7 +70,7 @@ static NTSTATUS VolumeInfoQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
             PFILE_FS_VOLUME_INFORMATION info = reply;
             const ULONG labelBytes = sizeof(BLORGFS_VOLUME_LABEL) - sizeof(WCHAR);
 
-            info->VolumeSerialNumber = 0x12345678;
+            info->VolumeSerialNumber = BLORGFS_VOLUME_SERIAL;
             info->VolumeLabelLength = labelBytes;
 
             return BlorgAppendReplyName(

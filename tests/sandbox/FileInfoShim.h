@@ -107,6 +107,7 @@ typedef enum _FILE_INFORMATION_CLASS
     FileAttributeTagInformation = 35,
     FileIdBothDirectoryInformation = 37,
     FileIdFullDirectoryInformation = 38,
+    FileIdInformation = 59,
     FileCaseSensitiveInformation = 71,
     FileRemoteProtocolInformation = 55,
     FileStandardLinkInformation = 54,
@@ -136,6 +137,20 @@ typedef struct _FILE_INTERNAL_INFORMATION
 {
     LARGE_INTEGER IndexNumber;
 } FILE_INTERNAL_INFORMATION, * PFILE_INTERNAL_INFORMATION;
+
+typedef struct _SHIM_FILE_ID_128
+{
+    UCHAR Identifier[16];
+} SHIM_FILE_ID_128;
+
+typedef struct _SHIM_FILE_ID_INFORMATION
+{
+    ULONGLONG VolumeSerialNumber;
+    SHIM_FILE_ID_128 FileId;
+} SHIM_FILE_ID_INFORMATION, * PSHIM_FILE_ID_INFORMATION;
+
+#define FILE_ID_INFORMATION  SHIM_FILE_ID_INFORMATION
+#define PFILE_ID_INFORMATION PSHIM_FILE_ID_INFORMATION
 
 typedef struct _FILE_EA_INFORMATION
 {

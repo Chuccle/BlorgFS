@@ -59,7 +59,7 @@ static BOOLEAN DirCtrlMatchPattern(PCCB Ccb, const UNICODE_STRING* Name)
         FsRtlIsNameInExpression(&Ccb->SearchPattern, &upcased, FALSE, NULL);
 }
 
-static VOID DirCtrlFillEntry(PVOID Entry, ULONG EntryBytes, ULONG NameOffset, PDIRECTORY_INFO Listing, ULONG Index, const UNICODE_STRING* Name)
+static VOID DirCtrlFillEntry(PVOID Entry, ULONG EntryBytes, ULONG NameOffset, ULONG64 FolderIndex, PDIRECTORY_INFO Listing, ULONG Index, const UNICODE_STRING* Name)
 {
     RtlZeroMemory(Entry, EntryBytes);
     RtlCopyMemory(C_CAST(PUCHAR, Entry) + NameOffset, Name->Buffer, Name->Length);
@@ -102,12 +102,21 @@ static VOID DirCtrlFillEntry(PVOID Entry, ULONG EntryBytes, ULONG NameOffset, PD
     }
 
     info->ChangeTime = info->LastWriteTime;
+
+    if (UFIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileName) == NameOffset)
+    {
+        C_CAST(PFILE_ID_FULL_DIR_INFORMATION, Entry)->FileId.QuadPart = BlorgFileIndex(FolderIndex, Name);
+    }
+    else if (UFIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName) == NameOffset)
+    {
+        C_CAST(PFILE_ID_BOTH_DIR_INFORMATION, Entry)->FileId.QuadPart = BlorgFileIndex(FolderIndex, Name);
+    }
 }
 
 // STATUS_BUFFER_OVERFLOW after a partial fill is Explorer's ERROR_MORE_DATA
 // popup. A scan that found nothing ends past every entry, so that only its
 // first query says so.
-static NTSTATUS DirCtrlEnumerate(PCCB Ccb, PULONG Index, BOOLEAN ReturnSingle, ULONG NameOffset, PUCHAR OutBuffer, ULONG OutLength, KPROCESSOR_MODE OutMode, PVOID Scratch, PULONG BytesUsed)
+static NTSTATUS DirCtrlEnumerate(PCCB Ccb, ULONG64 FolderIndex, PULONG Index, BOOLEAN ReturnSingle, ULONG NameOffset, PUCHAR OutBuffer, ULONG OutLength, KPROCESSOR_MODE OutMode, PVOID Scratch, PULONG BytesUsed)
 {
     PDIRECTORY_INFO listing = Ccb->Entries;
     ULONG endEntry = C_CAST(ULONG, listing->FileCount + listing->SubDirCount);
@@ -146,7 +155,7 @@ static NTSTATUS DirCtrlEnumerate(PCCB Ccb, PULONG Index, BOOLEAN ReturnSingle, U
                 break;
             }
 
-            DirCtrlFillEntry(Scratch, entryBytes, NameOffset, listing, *Index, &name);
+            DirCtrlFillEntry(Scratch, entryBytes, NameOffset, FolderIndex, listing, *Index, &name);
 
             lastEntry = OutBuffer + used;
             CopyToMode(lastEntry, Scratch, entryBytes, OutMode);
@@ -379,6 +388,14 @@ static NTSTATUS DirCtrlBeginScan(PCCB Ccb, const UNICODE_STRING* Pattern)
     return STATUS_SUCCESS;
 }
 
+static ULONG64 DirCtrlFolderIndex(const DCB* Dcb)
+{
+    static const UNICODE_STRING separator = RTL_CONSTANT_STRING(L"\\");
+    const ULONG64 index = BlorgFileIndex(BLORGFS_FILE_INDEX_SEED, &Dcb->FullPath);
+
+    return (BLORGFS_ROOT_DCB_SIGNATURE == GET_NODE_TYPE(Dcb)) ? index : BlorgFileIndex(index, &separator);
+}
+
 static NTSTATUS DirCtrlReturnEntries(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCCB Ccb)
 {
     const ULONG nameOffset = DirCtrlNameOffset(IrpSp->Parameters.QueryDirectory.FileInformationClass);
@@ -409,6 +426,7 @@ static NTSTATUS DirCtrlReturnEntries(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCCB Cc
 
         result = DirCtrlEnumerate(
             Ccb,
+            DirCtrlFolderIndex(IrpSp->FileObject->FsContext),
             &index,
             BooleanFlagOn(IrpSp->Flags, SL_RETURN_SINGLE_ENTRY),
             nameOffset,

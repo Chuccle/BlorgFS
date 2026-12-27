@@ -384,6 +384,36 @@ TEST_F(FileInfoTest, StandardLinkInformationReportsOneLink)
     EXPECT_TRUE(buffer.Directory);
 }
 
+TEST_F(FileInfoTest, EveryClassGivesAFileTheSameIndexAndNoOtherFileHasIt)
+{
+    ULONGLONG indexes[2] = {};
+    COMMON_CONTEXT* const nodes[] = { Fcb, Dcb };
+
+    for (int i = 0; i < 2; ++i)
+    {
+        FILE_INTERNAL_INFORMATION internal{};
+        FILE_ID_INFORMATION id{};
+        unsigned char storage[512] = {};
+        auto* all = reinterpret_cast<PFILE_ALL_INFORMATION>(storage);
+
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume,
+            &PrepareFileQuery(nodes[i], FileInternalInformation, &internal, sizeof(internal))->Irp));
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume,
+            &PrepareFileQuery(nodes[i], FileIdInformation, &id, sizeof(id))->Irp));
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgQueryInformation, Volume,
+            &PrepareFileQuery(nodes[i], FileAllInformation, all, sizeof(storage))->Irp));
+
+        indexes[i] = internal.IndexNumber.QuadPart;
+
+        EXPECT_NE(0ull, indexes[i]);
+        EXPECT_EQ(internal.IndexNumber.QuadPart, all->InternalInformation.IndexNumber.QuadPart);
+        EXPECT_EQ(0, memcmp(&indexes[i], id.FileId.Identifier, sizeof(indexes[i])));
+        EXPECT_EQ((ULONGLONG)BLORGFS_VOLUME_SERIAL, id.VolumeSerialNumber);
+    }
+
+    EXPECT_NE(indexes[0], indexes[1]);
+}
+
 TEST_F(FileInfoTest, CaseSensitiveInformationReportsNoFlags)
 {
     FILE_CASE_SENSITIVE_INFORMATION buffer{ 0xFFFFFFFF };

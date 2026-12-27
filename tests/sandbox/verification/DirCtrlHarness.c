@@ -117,6 +117,26 @@ BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name
     return FALSE;
 }
 
+static ULONG64 FolderIndex;
+static ULONG64 EntryIndexes[2 * KIND_MAX];
+
+ULONG64 BlorgFileIndex(ULONG64 Index, const UNICODE_STRING* Name)
+{
+    __CPROVER_assert(Index == FolderIndex, "an index goes on from the folder's");
+
+    for (ULONG i = 0; i < Entries; ++i)
+    {
+        if (Names[i].Buffer == Name->Buffer && Names[i].Length == Name->Length)
+        {
+            return EntryIndexes[i];
+        }
+    }
+
+    __CPROVER_assert(0, "with a name of the listing");
+
+    return 0;
+}
+
 static ULONG NextMatch(ULONG At)
 {
     while (At < Entries && !Matches[At])
@@ -148,6 +168,8 @@ VOID CopyToMode(volatile VOID* Destination, const VOID* Source, SIZE_T Length, K
         __CPROVER_assert(info->FileNameLength == Names[entry].Length, "and the name's length");
         __CPROVER_assert(info->FileAttributes == (isFile ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY), "what it is");
         __CPROVER_assert(info->EndOfFile.QuadPart == (isFile ? C_CAST(LONG64, Listing.Files[entry].Size) : 0), "and its size");
+        __CPROVER_assert(FIELD_OFFSET(FILE_ID_FULL_DIR_INFORMATION, FileName) != NameAt || C_CAST(const FILE_ID_FULL_DIR_INFORMATION*, Source)->FileId.QuadPart == C_CAST(LONG64, EntryIndexes[entry]), "and its index");
+        __CPROVER_assert(FIELD_OFFSET(FILE_ID_BOTH_DIR_INFORMATION, FileName) != NameAt || C_CAST(const FILE_ID_BOTH_DIR_INFORMATION*, Source)->FileId.QuadPart == C_CAST(LONG64, EntryIndexes[entry]), "in either class that has one");
         REACHED("an entry was described");
     }
     else
@@ -207,6 +229,10 @@ void DirCtrlEnumerateHarness(void)
     ULONG start;
     ULONG length;
 
+    ULONG64 folderIndex;
+    FolderIndex = folderIndex;
+    __CPROVER_havoc_object(EntryIndexes);
+
     AnyListing();
     ccb.Entries = &Listing.Info;
 
@@ -242,7 +268,7 @@ void DirCtrlEnumerateHarness(void)
     ULONG used;
     Next = start;
 
-    const NTSTATUS status = DirCtrlEnumerate(&ccb, &index, returnSingle, NameAt, Output, length, mode, Scratch, &used);
+    const NTSTATUS status = DirCtrlEnumerate(&ccb, FolderIndex, &index, returnSingle, NameAt, Output, length, mode, Scratch, &used);
 
     __CPROVER_assert(used == Used && used <= length, "what was written is what is reported");
     __CPROVER_assert(index >= Next && (NextMatch(Next) >= index || NextMatch(Next) >= Entries), "the next query misses no entry and repeats none");

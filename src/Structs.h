@@ -459,6 +459,10 @@ VOID BlorgReapEmptyAncestorDcbs(PDCB Dcb, const DEVICE_OBJECT* VolumeDeviceObjec
 
 ULONG BlorgHashPath(const UNICODE_STRING* Path);
 
+#define BLORGFS_FILE_INDEX_SEED 0xCBF29CE484222325ull
+
+ULONG64 BlorgFileIndex(ULONG64 Index, const UNICODE_STRING* Name);
+
 #define NODE_CHILD_BUCKET_BITS 12u
 #define NODE_CHILD_BUCKETS     (1u << NODE_CHILD_BUCKET_BITS)
 

@@ -287,6 +287,18 @@ ULONG BlorgHashPath(const UNICODE_STRING* Path)
     return hash * 0x9E3779B1u;
 }
 
+// A folder's index, taken on with a name, is the index of that path. Case is
+// kept: a Linux folder can hold two names that differ only in it.
+ULONG64 BlorgFileIndex(ULONG64 Index, const UNICODE_STRING* Name)
+{
+    for (USHORT i = 0; i < Name->Length / sizeof(WCHAR); ++i)
+    {
+        Index = (Index ^ Name->Buffer[i]) * 0x100000001B3ull;
+    }
+
+    return Index;
+}
+
 static ULONG NodeTableBucketIndexFor(const UNICODE_STRING* Path)
 {
     return BlorgHashPath(Path) >> (32u - NODE_TABLE_BUCKET_BITS);
