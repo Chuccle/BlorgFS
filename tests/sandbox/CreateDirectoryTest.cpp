@@ -128,6 +128,16 @@ protected:
         return name;
     }
 
+    static std::wstring Spelled(const UNICODE_STRING& name)
+    {
+        return std::wstring(name.Buffer, name.Length / sizeof(WCHAR));
+    }
+
+    static std::wstring Opened(const FILE_OBJECT& fileObject)
+    {
+        return Spelled(C_CAST(PCOMMON_CONTEXT, fileObject.FsContext)->FullPath);
+    }
+
     struct CreateOpener
     {
         FILE_OBJECT FileObject;
@@ -138,6 +148,7 @@ protected:
         IRP CleanupIrp;
         IO_STACK_LOCATION CloseStack;
         IRP CloseIrp;
+        WCHAR Name[64];
     };
 
     void PrepareOpener(CreateOpener* opener, const UNICODE_STRING& path,
@@ -145,7 +156,11 @@ protected:
     {
         memset(opener, 0, sizeof(*opener));
 
+        ASSERT_LE(path.Length, sizeof(opener->Name));
+        memcpy(opener->Name, path.Buffer, path.Length);
+
         opener->FileObject.FileName = path;
+        opener->FileObject.FileName.Buffer = opener->Name;
         opener->FileObject.DeviceObject = Volume;
 
         opener->SecurityContext.DesiredAccess = desiredAccess;
@@ -507,7 +522,7 @@ TEST_F(CreateDirectoryTest, EntrySeededFromACachedListingIsAsOldAsTheListing)
     ShimAdvanceInterruptTime(2 * kSecond);
 
     UNICODE_STRING movies = Path(L"\\media\\movies");
-    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&movies, nullptr, nullptr))
+    EXPECT_EQ(PathCacheMiss, BlorgPathCacheLookup(&movies, nullptr, nullptr, nullptr))
         << "the listing was fetched five seconds ago, past the four the cache trusts";
 }
 
@@ -797,6 +812,7 @@ protected:
         answer.Meta.NoStore = noStore;
 
         PrepareOpener(opener, Path(path), FILE_READ_DATA, kShareAll, 0);
+        answer.Path = &opener->FileObject.FileName;
         opener->CreateIrp.Tail.Overlay.DriverContext[0] =
             C_CAST(PVOID, C_CAST(ULONG_PTR, IRP_CONTEXT_FLAG_WAIT | IRP_CONTEXT_FLAG_IN_FSP | IRP_CONTEXT_FLAG_NET_DONE));
         opener->CreateIrp.Tail.Overlay.DriverContext[1] = &answer;
@@ -1304,7 +1320,7 @@ TEST_F(CreateDirectoryTest, AnOpenInALargeListingFindsItsOwnEntry)
 
     PDIRECTORY_INFO listing = BuildSyntheticListing(5000, 100);
     ASSERT_NE(nullptr, listing);
-    UNICODE_STRING media = Path(L"\\media");
+    UNICODE_STRING media = Path(L"\\Media");
     EXPECT_TRUE(BlorgPathCachePublishListing(&media, listing, nullptr));
     BlorgReleaseDirectoryInfo(listing);
 
@@ -1316,6 +1332,7 @@ TEST_F(CreateDirectoryTest, AnOpenInALargeListingFindsItsOwnEntry)
     ASSERT_NE(nullptr, file.FileObject.FsContext);
     ASSERT_EQ(BLORGFS_FCB_SIGNATURE, GET_NODE_TYPE(file.FileObject.FsContext));
     EXPECT_EQ(5321, C_CAST(PFCB, file.FileObject.FsContext)->Header.FileSize.QuadPart);
+    EXPECT_EQ(L"\\Media\\file4321.bin", Opened(file.FileObject)) << "the server knows it by no other name";
     CloseOpener(&file);
 
     CreateOpener dir;
@@ -1339,6 +1356,15 @@ static const char kCreateFileInfo[] =
     "\x0c\x00\x04\x00\x0c\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00"
     "\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"
     "\x00\x10\x00\x00\x00\x00\x00\x00";
+
+// Media/Net.bin
+static const char kCreateSpelledFileInfo[] =
+    "\x18\x00\x00\x00\x00\x00\x00\x00\x10\x00\x2c\x00\x08\x00\x10\x00"
+    "\x18\x00\x20\x00\x00\x00\x04\x00\x10\x00\x00\x00\x28\x00\x00\x00"
+    "\x00\x10\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"
+    "\x02\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00"
+    "\x00\x00\x00\x00\x0d\x00\x00\x00\x4d\x65\x64\x69\x61\x2f\x4e\x65"
+    "\x74\x2e\x62\x69\x6e\x00\x00\x00";
 
 class CreateNetworkTest : public FcbReopenTest
 {
@@ -1392,7 +1418,7 @@ protected:
     static PATH_CACHE_RESULT Cached(const wchar_t* path, DIRECTORY_ENTRY_METADATA* meta)
     {
         UNICODE_STRING name = Path(path);
-        return BlorgPathCacheLookup(&name, meta, nullptr);
+        return BlorgPathCacheLookup(&name, meta, nullptr, nullptr);
     }
 
     std::string Response;
@@ -1451,6 +1477,76 @@ TEST_F(CreateNetworkTest, FoundOnTheServerOpensFromTheAnswer)
         << "the second pass must open from the answer, not look the file up again";
 
     CloseOpener(&opener);
+}
+
+TEST_F(CreateNetworkTest, AnOpenInAnotherCaseTakesTheServersSpelling)
+{
+    Respond("HTTP/1.1 200 OK\r\n", kCreateSpelledFileInfo, sizeof(kCreateSpelledFileInfo) - 1);
+
+    CreateOpener opener;
+    ASSERT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\MEDIA\\net.BIN"));
+
+    Drain();
+
+    ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
+    EXPECT_EQ(L"\\Media\\Net.bin", Opened(opener.FileObject));
+    EXPECT_EQ(L"\\Media\\Net.bin", Spelled(opener.FileObject.FileName));
+
+    CloseOpener(&opener);
+    ShimDrainWorkItems();
+
+    UNICODE_STRING path = Path(L"\\MEDIA\\net.BIN");
+    ASSERT_EQ(nullptr, BlorgNodeTableLookup(&path)) << "the next open must not be answered by the node";
+
+    const ULONG64 lookupsBefore = Stats->FileInfoRequests;
+
+    CreateOpener again;
+    ASSERT_EQ(STATUS_SUCCESS, SendToTheNetwork(&again, L"\\media\\NET.bin"));
+    EXPECT_EQ(lookupsBefore, Stats->FileInfoRequests);
+    EXPECT_EQ(L"\\Media\\Net.bin", Opened(again.FileObject));
+
+    CloseOpener(&again);
+}
+
+TEST_F(CreateNetworkTest, ARelativeOpenInAnotherCaseTakesTheServersSpelling)
+{
+    UNICODE_STRING directory = Path(L"\\media");
+    FILE_OBJECT related = {};
+    related.FsContext = BlorgNodeTableLookup(&directory);
+    ASSERT_NE(nullptr, related.FsContext);
+
+    Respond("HTTP/1.1 200 OK\r\n", kCreateSpelledFileInfo, sizeof(kCreateSpelledFileInfo) - 1);
+
+    CreateOpener opener;
+    PrepareOpener(&opener, Path(L"NET.BIN"), FILE_READ_DATA, kShareAll, 0);
+    opener.FileObject.RelatedFileObject = &related;
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+
+    Drain();
+
+    ASSERT_EQ(STATUS_SUCCESS, opener.CreateIrp.IoStatus.Status);
+    EXPECT_EQ(L"\\Media\\Net.bin", Opened(opener.FileObject));
+
+    CloseOpener(&opener);
+}
+
+TEST_F(CreateNetworkTest, AnAnswerForAnotherNameIsNotFound)
+{
+    Respond("HTTP/1.1 200 OK\r\n", kCreateSpelledFileInfo, sizeof(kCreateSpelledFileInfo) - 1);
+
+    for (const wchar_t* path : { L"\\media\\ne.bin", L"\\media\\nets.bin", L"\\media\\not.bin" })
+    {
+        CreateOpener opener;
+        ASSERT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, path));
+
+        Drain();
+
+        EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, opener.CreateIrp.IoStatus.Status);
+        EXPECT_EQ(std::wstring(path), Spelled(opener.FileObject.FileName));
+
+        DIRECTORY_ENTRY_METADATA cached = {};
+        EXPECT_EQ(PathCacheNotFound, Cached(path, &cached));
+    }
 }
 
 TEST_F(CreateNetworkTest, NotFoundOnTheServerFailsTheOpenAndIsRemembered)

@@ -49,7 +49,7 @@ void LookupThread(void* Parameter)
     PathCacheProof* proof = (PathCacheProof*)Parameter;
 
     DIRECTORY_ENTRY_METADATA out = {};
-    BlorgPathCacheLookup(&proof->Inserted, &out, nullptr);
+    BlorgPathCacheLookup(&proof->Inserted, &out, nullptr, nullptr);
 
     InterlockedIncrement(&proof->LookupRan);
 }
@@ -222,7 +222,7 @@ void TicketProofTeardown(void* Parameter)
 
     const bool readerCurrent = (proof->Ticket.Sequence == current.Sequence);
 
-    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, TRUE, nullptr, nullptr, nullptr);
+    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, TRUE, nullptr, nullptr, nullptr, nullptr);
 
     if (listing && !readerCurrent)
     {
@@ -231,7 +231,7 @@ void TicketProofTeardown(void* Parameter)
 
     BlorgReleaseDirectoryInfo(listing);
 
-    if ((PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr, nullptr)) && !readerCurrent)
+    if ((PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr, nullptr, nullptr)) && !readerCurrent)
     {
         proof->Violations++;
     }
@@ -292,7 +292,7 @@ void ListingProvenanceOpenThread(void* Parameter)
     PATH_CACHE_TICKET ticket;
     BlorgPathCacheTakeTicket(&ticket);
 
-    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, FALSE, nullptr, nullptr, &ticket);
+    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, FALSE, nullptr, nullptr, &ticket, nullptr);
 
     if (listing)
     {
@@ -348,7 +348,7 @@ void ListingProvenanceTeardown(void* Parameter)
 {
     ListingProvenanceProof* proof = (ListingProvenanceProof*)Parameter;
 
-    if (PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr, nullptr))
+    if (PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr, nullptr, nullptr))
     {
         proof->Violations++;
     }
@@ -394,7 +394,7 @@ void RefreshClaimThread(void* Parameter)
 
     BOOLEAN stale = FALSE;
     BOOLEAN owed = FALSE;
-    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, TRUE, &stale, &owed, nullptr);
+    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, TRUE, &stale, &owed, nullptr, nullptr);
 
     if (owed)
     {
@@ -481,7 +481,7 @@ void StampLookupThread(void* Parameter)
 
     DIRECTORY_ENTRY_METADATA meta = {};
     BlorgPathCacheTakeTicket(&proof->Ticket);
-    proof->Hit = (PathCacheExists == BlorgPathCacheLookup(&proof->Path, &meta, &proof->Ticket));
+    proof->Hit = (PathCacheExists == BlorgPathCacheLookup(&proof->Path, &meta, &proof->Ticket, nullptr));
 
     if (proof->Hit)
     {
@@ -675,8 +675,8 @@ void ListingBudgetTeardown(void* Parameter)
 {
     ListingBudgetProof* proof = (ListingBudgetProof*)Parameter;
 
-    PDIRECTORY_INFO first = BlorgPathCacheLookupListing(&proof->First, TRUE, nullptr, nullptr, nullptr);
-    PDIRECTORY_INFO second = BlorgPathCacheLookupListing(&proof->Second, TRUE, nullptr, nullptr, nullptr);
+    PDIRECTORY_INFO first = BlorgPathCacheLookupListing(&proof->First, TRUE, nullptr, nullptr, nullptr, nullptr);
+    PDIRECTORY_INFO second = BlorgPathCacheLookupListing(&proof->Second, TRUE, nullptr, nullptr, nullptr, nullptr);
 
     if (first && second)
     {

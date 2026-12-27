@@ -173,7 +173,7 @@ static BOOLEAN CreateFcbIsCurrent(PFCB Fcb)
 
     DIRECTORY_ENTRY_METADATA cached;
 
-    if (PathCacheExists != BlorgPathCacheLookup(&Fcb->FullPath, &cached, NULL))
+    if (PathCacheExists != BlorgPathCacheLookup(&Fcb->FullPath, &cached, NULL, NULL))
     {
         return FALSE;
     }
@@ -270,19 +270,19 @@ static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* File
 
     BlorgPathCacheInsertExists(&netCtx->Path, FileInfo, &netCtx->Ticket);
 
-    CREATE_NET_RESULT answer = { .Ticket = netCtx->Ticket, .Meta = *FileInfo };
-
-    ExFreePool(netCtx->Path.Buffer);
-    ExFreePool(netCtx);
+    CREATE_NET_RESULT answer = { .Ticket = netCtx->Ticket, .Meta = *FileInfo, .Path = &netCtx->Path };
 
     irp->Tail.Overlay.DriverContext[1] = &answer;
     BlorgSetIrpContextFlag(irp, IRP_CONTEXT_FLAG_NET_DONE);
     BlorgFspDispatch(irp);
 
     FsRtlExitFileSystem();
+
+    ExFreePool(netCtx->Path.Buffer);
+    ExFreePool(netCtx);
 }
 
-static BOOLEAN CreateFindEntryByName(PDIRECTORY_INFO Listing, const UNICODE_STRING* Name, PDIRECTORY_ENTRY_METADATA Out)
+static BOOLEAN CreateFindEntryByName(PDIRECTORY_INFO Listing, PUNICODE_STRING Name, PDIRECTORY_ENTRY_METADATA Out)
 {
     SIZE_T entry;
 
@@ -290,6 +290,10 @@ static BOOLEAN CreateFindEntryByName(PDIRECTORY_INFO Listing, const UNICODE_STRI
     {
         return FALSE;
     }
+
+    UNICODE_STRING listed;
+    BlorgGetDirectoryEntryName(Listing, entry, &listed);
+    RtlCopyMemory(Name->Buffer, listed.Buffer, Name->Length);
 
     if (entry < Listing->FileCount)
     {
@@ -314,11 +318,11 @@ static BOOLEAN CreateFindEntryByName(PDIRECTORY_INFO Listing, const UNICODE_STRI
 }
 
 // Cleared before anything can pend: the answer is on CreateComplete's stack.
-static BOOLEAN CreateTakeNetResult(PIRP Irp, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket)
+static const UNICODE_STRING* CreateTakeNetResult(PIRP Irp, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket)
 {
     if (!BooleanFlagOn(C_CAST(ULONG_PTR, Irp->Tail.Overlay.DriverContext[0]), IRP_CONTEXT_FLAG_NET_DONE))
     {
-        return FALSE;
+        return NULL;
     }
 
     const CREATE_NET_RESULT* answer = Irp->Tail.Overlay.DriverContext[1];
@@ -334,7 +338,7 @@ static BOOLEAN CreateTakeNetResult(PIRP Irp, PDIRECTORY_ENTRY_METADATA Meta, PPA
     BlorgClearIrpContextFlag(Irp, IRP_CONTEXT_FLAG_NET_DONE);
     Irp->Tail.Overlay.DriverContext[1] = NULL;
 
-    return TRUE;
+    return answer->Path;
 }
 
 // Not the related FileName, which is only a leaf if that open was relative
@@ -377,9 +381,9 @@ static NTSTATUS CreateJoinRelatedPath(const FILE_OBJECT* FileObject, PUNICODE_ST
     return STATUS_SUCCESS;
 }
 
-static PATH_CACHE_RESULT CreateResolveCached(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket)
+static PATH_CACHE_RESULT CreateResolveCached(PUNICODE_STRING Path, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket)
 {
-    const PATH_CACHE_RESULT cached = BlorgPathCacheLookup(Path, Meta, Ticket);
+    const PATH_CACHE_RESULT cached = BlorgPathCacheLookup(Path, Meta, Ticket, Path->Buffer);
 
     if (PathCacheMiss != cached)
     {
@@ -401,7 +405,7 @@ static PATH_CACHE_RESULT CreateResolveCached(const UNICODE_STRING* Path, PDIRECT
         return PathCacheMiss;
     }
 
-    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&parentPath, FALSE, NULL, NULL, Ticket);
+    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&parentPath, FALSE, NULL, NULL, Ticket, parentPath.Buffer);
 
     if (!listing)
     {
@@ -449,7 +453,7 @@ static NTSTATUS CreateIssueLookup(PIRP Irp, const UNICODE_STRING* Path)
     netCtx->Irp = Irp;
     BlorgPathCacheTakeTicket(&netCtx->Ticket);
 
-    NTSTATUS result = BlorgHttpGetFileInformation(Path, CreateComplete, netCtx);
+    NTSTATUS result = BlorgHttpGetFileInformation(&netCtx->Path, CreateComplete, netCtx);
 
     if (STATUS_PENDING != result)
     {
@@ -510,7 +514,7 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
     return result;
 }
 
-static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNICODE_STRING* Path, BOOLEAN Resolved, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket, const DEVICE_OBJECT* VolumeDeviceObject)
+static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, PUNICODE_STRING Path, BOOLEAN Resolved, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket, const DEVICE_OBJECT* VolumeDeviceObject)
 {
     if ((sizeof(WCHAR) == Path->Length) && (L'\\' == Path->Buffer[0]))
     {
@@ -554,7 +558,7 @@ NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT Vo
 {
     DIRECTORY_ENTRY_METADATA meta = { 0 };
     PATH_CACHE_TICKET ticket = { 0 };
-    const BOOLEAN resolved = CreateTakeNetResult(Irp, &meta, &ticket);
+    const UNICODE_STRING* resolved = CreateTakeNetResult(Irp, &meta, &ticket);
     const ULONG disposition = IrpSp->Parameters.Create.Options >> 24;
 
     if ((FILE_OPEN != disposition) && (FILE_OPEN_IF != disposition))
@@ -585,9 +589,15 @@ NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT Vo
         path.Length -= sizeof(WCHAR);
     }
 
+    if (resolved)
+    {
+        NT_ASSERT(path.Length == resolved->Length);
+        RtlCopyMemory(path.Buffer, resolved->Buffer, path.Length);
+    }
+
     BLORGFS_PRINT(" ->NormalisedFileName             = %wZ\n", &path);
 
-    NTSTATUS result = CreateOpenPath(Irp, IrpSp, &path, resolved, &meta, &ticket, VolumeDeviceObject);
+    NTSTATUS result = CreateOpenPath(Irp, IrpSp, &path, NULL != resolved, &meta, &ticket, VolumeDeviceObject);
 
     if (relative)
     {

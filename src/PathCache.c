@@ -246,7 +246,7 @@ BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket)
            (PathCacheAge(issueTime, KeQueryInterruptTime()) < lifetime);
 }
 
-PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket)
+PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket, _Out_writes_bytes_opt_(Path->Length) PWCH Spelling)
 {
     if (!PathCache.Ready || !Path || 0 == Path->Length || !Path->Buffer)
     {
@@ -279,6 +279,10 @@ PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_EN
                     {
                         Ticket->IssueTime = entry->IssueTime;
                         Ticket->Sequence = entry->Sequence;
+                    }
+                    if (Spelling)
+                    {
+                        RtlCopyMemory(Spelling, entry->Path.Buffer, entry->Path.Length);
                     }
                     result = PathCacheExists;
                 }
@@ -653,7 +657,7 @@ VOID BlorgPathCacheSeedListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listin
     ExFreePool(scratch.Buffer);
 }
 
-PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN AllowStale, _Out_opt_ PBOOLEAN Stale, _Out_opt_ PBOOLEAN RefreshOwed, _Inout_opt_ PPATH_CACHE_TICKET Ticket)
+PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN AllowStale, _Out_opt_ PBOOLEAN Stale, _Out_opt_ PBOOLEAN RefreshOwed, _Inout_opt_ PPATH_CACHE_TICKET Ticket, _Out_writes_bytes_opt_(Dir->Length) PWCH Spelling)
 {
     BOOLEAN stale = FALSE;
     BOOLEAN owed = FALSE;
@@ -690,6 +694,11 @@ PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN A
                     {
                         Ticket->IssueTime = entry->IssueTime;
                         Ticket->Sequence = entry->Sequence;
+                    }
+
+                    if (Spelling)
+                    {
+                        RtlCopyMemory(Spelling, entry->Path.Buffer, entry->Path.Length);
                     }
 
                     owed = stale && (0 == InterlockedCompareExchange(&entry->RefreshClaimed, 1, 0));

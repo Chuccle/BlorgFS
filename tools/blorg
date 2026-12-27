@@ -1473,6 +1473,7 @@ def main():
                  "many.dots.in.the.name.bin",
                  "no-extension",
                  "café über 日本.bin",
+                 "straße.bin", "ı ſ \u212a.bin", "ς ǆ \U00010428.bin",
                  "long" * 50 + ".bin"):
         add(f"names/{name}", 4099)
     add("nested/a/b/c/d/e/f/g/deep.bin", 70001)

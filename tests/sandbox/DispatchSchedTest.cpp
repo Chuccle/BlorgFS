@@ -28,6 +28,8 @@ struct OpenerState
     IO_STACK_LOCATION CloseStack;
     IRP CloseIrp;
 
+    WCHAR Name[24];
+
     volatile long Ran;
 };
 
@@ -53,7 +55,10 @@ void PrepareOpener(OpenerState* opener, DispatchProof* proof)
 {
     memset(opener, 0, sizeof(*opener));
 
+    memcpy(opener->Name, proof->Path.Buffer, proof->Path.Length);
+
     opener->FileObject.FileName = proof->Path;
+    opener->FileObject.FileName.Buffer = opener->Name;
     opener->FileObject.DeviceObject = proof->Volume;
 
     opener->SecurityContext.DesiredAccess = FILE_READ_DATA;
@@ -649,9 +654,11 @@ void TwoAnswersSetup(void* Parameter)
 
     proof->Before.Meta.Size = kSizeBefore;
     BlorgPathCacheTakeTicket(&proof->Before.Ticket);
+    proof->Before.Path = &proof->Dispatch.Path;
     ShimAdvanceInterruptTime(1);
     proof->After.Meta.Size = kSizeAfter;
     BlorgPathCacheTakeTicket(&proof->After.Ticket);
+    proof->After.Path = &proof->Dispatch.Path;
 
     KmSchedSpawn(BeforeAnswerThread, proof);
     KmSchedSpawn(AfterAnswerThread, proof);
