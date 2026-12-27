@@ -56,13 +56,6 @@ jobs:
         token: ${{ steps.is_dependabot.outputs.is_dependabot == 'true' && secrets.GH_DEPENDABOT_PAT || secrets.GH_PAT }}
         submodules: recursive
 
-    - name: Start installing openssl
-      if: matrix.config == 'Release'
-      shell: pwsh
-      run: |
-        $p = Start-Process choco -ArgumentList 'install', 'openssl', '-y', '--no-progress' -WindowStyle Hidden -PassThru
-        "OPENSSL_INSTALL_PID=$($p.Id)" >> $env:GITHUB_ENV
-
     - name: Generate the FlatBuffers reader
       uses: ./.github/actions/flatbuffer-reader
 
@@ -127,22 +120,7 @@ jobs:
       if: matrix.config == 'Release'
       shell: pwsh
       run: |
-        if ($env:OPENSSL_INSTALL_PID) { Wait-Process -Id $env:OPENSSL_INSTALL_PID -ErrorAction SilentlyContinue }
-        choco install openssl -y --no-progress | Out-Null
-
-        # Not Get-Command: the runner ships another openssl.exe earlier on
-        # PATH.
-        $installLocation = Get-ItemProperty -Path @(
-          "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-          "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
-        ) -ErrorAction SilentlyContinue |
-          Where-Object { $_.DisplayName -like "OpenSSL*" } |
-          Select-Object -First 1 -ExpandProperty InstallLocation
-
-        if (-not $installLocation) { throw "Could not find OpenSSL install location in registry after choco install" }
-
-        $opensslExe = Join-Path $installLocation "bin\openssl.exe"
-        if (-not (Test-Path $opensslExe)) { throw "openssl.exe not found at resolved install location: $opensslExe" }
+        $opensslExe = (Get-Command openssl -ErrorAction Stop).Source
 
         Write-Host "Using openssl: $opensslExe"
         & $opensslExe version
