@@ -98,6 +98,7 @@
     <ClCompile Include="FspTest.cpp" />
     <ClCompile Include="DispatchSchedTest.cpp" />
     <ClCompile Include="StatisticsTest.cpp" />
+    <ClCompile Include="StatisticsSchedTest.cpp" />
     <ClCompile Include="PathCacheTest.cpp" />
     <ClCompile Include="PathCacheSchedTest.cpp" />
     <ClCompile Include="PendedSchedTest.cpp" />

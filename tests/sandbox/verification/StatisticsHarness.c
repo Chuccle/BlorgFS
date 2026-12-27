@@ -75,7 +75,7 @@ static ULONG64 Added;
 
 static BOOLEAN RingIsWhole(void)
 {
-    BOOLEAN whole = TRUE;
+    BOOLEAN whole = StatisticsEpochQpc <= C_CAST(LONG64, Clock);
 
     for (ULONG slot = 0; slot < BLORGFS_SLOW_FETCH_SAMPLES; ++slot)
     {
@@ -104,8 +104,10 @@ static void AnyRing(void)
 
     BLORGFS_SLOW_FETCH any[BLORGFS_SLOW_FETCH_SAMPLES];
     ULONG64 seen;
+    LONG64 epoch;
 
     StatisticsSlow.Seen = seen;
+    StatisticsEpochQpc = epoch;
 
     for (ULONG i = 0; i < BLORGFS_SLOW_FETCH_SAMPLES; ++i)
     {
@@ -192,6 +194,8 @@ void StatisticsOutlierHarness(void)
     else
     {
         BlorgStatisticsQuery(&response);
+
+        __CPROVER_assert(response.EpochQpc <= response.NowQpc, "the window does not end before it starts");
 
         const ULONG64 kept = min(response.SlowFetchesSeen, BLORGFS_SLOW_FETCH_SAMPLES);
         ULONG64 i;
