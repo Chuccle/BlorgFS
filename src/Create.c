@@ -553,6 +553,73 @@ static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, PUNICODE_STRI
     return CreateIssueLookup(Irp, Path);
 }
 
+// A Linux name can hold a colon or a wildcard, so those are left for the server
+// to find.
+static NTSTATUS CreateParsePath(PUNICODE_STRING Path, PULONG Options)
+{
+    static const UNICODE_STRING dataStream = RTL_CONSTANT_STRING(L"::$DATA");
+
+    if (dataStream.Length <= Path->Length)
+    {
+        UNICODE_STRING tail =
+        {
+            .Length = dataStream.Length,
+            .MaximumLength = dataStream.Length,
+            .Buffer = Path->Buffer + ((Path->Length - dataStream.Length) / sizeof(WCHAR))
+        };
+
+        if (RtlEqualUnicodeString(&tail, &dataStream, TRUE))
+        {
+            Path->Length -= dataStream.Length;
+            SetFlag(*Options, FILE_NON_DIRECTORY_FILE);
+        }
+    }
+
+    if (((sizeof(WCHAR) * 2) <= Path->Length) &&
+        (L'\\' == Path->Buffer[(Path->Length / sizeof(WCHAR)) - 1]))
+    {
+        Path->Length -= sizeof(WCHAR);
+        SetFlag(*Options, FILE_DIRECTORY_FILE);
+    }
+
+    const ULONG chars = Path->Length / sizeof(WCHAR);
+
+    if ((0 == chars) || (L'\\' != Path->Buffer[0]))
+    {
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+
+    if (1 == chars)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    for (ULONG start = 1, end = 1; end <= chars; ++end)
+    {
+        if (end < chars && L'/' == Path->Buffer[end])
+        {
+            return STATUS_OBJECT_NAME_INVALID;
+        }
+
+        if (end < chars && L'\\' != Path->Buffer[end])
+        {
+            continue;
+        }
+
+        const ULONG length = end - start;
+
+        if ((0 == length) ||
+            (3 > length && L'.' == Path->Buffer[start] && L'.' == Path->Buffer[end - 1]))
+        {
+            return STATUS_OBJECT_NAME_INVALID;
+        }
+
+        start = end + 1;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 // The IRP and file object may be gone once CreateOpenPath has pended.
 NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject)
 {
@@ -571,12 +638,18 @@ NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT Vo
         return STATUS_MEDIA_WRITE_PROTECTED;
     }
 
+    if (FlagOn(IrpSp->Parameters.Create.Options, FILE_OPEN_BY_FILE_ID))
+    {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
     const BOOLEAN relative = (NULL != IrpSp->FileObject->RelatedFileObject);
     UNICODE_STRING path = IrpSp->FileObject->FileName;
+    NTSTATUS result;
 
     if (relative)
     {
-        NTSTATUS result = CreateJoinRelatedPath(IrpSp->FileObject, &path);
+        result = CreateJoinRelatedPath(IrpSp->FileObject, &path);
 
         if (!NT_SUCCESS(result))
         {
@@ -588,21 +661,20 @@ NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT Vo
         return CreateOpenVcb(Irp, IrpSp, BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb);
     }
 
-    if (((sizeof(WCHAR) * 2) <= path.Length) &&
-        (L'\\' == path.Buffer[(path.Length / sizeof(WCHAR)) - 1]))
+    result = CreateParsePath(&path, &IrpSp->Parameters.Create.Options);
+
+    if (NT_SUCCESS(result))
     {
-        path.Length -= sizeof(WCHAR);
+        if (resolved)
+        {
+            NT_ASSERT(path.Length == resolved->Length);
+            RtlCopyMemory(path.Buffer, resolved->Buffer, path.Length);
+        }
+
+        BLORGFS_PRINT(" ->NormalisedFileName             = %wZ\n", &path);
+
+        result = CreateOpenPath(Irp, IrpSp, &path, NULL != resolved, &meta, &ticket, VolumeDeviceObject);
     }
-
-    if (resolved)
-    {
-        NT_ASSERT(path.Length == resolved->Length);
-        RtlCopyMemory(path.Buffer, resolved->Buffer, path.Length);
-    }
-
-    BLORGFS_PRINT(" ->NormalisedFileName             = %wZ\n", &path);
-
-    NTSTATUS result = CreateOpenPath(Irp, IrpSp, &path, NULL != resolved, &meta, &ticket, VolumeDeviceObject);
 
     if (relative)
     {
