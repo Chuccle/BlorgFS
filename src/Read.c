@@ -381,6 +381,7 @@ static VOID ReadReleaseCacheMap(PFILE_OBJECT FileObject)
     if (last)
     {
         ReadUninitializeCacheMap(FileObject);
+        InterlockedDecrement(&C_CAST(PFCB, FileObject->FsContext)->ClosedReaders);
     }
 }
 
@@ -392,6 +393,11 @@ VOID BlorgReadCloseCacheMap(PFILE_OBJECT FileObject)
 
     ccb->CleanedUp = TRUE;
     const BOOLEAN unused = (0 == ccb->CacheMapUses);
+
+    if (!unused)
+    {
+        InterlockedIncrement(&C_CAST(PFCB, FileObject->FsContext)->ClosedReaders);
+    }
 
     ExReleasePushLockExclusive(&ccb->CacheMapLock);
 

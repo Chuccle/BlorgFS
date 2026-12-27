@@ -357,7 +357,9 @@ typedef struct _FCB BLORGFS_COMMON_CONTEXT_BASE
 
     // Not RefCount: the file object Cc keeps stays referenced after cleanup.
     ULONG   UncleanCount;
-    UCHAR   Reserved[4];
+
+    // Handles closed while a read of theirs still uses the cache map.
+    volatile LONG ClosedReaders;
 } FCB, * PFCB;
 
 CHECK_PADDING_BETWEEN(FCB, Header, NonPaged);
@@ -386,8 +388,8 @@ CHECK_PADDING_BETWEEN(FCB, ReadIdleTicks, ReadBusyTicks);
 CHECK_PADDING_BETWEEN(FCB, ReadBusyTicks, ReadMaxPagingBytes);
 CHECK_PADDING_BETWEEN(FCB, ReadMaxPagingBytes, ReadLastStreamIndex);
 CHECK_PADDING_BETWEEN(FCB, ReadLastStreamIndex, UncleanCount);
-CHECK_PADDING_BETWEEN(FCB, UncleanCount, Reserved);
-CHECK_PADDING_END(FCB, Reserved);
+CHECK_PADDING_BETWEEN(FCB, UncleanCount, ClosedReaders);
+CHECK_PADDING_END(FCB, ClosedReaders);
 
 typedef struct _DCB BLORGFS_COMMON_CONTEXT_BASE
 {
