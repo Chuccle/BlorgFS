@@ -56,26 +56,18 @@ VOID DiskCacheModelHold(BOOLEAN Hold)
     Model.Hold = Hold;
 }
 
-static VOID DiskCacheModelNoteClosed(int IsWrite)
-{
-    if (KmSchedSelfIndex() >= 0)
-    {
-        KmSchedNoteAccess(&Model.Closed, IsWrite);
-    }
-}
-
 VOID DiskCacheModelClosed(HANDLE Handle)
 {
     if ((HANDLE)&Model.File == Handle)
     {
-        DiskCacheModelNoteClosed(1);
+        KmSchedNoteAccess(&Model.Closed, 1);
         Model.Closed = TRUE;
     }
 }
 
 static VOID DiskCacheModelRequireOpen(VOID)
 {
-    DiskCacheModelNoteClosed(0);
+    KmSchedNoteAccess(&Model.Closed, 0);
     KmSchedNoteFootprint(&Model.Store, sizeof(Model.Store), 1);
 
     if (Model.Closed)
@@ -309,6 +301,7 @@ NTSTATUS IoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     {
         KmSchedNoteFootprint(&Model.HeldCount, sizeof(Model.HeldCount), 1);
         Model.Held[Model.HeldCount++] = Irp;
+        KmSchedNoteHandoff(Irp);
         return STATUS_PENDING;
     }
 
@@ -336,6 +329,7 @@ BOOLEAN DiskCacheModelCompleteOne(VOID)
     KmSchedNoteFootprint(&Model.HeldCount, sizeof(Model.HeldCount), 1);
     Model.HeldCount--;
     memmove(&Model.Held[0], &Model.Held[1], Model.HeldCount * sizeof(Model.Held[0]));
+    KmSchedNoteReceipt(irp);
 
     DiskCacheModelComplete(irp);
 

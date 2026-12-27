@@ -158,6 +158,7 @@ VOID ShimBreakGrantedOplock(VOID)
     PIRP irp = OplockGranted;
 
     OplockGranted = NULL;
+    KmSchedNoteReceipt(irp);
     irp->IoStatus.Status = STATUS_SUCCESS;
     irp->IoStatus.Information = 0;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
@@ -181,6 +182,7 @@ NTSTATUS FsRtlOplockFsctrl(POPLOCK Oplock, PIRP Irp, ULONG OpenCount)
 
     KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 1);
     OplockGranted = Irp;
+    KmSchedNoteHandoff(Irp);
 
     KmSchedYield();
 

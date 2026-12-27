@@ -91,9 +91,10 @@ jobs:
       - name: Build ${{ matrix.suite.project }}
         shell: pwsh
         run: |
-          msbuild 'tests\sandbox\${{ matrix.suite.project }}.vcxproj' /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+          $traced = '${{ matrix.suite.filter && 'Traced' }}'
+          msbuild 'tests\sandbox\${{ matrix.suite.project }}.vcxproj' /p:Configuration=Release /p:Platform=x64 "/p:TraceAccesses=$('' -ne $traced)" /m /v:minimal
           if ($LASTEXITCODE -ne 0) { throw "${{ matrix.suite.project }} failed to build" }
-          "SUITE=$(Resolve-Path 'tests\sandbox\x64\Release\${{ matrix.suite.project }}.exe' -ErrorAction Stop)" >> $env:GITHUB_ENV
+          "SUITE=$(Resolve-Path "tests\sandbox\x64\Release\${{ matrix.suite.project }}$traced.exe" -ErrorAction Stop)" >> $env:GITHUB_ENV
 
       - name: Run interleaving proofs
         if: matrix.suite.filter

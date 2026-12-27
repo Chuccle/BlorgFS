@@ -8,6 +8,7 @@ extern "C" {
 #include "DeviceKindScope.h"
 #include "SandboxPump.h"
 #include "SchedProof.h"
+#include "UnlockedReadState.h"
 
 namespace
 {
@@ -119,6 +120,7 @@ struct PendedProof
 
             BlorgCreateFCB(&Files[i], (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, 4096);
             InitializeListHead(&Files[i]->Links);
+            AllowUnlockedReadState(Files[i]);
         }
 
         ReadCount = 0;

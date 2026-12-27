@@ -103,7 +103,7 @@ TEST_F(StatisticsTest, QueryReflectsDirectCounterIncrements)
 
     EXPECT_EQ(C_CAST(ULONG, BLORGFS_STATISTICS_VERSION), response.Version);
     EXPECT_EQ(sizeof(BLORGFS_STATISTICS_RESPONSE), response.SizeOfStruct);
-    EXPECT_EQ(1u, response.ProcessorCount);
+    EXPECT_EQ(BlorgStatisticsProcessorCount, response.ProcessorCount);
     EXPECT_GT(response.QpcFrequency, 0);
     EXPECT_GE(response.NowQpc, response.EpochQpc);
 
@@ -237,11 +237,12 @@ TEST_F(StatisticsTest, FillFsctlBufferNonExtendedMapsFieldsAndClampsToUlong)
     Block->NonCachedDiskReads = 8;
 
     ULONG stride = NonExtendedStride();
-    std::vector<unsigned char> buffer(stride, 0xCD);
+    ULONG length = stride * BlorgStatisticsProcessorCount;
+    std::vector<unsigned char> buffer(length, 0xCD);
     ULONG bytesReturned = 0;
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsFillFsctlBuffer(buffer.data(), stride, FALSE, &bytesReturned));
-    EXPECT_EQ(stride, bytesReturned);
+    ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsFillFsctlBuffer(buffer.data(), length, FALSE, &bytesReturned));
+    EXPECT_EQ(length, bytesReturned);
 
     auto* header = reinterpret_cast<PFILESYSTEM_STATISTICS>(buffer.data());
     EXPECT_EQ(FILESYSTEM_STATISTICS_TYPE_FAT, header->FileSystemType);
@@ -277,11 +278,12 @@ TEST_F(StatisticsTest, FillFsctlBufferExtendedPassesFullWidthCountersUnclamped)
     Block->UserFileReadBytes = C_CAST(ULONG64, MAXULONG) + 12345;
 
     ULONG stride = ExtendedStride();
-    std::vector<unsigned char> buffer(stride, 0);
+    ULONG length = stride * BlorgStatisticsProcessorCount;
+    std::vector<unsigned char> buffer(length, 0);
     ULONG bytesReturned = 0;
 
-    ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsFillFsctlBuffer(buffer.data(), stride, TRUE, &bytesReturned));
-    EXPECT_EQ(stride, bytesReturned);
+    ASSERT_EQ(STATUS_SUCCESS, BlorgStatisticsFillFsctlBuffer(buffer.data(), length, TRUE, &bytesReturned));
+    EXPECT_EQ(length, bytesReturned);
 
     auto* header = reinterpret_cast<PFILESYSTEM_STATISTICS_EX>(buffer.data());
     EXPECT_EQ(FILESYSTEM_STATISTICS_TYPE_FAT, header->FileSystemType);
@@ -307,12 +309,7 @@ TEST_F(StatisticsTest, FillFsctlBufferOverflowWhenNotEveryProcessorEntryFits)
     std::vector<unsigned char> buffer(stride, 0);
     ULONG bytesReturned = 0;
 
-    ULONG savedProcessorCount = BlorgStatisticsProcessorCount;
-    BlorgStatisticsProcessorCount = 2;
-
     NTSTATUS status = BlorgStatisticsFillFsctlBuffer(buffer.data(), stride, FALSE, &bytesReturned);
-
-    BlorgStatisticsProcessorCount = savedProcessorCount;
 
     EXPECT_EQ(STATUS_BUFFER_OVERFLOW, status);
     EXPECT_EQ(stride, bytesReturned) << "the one entry that did fit must still be written";

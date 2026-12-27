@@ -10,6 +10,7 @@ NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT Vo
 #include "ListingBuilder.h"
 #include "InsertUnderVcb.h"
 #include "SchedProof.h"
+#include "UnlockedReadState.h"
 
 namespace
 {
@@ -483,6 +484,7 @@ void FastIoSetup(void* Parameter)
     FastIoProof* proof = (FastIoProof*)Parameter;
 
     OplockRequestBuild(&proof->Request);
+    AllowUnlockedReadState((PFCB)proof->Request.Dispatch.OpenerA.FileObject.FsContext);
 
     memset(&proof->ReadStack, 0, sizeof(proof->ReadStack));
     memset(&proof->Read, 0, sizeof(proof->Read));
@@ -755,6 +757,10 @@ void DirCtrlProofSetup(void* Parameter)
     PDIRECTORY_INFO listing = BuildSyntheticListing(2, 1);
     BlorgPathCachePublishListing(&proof->Dcb->FullPath, listing, nullptr);
     BlorgReleaseDirectoryInfo(listing);
+
+    KmSchedAllowRaces(&proof->Ccb->Flags, sizeof(proof->Ccb->Flags), 0);
+    KmSchedAllowRaces(&proof->Ccb->SearchPattern, sizeof(proof->Ccb->SearchPattern), 0);
+    KmSchedAllowRaces(&proof->Ccb->CurrentIndex, sizeof(proof->Ccb->CurrentIndex), 1);
 
     PrepareQuery(&proof->First, proof, 0);
     PrepareQuery(&proof->Restart, proof, SL_RESTART_SCAN);
