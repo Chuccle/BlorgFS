@@ -1670,11 +1670,14 @@ public static class BlorgMapped {
             $true
         } | Out-Null
 
+        # Defender reads a whole file when it is opened, so all of shrinks.bin would
+        # be cached before it shrinks.
         Invoke-Step 'changes' -NeedsMount {
             param($log)
             if (-not $HostChanges) { return 'skip' }
             $dir = "${Drive}:\feed"
             $signal = 'C:\blorgfs-ci\changes-'
+            Add-MpPreference -ExclusionPath "$dir\shrinks.bin"
             Remove-Item "${signal}*" -Force -ErrorAction SilentlyContinue
 
             function Get-Names { @([System.IO.Directory]::GetFiles($dir) | ForEach-Object { Split-Path $_ -Leaf }) }
@@ -1694,7 +1697,7 @@ public static class BlorgMapped {
 
             $failure = Wait-Until 'seed' {
                 if (-not [System.IO.Directory]::Exists($dir)) { 'feed\ not there'; return }
-                foreach ($n in 'stable.bin', 'doomed.bin', 'grows.bin') {
+                foreach ($n in 'stable.bin', 'doomed.bin', 'grows.bin', 'shrinks.bin') {
                     if (-not [System.IO.File]::Exists("$dir\$n")) { "$n not there" }
                 }
                 foreach ($n in 'gone', 'swapped') {
@@ -1710,6 +1713,9 @@ public static class BlorgMapped {
             $null = [System.IO.File]::ReadAllBytes("$dir\grows.bin")
             $null = [System.IO.File]::ReadAllBytes("$dir\gone\inner.bin")
             $null = [System.IO.File]::ReadAllBytes("$dir\swapped\inner.bin")
+            $shrinks = [System.IO.FileStream]::new("$dir\shrinks.bin", 'Open', 'Read', 'ReadWrite, Delete', 1, 'RandomAccess')
+            $block = [byte[]]::new(65536)
+            $null = $shrinks.Read($block, 0, 4096)
 
             $watcher = New-Object System.IO.FileSystemWatcher $dir
             $watcher.IncludeSubdirectories = $false
@@ -1737,8 +1743,19 @@ public static class BlorgMapped {
                 }
                 "watcher: $($seen -join '; ')" | Write-StepLog -Log $log
                 if ($failure) { return $failure }
+
+                $refused = 0; $cached = 0
+                for ($at = 65536; $at -lt 8000000; $at += 65536) {
+                    $null = $shrinks.Seek($at, 'Begin')
+                    try { $got = $shrinks.Read($block, 0, $block.Length) } catch { $refused++; continue }
+                    if ($got -eq 0 -or $block[$got - 1] -eq 0) { return "a read at $at of a file that shrank gave $got bytes that were never in it" }
+                    $cached++
+                }
+                "shrinks.bin: past its new end $refused reads refused, $cached answered from before" | Write-StepLog -Log $log
+                if (-not $refused) { return 'no read past the end of a file that shrank was refused' }
                 $true
             } finally {
+                $shrinks.Dispose()
                 $watcher.EnableRaisingEvents = $false
                 $subs | ForEach-Object { Unregister-Event -SourceIdentifier $_.Name -ErrorAction SilentlyContinue }
                 $watcher.Dispose()

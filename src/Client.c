@@ -1641,6 +1641,8 @@ static VOID HttpOnTlsReceive(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID 
     HttpIssueTlsReceive(ctx);
 }
 
+// A read asks for nothing past the size it knows, so a 416 is a file that
+// shrank. As an end of file it would have Windows read a cached page as zeros.
 static NTSTATUS HttpStatusToNtStatus(int StatusCode, BOOLEAN FolderNotFound)
 {
     switch (StatusCode)
@@ -1655,7 +1657,7 @@ static NTSTATUS HttpStatusToNtStatus(int StatusCode, BOOLEAN FolderNotFound)
         }
         case 416:
         {
-            return STATUS_END_OF_FILE;
+            return STATUS_FILE_INVALID;
         }
         case 400:
         {

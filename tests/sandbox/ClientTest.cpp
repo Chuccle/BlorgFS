@@ -491,6 +491,7 @@ TEST_F(HttpClientTest, EveryRefusalHasAnErrorOfItsOwnKind)
         { DELIVER("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"), STATUS_ACCESS_DENIED },
         { DELIVER("HTTP/1.1 404 Not Found\r\nX-Not-Found: folder\r\nContent-Length: 0\r\n\r\n"), STATUS_OBJECT_PATH_NOT_FOUND },
         { DELIVER("HTTP/1.1 404 Not Found\r\nX-Not-Found: other\r\nContent-Length: 0\r\n\r\n"), STATUS_OBJECT_NAME_NOT_FOUND },
+        { DELIVER("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n"), STATUS_FILE_INVALID },
         { DELIVER("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"), STATUS_UNEXPECTED_NETWORK_ERROR },
         { DELIVER("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"), STATUS_UNEXPECTED_NETWORK_ERROR },
         { DELIVER("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n"), STATUS_UNEXPECTED_NETWORK_ERROR }
@@ -580,7 +581,7 @@ TEST_F(HttpClientTest, ForbiddenMapsToAccessDenied)
     FreeMdl();
 }
 
-TEST_F(HttpClientTest, RangeNotSatisfiableMapsToEndOfFile)
+TEST_F(HttpClientTest, AReadOfAFileThatShrankIsNotAnEndOfFile)
 {
     static const SANDBOX_STEP script[] =
     {
@@ -594,7 +595,7 @@ TEST_F(HttpClientTest, RangeNotSatisfiableMapsToEndOfFile)
     Read(target, sizeof(target));
     Drain();
 
-    EXPECT_EQ(static_cast<NTSTATUS>(STATUS_END_OF_FILE), LastRead.Status);
+    EXPECT_EQ(static_cast<NTSTATUS>(STATUS_FILE_INVALID), LastRead.Status);
     EXPECT_EQ(1, LastRead.Calls);
 
     FreeMdl();
