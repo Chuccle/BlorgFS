@@ -525,6 +525,54 @@ TEST_F(SocketKernelTest, AllocationFailuresAreClean)
     }
 }
 
+TEST_F(SocketKernelTest, AConnectionShortOfAnIrpIsRefusedWhole)
+{
+    SOCKADDR_IN address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(80);
+
+    for (LONG allowed = 0; allowed < 2; ++allowed)
+    {
+        SCOPED_TRACE(::testing::Message() << allowed << " IRP(s) to be had");
+        LastAcquire = {};
+
+        ShimLimitIrpAllocations(allowed);
+        const NTSTATUS status = BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, TRUE, RecordAcquire, nullptr);
+        ShimLimitIrpAllocations(-1);
+
+        EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, status);
+        EXPECT_EQ(0, LastAcquire.Calls);
+        EXPECT_EQ(0, KmObjectsLive(KmObjectIrp));
+    }
+}
+
+TEST_F(SocketKernelTest, ASocketClosesWhenNoIrpIsToBeHad)
+{
+    SOCKADDR_IN address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(80);
+
+    ASSERT_EQ(STATUS_PENDING, BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, TRUE, RecordAcquire, nullptr));
+    ASSERT_NE(nullptr, LastAcquire.Socket);
+
+    ShimLimitIrpAllocations(0);
+    BlorgCloseWskSocketAsync(LastAcquire.Socket);
+    ShimLimitIrpAllocations(-1);
+
+    EXPECT_EQ(0, KmObjectsLive(KmObjectSocket));
+
+    ASSERT_EQ(STATUS_PENDING, BlorgAcquireReusableWskSocketAsync((PSOCKADDR)&address, TRUE, RecordAcquire, nullptr));
+    BlorgReleaseReusableWskSocket(LastAcquire.Socket);
+
+    ShimLimitIrpAllocations(0);
+    BlorgCleanupWskClient();
+    ShimLimitIrpAllocations(-1);
+
+    EXPECT_EQ(0, KmObjectsLive(KmObjectSocket));
+
+    ASSERT_EQ(STATUS_SUCCESS, BlorgInitialiseWskClient());
+}
+
 TEST_F(SocketKernelTest, ATlsReceiveNeedsItsWholeAccumulatorAndBuildsItOnce)
 {
     PKSOCKET socket = AcquireSocket();
