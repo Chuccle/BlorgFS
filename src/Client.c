@@ -1646,9 +1646,13 @@ static NTSTATUS HttpStatusToNtStatus(int StatusCode)
         {
             return STATUS_END_OF_FILE;
         }
+        case 400:
+        {
+            return STATUS_OBJECT_NAME_INVALID;
+        }
         default:
         {
-            return STATUS_INVALID_PARAMETER;
+            return STATUS_UNEXPECTED_NETWORK_ERROR;
         }
     }
 }
