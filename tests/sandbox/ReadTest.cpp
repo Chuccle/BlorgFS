@@ -171,6 +171,20 @@ TEST_F(ReadTest, WrongNodeTypeReturnsInvalidParameter)
     EXPECT_EQ(STATUS_INVALID_PARAMETER, status);
 }
 
+TEST_F(ReadTest, ReadingAFolderIsNoValidRequestAsOnNtfs)
+{
+    PDCB folder = nullptr;
+    UNICODE_STRING name = Path(L"\\media");
+    ASSERT_EQ(STATUS_SUCCESS, BlorgCreateDCB(&folder, (CSHORT)BLORGFS_DCB_SIGNATURE, &name, Volume));
+    InitializeListHead(&folder->Links);
+
+    ReadRequest* req = PrepareRead(C_CAST(PFCB, folder), 0, 4096, 0, 0, NewBuffer(4096));
+
+    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgRead, Volume, &req->Irp));
+
+    BlorgFreeFileContext(folder, Volume);
+}
+
 TEST_F(ReadTest, NonVolumeDeviceObjectReturnsInvalidDeviceRequest)
 {
     DEVICE_OBJECT diskDevice;
