@@ -514,6 +514,13 @@ static VOID SandboxDestroySocket(PKSOCKET Socket)
 
 }
 
+static VOID NotePoolUnderItsLock(VOID)
+{
+    KmSchedNoteAcquire(&PooledSocket);
+    KmSchedNoteAccess(&PooledSocket, 1);
+    KmSchedNoteRelease(&PooledSocket);
+}
+
 NTSTATUS BlorgAcquireReusableWskSocketAsync(
     const SOCKADDR* RemoteAddress,
     BOOLEAN ForceFresh,
@@ -530,6 +537,8 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
         CompletionRoutine(AcquireFailureStatus, NULL, FALSE, CompletionContext);
         return STATUS_PENDING;
     }
+
+    NotePoolUnderItsLock();
 
     if (!ForceFresh && PooledSocket)
     {
@@ -566,6 +575,7 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
     }
 
     NoteSocketModelStep();
+    NotePoolUnderItsLock();
     SocketsPooled++;
 
     if (PooledSocket)
@@ -634,6 +644,8 @@ VOID BlorgDrainWskSocketPrewarm(VOID) {}
 
 void BlorgCleanupWskClient(void)
 {
+    KmSchedNoteAccess(&PooledSocket, 1);
+
     if (PooledSocket)
     {
         SandboxDestroySocket(PooledSocket);
