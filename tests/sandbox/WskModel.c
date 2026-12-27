@@ -404,9 +404,20 @@ static NTSTATUS WskModelGetAddressInfo(
     (void)Client; (void)NodeName; (void)ServiceName; (void)NameSpace;
     (void)Provider; (void)Hints; (void)OwningProcess; (void)OwningThread;
 
-    *Result = NULL;
+    struct { ADDRINFOEXW Info; SOCKADDR_IN Address; }* answer = ExAllocatePoolZero(PagedPool, sizeof(*answer), 'IDDA');
 
-    Irp->IoStatus.Status = STATUS_SUCCESS;
+    if (answer)
+    {
+        answer->Address.sin_family = AF_INET;
+        answer->Address.sin_port = htons(8080);
+        answer->Address.sin_addr.s_addr = htonl(0x0A000032);
+        answer->Info.ai_addrlen = sizeof(answer->Address);
+        answer->Info.ai_addr = (struct sockaddr*)&answer->Address;
+    }
+
+    *Result = answer ? &answer->Info : NULL;
+
+    Irp->IoStatus.Status = answer ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
 
@@ -416,7 +427,7 @@ static NTSTATUS WskModelGetAddressInfo(
 static VOID WskModelFreeAddressInfo(PWSK_CLIENT Client, PADDRINFOEXW AddrInfo)
 {
     (void)Client;
-    (void)AddrInfo;
+    ExFreePool(AddrInfo);
 }
 
 static const WSK_PROVIDER_DISPATCH ProviderDispatch =

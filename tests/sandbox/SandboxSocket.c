@@ -653,8 +653,6 @@ void BlorgCleanupWskClient(void)
     }
 }
 
-static SOCKADDR_IN SandboxRemoteAddress;
-static ADDRINFOEXW SandboxAddrInfo;
 static char SandboxHostAnsi[] = "sandbox.blorg.lan";
 
 static WCHAR ResolvedHost[260];
@@ -682,20 +680,17 @@ static VOID SandboxKeepName(PWCH Buffer, SIZE_T Bytes, const UNICODE_STRING* Nam
     memcpy(Buffer, Name->Buffer, min(Name->Length, Bytes - sizeof(WCHAR)));
 }
 
-static VOID SandboxInitializeAddress(VOID)
+static VOID SandboxInitializeAddress(PSOCKADDR_STORAGE Address)
 {
-    memset(&SandboxRemoteAddress, 0, sizeof(SandboxRemoteAddress));
-    SandboxRemoteAddress.sin_family = AF_INET;
-    SandboxRemoteAddress.sin_port = htons(80);
-    SandboxRemoteAddress.sin_addr.s_addr = htonl(0x7F000001);
+    SOCKADDR_IN* const address = (SOCKADDR_IN*)Address;
 
-    memset(&SandboxAddrInfo, 0, sizeof(SandboxAddrInfo));
-    SandboxAddrInfo.ai_family = AF_INET;
-    SandboxAddrInfo.ai_addrlen = sizeof(SOCKADDR_IN);
-    SandboxAddrInfo.ai_addr = (struct sockaddr*)&SandboxRemoteAddress;
+    memset(Address, 0, sizeof(*Address));
+    address->sin_family = AF_INET;
+    address->sin_port = htons(80);
+    address->sin_addr.s_addr = htonl(0x7F000001);
 }
 
-NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo)
+NTSTATUS BlorgResolveWskAddress(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PSOCKADDR_STORAGE RemoteAddress)
 {
     (void)Hints;
 
@@ -707,16 +702,10 @@ NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRIN
 
     if (NT_SUCCESS(status))
     {
-        SandboxInitializeAddress();
-        *RemoteAddrInfo = &SandboxAddrInfo;
+        SandboxInitializeAddress(RemoteAddress);
     }
 
     return status;
-}
-
-void BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo)
-{
-    (void)AddrInfo;
 }
 
 VOID SandboxInitialize(VOID)
@@ -724,12 +713,11 @@ VOID SandboxInitialize(VOID)
     ShimReset();
     BlorgInitialiseHttpClient();
 
-    SandboxInitializeAddress();
+    SandboxInitializeAddress(&global.RemoteAddress);
 
     global.RemoteHostAnsi = SandboxHostAnsi;
     global.RemoteHostSniAnsi = SandboxHostAnsi;
     global.TlsEnabled = FALSE;
-    global.RemoteAddressInfo = &SandboxAddrInfo;
     global.FileSystemDeviceObject = NULL;
 
     ShimSetRemainingStack(64 * 1024);

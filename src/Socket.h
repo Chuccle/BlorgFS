@@ -35,8 +35,7 @@ typedef struct _KSOCKET
 NTSTATUS BlorgInitialiseWskClient(VOID);
 VOID BlorgCleanupWskClient(VOID);
 
-NTSTATUS BlorgGetWskAddrInfo(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PADDRINFOEXW* RemoteAddrInfo);
-VOID BlorgFreeWskAddrInfo(PADDRINFOEXW AddrInfo);
+NTSTATUS BlorgResolveWskAddress(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PSOCKADDR_STORAGE RemoteAddress);
 
 NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket);
 
