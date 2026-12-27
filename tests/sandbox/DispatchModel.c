@@ -285,11 +285,18 @@ VOID CcFlushCache(PVOID S, PLARGE_INTEGER O, ULONG L, PIO_STATUS_BLOCK St)
 
 NTSTATUS IoCheckShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess, BOOLEAN Update)
 {
-    (void)FileObject;
-
-    const BOOLEAN wantsRead = (BOOLEAN)((Desired & FILE_READ_DATA) != 0);
+    const BOOLEAN wantsRead = (BOOLEAN)((Desired & (FILE_READ_DATA | FILE_EXECUTE)) != 0);
     const BOOLEAN wantsWrite = (BOOLEAN)((Desired & FILE_WRITE_DATA) != 0);
     const BOOLEAN wantsDelete = (BOOLEAN)((Desired & DELETE) != 0);
+
+    FileObject->ReadAccess = wantsRead;
+    FileObject->WriteAccess = wantsWrite;
+    FileObject->DeleteAccess = wantsDelete;
+
+    if (!wantsRead && !wantsWrite && !wantsDelete)
+    {
+        return STATUS_SUCCESS;
+    }
 
     KmSchedNoteAccess(ShareAccess, Update);
 
@@ -319,7 +326,10 @@ NTSTATUS IoCheckShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileO
 
 VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
 {
-    (void)FileObject;
+    if (!FileObject->ReadAccess && !FileObject->WriteAccess && !FileObject->DeleteAccess)
+    {
+        return;
+    }
 
     KmSchedNoteAccess(ShareAccess, 1);
 

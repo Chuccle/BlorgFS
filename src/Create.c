@@ -502,9 +502,11 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
 
     if (Meta->IsDirectory && (BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)))
     {
+        ExAcquireResourceExclusiveLite(node->Header.PagingIoResource, TRUE);
         node->CreationTime = Meta->CreationTime;
         node->LastAccessedTime = Meta->LastAccessedTime;
         node->LastModifiedTime = Meta->LastModifiedTime;
+        ExReleaseResourceLite(node->Header.PagingIoResource);
     }
     else if (!Meta->IsDirectory && (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node)))
     {

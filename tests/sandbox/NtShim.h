@@ -477,6 +477,9 @@ typedef struct _FILE_OBJECT
     LARGE_INTEGER CurrentByteOffset;
     ULONG Flags;
     struct _FILE_OBJECT* RelatedFileObject;
+    BOOLEAN ReadAccess;
+    BOOLEAN WriteAccess;
+    BOOLEAN DeleteAccess;
 } FILE_OBJECT, * PFILE_OBJECT;
 
 struct _IO_STACK_LOCATION;
