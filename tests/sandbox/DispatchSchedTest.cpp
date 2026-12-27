@@ -1122,4 +1122,98 @@ TEST_F(DispatchSchedTest, RestartScanReplacesTheHandlesSnapshotOnlyWhileExclusiv
         << "a query on the shared handle did not enumerate the cached listing";
 }
 
+struct WatchProof
+{
+    DirCtrlProof Folder;
+    PCHANGE_BATCH Batch;
+
+    long Untold;
+    long Ended;
+    long ToldNext;
+};
+
+void WatchThread(void* Parameter)
+{
+    DirCtrlProof* proof = &((WatchProof*)Parameter)->Folder;
+
+    proof->Restart.Status = ShimCallDriver(BlorgDirectoryControl, proof->Volume, &proof->Restart.Irp);
+}
+
+void FeedReturnsThread(void* Parameter)
+{
+    BlorgChangeFeedReceive(STATUS_SUCCESS, ((WatchProof*)Parameter)->Batch);
+}
+
+void WatchSetup(void* Parameter)
+{
+    WatchProof* proof = (WatchProof*)Parameter;
+    DirCtrlProof* folder = &proof->Folder;
+
+    BlorgChangeFeedReceive(STATUS_IO_TIMEOUT, nullptr);
+
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"\\media");
+
+    BlorgCreateDCB(&folder->Dcb, (CSHORT)BLORGFS_DCB_SIGNATURE, &name, folder->Volume);
+    InitializeListHead(&folder->Dcb->Links);
+    BlorgCreateCCB(&folder->Ccb, folder->Volume);
+
+    for (QueryState* watch : { &folder->First, &folder->Restart })
+    {
+        PrepareQuery(watch, folder, 0);
+        watch->Stack.MinorFunction = IRP_MN_NOTIFY_CHANGE_DIRECTORY;
+    }
+
+    ShimCallDriver(BlorgDirectoryControl, folder->Volume, &folder->First.Irp);
+    FsRtlNotifyCleanup(nullptr, &BlorgGetVolumeDeviceExtension(folder->Volume)->NotifyList, folder->Ccb);
+
+    proof->Batch = (PCHANGE_BATCH)ExAllocatePoolZero(PagedPool, sizeof(CHANGE_BATCH), 'TCRT');
+    proof->Batch->Epoch = 7;
+    proof->Batch->Reset = TRUE;
+
+    KmSchedSpawn(WatchThread, proof);
+    KmSchedSpawn(FeedReturnsThread, proof);
+}
+
+void WatchTeardown(void* Parameter)
+{
+    WatchProof* proof = (WatchProof*)Parameter;
+    DirCtrlProof* folder = &proof->Folder;
+    const NTSTATUS status = folder->Restart.Irp.IoStatus.Status;
+
+    proof->Untold += (1 != folder->Restart.Irp.CompletionCount);
+    proof->Ended += (STATUS_NOTIFY_CLEANUP == status);
+    proof->ToldNext += (STATUS_NOTIFY_ENUM_DIR == status);
+
+    FsRtlNotifyCleanup(nullptr, &BlorgGetVolumeDeviceExtension(folder->Volume)->NotifyList, folder->Ccb);
+    BlorgFreeFileContext(folder->Ccb, folder->Volume);
+    BlorgFreeFileContext(folder->Dcb, folder->Volume);
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingLeavesAWatcherUntoldOfALoss)
+{
+    static WatchProof proof;
+
+    proof = {};
+
+    ShimReset();
+    proof.Folder.Volume = StructsModelCreateVolume();
+    global.VolumeDeviceObject = proof.Folder.Volume;
+
+    const BOOLEAN feedWasOn = global.ChangeFeed;
+    global.ChangeFeed = TRUE;
+    BlorgChangeFeedStart(proof.Folder.Volume);
+
+    Prove(WatchSetup, WatchTeardown, &proof);
+
+    BlorgChangeFeedStop();
+    global.ChangeFeed = feedWasOn;
+    global.VolumeDeviceObject = nullptr;
+    StructsModelDestroyVolume(proof.Folder.Volume);
+
+    EXPECT_EQ(0, proof.Untold) << "a watch waits for a change that was already missed";
+    EXPECT_GT(proof.Ended, 0) << "no schedule watched before the feed came back";
+    EXPECT_GT(proof.ToldNext, 0) << "no schedule watched after it";
+}
+
 }

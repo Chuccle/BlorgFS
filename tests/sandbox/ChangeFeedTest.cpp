@@ -306,6 +306,59 @@ TEST_F(ChangeFeedTest, ChangesAreReportedIntoTheirParentDirectory)
     EXPECT_EQ(C_CAST(ULONG, FILE_ACTION_REMOVED), removed->Action);
 }
 
+TEST_F(ChangeFeedTest, AWatchIsEndedByALossButNotByTheRoutineReset)
+{
+    PDCB dcb = nullptr;
+    CCB ccb = {};
+    const std::wstring text = L"\\cf";
+    UNICODE_STRING name = Path(text);
+    ASSERT_EQ(STATUS_SUCCESS, BlorgCreateDCB(&dcb, (CSHORT)BLORGFS_DCB_SIGNATURE, &name, Volume));
+    InitializeListHead(&dcb->Links);
+    global.VolumeDeviceObject = Volume;
+
+    FILE_OBJECT file = {};
+    file.FsContext = dcb;
+    file.FsContext2 = &ccb;
+    file.DeviceObject = Volume;
+
+    IO_STACK_LOCATION stack = {};
+
+    const auto watch = [&](PIRP irp)
+    {
+        *irp = {};
+        irp->StackLocation = &stack;
+        stack = {};
+        stack.MajorFunction = IRP_MJ_DIRECTORY_CONTROL;
+        stack.MinorFunction = IRP_MN_NOTIFY_CHANGE_DIRECTORY;
+        stack.FileObject = &file;
+        stack.DeviceObject = Volume;
+        return ShimCallDriver(BlorgDirectoryControl, Volume, irp);
+    };
+
+    IRP irp;
+    GoLive();
+    ASSERT_EQ(STATUS_PENDING, watch(&irp));
+
+    BlorgChangeFeedReceive(STATUS_SUCCESS, MakeBatch(kEpoch, 2, TRUE));
+    EXPECT_EQ(0u, irp.CompletionCount) << "a reset once a minute would have every watcher rescan";
+
+    BlorgChangeFeedReceive(STATUS_IO_TIMEOUT, nullptr);
+    EXPECT_EQ(0u, irp.CompletionCount) << "it has nothing to rescan from yet";
+
+    GoLive(3);
+    EXPECT_EQ(1u, irp.CompletionCount);
+    EXPECT_EQ(STATUS_NOTIFY_CLEANUP, irp.IoStatus.Status);
+
+    EXPECT_EQ(STATUS_NOTIFY_ENUM_DIR, watch(&irp));
+    EXPECT_EQ(STATUS_PENDING, watch(&irp)) << "one loss is told once";
+
+    FsRtlNotifyCleanup(nullptr, &BlorgGetVolumeDeviceExtension(Volume)->NotifyList, &ccb);
+    EXPECT_EQ(1u, irp.CompletionCount);
+
+    global.VolumeDeviceObject = nullptr;
+    BlorgFreeFileContext(dcb, Volume);
+}
+
 #define RESET_ANSWER(Inline) \
     { SandboxStepDeliver, (const unsigned char*)(kResetAnswer), sizeof(kResetAnswer) - 1, STATUS_SUCCESS, Inline }
 

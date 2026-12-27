@@ -67,6 +67,23 @@ static VOID ChangeFeedNotify(const CHANGE_BATCH* Batch)
     }
 }
 
+// The package keeps no sign of a loss for a handle between two watches, so its
+// next watch compares counts.
+static VOID ChangeFeedNotifyLoss(VOID)
+{
+    if (!ChangeFeed.Volume)
+    {
+        return;
+    }
+
+    PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(ChangeFeed.Volume);
+
+    ExAcquirePushLockExclusive(&devExt->NotifyLock);
+    devExt->NotifyLosses++;
+    FsRtlNotifyCleanupAll(devExt->NotifySync, &devExt->NotifyList);
+    ExReleasePushLockExclusive(&devExt->NotifyLock);
+}
+
 static VOID ChangeFeedApply(const CHANGE_BATCH* Batch)
 {
     SIZE_T structural = 0;
@@ -125,6 +142,11 @@ VOID BlorgChangeFeedReceive(NTSTATUS Status, _In_opt_ PCHANGE_BATCH Batch)
     {
         BLORGFS_STAT_INC(ChangeFeedResets);
         BlorgPathCacheFollowFeed(TRUE);
+
+        if (Batch->Epoch != ChangeFeed.Epoch)
+        {
+            ChangeFeedNotifyLoss();
+        }
     }
     else
     {
