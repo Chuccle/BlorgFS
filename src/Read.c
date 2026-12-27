@@ -1129,7 +1129,14 @@ static NTSTATUS ReadCached(PIRP Irp, PIO_STACK_LOCATION IrpSp, PFCB Fcb, ULONG L
     {
         BLORGFS_PRINT("Initialize cache mapping.\n");
 
-        CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &Fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, Fcb);
+        __try
+        {
+            CcInitializeCacheMap(IrpSp->FileObject, C_CAST(PCC_FILE_SIZES, &Fcb->Header.AllocationSize), FALSE, &global.CacheManagerCallbacks, Fcb);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return GetExceptionCode();
+        }
 
         if (0 != global.ReadAheadGranularity && ReadSetGranularity(IrpSp->FileObject, global.ReadAheadGranularity))
         {
