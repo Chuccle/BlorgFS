@@ -599,6 +599,11 @@ unsigned char KmAcquireLock(KM_LOCK* Lock)
 
     KmRequireIrqlAtMost(KM_DISPATCH_LEVEL, "KeAcquireSpinLock");
 
+    if (0 == Lock->Id)
+    {
+        KmReportViolation(KmViolationLifetime, "a spin lock was taken before it was initialised");
+    }
+
     KM_THREAD_STATE* state = KmThreadState();
 
     if (Lock->OwnerThread == KmSchedThreadId())

@@ -150,12 +150,6 @@ void DrainTeardown(void* Parameter)
 class TeardownSchedTest : public ::testing::Test
 {
 protected:
-    void SetUp() override
-    {
-        BlorgPathCacheCleanup();
-        BlorgPathCacheInit();
-    }
-
     void TearDown() override
     {
         SandboxInitialize();
