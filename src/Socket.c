@@ -300,27 +300,16 @@ NTSTATUS BlorgInitialiseWskClient(VOID)
     return STATUS_SUCCESS;
 }
 
+// After the HTTP drain, so the pool has no other user and needs no lock.
 // A late watchdog DPC still uses the lookaside, so DPCs are flushed first.
 VOID BlorgCleanupWskClient(VOID)
 {
     BlorgDrainWskSocketPrewarm();
 
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-
     while (!IsListEmpty(&SocketPool.List))
     {
-        PLIST_ENTRY listEntry = RemoveHeadList(&SocketPool.List);
-        SocketPool.Count--;
-        KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
-
-        SocketCloseWskSocket(CONTAINING_RECORD(listEntry, KSOCKET, PoolEntry));
-
-        KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
+        SocketCloseWskSocket(CONTAINING_RECORD(RemoveHeadList(&SocketPool.List), KSOCKET, PoolEntry));
     }
-
-    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
     WskReleaseProviderNPI(&SocketWskRegistration);
     WskDeregister(&SocketWskRegistration);
@@ -595,7 +584,8 @@ static VOID SocketPrewarmPump(LONG StepsFinished)
     KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 }
 
-// Only the family's size is readable, and it is paged: copied before the lock.
+// Called once, by DriverEntry: no step runs before the pump starts one, so no
+// lock is needed. Only the family's size is readable.
 VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
 {
     if (!RemoteAddress || 0 == Count)
@@ -603,38 +593,15 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
         return;
     }
 
-    const SIZE_T addressLength = SocketAddressLength(RemoteAddress);
-
-    SOCKADDR_STORAGE address;
-    RtlCopyMemory(&address, RemoteAddress, addressLength);
+    SocketPrewarmWorkItem = IoAllocateWorkItem(global.FileSystemDeviceObject);
 
     if (!SocketPrewarmWorkItem)
     {
-        SocketPrewarmWorkItem = IoAllocateWorkItem(global.FileSystemDeviceObject);
-
-        if (!SocketPrewarmWorkItem)
-        {
-            return;
-        }
-    }
-
-    KIRQL oldIrql;
-
-    KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
-
-    if (SocketPrewarmShuttingDown ||
-        0 != SocketPrewarmRemaining ||
-        0 != SocketPrewarmInFlight)
-    {
-        KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
         return;
     }
 
+    RtlCopyMemory(&SocketPrewarmAddress, RemoteAddress, SocketAddressLength(RemoteAddress));
     SocketPrewarmRemaining = C_CAST(LONG, Count);
-
-    RtlCopyMemory(&SocketPrewarmAddress, &address, addressLength);
-
-    KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
     SocketPrewarmPump(0);
 }

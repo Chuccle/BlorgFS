@@ -114,6 +114,7 @@ void DrainUnloadThread(void* Parameter)
     BlorgDrainHttpClient();
     proof->Driver.MarkReturned();
     proof->LeftAllocated += (ShimPoolOutstanding() != proof->Allocated);
+    BlorgCleanupWskClient();
 
     KmSchedWaitUntilClaim(DrainIssued, Parameter, Nothing, Parameter, "the refused caller to leave");
     KmRetireLocks();
@@ -143,7 +144,6 @@ void DrainTeardown(void* Parameter)
 {
     (void)Parameter;
 
-    BlorgCleanupWskClient();
     global.FileSystemDeviceObject = nullptr;
 }
 
