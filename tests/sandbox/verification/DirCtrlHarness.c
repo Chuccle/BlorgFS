@@ -22,6 +22,8 @@ static struct
     DIRECTORY_SUBDIR_METADATA SubDirs[KIND_MAX];
 } Listing;
 
+static BOOLEAN Wildcards;
+static const WCHAR* Upcased;
 static BOOLEAN Matches[2 * KIND_MAX];
 static UNICODE_STRING Names[2 * KIND_MAX];
 static ULONG Entries;
@@ -61,12 +63,51 @@ VOID BlorgGetDirectoryEntryName(PDIRECTORY_INFO DirInfo, SIZE_T Entry, PUNICODE_
     *Name = Names[Entry];
 }
 
-static BOOLEAN NameMatches(const UNICODE_STRING* Name)
+BOOLEAN FsRtlDoesNameContainWildCards(PUNICODE_STRING Name)
 {
+    return Wildcards;
+}
+
+BOOLEAN BlorgFindDirectoryEntry(PDIRECTORY_INFO DirInfo, const UNICODE_STRING* Name, PSIZE_T Entry)
+{
+    __CPROVER_assert(!Wildcards, "a pattern with wildcards is no name to look up");
+
     for (ULONG i = 0; i < Entries; ++i)
     {
-        if (Names[i].Buffer == Name->Buffer)
+        if (Matches[i])
         {
+            *Entry = i;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+NTSTATUS RtlUpcaseUnicodeString(PUNICODE_STRING Destination, PCUNICODE_STRING Source, BOOLEAN Allocate)
+{
+    __CPROVER_assert(!Allocate && __CPROVER_w_ok(Destination->Buffer, Destination->MaximumLength), "a name is upcased in place");
+
+    if (Source->Length > Destination->MaximumLength)
+    {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+
+    Destination->Length = Source->Length;
+    Upcased = Source->Buffer;
+
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name, BOOLEAN IgnoreCase, PWCH UpcaseTable)
+{
+    __CPROVER_assert(Wildcards && !IgnoreCase, "only wildcards are matched, against upcased names");
+
+    for (ULONG i = 0; i < Entries; ++i)
+    {
+        if (Names[i].Buffer == Upcased)
+        {
+            __CPROVER_assert(Names[i].Length == Name->Length, "a name is matched whole");
             return Matches[i];
         }
     }
@@ -74,23 +115,6 @@ static BOOLEAN NameMatches(const UNICODE_STRING* Name)
     __CPROVER_assert(0, "only names of the listing are matched");
 
     return FALSE;
-}
-
-BOOLEAN FsRtlDoesNameContainWildCards(PUNICODE_STRING Name)
-{
-    BOOLEAN wildcards;
-
-    return wildcards;
-}
-
-BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name, BOOLEAN IgnoreCase, PWCH UpcaseTable)
-{
-    return NameMatches(Name);
-}
-
-BOOLEAN FsRtlAreNamesEqual(PCUNICODE_STRING First, PCUNICODE_STRING Second, BOOLEAN IgnoreCase, PCWCH UpcaseTable)
-{
-    return NameMatches(Second);
 }
 
 static ULONG NextMatch(ULONG At)
@@ -191,6 +215,18 @@ void DirCtrlEnumerateHarness(void)
         for (ULONG i = 0; i < Entries; ++i)
         {
             Matches[i] = TRUE;
+        }
+    }
+    else
+    {
+        BOOLEAN wildcards;
+        ULONG named;
+
+        Wildcards = wildcards;
+
+        for (ULONG i = 0; i < Entries; ++i)
+        {
+            __CPROVER_assume(!Matches[i] || (Wildcards ? Names[i].Length < MAX_NAME_LEN * sizeof(WCHAR) : i == named));
         }
     }
 

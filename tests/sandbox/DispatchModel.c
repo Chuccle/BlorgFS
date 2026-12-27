@@ -475,10 +475,22 @@ VOID ShimNotifyReportsReset(VOID) { ShimNotifyReportsCount = 0; }
 
 BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name, BOOLEAN IgnoreCase, PWCH Upcase)
 {
-    (void)Upcase;
+    (void)IgnoreCase; (void)Upcase;
 
     const USHORT expLen = (USHORT)(Expression->Length / sizeof(WCHAR));
     const USHORT nameLen = (USHORT)(Name->Length / sizeof(WCHAR));
+
+    if (expLen >= 16)
+    {
+        PVOID matches = ExAllocatePoolUninitialized(PagedPool, Expression->Length, 'mrsF');
+
+        if (!matches)
+        {
+            RaiseException((DWORD)STATUS_NO_MEMORY, 0, 0, NULL);
+        }
+
+        ExFreePool(matches);
+    }
 
     USHORT e = 0;
     USHORT n = 0;
@@ -487,14 +499,8 @@ BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expression, PUNICODE_STRING Name
 
     while (n < nameLen)
     {
-        WCHAR ec = (e < expLen) ? Expression->Buffer[e] : 0;
-        WCHAR nc = Name->Buffer[n];
-
-        if (IgnoreCase)
-        {
-            ec = RtlUpcaseUnicodeChar(ec);
-            nc = RtlUpcaseUnicodeChar(nc);
-        }
+        const WCHAR ec = (e < expLen) ? Expression->Buffer[e] : 0;
+        const WCHAR nc = Name->Buffer[n];
 
         if (e < expLen && (ec == L'*' || ec == DOS_STAR))
         {
@@ -538,12 +544,6 @@ BOOLEAN FsRtlDoesNameContainWildCards(PUNICODE_STRING Name)
     }
 
     return FALSE;
-}
-
-BOOLEAN FsRtlAreNamesEqual(PCUNICODE_STRING A, PCUNICODE_STRING B, BOOLEAN IgnoreCase, PCWCH Upcase)
-{
-    (void)Upcase;
-    return RtlEqualUnicodeString(A, B, IgnoreCase);
 }
 
 BOOLEAN IoIsOperationSynchronous(PIRP Irp)
