@@ -174,6 +174,8 @@ typedef struct _NPAGED_LOOKASIDE_LIST
 
 VOID ExInitializeNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside, PVOID Allocate, PVOID Free, ULONG Flags, SIZE_T Size, ULONG Tag, USHORT Depth);
 VOID ExDeleteNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside);
+VOID ShimRaiseNextIn(const char* Api);
+VOID ShimMayRaise(const char* Api);
 VOID ShimRequireResident(const void* Address, SIZE_T Length);
 
 PVOID ExAllocateFromNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside);
