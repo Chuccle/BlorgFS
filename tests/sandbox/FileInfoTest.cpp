@@ -201,13 +201,16 @@ TEST_F(FileInfoTest, APositionTheHandleCannotHaveIsRefused)
     EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, ShimCallDriver(BlorgSetInformation, Volume, &shortened->Irp));
 }
 
-TEST_F(FileInfoTest, NothingElseCanBeSet)
+TEST_F(FileInfoTest, NothingElseCanBeSetOnAReadOnlyVolume)
 {
-    FILE_BASIC_INFORMATION buffer{};
-    QueryRequest* req = PrepareSet(FileBasicInformation, &buffer, sizeof(buffer));
+    for (const FILE_INFORMATION_CLASS infoClass : { FileBasicInformation, FileDispositionInformation, FileRenameInformation })
+    {
+        unsigned char buffer[64] = {};
+        QueryRequest* req = PrepareSet(infoClass, buffer, sizeof(buffer));
 
-    EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST, ShimCallDriver(BlorgSetInformation, Volume, &req->Irp));
-    EXPECT_EQ(1u, req->Irp.CompletionCount);
+        EXPECT_EQ(STATUS_MEDIA_WRITE_PROTECTED, ShimCallDriver(BlorgSetInformation, Volume, &req->Irp));
+        EXPECT_EQ(1u, req->Irp.CompletionCount);
+    }
 }
 
 TEST_F(FileInfoTest, NameInformationCopiesTheFullPath)

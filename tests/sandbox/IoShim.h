@@ -43,6 +43,9 @@ extern "C" {
 #ifndef STATUS_INVALID_DEVICE_REQUEST
 #define STATUS_INVALID_DEVICE_REQUEST    ((NTSTATUS)0xC0000010L)
 #endif
+#ifndef STATUS_MEDIA_WRITE_PROTECTED
+#define STATUS_MEDIA_WRITE_PROTECTED     ((NTSTATUS)0xC00000A2L)
+#endif
 #ifndef STATUS_ACCESS_DENIED
 #define STATUS_ACCESS_DENIED             ((NTSTATUS)0xC0000022L)
 #endif
@@ -121,6 +124,7 @@ extern "C" {
 
 #define SL_PENDING_RETURNED             0x01
 #define SL_RESTART_SCAN                 0x01
+#define SL_OPEN_TARGET_DIRECTORY        0x04
 #define SL_RETURN_SINGLE_ENTRY          0x02
 #define SL_INDEX_SPECIFIED              0x04
 #define SL_WATCH_TREE                   0x01
@@ -129,6 +133,8 @@ extern "C" {
 
 #define FILE_DIRECTORY_FILE             0x00000001
 #define FILE_NON_DIRECTORY_FILE         0x00000040
+#define FILE_DELETE_ON_CLOSE            0x00001000
+#define FILE_OPEN_BY_FILE_ID            0x00002000
 
 #define FO_SYNCHRONOUS_IO               0x00000002
 #define FO_NO_INTERMEDIATE_BUFFERING    0x00000008
