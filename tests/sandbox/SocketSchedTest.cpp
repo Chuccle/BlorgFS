@@ -470,7 +470,7 @@ void ProvePrewarm(BOOLEAN Tls, BOOLEAN CompleteAtPassive, ULONG Steps)
     proof.Steps = Steps;
     global.TlsEnabled = Tls;
 
-    Prove(PrewarmSetup, PrewarmTeardown, &proof, Steps > 1);
+    Prove(PrewarmSetup, PrewarmTeardown, &proof);
     global.TlsEnabled = FALSE;
 
     EXPECT_EQ(0, proof.Driver.UsedAfter) << "a step ran after the drain returned";

@@ -31,11 +31,11 @@ struct Gone
     }
 };
 
-inline void Prove(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context, bool LocksOnly = false)
+inline void Prove(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
 {
     const int cap = 2000000;
 
-    KmSchedSetAtomicYields(LocksOnly ? 0 : 1);
+    KmSchedSetAtomicYields(1);
     KmSchedSetWeakMemory(1);
     KmSchedSetReduction(1);
     KmSchedSetRaceDetection(1);
