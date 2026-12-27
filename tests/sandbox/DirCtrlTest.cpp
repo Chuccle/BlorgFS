@@ -141,7 +141,7 @@ TEST_F(DirCtrlTest, WildcardPatternMatchesOnlyEntriesSatisfyingIt)
 {
     SeedListing(2, 1);
 
-    UNICODE_STRING pattern = Path(L"file*.bin");
+    UNICODE_STRING pattern = Path(L"FILE*.bin");
     unsigned char buffer[512] = {};
     QueryRequest* req = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
@@ -155,11 +155,11 @@ TEST_F(DirCtrlTest, WildcardPatternMatchesOnlyEntriesSatisfyingIt)
     EXPECT_EQ(0, memcmp(first->FileName, L"file0.bin", first->FileNameLength));
 }
 
-TEST_F(DirCtrlTest, ExactPatternWithNoWildcardsRequiresAnExactMatch)
+TEST_F(DirCtrlTest, APatternWithNoWildcardsFindsTheOneEntryItNames)
 {
-    SeedListing(2, 0);
+    SeedListing(3, 1);
 
-    UNICODE_STRING pattern = Path(L"file1.bin");
+    UNICODE_STRING pattern = Path(L"FILE1.bin");
     unsigned char buffer[512] = {};
     QueryRequest* req = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
         buffer, sizeof(buffer));
@@ -169,8 +169,67 @@ TEST_F(DirCtrlTest, ExactPatternWithNoWildcardsRequiresAnExactMatch)
 
     ASSERT_EQ(sizeof(L"file1.bin") - sizeof(WCHAR), first->FileNameLength);
     EXPECT_EQ(0, memcmp(first->FileName, L"file1.bin", first->FileNameLength))
-        << "file0.bin must have been skipped -- no wildcard means exact comparison";
+        << "file0.bin must have been skipped, and the listing's spelling returned";
     EXPECT_EQ(0u, first->NextEntryOffset) << "only one entry can match an exact pattern";
+
+    QueryRequest* next = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
+        buffer, sizeof(buffer));
+
+    EXPECT_EQ(STATUS_NO_MORE_FILES, ShimCallDriver(BlorgDirectoryControl, Volume, &next->Irp))
+        << "the entry must not be found again from past it";
+}
+
+TEST_F(DirCtrlTest, APatternWithNoWildcardsThatNamesNoEntryMatchesNone)
+{
+    SeedListing(2, 1);
+
+    UNICODE_STRING pattern = Path(L"file1.bi");
+    unsigned char buffer[512] = {};
+    QueryRequest* req = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
+        buffer, sizeof(buffer));
+
+    EXPECT_EQ(STATUS_NO_MORE_FILES, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+}
+
+TEST_F(DirCtrlTest, AWildcardSearchAllocatesNothingForEachName)
+{
+    LONG allocations[2];
+
+    for (int i = 0; i < 2; ++i)
+    {
+        SeedListing(i ? 100 : 1, 0);
+
+        UNICODE_STRING pattern = Path(L"*.none");
+        unsigned char buffer[512] = {};
+        QueryRequest* req = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
+            buffer, sizeof(buffer), SL_RESTART_SCAN);
+
+        ShimPoolFailAt(-1);
+        EXPECT_EQ(STATUS_NO_MORE_FILES, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+        allocations[i] = ShimPoolAllocations();
+    }
+
+    EXPECT_EQ(allocations[0], allocations[1]);
+}
+
+TEST_F(DirCtrlTest, AMatchThatRunsOutOfMemoryFailsTheQueryRatherThanSkippingTheName)
+{
+    SeedListing(2, 0);
+
+    UNICODE_STRING pattern = Path(L"*************file*.bin");
+    unsigned char buffer[512] = {};
+    QueryRequest* req = PrepareQuery(Dcb, Ccb, &pattern, FileBothDirectoryInformation,
+        buffer, sizeof(buffer));
+
+    ShimPoolFailAt(2);
+    EXPECT_EQ(STATUS_NO_MEMORY, ShimCallDriver(BlorgDirectoryControl, Volume, &req->Irp));
+    ShimPoolFailAt(-1);
+    EXPECT_EQ(0u, Ccb->CurrentIndex);
+
+    QueryRequest* retry = PrepareQuery(Dcb, Ccb, nullptr, FileBothDirectoryInformation,
+        buffer, sizeof(buffer));
+
+    EXPECT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgDirectoryControl, Volume, &retry->Irp));
 }
 
 TEST_F(DirCtrlTest, AUserModeQueryWritesItsBufferThroughTheUserModeAccessors)

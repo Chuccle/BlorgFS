@@ -46,26 +46,17 @@ static ULONG DirCtrlNameOffset(FILE_INFORMATION_CLASS Class)
     }
 }
 
-static BOOLEAN DirCtrlMatchPattern(PCCB Ccb, PUNICODE_STRING EntryName, BOOLEAN HasWildcards)
+//
+// Upcased here because FsRtlIsNameInExpression allocates for each name to
+// ignore case. It can still raise STATUS_NO_MEMORY for a long pattern.
+//
+static BOOLEAN DirCtrlMatchPattern(PCCB Ccb, const UNICODE_STRING* Name)
 {
-    if (FlagOn(Ccb->Flags, CCB_FLAG_MATCH_ALL))
-    {
-        return TRUE;
-    }
+    WCHAR buffer[MAX_NAME_LEN];
+    UNICODE_STRING upcased = { .MaximumLength = sizeof(buffer), .Buffer = buffer };
 
-    if (!HasWildcards)
-    {
-        return FsRtlAreNamesEqual(&Ccb->SearchPattern, EntryName, TRUE, NULL);
-    }
-
-    __try
-    {
-        return FsRtlIsNameInExpression(&Ccb->SearchPattern, EntryName, TRUE, NULL);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return FALSE;
-    }
+    return NT_SUCCESS(RtlUpcaseUnicodeString(&upcased, Name, FALSE)) &&
+        FsRtlIsNameInExpression(&Ccb->SearchPattern, &upcased, FALSE, NULL);
 }
 
 static VOID DirCtrlFillEntry(PVOID Entry, ULONG EntryBytes, ULONG NameOffset, PDIRECTORY_INFO Listing, ULONG Index, const UNICODE_STRING* Name)
@@ -118,18 +109,32 @@ static VOID DirCtrlFillEntry(PVOID Entry, ULONG EntryBytes, ULONG NameOffset, PD
 static NTSTATUS DirCtrlEnumerate(PCCB Ccb, PULONG Index, BOOLEAN ReturnSingle, ULONG NameOffset, PUCHAR OutBuffer, ULONG OutLength, KPROCESSOR_MODE OutMode, PVOID Scratch, PULONG BytesUsed)
 {
     PDIRECTORY_INFO listing = Ccb->Entries;
-    const ULONG totalEntries = C_CAST(ULONG, listing->FileCount + listing->SubDirCount);
-    const BOOLEAN hasWildcards = FsRtlDoesNameContainWildCards(&Ccb->SearchPattern);
+    ULONG endEntry = C_CAST(ULONG, listing->FileCount + listing->SubDirCount);
+    BOOLEAN matched = BooleanFlagOn(Ccb->Flags, CCB_FLAG_MATCH_ALL);
     PUCHAR lastEntry = NULL;
     ULONG used = 0;
     BOOLEAN overflow = FALSE;
 
-    while (*Index < totalEntries && !(ReturnSingle && lastEntry))
+    if (!matched && !FsRtlDoesNameContainWildCards(&Ccb->SearchPattern))
+    {
+        SIZE_T entry;
+
+        matched = BlorgFindDirectoryEntry(listing, &Ccb->SearchPattern, &entry) && entry >= *Index;
+
+        if (matched)
+        {
+            *Index = C_CAST(ULONG, entry);
+        }
+
+        endEntry = *Index + matched;
+    }
+
+    while (*Index < endEntry && !(ReturnSingle && lastEntry))
     {
         UNICODE_STRING name;
         BlorgGetDirectoryEntryName(listing, *Index, &name);
 
-        if (DirCtrlMatchPattern(Ccb, &name, hasWildcards))
+        if (matched || DirCtrlMatchPattern(Ccb, &name))
         {
             const ULONG entryBytes = DIRCTRL_ALIGN_ENTRY(NameOffset + name.Length);
 
