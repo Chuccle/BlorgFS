@@ -235,28 +235,11 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
 
     proof = {};
 
-    KmSchedSetRaceDetection(1);
-
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(DispatchProofSetup, DispatchProofTeardown, &proof, 20000);
-
-    KmSchedSetRaceDetection(0);
-
-    EXPECT_EQ(0, KmSchedRaceCount()) << "two openers' share access updates were not ordered";
+    ASSERT_NO_FATAL_FAILURE(Prove(DispatchProofSetup, DispatchProofTeardown, &proof));
 
     EXPECT_EQ(0, proof.Violations)
         << "an interleaving left ShareAccess/RefCount inconsistent with "
            "the opens that actually succeeded";
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-
-    EXPECT_EQ(0, result.Truncated)
-        << "a schedule hit the depth cap, so the space was not fully explored";
-
-    EXPECT_LT(result.Schedules, 20000)
-        << "hit the schedule cap -- sampled, not exhausted";
-
-    printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
 struct ParkedOpenProof
@@ -686,7 +669,7 @@ TEST_F(DispatchSchedTest, NoInterleavingOfTwoAnswersTakesAFileBackToTheEarlier)
 
     proof = {};
 
-    ASSERT_NO_FATAL_FAILURE(Prove(TwoAnswersSetup, TwoAnswersTeardown, &proof, true));
+    ASSERT_NO_FATAL_FAILURE(Prove(TwoAnswersSetup, TwoAnswersTeardown, &proof));
 
     EXPECT_EQ(0, proof.WentBack) << "a file that had its new size was given the old one again";
     EXPECT_EQ(0, proof.Dispatch.Violations) << "the node's counts disagree with the opens that succeeded";
@@ -808,21 +791,10 @@ TEST_F(DispatchSchedTest, RestartScanReplacesTheHandlesSnapshotOnlyWhileExclusiv
 
     proof = {};
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(DirCtrlProofSetup, DirCtrlProofTeardown, &proof, 20000);
+    ASSERT_NO_FATAL_FAILURE(Prove(DirCtrlProofSetup, DirCtrlProofTeardown, &proof));
 
     EXPECT_EQ(0, proof.Violations)
         << "a query on the shared handle did not enumerate the cached listing";
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-
-    EXPECT_EQ(0, result.Truncated)
-        << "a schedule hit the depth cap, so the space was not fully explored";
-
-    EXPECT_LT(result.Schedules, 20000)
-        << "hit the schedule cap -- sampled, not exhausted";
-
-    printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
 }

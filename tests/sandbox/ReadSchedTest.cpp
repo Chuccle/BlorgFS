@@ -256,6 +256,8 @@ void CloseSetup(void* Parameter)
     global.ReadAheadMaxGranularity = READ_AHEAD_MAX_GRANULARITY;
     global.ReadAheadAdapt = TRUE;
 
+    global.ReadAheadSlackGrowth = FALSE;
+
     proof->Volume = StructsModelCreateVolume();
     global.VolumeDeviceObject = proof->Volume;
 
@@ -389,6 +391,7 @@ void ProveClose(CloseKind Kind, CloseProof* proof)
     const ULONG granularity = global.ReadAheadGranularity;
     const ULONG maxGranularity = global.ReadAheadMaxGranularity;
     const BOOLEAN adapt = global.ReadAheadAdapt;
+    const BOOLEAN slackGrowth = global.ReadAheadSlackGrowth;
 
     *proof = {};
     proof->Kind = Kind;
@@ -398,6 +401,7 @@ void ProveClose(CloseKind Kind, CloseProof* proof)
     global.ReadAheadGranularity = granularity;
     global.ReadAheadMaxGranularity = maxGranularity;
     global.ReadAheadAdapt = adapt;
+    global.ReadAheadSlackGrowth = slackGrowth;
 
     EXPECT_EQ(0, proof->Wrong) << "a read finished wrongly, or left a cache map behind";
     EXPECT_GT(proof->Served, 0) << "no schedule served the read";
@@ -419,23 +423,12 @@ TEST_F(ReadSchedTest, NoInterleavingStrandsAHeldRead)
 
     proof = {};
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(FairSetup, FairTeardown, &proof, 100000);
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-
-    EXPECT_EQ(0, result.Truncated)
-        << "a schedule hit the depth cap, so the space was not fully explored";
-
-    EXPECT_LT(result.Schedules, 100000)
-        << "hit the schedule cap -- sampled, not exhausted";
+    ASSERT_NO_FATAL_FAILURE(Prove(FairSetup, FairTeardown, &proof));
 
     EXPECT_EQ(0, proof.Stranded) << "a held read was never released";
     EXPECT_EQ(0, proof.OnTheLink);
 
     EXPECT_GT(proof.Held, 0) << "no schedule held a read";
-
-    printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }
 
 TEST_F(ReadSchedTest, NoInterleavingTakesTheCacheMapFromACopiedRead)
