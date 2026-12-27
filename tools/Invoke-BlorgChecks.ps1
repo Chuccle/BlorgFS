@@ -243,7 +243,7 @@ $runsTests = -not $CoverageOnly -and $Tier -in @('Fast', 'All')
 
 $runsProofs = -not $CoverageOnly -and $Tier -in @('Proof', 'All')
 
-$FastFilter = '--gtest_filter=-*SchedTest.*:*StressTest.*'
+$FastFilter = '--gtest_filter=-*SchedTest.*'
 
 if ($runsBuild -and -not $SkipBuild) {
     Write-Host "==> Build tier ($Configuration)" -ForegroundColor Cyan
@@ -290,7 +290,7 @@ if ($runsTests) {
 if ($runsProofs) {
     Write-Host "==> Proof tier (exhaustive; minutes, not seconds)" -ForegroundColor Cyan
 
-    $proofFilter = '--gtest_filter=*SchedTest.*:*StressTest.*'
+    $proofFilter = '--gtest_filter=*SchedTest.*'
 
     $ok = (Invoke-TestExe 'SocketSandboxTraced.exe'   'proof:socket'    300  $proofFilter 'build:SocketSandboxTraced') -and $ok
     $ok = (Invoke-TestExe 'DispatchSandboxTraced.exe' 'proof:dispatch'  600  $proofFilter 'build:DispatchSandboxTraced') -and $ok
@@ -310,8 +310,8 @@ if ($CoverageOnly) {
         @('SocketSandbox.exe', 'coverage:socket', 900, $FastFilter),
         @('NodeTableSandbox.exe', 'coverage:nodes', 600, $FastFilter),
         @('DispatchSandbox.exe', 'coverage:dispatch', 900, $FastFilter),
-        @('SocketSandbox.exe', 'coverage:socket-proofs', 900, '--gtest_filter=*SchedTest.*:*StressTest.*'),
-        @('DispatchSandbox.exe', 'coverage:dispatch-proofs', 1800, '--gtest_filter=*SchedTest.*:*StressTest.*-*FromAPairOfReads'),
+        @('SocketSandbox.exe', 'coverage:socket-proofs', 900, '--gtest_filter=*SchedTest.*'),
+        @('DispatchSandbox.exe', 'coverage:dispatch-proofs', 1800, '--gtest_filter=*SchedTest.*-*FromAPairOfReads'),
         @('TlsHandshakeSandbox.exe', 'coverage:handshake', 600, ''))) {
         $ok = (Invoke-TestExe $test[0] $test[1] $test[2] $test[3]) -and $ok
     }
@@ -330,7 +330,7 @@ if ($CoverageOnly) {
             Configuration = $Configuration
             CoverageToolVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($coverageTool).FileVersion
             Scope = 'src files linked into sandbox and TLS binaries'
-            Profile = 'Fast plus dispatch/socket Sched/Stress; ClientFuzz 2000; node-table Sched/Stress excluded'
+            Profile = 'Fast plus dispatch/socket Sched; ClientFuzz 2000; node-table Sched excluded'
             Pins = @(& git -C $repoRoot submodule status)
         }
         $manifest | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $CoverageDirectory 'manifest.json')

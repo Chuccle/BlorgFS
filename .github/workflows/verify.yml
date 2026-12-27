@@ -66,13 +66,13 @@ jobs:
         suite:
           - name: Node table proofs
             project: NodeTableSandbox
-            filter: '*SchedTest.*:*StressTest.*'
+            filter: '*SchedTest.*'
           - name: Dispatch proofs
             project: DispatchSandbox
-            filter: '*SchedTest.*:*StressTest.*'
+            filter: '*SchedTest.*'
           - name: Socket proofs
             project: SocketSandbox
-            filter: '*SchedTest.*:*StressTest.*'
+            filter: '*SchedTest.*'
           - name: Full fuzz corpus
             project: ClientFuzz
 

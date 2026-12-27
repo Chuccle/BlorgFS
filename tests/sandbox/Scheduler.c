@@ -1911,8 +1911,6 @@ KM_SCHED_RESULT KmExploreInterleavings(
         ValueNode[d] = 0;
     }
 
-    KmSetLockIdRecycling(1);
-
     Active = 1;
 
     do
@@ -1937,8 +1935,6 @@ KM_SCHED_RESULT KmExploreInterleavings(
     } while (NextSchedule());
 
     Active = 0;
-
-    KmSetLockIdRecycling(0);
 
     result.Outcomes = OutcomeCount;
     result.OutcomeDigest = OutcomeDigest;
@@ -1966,8 +1962,6 @@ KM_SCHED_RESULT KmExploreInterleavingsSeeded(
     FootprintReported = 0;
     ResetOutcomes();
 
-    KmSetLockIdRecycling(1);
-
     Active = 1;
 
     for (int i = 0; i < MaxSchedules; ++i)
@@ -1988,8 +1982,6 @@ KM_SCHED_RESULT KmExploreInterleavingsSeeded(
 
     Active = 0;
     RandomMode = 0;
-
-    KmSetLockIdRecycling(0);
 
     result.Outcomes = OutcomeCount;
     result.OutcomeDigest = OutcomeDigest;

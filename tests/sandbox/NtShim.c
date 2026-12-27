@@ -357,8 +357,20 @@ VOID KeFlushQueuedDpcs(VOID)
     KmFlushDpcs();
 }
 
-static SRWLOCK EventLock = SRWLOCK_INIT;
-static CONDITION_VARIABLE EventSignalled = CONDITION_VARIABLE_INIT;
+static PSHIM_WAIT_ROUTINE WaitRoutine = NULL;
+
+VOID ShimSetWaitRoutine(PSHIM_WAIT_ROUTINE Routine)
+{
+    WaitRoutine = Routine;
+}
+
+VOID ShimRunWhileWaiting(const char* What)
+{
+    if (0 == ShimDrainWorkItems() && !(WaitRoutine && WaitRoutine()))
+    {
+        KmReportViolation(KmViolationLifetime, "%s waits for something nothing is left to do", What);
+    }
+}
 
 VOID KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State)
 {
@@ -374,11 +386,8 @@ LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
     KmSchedAtomicYield();
     KmSchedNoteFootprint(Event, 1, 1);
 
-    AcquireSRWLockExclusive(&EventLock);
     const LONG previous = Event->Signalled;
     Event->Signalled = 1;
-    ReleaseSRWLockExclusive(&EventLock);
-    WakeAllConditionVariable(&EventSignalled);
 
     KmSchedNoteRelease(Event);
 
@@ -390,9 +399,7 @@ VOID KeClearEvent(PKEVENT Event)
     KmSchedAtomicYield();
     KmSchedNoteFootprint(Event, 1, 1);
 
-    AcquireSRWLockExclusive(&EventLock);
     Event->Signalled = 0;
-    ReleaseSRWLockExclusive(&EventLock);
 }
 
 static int EventSignalledPredicate(void* Context)
@@ -444,39 +451,19 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MOD
         return STATUS_SUCCESS;
     }
 
-    const ULONGLONG deadline = GetTickCount64() + 30000;
-    NTSTATUS status = STATUS_SUCCESS;
-
-    AcquireSRWLockExclusive(&EventLock);
-
     while (!event->Signalled)
     {
-        const ULONGLONG now = GetTickCount64();
-
-        if (Timeout || now >= deadline)
+        if (Timeout)
         {
-            status = STATUS_TIMEOUT;
-            break;
+            return STATUS_TIMEOUT;
         }
 
-        SleepConditionVariableSRW(&EventSignalled, &EventLock, (DWORD)(deadline - now), 0);
+        ShimRunWhileWaiting("KeWaitForSingleObject");
     }
 
-    if (STATUS_SUCCESS == status && event->AutoReset)
-    {
-        event->Signalled = 0;
-    }
+    EventClaim(event);
 
-    ReleaseSRWLockExclusive(&EventLock);
-
-    if (STATUS_SUCCESS != status && !Timeout)
-    {
-        KmReportViolation(KmViolationLifetime,
-            "KeWaitForSingleObject timed out -- a drain never completed");
-        return STATUS_SUCCESS;
-    }
-
-    return status;
+    return STATUS_SUCCESS;
 }
 
 static volatile LONG MdlMappingFailPending = 0;
