@@ -835,6 +835,87 @@ TEST_F(DispatchSchedTest, NoInterleavingOfTwoAnswersTakesAFileBackToTheEarlier)
     EXPECT_GT(proof.AfterApplied, 0) << "no schedule ended with the later one";
 }
 
+struct SizeQueryProof
+{
+    TwoAnswersProof Answers;
+    IO_STACK_LOCATION Stack;
+    IRP Irp;
+    FILE_NETWORK_OPEN_INFORMATION Info;
+
+    long Torn;
+    long Old;
+    long New;
+};
+
+void SizeQueryThread(void* Parameter)
+{
+    SizeQueryProof* proof = (SizeQueryProof*)Parameter;
+
+    ShimCallDriver(BlorgQueryInformation, proof->Answers.Dispatch.Volume, &proof->Irp);
+}
+
+void SizeAnswerThread(void* Parameter)
+{
+    TwoAnswersProof* proof = &((SizeQueryProof*)Parameter)->Answers;
+
+    AnswerOpen(proof, &proof->Dispatch.OpenerA, &proof->After);
+}
+
+void SizeQuerySetup(void* Parameter)
+{
+    SizeQueryProof* proof = (SizeQueryProof*)Parameter;
+    DispatchProof* dispatch = &proof->Answers.Dispatch;
+
+    DispatchBuild(dispatch);
+    dispatch->OpenerB.SecurityContext.DesiredAccess = FILE_READ_ATTRIBUTES;
+    ShimCallDriver(BlorgCreate, dispatch->Volume, &dispatch->OpenerB.CreateIrp);
+
+    memset(&((PFCB)dispatch->Node)->MetaTicket, 0, sizeof(PATH_CACHE_TICKET));
+    proof->Answers.After.Meta.Size = kSizeAfter;
+    proof->Answers.After.Meta.LastModifiedTime = kSizeAfter;
+    BlorgPathCacheTakeTicket(&proof->Answers.After.Ticket);
+    proof->Answers.After.Path = &dispatch->Path;
+
+    memset(&proof->Stack, 0, sizeof(proof->Stack));
+    proof->Stack.MajorFunction = IRP_MJ_QUERY_INFORMATION;
+    proof->Stack.FileObject = &dispatch->OpenerB.FileObject;
+    proof->Stack.DeviceObject = dispatch->Volume;
+    proof->Stack.Parameters.QueryFile.FileInformationClass = FileNetworkOpenInformation;
+    proof->Stack.Parameters.QueryFile.Length = sizeof(proof->Info);
+
+    memset(&proof->Irp, 0, sizeof(proof->Irp));
+    proof->Irp.StackLocation = &proof->Stack;
+    proof->Irp.AssociatedIrp.SystemBuffer = &proof->Info;
+
+    KmSchedSpawn(SizeQueryThread, proof);
+    KmSchedSpawn(SizeAnswerThread, proof);
+}
+
+void SizeQueryTeardown(void* Parameter)
+{
+    SizeQueryProof* proof = (SizeQueryProof*)Parameter;
+    const bool newSize = ((LONGLONG)kSizeAfter == proof->Info.EndOfFile.QuadPart);
+
+    proof->Torn += (newSize != ((LONGLONG)kSizeAfter == proof->Info.LastWriteTime.QuadPart));
+    proof->Old += !newSize;
+    proof->New += newSize;
+
+    DispatchProofTeardown(&proof->Answers.Dispatch);
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingAnswersAQueryWithHalfOfAnUpdate)
+{
+    static SizeQueryProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(SizeQuerySetup, SizeQueryTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Torn) << "a size came back with the times of another version";
+    EXPECT_GT(proof.Old, 0) << "no schedule asked before the update";
+    EXPECT_GT(proof.New, 0) << "no schedule asked after it";
+}
+
 struct FaultProof
 {
     TwoAnswersProof Answers;
