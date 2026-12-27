@@ -248,9 +248,10 @@ BOOLEAN FsRtlCopyRead(
     PIO_STATUS_BLOCK IoStatus,
     PDEVICE_OBJECT DeviceObject)
 {
-    (void)FileOffset; (void)Length; (void)LockKey; (void)Buffer; (void)DeviceObject;
+    (void)Buffer;
 
-    const PERESOURCE resource = ((PFSRTL_ADVANCED_FCB_HEADER)FileObject->FsContext)->Resource;
+    PFSRTL_ADVANCED_FCB_HEADER header = FileObject->FsContext;
+    const PERESOURCE resource = header->Resource;
     BOOLEAN handled = FALSE;
 
     FsRtlEnterFileSystem();
@@ -259,7 +260,11 @@ BOOLEAN FsRtlCopyRead(
     {
         KmSchedNoteAccess(&FileObject->PrivateCacheMap, 0);
 
-        handled = (NULL != FileObject->PrivateCacheMap) && CcCopy(Wait, IoStatus);
+        handled = (NULL != FileObject->PrivateCacheMap) &&
+            (FastIoIsNotPossible != header->IsFastIoPossible) &&
+            (FastIoIsPossible == header->IsFastIoPossible ||
+                BlorgFastIoCheckIfPossible(FileObject, FileOffset, Length, Wait, LockKey, TRUE, IoStatus, DeviceObject)) &&
+            CcCopy(Wait, IoStatus);
         ExReleaseResourceLite(resource);
     }
 
@@ -419,14 +424,6 @@ NTSTATUS FsRtlOplockBreakH(POPLOCK O, PIRP I, ULONG F, PVOID C, POPLOCK_WAIT_COM
     (void)O; (void)F;
     return OplockAnswer(InterlockedExchange(&OplockForcedHandleBreak, STATUS_SUCCESS), I, C, W, P);
 }
-
-BOOLEAN FsRtlFastUnlockAll(PFILE_LOCK L, PFILE_OBJECT F, PEPROCESS P, PVOID C)
-{
-    (void)L; (void)F; (void)P; (void)C;
-    return TRUE;
-}
-
-BOOLEAN FsRtlCheckLockForReadAccess(PFILE_LOCK L, PIRP I) { (void)L; (void)I; return TRUE; }
 
 VOID FsRtlNotifyCleanup(PNOTIFY_SYNC S, PLIST_ENTRY L, PVOID C) { (void)S; (void)L; (void)C; }
 
