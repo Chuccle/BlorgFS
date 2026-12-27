@@ -17,9 +17,8 @@
 #define HTTP_REQUEST_TAG 'qHPB'
 
 #define HTTP_MAX_HEADERS 64
-#define HTTP_INITIAL_RECV_CAPACITY (PAGE_SIZE * 4)
-
-#define HTTP_MDL_INITIAL_RECV_CAPACITY 2048
+// One page with its pool header: a larger block takes two.
+#define HTTP_CONTEXT_BLOCK_BYTES (PAGE_SIZE - 16)
 
 // The server is untrusted: this bounds the pool one response can take.
 #define HTTP_MAX_CONTENT_LENGTH C_CAST(SIZE_T, (64 * 1024 * 1024))
@@ -36,6 +35,8 @@ static struct
     ULONG Active;
     BOOLEAN Open;
 } HttpRequests;
+
+static NPAGED_LOOKASIDE_LIST HttpContextLookaside;
 
 static BOOLEAN HttpAcquireActive(VOID)
 {
@@ -132,10 +133,6 @@ typedef struct _HTTP_CONTEXT HTTP_CONTEXT;
 
 typedef struct _HTTP_CONTEXT
 {
-    struct phr_header Headers[HTTP_MAX_HEADERS];
-
-    SOCKADDR_STORAGE RemoteAddress;
-
     PKSOCKET Socket;
 
     PCHAR RequestBuffer;
@@ -200,7 +197,17 @@ typedef struct _HTTP_CONTEXT
     LONG64 SendDoneQpc;
 
     LONG64 SocketQpc;
+
+    // Not zeroed, nor is anything after it: the work item, then the response.
+    struct phr_header Headers[HTTP_MAX_HEADERS];
 } HTTP_CONTEXT;
+
+C_ASSERT(sizeof(HTTP_CONTEXT) + 1024 <= HTTP_CONTEXT_BLOCK_BYTES);
+
+static PCHAR HttpInlineBuffer(HTTP_CONTEXT* Ctx)
+{
+    return C_CAST(PCHAR, Ctx->WorkItem) + IoSizeofWorkItem();
+}
 
 static VOID HttpKick(HTTP_CONTEXT* Ctx);
 static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx);
@@ -942,20 +949,14 @@ static NTSTATUS HttpDeserializeChangeBatch(HTTP_CONTEXT* Ctx, PCHANGE_BATCH* Out
 
 static VOID HttpFreeContext(HTTP_CONTEXT* Ctx)
 {
-    if (Ctx->WorkItem)
-    {
-        IoFreeWorkItem(Ctx->WorkItem);
-    }
+    IoUninitializeWorkItem(Ctx->WorkItem);
 
     if (Ctx->RequestBuffer)
     {
         ExFreePool(Ctx->RequestBuffer);
     }
 
-    BOOLEAN bufferOwnedByCaller =
-        (Ctx->Operation == HttpOpFileRead) && NT_SUCCESS(Ctx->FinalStatus) && !Ctx->TargetMdl;
-
-    if (Ctx->Buffer && !bufferOwnedByCaller)
+    if (Ctx->Buffer != HttpInlineBuffer(Ctx))
     {
         ExFreePool(Ctx->Buffer);
     }
@@ -965,7 +966,7 @@ static VOID HttpFreeContext(HTTP_CONTEXT* Ctx)
         ExFreePool(Ctx->TlsSendRecord);
     }
 
-    ExFreePool(Ctx);
+    ExFreeToNPagedLookasideList(&HttpContextLookaside, Ctx);
 
     HttpReleaseActive();
 }
@@ -990,7 +991,11 @@ static NTSTATUS HttpGrowBufferIfNeeded(HTTP_CONTEXT* Ctx, SIZE_T RequiredCapacit
     }
 
     RtlCopyMemory(newBuffer, Ctx->Buffer, Ctx->Length);
-    ExFreePool(Ctx->Buffer);
+
+    if (Ctx->Buffer != HttpInlineBuffer(Ctx))
+    {
+        ExFreePool(Ctx->Buffer);
+    }
 
     Ctx->Buffer = newBuffer;
     Ctx->Capacity = C_CAST(ULONG, RequiredCapacity);
@@ -1049,11 +1054,6 @@ static BOOLEAN HttpMustBounceToPassive(const HTTP_CONTEXT* Ctx)
     return HttpOpFileRead != Ctx->Operation && KeGetCurrentIrql() > PASSIVE_LEVEL;
 }
 
-static BOOLEAN HttpNeedsWorkItem(HTTP_OPERATION Operation)
-{
-    return HttpOpFileRead != Operation || global.TlsEnabled;
-}
-
 static VOID HttpKick(HTTP_CONTEXT* Ctx)
 {
     switch (Ctx->Stage)
@@ -1061,24 +1061,13 @@ static VOID HttpKick(HTTP_CONTEXT* Ctx)
         case HttpStageAcquireSocket:
         {
             NTSTATUS result = BlorgAcquireReusableWskSocketAsync(
-                C_CAST(PSOCKADDR, &Ctx->RemoteAddress),
+                C_CAST(PSOCKADDR, &global.RemoteAddress),
                 C_CAST(BOOLEAN, HttpConnectionFresh == Ctx->ConnectionSource),
                 HttpOnSocket,
                 Ctx);
 
             if (STATUS_RETRY == result)
             {
-                if (!Ctx->WorkItem)
-                {
-                    Ctx->WorkItem = IoAllocateWorkItem(global.FileSystemDeviceObject);
-                }
-
-                if (!Ctx->WorkItem)
-                {
-                    HttpComplete(Ctx, STATUS_INSUFFICIENT_RESOURCES);
-                    break;
-                }
-
                 IoQueueWorkItem(Ctx->WorkItem, HttpAcquireSocketWorker, DelayedWorkQueue, Ctx);
                 break;
             }
@@ -1094,12 +1083,6 @@ static VOID HttpKick(HTTP_CONTEXT* Ctx)
         {
             if (KeGetCurrentIrql() > PASSIVE_LEVEL)
             {
-                if (!Ctx->WorkItem)
-                {
-                    HttpComplete(Ctx, STATUS_INSUFFICIENT_RESOURCES);
-                    break;
-                }
-
                 IoQueueWorkItem(Ctx->WorkItem, HttpTlsHandshakeWorker, DelayedWorkQueue, Ctx);
             }
             else
@@ -1911,7 +1894,6 @@ static VOID HttpDispatchInline(HTTP_CONTEXT* Ctx)
         {
             .BodyBuffer = Ctx->TargetMdl ? NULL : Ctx->Buffer + Ctx->BodyOffset,
             .BodyBufferSize = Ctx->ContentLength,
-            .BaseAddress = Ctx->TargetMdl ? NULL : Ctx->Buffer,
             .VersionSize = Ctx->VersionSize,
             .VersionTime = Ctx->VersionTime,
             .HasVersion = Ctx->HasVersion
@@ -2161,14 +2143,14 @@ static VOID HttpComplete(HTTP_CONTEXT* Ctx, NTSTATUS Status)
     HttpFreeContext(Ctx);
 }
 
-static HTTP_CONTEXT* HttpAllocateContext(HTTP_OPERATION Operation, int ExpectedStatusCode, SIZE_T InitialCapacity)
+static HTTP_CONTEXT* HttpAllocateContext(HTTP_OPERATION Operation, int ExpectedStatusCode)
 {
     if (!HttpAcquireActive())
     {
         return NULL;
     }
 
-    HTTP_CONTEXT* ctx = ExAllocatePoolZero(NonPagedPoolNx, sizeof(HTTP_CONTEXT), HTTP_TAG);
+    HTTP_CONTEXT* ctx = ExAllocateFromNPagedLookasideList(&HttpContextLookaside);
 
     if (!ctx)
     {
@@ -2176,35 +2158,17 @@ static HTTP_CONTEXT* HttpAllocateContext(HTTP_OPERATION Operation, int ExpectedS
         return NULL;
     }
 
-    ctx->Buffer = ExAllocatePoolUninitialized(NonPagedPoolNx, InitialCapacity, HTTP_TAG);
+    RtlZeroMemory(ctx, FIELD_OFFSET(HTTP_CONTEXT, Headers));
 
-    if (!ctx->Buffer)
-    {
-        ExFreePool(ctx);
-        HttpReleaseActive();
-        return NULL;
-    }
+    ctx->WorkItem = C_CAST(PIO_WORKITEM, ctx + 1);
+    IoInitializeWorkItem(global.FileSystemDeviceObject, ctx->WorkItem);
 
-    if (HttpNeedsWorkItem(Operation))
-    {
-        ctx->WorkItem = IoAllocateWorkItem(global.FileSystemDeviceObject);
-
-        if (!ctx->WorkItem)
-        {
-            ExFreePool(ctx->Buffer);
-            ExFreePool(ctx);
-            HttpReleaseActive();
-            return NULL;
-        }
-    }
-
-    ctx->Capacity = C_CAST(ULONG, InitialCapacity);
+    ctx->Buffer = HttpInlineBuffer(ctx);
+    ctx->Capacity = HTTP_CONTEXT_BLOCK_BYTES - C_CAST(ULONG, ctx->Buffer - C_CAST(PCHAR, ctx));
     ctx->IssueQpc = BlorgStatisticsNow();
     ctx->Operation = Operation;
     ctx->ExpectedStatusCode = ExpectedStatusCode;
     ctx->Stage = HttpStageAcquireSocket;
-
-    ctx->RemoteAddress = global.RemoteAddress;
 
     return ctx;
 }
@@ -2290,13 +2254,10 @@ static NTSTATUS HttpBuildRequest(
     return STATUS_SUCCESS;
 }
 
-// A success default would leave a file read's Buffer to a caller that never got
-// it.
 static NTSTATUS HttpIssueRequest(HTTP_CONTEXT* Ctx, NTSTATUS Built)
 {
     if (!NT_SUCCESS(Built))
     {
-        Ctx->FinalStatus = Built;
         HttpFreeContext(Ctx);
         return Built;
     }
@@ -2317,7 +2278,7 @@ NTSTATUS BlorgHttpGetDirectoryInfo(
         return STATUS_INVALID_PARAMETER;
     }
 
-    HTTP_CONTEXT* ctx = HttpAllocateContext(HttpOpDirInfo, 200, HTTP_INITIAL_RECV_CAPACITY);
+    HTTP_CONTEXT* ctx = HttpAllocateContext(HttpOpDirInfo, 200);
 
     if (!ctx)
     {
@@ -2352,7 +2313,7 @@ NTSTATUS BlorgHttpGetFileInformation(
         return STATUS_INVALID_PARAMETER;
     }
 
-    HTTP_CONTEXT* ctx = HttpAllocateContext(HttpOpFileInfo, 200, PAGE_SIZE);
+    HTTP_CONTEXT* ctx = HttpAllocateContext(HttpOpFileInfo, 200);
 
     if (!ctx)
     {
@@ -2381,7 +2342,7 @@ NTSTATUS BlorgHttpGetChanges(
         return STATUS_INVALID_PARAMETER;
     }
 
-    HTTP_CONTEXT* ctx = HttpAllocateContext(HttpOpChanges, 200, HTTP_INITIAL_RECV_CAPACITY);
+    HTTP_CONTEXT* ctx = HttpAllocateContext(HttpOpChanges, 200);
 
     if (!ctx)
     {
@@ -2450,14 +2411,7 @@ static NTSTATUS HttpGetFileCommon(
         return STATUS_INVALID_PARAMETER;
     }
 
-    SIZE_T capacity = HTTP_MDL_INITIAL_RECV_CAPACITY;
-
-    if (!TargetMdl && !HttpCheckedAddSizeT(Length, HTTP_MDL_INITIAL_RECV_CAPACITY, &capacity))
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    HTTP_CONTEXT* ctx = HttpAllocateContext(HttpOpFileRead, 206, capacity);
+    HTTP_CONTEXT* ctx = HttpAllocateContext(HttpOpFileRead, 206);
 
     if (!ctx)
     {
@@ -2517,14 +2471,6 @@ NTSTATUS BlorgHttpGetFileMdl(
     return HttpGetFileCommon(FileRequest, StartOffset, Length, TargetMdl, CompletionRoutine, CallerContext);
 }
 
-VOID BlorgFreeHttpFile(PFILE_BUFFER FileBuffer)
-{
-    if (FileBuffer && FileBuffer->BaseAddress)
-    {
-        ExFreePool(FileBuffer->BaseAddress);
-    }
-}
-
 VOID BlorgFreeChangeBatch(PCHANGE_BATCH Batch)
 {
     if (Batch)
@@ -2538,6 +2484,8 @@ NTSTATUS BlorgInitialiseHttpClient(VOID)
     KeInitializeSpinLock(&HttpRequests.Lock);
     HttpRequests.Active = 0;
     HttpRequests.Open = TRUE;
+
+    ExInitializeNPagedLookasideList(&HttpContextLookaside, NULL, NULL, POOL_NX_ALLOCATION, HTTP_CONTEXT_BLOCK_BYTES, HTTP_TAG, 0);
 
     return BlorgInitialiseWskClient();
 }
@@ -2561,4 +2509,6 @@ VOID BlorgDrainHttpClient(VOID)
     }
 
     KeReleaseSpinLock(&HttpRequests.Lock, oldIrql);
+
+    ExDeleteNPagedLookasideList(&HttpContextLookaside);
 }

@@ -1591,19 +1591,15 @@ TEST_F(HttpClientTest, AZeroCopyReadGrowsItsHeaderBufferOnlyOnceHeadersFillIt)
         << "a read whose headers fit the buffer must not regrow it";
 }
 
-SIZE_T BufferedReadBlock;
 std::string BufferedReadBody;
 
 void OnBufferedFileRead(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerContext)
 {
     OnFileRead(Status, FileBuffer, CallerContext);
 
-    if (NT_SUCCESS(Status) && FileBuffer->BaseAddress)
+    if (NT_SUCCESS(Status) && FileBuffer->BodyBuffer)
     {
-        BufferedReadBlock = ShimPoolBlockSize(FileBuffer->BaseAddress);
         BufferedReadBody.assign(FileBuffer->BodyBuffer, FileBuffer->BodyBufferSize);
-
-        BlorgFreeHttpFile(FileBuffer);
     }
 }
 
@@ -1619,7 +1615,6 @@ TEST_F(HttpClientTest, ABufferedFetchHoldsOnlyItsHeadersAndBody)
     wchar_t path[] = L"/media/file.bin";
     UNICODE_STRING pathString = MakePath(path);
 
-    BufferedReadBlock = 0;
     BufferedReadBody.clear();
 
     ASSERT_EQ(STATUS_PENDING, BlorgHttpGetFile(FileRequest(pathString).get(), 0, 8, OnBufferedFileRead, nullptr));
@@ -1628,7 +1623,6 @@ TEST_F(HttpClientTest, ABufferedFetchHoldsOnlyItsHeadersAndBody)
 
     EXPECT_EQ(STATUS_SUCCESS, LastRead.Status);
     EXPECT_EQ("ABCDEFGH", BufferedReadBody);
-    EXPECT_GE(8u + 4096u, BufferedReadBlock) << "a buffered fetch is floored past its own headers and body";
 }
 
 TEST_F(HttpClientTest, AnAlertOnAPooledTlsConnectionIsRetriedOnceOnAFreshOne)

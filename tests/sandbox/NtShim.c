@@ -1051,6 +1051,28 @@ PIO_WORKITEM IoAllocateWorkItem(PDEVICE_OBJECT DeviceObject)
     return item;
 }
 
+ULONG IoSizeofWorkItem(VOID)
+{
+    return sizeof(IO_WORKITEM);
+}
+
+VOID IoInitializeWorkItem(PVOID IoObject, PIO_WORKITEM IoWorkItem)
+{
+    memset(IoWorkItem, 0, sizeof(*IoWorkItem));
+    IoWorkItem->DeviceObject = (PDEVICE_OBJECT)IoObject;
+    KmObjectCreated(KmObjectWorkItem);
+}
+
+VOID IoUninitializeWorkItem(PIO_WORKITEM IoWorkItem)
+{
+    if (IoWorkItem->Queued)
+    {
+        KmReportViolation(KmViolationLifetime, "IoUninitializeWorkItem on a still-queued work item");
+    }
+
+    KmObjectDestroyed(KmObjectWorkItem);
+}
+
 VOID IoFreeWorkItem(PIO_WORKITEM IoWorkItem)
 {
     if (!IoWorkItem)

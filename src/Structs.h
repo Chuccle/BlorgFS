@@ -180,7 +180,6 @@ typedef struct _FILE_BUFFER
 {
     PCHAR BodyBuffer;
     SIZE_T BodyBufferSize;
-    PCHAR BaseAddress;
     ULONG64 VersionSize;
     ULONG64 VersionTime;
     BOOLEAN HasVersion;
@@ -188,8 +187,7 @@ typedef struct _FILE_BUFFER
 } FILE_BUFFER, * PFILE_BUFFER;
 
 CHECK_PADDING_BETWEEN(FILE_BUFFER, BodyBuffer, BodyBufferSize);
-CHECK_PADDING_BETWEEN(FILE_BUFFER, BodyBufferSize, BaseAddress);
-CHECK_PADDING_BETWEEN(FILE_BUFFER, BaseAddress, VersionSize);
+CHECK_PADDING_BETWEEN(FILE_BUFFER, BodyBufferSize, VersionSize);
 CHECK_PADDING_BETWEEN(FILE_BUFFER, VersionSize, VersionTime);
 CHECK_PADDING_BETWEEN(FILE_BUFFER, VersionTime, HasVersion);
 CHECK_PADDING_BETWEEN(FILE_BUFFER, HasVersion, Reserved);

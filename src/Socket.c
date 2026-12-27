@@ -248,7 +248,6 @@ static NTSTATUS SocketAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, PIRP I
 
     if (asyncContext->Mdl)
     {
-        MmUnlockPages(asyncContext->Mdl);
         IoFreeMdl(asyncContext->Mdl);
     }
 
@@ -669,17 +668,7 @@ static NTSTATUS SocketTransferBuffer(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    __try
-    {
-        MmProbeAndLockPages(asyncContext->Mdl, KernelMode, Send ? IoReadAccess : IoWriteAccess);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        NTSTATUS exceptionCode = GetExceptionCode();
-        IoFreeMdl(asyncContext->Mdl);
-        SocketFreeAsyncContext(asyncContext);
-        return exceptionCode;
-    }
+    MmBuildMdlForNonPagedPool(asyncContext->Mdl);
 
     WSK_BUF wskBuffer =
     {

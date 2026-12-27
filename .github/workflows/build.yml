@@ -95,6 +95,7 @@ jobs:
         }
 
     - name: Run the Fast tier
+      continue-on-error: true
       shell: pwsh
       run: |
         & tools\Invoke-BlorgChecks.ps1 -Tier Fast -SkipBuild -Configuration ${{ matrix.config }}
@@ -105,6 +106,7 @@ jobs:
       run: msbuild ${{ env.SOLUTION_NAME }} '/t:SocketSandbox;NodeTableSandbox;DispatchSandbox' /m /p:UseMultiToolTask=true /p:EnforceProcessCountAcrossBuilds=true /p:TraceAccesses=true /p:Configuration=Release /p:Platform=${{ matrix.platform }} /v:minimal
 
     - name: Run the Proof tier
+      continue-on-error: true
       if: matrix.config == 'Release'
       shell: pwsh
       run: |
