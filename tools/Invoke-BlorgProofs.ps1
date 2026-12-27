@@ -146,6 +146,14 @@ $proofs = @(
         Break    = 'RtlZeroMemory(Entry, EntryBytes);', 'RtlZeroMemory(Entry, NameOffset + Name->Length);'
     }
     @{
+        Name     = 'CreateParsePath'
+        Source   = 'Create'
+        Function = 'CreateParsePathHarness'
+        Unwind   = 13
+        Covers   = 'any path up to 12 characters'
+        Break    = '(3 > length && L''.'' == Path->Buffer[start] && L''.'' == Path->Buffer[end - 1])', 'FALSE'
+    }
+    @{
         Name     = 'HttpRespellPath'
         Source   = 'Client'
         Function = 'HttpRespellPathHarness'
@@ -192,7 +200,7 @@ $client = $sandbox + @(
     '-I', (Join-Path $repoRoot 'third_party\flatcc\include'), '-I', (Join-Path $repoRoot 'third_party\picohttpparser')
 )
 $defines = @{
-    Tls = @(); TlsRecord = $sandbox; TlsHandshake = $sandbox; Registry = $sandbox; DirCtrl = $sandbox
+    Tls = @(); TlsRecord = $sandbox; TlsHandshake = $sandbox; Registry = $sandbox; DirCtrl = $sandbox; Create = $sandbox
     Client = $client; FileInfo = $sandbox; VolumeInfo = $sandbox; Statistics = $sandbox
 }
 
