@@ -1893,11 +1893,16 @@ ticket of the read behind that entry, not of the lookup, so an invalidation
 that advanced the sequence before sweeping the entry still fails it. Two opens
 can resolve cold at once and finish in either order, so an answer read before
 the one the FCB holds is dropped, and a `no-store` one never counts as current.
-While any handle is open the FCB is left alone, since its readers share one cache,
-and a purge refused by a mapped view or a running image keeps the old copy
-until the next reported change or the cache's lifetime, so opens in between
+While any handle is open the FCB is left alone, since its readers share one cache.
+A mapped view, a running image or a read still using a closed handle's cache map
+(`ClosedReaders`) keeps the old copy too, until the next reported change or the
+cache's lifetime, so opens in between
 do not retry it (`FcbRefreshesDeferred`). The guest's `changes` check reads
 `grows.bin` before it grows and again after.
+
+Their use is checked before the FCB takes the new version, not left to the purge
+to refuse: what they page in between is the new version, or, past a new end,
+zeros (`STATUS_END_OF_FILE`) that then stay in the old copy.
 
 **A folder is checked on reopen too.** A DCB stays while anything in it is open,
 so one the server has deleted could otherwise be opened for as long. It is

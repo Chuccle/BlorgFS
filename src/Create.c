@@ -193,12 +193,77 @@ static BOOLEAN CreateNodeIsCurrent(PCOMMON_CONTEXT Node)
     return isCurrent;
 }
 
-// A view outlives its handle and an image section its file, so the purge can
-// fail; the FCB then keeps its old copy whole.
-static VOID CreateFcbRefresh(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket, PFILE_OBJECT FileObject)
+static VOID CreateFcbSetVersion(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta)
+{
+    ExAcquireResourceExclusiveLite(Fcb->Header.PagingIoResource, TRUE);
+    Fcb->Header.FileSize.QuadPart = Fcb->Header.AllocationSize.QuadPart = C_CAST(LONGLONG, Meta->Size);
+    Fcb->CreationTime = Meta->CreationTime;
+    Fcb->LastAccessedTime = Meta->LastAccessedTime;
+    Fcb->LastModifiedTime = Meta->LastModifiedTime;
+    ExReleaseResourceLite(Fcb->Header.PagingIoResource);
+}
+
+// CcSetFileSizes raises when it cannot grow the section.
+static BOOLEAN CreateSetCachedSizes(PFCB Fcb, PFILE_OBJECT FileObject)
+{
+    FileObject->SectionObjectPointer = &Fcb->NonPaged->SectionObjectPointers;
+
+    __try
+    {
+        if (CcIsFileCached(FileObject))
+        {
+            CcSetFileSizes(FileObject, C_CAST(PCC_FILE_SIZES, &Fcb->Header.AllocationSize));
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+// A view, an image section or a read can outlive its handle. It would page in
+// the new version, or zeros past the new end, among the old pages it has, so
+// the FCB then keeps its old copy whole.
+//
+// CcPurgeCacheSection and CcSetFileSizes can page data in, which a read takes
+// from the version the FCB names, so the new version goes in before them.
+static BOOLEAN CreateFcbTakeVersion(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, PFILE_OBJECT FileObject)
 {
     PSECTION_OBJECT_POINTERS sections = &Fcb->NonPaged->SectionObjectPointers;
 
+    if ((0 != Fcb->ShareAccess.OpenCount) ||
+        (0 != ReadAcquire(&Fcb->ClosedReaders)) ||
+        !MmFlushImageSection(sections, MmFlushForWrite) ||
+        !MmCanFileBeTruncated(sections, NULL))
+    {
+        return FALSE;
+    }
+
+    const DIRECTORY_ENTRY_METADATA old =
+    {
+        .Size = C_CAST(ULONG64, Fcb->Header.FileSize.QuadPart),
+        .CreationTime = Fcb->CreationTime,
+        .LastAccessedTime = Fcb->LastAccessedTime,
+        .LastModifiedTime = Fcb->LastModifiedTime
+    };
+
+    CreateFcbSetVersion(Fcb, Meta);
+
+    if (CcPurgeCacheSection(sections, NULL, 0, 0) && CreateSetCachedSizes(Fcb, FileObject))
+    {
+        return TRUE;
+    }
+
+    CreateFcbSetVersion(Fcb, &old);
+    CcPurgeCacheSection(sections, NULL, 0, 0);
+
+    return FALSE;
+}
+
+static VOID CreateFcbRefresh(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket, PFILE_OBJECT FileObject)
+{
     ExAcquireResourceExclusiveLite(Fcb->Header.Resource, TRUE);
 
     if (Ticket->IssueTime < Fcb->MetaTicket.IssueTime)
@@ -217,30 +282,15 @@ static VOID CreateFcbRefresh(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, con
         return;
     }
 
-    if ((0 != Fcb->ShareAccess.OpenCount) ||
-        !MmFlushImageSection(sections, MmFlushForWrite) ||
-        !CcPurgeCacheSection(sections, NULL, 0, UNINITIALIZE_CACHE_MAPS))
+    if (CreateFcbTakeVersion(Fcb, Meta, FileObject))
+    {
+        BLORGFS_STAT_INC(FcbRefreshes);
+    }
+    else
     {
         BLORGFS_STAT_INC(FcbRefreshesDeferred);
-        ExReleaseResourceLite(Fcb->Header.Resource);
-        return;
     }
 
-    ExAcquireResourceExclusiveLite(Fcb->Header.PagingIoResource, TRUE);
-    Fcb->Header.FileSize.QuadPart = Fcb->Header.AllocationSize.QuadPart = C_CAST(LONGLONG, Meta->Size);
-    Fcb->CreationTime = Meta->CreationTime;
-    Fcb->LastAccessedTime = Meta->LastAccessedTime;
-    Fcb->LastModifiedTime = Meta->LastModifiedTime;
-    ExReleaseResourceLite(Fcb->Header.PagingIoResource);
-
-    FileObject->SectionObjectPointer = sections;
-
-    if (CcIsFileCached(FileObject))
-    {
-        CcSetFileSizes(FileObject, C_CAST(PCC_FILE_SIZES, &Fcb->Header.AllocationSize));
-    }
-
-    BLORGFS_STAT_INC(FcbRefreshes);
     ExReleaseResourceLite(Fcb->Header.Resource);
 }
 

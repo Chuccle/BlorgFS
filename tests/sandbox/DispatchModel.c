@@ -91,19 +91,61 @@ VOID ShimRefuseNextCachePurge(VOID)
     InterlockedExchange(&CachePurgeRefused, 1);
 }
 
-BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS Sections, PLARGE_INTEGER O, ULONG L, ULONG Flags)
+static VOID (*CachePageInRoutine)(PVOID) = NULL;
+static PVOID CachePageInContext = NULL;
+
+VOID ShimSetCachePageInRoutine(VOID (*Routine)(PVOID), PVOID Context)
 {
-    (void)Sections; (void)O; (void)L; (void)Flags;
-    InterlockedIncrement(&CachePurges);
-    return !InterlockedCompareExchange(&CachePurgeRefused, 0, 1);
+    CachePageInRoutine = Routine;
+    CachePageInContext = Context;
 }
 
-VOID CcSetFileSizes(PFILE_OBJECT F, PCC_FILE_SIZES S) { (void)F; (void)S; }
+static VOID CachePageIn(VOID)
+{
+    if (CachePageInRoutine)
+    {
+        CachePageInRoutine(CachePageInContext);
+    }
+}
+
+static BOOLEAN SectionInUse = FALSE;
+
+VOID ShimSetSectionInUse(BOOLEAN InUse)
+{
+    SectionInUse = InUse;
+}
+
+BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS Sections, PLARGE_INTEGER O, ULONG L, ULONG Flags)
+{
+    (void)Sections; (void)O; (void)L;
+
+    if (FlagOn(Flags, UNINITIALIZE_CACHE_MAPS))
+    {
+        KmReportViolation(KmViolationLifetime, "a purge took cache maps that reads of closed handles may be using");
+    }
+
+    InterlockedIncrement(&CachePurges);
+    CachePageIn();
+    return !SectionInUse && !InterlockedCompareExchange(&CachePurgeRefused, 0, 1);
+}
+
+VOID CcSetFileSizes(PFILE_OBJECT F, PCC_FILE_SIZES S)
+{
+    (void)F; (void)S;
+    ShimMayRaise("CcSetFileSizes");
+    CachePageIn();
+}
 
 BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS Sections, MMFLUSH_TYPE FlushType)
 {
     (void)Sections; (void)FlushType;
     return TRUE;
+}
+
+BOOLEAN MmCanFileBeTruncated(PSECTION_OBJECT_POINTERS Sections, PLARGE_INTEGER NewFileSize)
+{
+    (void)Sections; (void)NewFileSize;
+    return !SectionInUse;
 }
 
 static volatile LONG CcCopyReadForceMiss = 0;

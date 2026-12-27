@@ -360,7 +360,7 @@ void CloseTeardown(void* Parameter)
 
     proof->Served += served;
     proof->Refused += !served;
-    proof->Wrong += (nullptr != proof->FileObject.PrivateCacheMap) || 1 != proof->CleanupIrp.CompletionCount;
+    proof->Wrong += (nullptr != proof->FileObject.PrivateCacheMap) || 0 != proof->Fcb->ClosedReaders || 1 != proof->CleanupIrp.CompletionCount;
     proof->GranuleMoved += (ShimReadAheadGranularitySets() != proof->GranuleSets);
 
     ShimClearCcMisses();

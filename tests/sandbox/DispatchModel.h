@@ -33,6 +33,10 @@ VOID ShimAcknowledgeOplockBreak(VOID);
 VOID ShimForceNextOplockRequestExclusive(VOID);
 VOID ShimRefuseNextOplockRequest(VOID);
 VOID ShimForceNextCcCopyReadMiss(VOID);
+
+// Runs where Cc can page data in while it purges a file or sets its sizes.
+VOID ShimSetSectionInUse(BOOLEAN InUse);
+VOID ShimSetCachePageInRoutine(VOID (*Routine)(PVOID), PVOID Context);
 VOID ShimForceNextCcAsyncCopyRead(SHIM_CC_ASYNC How, NTSTATUS Status);
 
 VOID ShimClearCcMisses(VOID);
@@ -144,6 +148,7 @@ VOID CcSetReadAheadGranularity(PFILE_OBJECT F, ULONG Granularity);
 BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS Sections, PLARGE_INTEGER Offset, ULONG Length, ULONG Flags);
 VOID CcSetFileSizes(PFILE_OBJECT F, PCC_FILE_SIZES Sizes);
 BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS Sections, MMFLUSH_TYPE FlushType);
+BOOLEAN MmCanFileBeTruncated(PSECTION_OBJECT_POINTERS Sections, PLARGE_INTEGER NewFileSize);
 
 BOOLEAN CcCopyReadEx(PFILE_OBJECT F, PLARGE_INTEGER Offset, ULONG Length, BOOLEAN Wait, PVOID Buffer, PIO_STATUS_BLOCK Status, PETHREAD Thread);
 BOOLEAN FsRtlCopyRead(PFILE_OBJECT F, PLARGE_INTEGER Offset, ULONG Length, BOOLEAN Wait, ULONG LockKey, PVOID Buffer, PIO_STATUS_BLOCK Status, PDEVICE_OBJECT Device);

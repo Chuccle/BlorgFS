@@ -1181,6 +1181,66 @@ TEST_F(FcbReopenTest, ADirectoryRemovedOnTheServerIsNotFoundWhileAFileInItIsHeld
     CloseOpener(&file);
 }
 
+TEST_F(FcbReopenTest, AClosedHandlesReadKeepsTheOldCopyUntilItEnds)
+{
+    CreateOpener first;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&first));
+    OpenerRead read;
+    PrepareOpenerRead(&read, &first);
+
+    ShimForceNextCcCopyReadMiss();
+    ASSERT_EQ(STATUS_PENDING, ShimCallDriver(BlorgRead, Volume, &read.Irp));
+    ShimCallDriver(BlorgCleanup, Volume, &first.CleanupIrp);
+
+    ServerChanged(100, 7);
+    const LONG purgesBefore = ShimCachePurges();
+
+    CreateOpener second;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&second));
+    EXPECT_EQ(4096, File->Header.FileSize.QuadPart) << "the read would find zeros past the new end";
+    EXPECT_EQ(purgesBefore, ShimCachePurges());
+    EXPECT_NE(nullptr, first.FileObject.PrivateCacheMap);
+    CloseOpener(&second);
+
+    ShimDrainWorkItems();
+    EXPECT_EQ(STATUS_SUCCESS, read.Irp.IoStatus.Status);
+    EXPECT_EQ(nullptr, first.FileObject.PrivateCacheMap);
+
+    ServerChanged(100, 7);
+
+    CreateOpener third;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&third));
+    EXPECT_EQ(100, File->Header.FileSize.QuadPart);
+    CloseOpener(&third);
+
+    ReleaseOpenerRead(&read);
+    ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
+}
+
+TEST_F(FcbReopenTest, ASectionInUseNeverSeesAnotherVersion)
+{
+    CreateOpener opener;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&opener));
+    ShimCallDriver(BlorgCleanup, Volume, &opener.CleanupIrp);
+
+    ServerChanged(100, 7);
+    ShimSetSectionInUse(TRUE);
+
+    int pagedIn = 0;
+    ShimSetCachePageInRoutine([](PVOID context) { ++*static_cast<int*>(context); }, &pagedIn);
+
+    CreateOpener second;
+    EXPECT_EQ(STATUS_SUCCESS, Open(&second));
+    ShimSetCachePageInRoutine(nullptr, nullptr);
+    ShimSetSectionInUse(FALSE);
+
+    EXPECT_EQ(0, pagedIn);
+    EXPECT_EQ(4096, File->Header.FileSize.QuadPart);
+
+    CloseOpener(&second);
+    ShimCallDriver(BlorgClose, Volume, &opener.CloseIrp);
+}
+
 TEST_F(FcbReopenTest, AReadWhoseBufferCannotBeLockedIsNotPostedByAnOplock)
 {
     CreateOpener opener;
@@ -1199,6 +1259,65 @@ TEST_F(FcbReopenTest, AReadWhoseBufferCannotBeLockedIsNotPostedByAnOplock)
 
     ReleaseOpenerRead(&read);
     CloseOpener(&opener);
+}
+
+TEST_F(FcbReopenTest, WhatCcPagesInDuringARefreshIsOfTheNewVersion)
+{
+    CreateOpener opener;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&opener));
+    ShimCallDriver(BlorgCleanup, Volume, &opener.CleanupIrp);
+
+    int sharedMap = 0;
+    File->NonPaged->SectionObjectPointers.SharedCacheMap = &sharedMap;
+    ServerChanged(5096, 7);
+
+    struct SEEN
+    {
+        PFCB File;
+        int New;
+        int Old;
+    } seen = { File, 0, 0 };
+
+    ShimSetCachePageInRoutine([](PVOID context)
+    {
+        SEEN* s = static_cast<SEEN*>(context);
+        const bool isNew = 5096 == s->File->Header.FileSize.QuadPart && 7 == s->File->LastModifiedTime;
+        ++(isNew ? s->New : s->Old);
+    }, &seen);
+
+    CreateOpener second;
+    EXPECT_EQ(STATUS_SUCCESS, Open(&second));
+    ShimSetCachePageInRoutine(nullptr, nullptr);
+
+    EXPECT_EQ(2, seen.New);
+    EXPECT_EQ(0, seen.Old);
+
+    File->NonPaged->SectionObjectPointers.SharedCacheMap = nullptr;
+    CloseOpener(&second);
+    ShimCallDriver(BlorgClose, Volume, &opener.CloseIrp);
+}
+
+TEST_F(FcbReopenTest, ASectionThatCannotGrowKeepsTheOldCopy)
+{
+    CreateOpener opener;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&opener));
+    ShimCallDriver(BlorgCleanup, Volume, &opener.CleanupIrp);
+
+    const LONGLONG before = File->Header.FileSize.QuadPart;
+    const ULONG64 deferred = Stats->FcbRefreshesDeferred;
+    int sharedMap = 0;
+    File->NonPaged->SectionObjectPointers.SharedCacheMap = &sharedMap;
+    ServerChanged(5096, 7);
+    ShimRaiseNextIn("CcSetFileSizes");
+
+    CreateOpener second;
+    EXPECT_EQ(STATUS_SUCCESS, Open(&second));
+    EXPECT_EQ(before, File->Header.FileSize.QuadPart);
+    EXPECT_EQ(deferred + 1, Stats->FcbRefreshesDeferred);
+
+    File->NonPaged->SectionObjectPointers.SharedCacheMap = nullptr;
+    CloseOpener(&second);
+    ShimCallDriver(BlorgClose, Volume, &opener.CloseIrp);
 }
 
 TEST_F(FcbReopenTest, ReopenWhileAHandleIsOpenSharesTheCopyThatHandleHas)
