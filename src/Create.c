@@ -161,26 +161,36 @@ static NTSTATUS CreateOpenVcb(PIRP Irp, PIO_STACK_LOCATION IrpSp, PVCB Vcb)
     return STATUS_SUCCESS;
 }
 
-// An FCB outlives its handles while Cc or Mm reference it, so it can hold an
-// old version.
-static BOOLEAN CreateFcbIsCurrent(PFCB Fcb)
+// A node outlives its handles, a file's while Cc or Mm reference it and a
+// folder's while it has children, so it can hold an old version.
+static BOOLEAN CreateNodeIsCurrent(PCOMMON_CONTEXT Node)
 {
-    if ((0 != ReadNoFence(C_CAST(LONG*, &Fcb->ShareAccess.OpenCount))) ||
-        BlorgPathCacheTicketCurrent(&Fcb->MetaTicket))
+    const BOOLEAN isFile = (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(Node));
+
+    if (isFile &&
+        ((0 != ReadNoFence(C_CAST(LONG*, &Node->ShareAccess.OpenCount))) ||
+         BlorgPathCacheTicketCurrent(&C_CAST(PFCB, Node)->MetaTicket)))
     {
         return TRUE;
     }
 
     DIRECTORY_ENTRY_METADATA cached;
 
-    if (PathCacheExists != BlorgPathCacheLookup(&Fcb->FullPath, &cached, NULL, NULL))
+    if (PathCacheExists != BlorgPathCacheLookup(&Node->FullPath, &cached, NULL, NULL))
     {
         return FALSE;
     }
 
-    return !cached.IsDirectory &&
-           (C_CAST(LONGLONG, cached.Size) == Fcb->Header.FileSize.QuadPart) &&
-           (cached.LastModifiedTime == Fcb->LastModifiedTime);
+    ExAcquireResourceSharedLite(Node->Header.PagingIoResource, TRUE);
+
+    const BOOLEAN isCurrent =
+        (isFile == !cached.IsDirectory) &&
+        (!isFile || (C_CAST(LONGLONG, cached.Size) == Node->Header.FileSize.QuadPart)) &&
+        (cached.LastModifiedTime == Node->LastModifiedTime);
+
+    ExReleaseResourceLite(Node->Header.PagingIoResource);
+
+    return isCurrent;
 }
 
 // A view outlives its handle and an image section its file, so the purge can
@@ -489,6 +499,12 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
 
     PCOMMON_CONTEXT node = BlorgSearchByPath(devExt->RootDcb, Path);
 
+    if (node && (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node)) != !Meta->IsDirectory)
+    {
+        BlorgDetachNode(node);
+        node = NULL;
+    }
+
     if (!node)
     {
         result = BlorgInsertByPath(devExt->RootDcb, Path, Meta, VolumeDeviceObject, &node);
@@ -500,7 +516,7 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
         }
     }
 
-    if (Meta->IsDirectory && (BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)))
+    if (Meta->IsDirectory)
     {
         ExAcquireResourceExclusiveLite(node->Header.PagingIoResource, TRUE);
         node->CreationTime = Meta->CreationTime;
@@ -508,7 +524,7 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
         node->LastModifiedTime = Meta->LastModifiedTime;
         ExReleaseResourceLite(node->Header.PagingIoResource);
     }
-    else if (!Meta->IsDirectory && (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node)))
+    else
     {
         CreateFcbRefresh(C_CAST(PFCB, node), Meta, Ticket, IrpSp->FileObject);
     }
@@ -533,7 +549,7 @@ static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, PUNICODE_STRI
 
     if (node)
     {
-        if ((BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(node)) || CreateFcbIsCurrent(C_CAST(PFCB, node)))
+        if (CreateNodeIsCurrent(node))
         {
             return CreateOpenReferenced(Irp, IrpSp, node, VolumeDeviceObject);
         }

@@ -97,7 +97,11 @@ protected:
 
         if (node)
         {
-            if (!IsDirectory)
+            if (IsDirectory)
+            {
+                BlorgPathCacheInsertExists(&name, &meta, nullptr);
+            }
+            else
             {
                 BlorgPathCacheTakeTicket(&C_CAST(PFCB, node)->MetaTicket);
             }
@@ -778,7 +782,7 @@ TEST_F(CreateDirectoryTest, RelativeOpenThatAsksTheServerFreesItsJoinedPath)
     CloseOpener(&parentOpener);
 }
 
-TEST_F(CreateDirectoryTest, InsertByPathRejectsAFileStandingInForADirectory)
+TEST_F(CreateDirectoryTest, AFolderFoundWhereAFileWasTakesItsPlace)
 {
     PCOMMON_CONTEXT dir = MakePublishedNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, dir);
@@ -795,12 +799,12 @@ TEST_F(CreateDirectoryTest, InsertByPathRejectsAFileStandingInForADirectory)
 
     NTSTATUS status = InsertUnderVcb(Root, &throughTheFile, &meta, Volume, &inserted);
 
-    EXPECT_EQ(STATUS_OBJECT_PATH_NOT_FOUND, status)
-        << "a file cannot be an intermediate path component";
-    EXPECT_EQ(nullptr, inserted);
+    EXPECT_EQ(STATUS_SUCCESS, status);
+    EXPECT_EQ(inserted, BlorgSearchByPath(Root, &throughTheFile));
 
     UNICODE_STRING filePath = Path(L"\\media\\clip.bin");
-    EXPECT_EQ(file, BlorgSearchByPath(Root, &filePath));
+    EXPECT_EQ(C_CAST(PCOMMON_CONTEXT, inserted->ParentDcb), BlorgSearchByPath(Root, &filePath));
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&filePath)) << "the file is still opened by its path";
 
     UNICODE_STRING mediaPath = Path(L"\\media");
     EXPECT_EQ(dir, BlorgSearchByPath(Root, &mediaPath));
@@ -1059,7 +1063,7 @@ TEST_F(FcbReopenTest, AnAnswerReadBeforeTheOneTheFileHoldsIsNotApplied)
     }
 }
 
-TEST_F(FcbReopenTest, AFileReplacedByADirectoryIsNotRefreshedFromTheDirectory)
+TEST_F(FcbReopenTest, AFileReplacedByADirectoryIsOpenedAsTheDirectory)
 {
     CreateOpener first;
     ASSERT_EQ(STATUS_SUCCESS, Open(&first));
@@ -1078,14 +1082,74 @@ TEST_F(FcbReopenTest, AFileReplacedByADirectoryIsNotRefreshedFromTheDirectory)
     CreateOpener second;
     ASSERT_EQ(STATUS_SUCCESS, Open(&second));
 
-    EXPECT_EQ(File, second.FileObject.FsContext);
+    EXPECT_NE(C_CAST(PVOID, File), second.FileObject.FsContext);
+    EXPECT_EQ(BLORGFS_DCB_SIGNATURE, GET_NODE_TYPE(second.FileObject.FsContext));
     EXPECT_EQ(4096, File->Header.FileSize.QuadPart);
     EXPECT_EQ(purgesBefore, ShimCachePurges());
-    EXPECT_FALSE(BlorgPathCacheTicketCurrent(&File->MetaTicket))
-        << "metadata that does not describe the file must not vouch for it";
 
     CloseOpener(&second);
     ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
+}
+
+TEST_F(FcbReopenTest, ADirectoryReplacedByAFileIsOpenedAsTheFileWithAllThatWasInItLetGo)
+{
+    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\sub", TRUE));
+    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\sub\\deep", TRUE));
+
+    const wchar_t* const inside[] = { L"\\media\\sub\\deep\\in.bin", L"\\media\\sub\\z.bin", L"\\media\\clip.bin" };
+    CreateOpener held[3];
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (2 != i)
+        {
+            ASSERT_NE(nullptr, MakePublishedNode(inside[i], FALSE));
+        }
+
+        PrepareOpener(&held[i], Path(inside[i]), FILE_READ_DATA, kShareAll, 0);
+        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &held[i].CreateIrp));
+    }
+
+    UNICODE_STRING folder = Path(L"\\media");
+    DIRECTORY_ENTRY_METADATA meta = {};
+    meta.Size = 9;
+    meta.LastModifiedTime = 7;
+    BlorgPathCacheInvalidatePrefix(&folder);
+    BlorgPathCacheInsertExists(&folder, &meta, nullptr);
+
+    CreateOpener file;
+    PrepareOpener(&file, folder, FILE_READ_DATA, kShareAll, FILE_NON_DIRECTORY_FILE);
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &file.CreateIrp));
+    EXPECT_EQ(BLORGFS_FCB_SIGNATURE, GET_NODE_TYPE(file.FileObject.FsContext));
+
+    for (int i = 0; i < 3; ++i)
+    {
+        const UNICODE_STRING path = Path(inside[i]);
+
+        EXPECT_EQ(nullptr, BlorgNodeTableLookup(&path)) << i;
+        CloseOpener(&held[i]);
+    }
+
+    ShimDrainWorkItems();
+    EXPECT_EQ(Root->ChildrenList.Flink, Root->ChildrenList.Blink) << "the old folder outlived the last handle inside it";
+
+    CloseOpener(&file);
+}
+
+TEST_F(FcbReopenTest, ADirectoryRemovedOnTheServerIsNotFoundWhileAFileInItIsHeld)
+{
+    CreateOpener file;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&file));
+
+    UNICODE_STRING folder = Path(L"\\media");
+    BlorgPathCacheInvalidatePrefix(&folder);
+    BlorgPathCacheInsertNotFound(&folder, nullptr);
+
+    CreateOpener opener;
+    PrepareOpener(&opener, folder, FILE_LIST_DIRECTORY, kShareAll, 0);
+    EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
+
+    CloseOpener(&file);
 }
 
 TEST_F(FcbReopenTest, ReopenWhileAHandleIsOpenSharesTheCopyThatHandleHas)

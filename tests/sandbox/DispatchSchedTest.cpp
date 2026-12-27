@@ -835,6 +835,142 @@ TEST_F(DispatchSchedTest, NoInterleavingOfTwoAnswersTakesAFileBackToTheEarlier)
     EXPECT_GT(proof.AfterApplied, 0) << "no schedule ended with the later one";
 }
 
+const USHORT kFolderBytes = sizeof(L"\\media") - sizeof(WCHAR);
+
+struct FolderProof
+{
+    TwoAnswersProof Answers;
+    bool Replaced;
+
+    long Unopened;
+    long Kept;
+    long HeldPast;
+    long LetGoFirst;
+    volatile long Closed;
+};
+
+void FolderAnswerThread(void* Parameter)
+{
+    FolderProof* proof = (FolderProof*)Parameter;
+
+    FsRtlEnterFileSystem();
+    BlorgPathCacheInsertExists(proof->Answers.After.Path, &proof->Answers.After.Meta, &proof->Answers.After.Ticket);
+    FsRtlExitFileSystem();
+    AnswerOpen(&proof->Answers, &proof->Answers.Dispatch.OpenerA, &proof->Answers.After);
+
+    KmSchedNoteFootprint((const void*)&proof->Closed, sizeof(proof->Closed), 0);
+    proof->HeldPast += (0 == proof->Closed);
+    proof->LetGoFirst += (0 != proof->Closed);
+}
+
+void FolderOpenThread(void* Parameter)
+{
+    OpenerThreadB(&((FolderProof*)Parameter)->Answers.Dispatch);
+}
+
+void InnerCloseThread(void* Parameter)
+{
+    FolderProof* proof = (FolderProof*)Parameter;
+    DispatchProof* dispatch = &proof->Answers.Dispatch;
+
+    ShimCallDriver(BlorgCleanup, dispatch->Volume, &dispatch->OpenerB.CleanupIrp);
+    ShimCallDriver(BlorgClose, dispatch->Volume, &dispatch->OpenerB.CloseIrp);
+    ShimDrainWorkItems();
+    InterlockedIncrement(&proof->Closed);
+}
+
+void FolderSetup(void* Parameter)
+{
+    FolderProof* proof = (FolderProof*)Parameter;
+    TwoAnswersProof* answers = &proof->Answers;
+    DispatchProof* dispatch = &answers->Dispatch;
+
+    DispatchBuild(dispatch);
+    PublishIdle((PCOMMON_CONTEXT)dispatch->Node->ParentDcb);
+    proof->Closed = 0;
+
+    static UNICODE_STRING folder;
+    folder = dispatch->Path;
+    folder.Length = folder.MaximumLength = kFolderBytes;
+
+    DIRECTORY_ENTRY_METADATA meta = {};
+    meta.IsDirectory = TRUE;
+    BlorgPathCacheInsertExists(&folder, &meta, nullptr);
+
+    answers->After.Meta.IsDirectory = !proof->Replaced;
+    answers->After.Meta.LastModifiedTime = 7;
+    BlorgPathCacheTakeTicket(&answers->After.Ticket);
+    answers->After.Path = &folder;
+    dispatch->OpenerA.FileObject.FileName.Length = kFolderBytes;
+
+    if (proof->Replaced)
+    {
+        ShimCallDriver(BlorgCreate, dispatch->Volume, &dispatch->OpenerB.CreateIrp);
+        KmSchedSpawn(InnerCloseThread, proof);
+    }
+    else
+    {
+        dispatch->OpenerB.FileObject.FileName.Length = kFolderBytes;
+        KmSchedSpawn(FolderOpenThread, proof);
+    }
+
+    KmSchedSpawn(FolderAnswerThread, proof);
+}
+
+void FolderTeardown(void* Parameter)
+{
+    FolderProof* proof = (FolderProof*)Parameter;
+    DispatchProof* dispatch = &proof->Answers.Dispatch;
+
+    proof->Unopened += (!Opened(&dispatch->OpenerA) || !Opened(&dispatch->OpenerB) ||
+        proof->Replaced != (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(dispatch->OpenerA.FileObject.FsContext)));
+
+    ShimCallDriver(BlorgCleanup, dispatch->Volume, &dispatch->OpenerA.CleanupIrp);
+    ShimCallDriver(BlorgClose, dispatch->Volume, &dispatch->OpenerA.CloseIrp);
+
+    if (!proof->Replaced)
+    {
+        ShimCallDriver(BlorgCleanup, dispatch->Volume, &dispatch->OpenerB.CleanupIrp);
+        ShimCallDriver(BlorgClose, dispatch->Volume, &dispatch->OpenerB.CloseIrp);
+        BlorgNodeDereference(BlorgNodeTableLookup(&dispatch->Path));
+    }
+
+    ShimDrainWorkItems();
+    proof->Kept += !IsListEmpty(&dispatch->Root->ChildrenList);
+
+    dispatch->Node = nullptr;
+    DispatchProofTeardown(dispatch);
+    BlorgPathCacheCleanup();
+    BlorgPathCacheInit();
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingOpensAFolderAgainstHalfOfAnUpdate)
+{
+    static FolderProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(FolderSetup, FolderTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Unopened);
+    EXPECT_EQ(0, proof.Kept);
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingLosesAFolderReplacedWhileAFileInItCloses)
+{
+    static FolderProof proof;
+
+    proof = {};
+    proof.Replaced = true;
+
+    ASSERT_NO_FATAL_FAILURE(Prove(FolderSetup, FolderTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Unopened);
+    EXPECT_EQ(0, proof.Kept) << "a node outlived every handle";
+    EXPECT_GT(proof.HeldPast, 0) << "no schedule replaced the folder while the file was open";
+    EXPECT_GT(proof.LetGoFirst, 0) << "nor after it had closed";
+}
+
 struct SizeQueryProof
 {
     TwoAnswersProof Answers;
