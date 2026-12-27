@@ -40,7 +40,7 @@ powershell -File tools/Invoke-BlorgChecks.ps1 -Tier Fast
 | `Build` | Compile + link everything with PREfast | nothing |
 | `Fast` (default) | Build, sandbox regression suites, RFC 8448 vectors and fuzz smoke tests | nothing |
 | `Proof` | Build, exhaustive interleaving tests and the full client fuzz corpus | nothing |
-| `Perf` | Fast, plus PerfHarness workloads compared against a stored baseline | driver loaded, backend reachable |
+| `Perf` | PerfHarness workloads compared against a stored baseline; builds nothing | driver loaded, backend reachable |
 | `All` | every tier | as above |
 
 Exit code is 0 only if everything in the tier passed. Run `-Tier Fast` before

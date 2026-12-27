@@ -325,10 +325,10 @@ correct drift when you find it.
 - **Never `%wZ`/`%Z` in a `DbgPrint` that can run above `PASSIVE_LEVEL`** —
   the formatting touches paged code and bugchecks. In practice that means
   anywhere on a completion chain (`HttpFail`, `HttpComplete`,
-  `Blorg*Complete`) or in anything one can call. It is fine, and used
+  `ReadComplete`) or in anything one can call. It is fine, and used
   freely, on the PASSIVE-only dispatch paths.
-- IRQL is load-bearing throughout the async paths; the file-header comments in
-  `Client.c` and `Socket.h` state each path's contract. Read
+- IRQL is load-bearing throughout the async paths; the comments in
+  `Client.h` and `Socket.h` state each path's contract. Read
   them before changing anything on a completion chain.
 - **Keep the call tree flat, and be conservative with the kernel stack.** It
   is only about three pages, shared with everything the thread calls, and
