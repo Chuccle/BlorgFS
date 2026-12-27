@@ -921,14 +921,16 @@ change_corpus() {
     local feed="$1/feed"
     case "$2" in
         seed)
-            mkdir -p "$feed" &&
+            mkdir -p "$feed/gone" "$feed/swapped" &&
+                echo inner | tee "$feed/gone/inner.bin" >"$feed/swapped/inner.bin" &&
                 head -c 100 /dev/urandom >"$feed/stable.bin" &&
                 head -c 200 /dev/urandom >"$feed/doomed.bin" &&
                 head -c 4096 /dev/urandom >"$feed/grows.bin"
             ;;
         change)
             head -c 123 /dev/urandom >"$feed/born.bin" &&
-                rm -f "$feed/doomed.bin" &&
+                rm -rf "$feed/doomed.bin" "$feed/gone" "$feed/swapped" &&
+                echo file >"$feed/swapped" &&
                 head -c 1000 /dev/urandom >>"$feed/grows.bin" &&
                 mkdir -p "$feed/newdir" &&
                 head -c 77 /dev/urandom >"$feed/newdir/inner.bin"
