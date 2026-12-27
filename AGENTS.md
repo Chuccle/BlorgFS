@@ -61,9 +61,9 @@ a task needs it.
 
 - **Run `-Tier Fast` before calling any change done.** Cheaper tiers don't
   run the crypto vectors that catch a `Tls.c` regression.
-- **A behaviour change isn't done when the code works** — update the stale
-  comment, add a regression test in the layer that can actually catch the
-  bug, and update docs, in the same pass. See
+- **A behaviour change isn't done when the code works** — add a
+  regression test in the layer that can actually catch the bug, update docs
+  and remove what the change made stale, in the same pass. See
   [Changing behaviour: the full pass](#changing-behaviour-the-full-pass).
 - **Never create a new markdown file.** Findings go in a section of this
   file. See [Documentation discipline](#documentation-discipline).
@@ -146,10 +146,8 @@ This is a kernel filesystem driver on a hot path, so the bar is higher than
 A behaviour change is not done when the code works. Every one of these, in
 the same pass:
 
-1. **Update the comments that described the old behaviour.** The header
-   comment above the function, the struct-field comment, the file-header
-   contract — whichever described what you just changed. A stale comment
-   actively misleads, which is worse than silence.
+1. **Remove any comment the change made stale.** Do not add one to explain
+   the change; the commit message does that.
 2. **Add or update a regression test, in the layer that can actually catch
    it.** This is the part most often got wrong. The statistics IOCTL bug
    passed every existing dispatch test because they call
@@ -160,8 +158,8 @@ the same pass:
    `Client.c` logic, the kernel rule-model for IRQL/lock-order, the
    systematic scheduler for interleavings, `Test-BlorgCorrectness.ps1` for
    anything only the real driver plus real backend can show.
-3. **Comment the test too**, to the same standard — say what it is defending
-   against and why the obvious cheaper test would not catch it.
+3. **Name the test after what it defends against,** so that it needs no
+   comment.
 4. **Adjust the documentation.** `README.md` for changes to what a human
    contributor needs — the project description, build/deploy invocations,
    layout. This file (`AGENTS.md`) for everything else: conventions, the
@@ -251,8 +249,10 @@ correct drift when you find it.
 
 ### Rules
 
-- **Comments only at top-of-file, above a function, or beside a struct field.**
-  Never inside a function body — naming carries the meaning there.
+- **No comment by default.** Write one only where it prevents a mistake the
+  code cannot show: a lock order, an IRQL, a Windows quirk. One or two lines,
+  above a function, type or macro, never inside a function body. What the code
+  does, its history and measurements stay out; findings go in this file.
 - **Padding:** never widen a field's type to satisfy `CHECK_PADDING_END`; add an
   explicit named `Reserved[N]` instead.
 - **User buffers are read and written only through the user-mode
@@ -1876,8 +1876,7 @@ preserves the ordering while destroying the magnitude.
 slot holds which block). Off unless `DiskCacheMb` is set. It keeps 64 KB
 blocks of file data that non-cached reads fetched, in one preallocated file
 on a local volume, and serves later non-cached reads of the same blocks
-from it instead of the network. Both files open with a header comment
-that carries the reasoning in full; this section is the map.
+from it instead of the network.
 
 ### Why this, and not more lookahead
 
