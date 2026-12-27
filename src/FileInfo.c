@@ -46,6 +46,14 @@ static ULONG FileInfoMinimumLength(FILE_INFORMATION_CLASS Class)
         {
             return sizeof(FILE_CASE_SENSITIVE_INFORMATION);
         }
+        case FileInternalInformation:
+        {
+            return sizeof(FILE_INTERNAL_INFORMATION);
+        }
+        case FileIdInformation:
+        {
+            return sizeof(FILE_ID_INFORMATION);
+        }
         default:
         {
             return 0;
@@ -154,6 +162,7 @@ static NTSTATUS FileInfoQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 
             FileInfoFillBasic(node, &info->BasicInformation);
             FileInfoFillStandard(node, &info->StandardInformation);
+            info->InternalInformation.IndexNumber.QuadPart = BlorgFileIndex(BLORGFS_FILE_INDEX_SEED, &node->FullPath);
             info->PositionInformation.CurrentByteOffset = IrpSp->FileObject->CurrentByteOffset;
             info->NameInformation.FileNameLength = node->FullPath.Length;
 
@@ -164,6 +173,19 @@ static NTSTATUS FileInfoQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
                 node->FullPath.Buffer,
                 node->FullPath.Length,
                 &Irp->IoStatus.Information);
+        }
+        case FileInternalInformation:
+        {
+            C_CAST(PFILE_INTERNAL_INFORMATION, reply)->IndexNumber.QuadPart = BlorgFileIndex(BLORGFS_FILE_INDEX_SEED, &node->FullPath);
+            break;
+        }
+        case FileIdInformation:
+        {
+            PFILE_ID_INFORMATION info = reply;
+
+            info->VolumeSerialNumber = BLORGFS_VOLUME_SERIAL;
+            *C_CAST(PULONG64, info->FileId.Identifier) = BlorgFileIndex(BLORGFS_FILE_INDEX_SEED, &node->FullPath);
+            break;
         }
         case FileStandardLinkInformation:
         {

@@ -5,6 +5,14 @@
 
 struct GLOBAL global;
 
+ULONG64 BlorgFileIndex(ULONG64 Index, const UNICODE_STRING* Name)
+{
+    ULONG64 any;
+
+    __CPROVER_assert(BLORGFS_FILE_INDEX_SEED == Index, "an index is of the whole path");
+    return any;
+}
+
 void FileInfoQueryHarness(void)
 {
     IRP irp;
