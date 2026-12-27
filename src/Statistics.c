@@ -231,8 +231,6 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
     Out->SizeOfStruct = C_CAST(ULONG, sizeof(BLORGFS_STATISTICS_RESPONSE));
     Out->ProcessorCount = BlorgStatisticsProcessorCount;
     Out->QpcFrequency = StatisticsQpcFrequency;
-    Out->EpochQpc = StatisticsEpochQpc;
-    Out->NowQpc = BlorgStatisticsNow();
 
     for (ULONG i = 0; i < BlorgStatisticsProcessorCount; ++i)
     {
@@ -244,6 +242,9 @@ VOID BlorgStatisticsQuery(PBLORGFS_STATISTICS_RESPONSE Out)
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&StatisticsSlow.Lock, &oldIrql);
+
+    Out->EpochQpc = StatisticsEpochQpc;
+    Out->NowQpc = BlorgStatisticsNow();
 
     const ULONG64 seen = StatisticsSlow.Seen;
     const ULONG64 kept = min(seen, BLORGFS_SLOW_FETCH_SAMPLES);
@@ -266,11 +267,11 @@ VOID BlorgStatisticsReset(VOID)
     }
 
     BLORGFS_STAT_ADD(FetchesIssued, BlorgReadFetchesInFlight());
-    StatisticsEpochQpc = BlorgStatisticsNow();
 
     KIRQL oldIrql;
 
     KeAcquireSpinLock(&StatisticsSlow.Lock, &oldIrql);
+    StatisticsEpochQpc = BlorgStatisticsNow();
     StatisticsSlow.Seen = 0;
     KeReleaseSpinLock(&StatisticsSlow.Lock, oldIrql);
 }
