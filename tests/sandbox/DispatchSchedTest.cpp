@@ -243,6 +243,56 @@ TEST_F(DispatchSchedTest, NoInterleavingOfConcurrentOpensCorruptsShareState)
            "the opens that actually succeeded";
 }
 
+void VolumeOpenerThread(void* Parameter)
+{
+    OpenerState* opener = (OpenerState*)Parameter;
+    PDEVICE_OBJECT volume = opener->FileObject.DeviceObject;
+
+    ShimCallDriver(BlorgCreate, volume, &opener->CreateIrp);
+
+    if (Opened(opener))
+    {
+        InterlockedIncrement(&opener->Ran);
+        ShimCallDriver(BlorgCleanup, volume, &opener->CleanupIrp);
+        ShimCallDriver(BlorgClose, volume, &opener->CloseIrp);
+        opener->CreateIrp.CompletionCount = 0;
+    }
+}
+
+void VolumeOpenSetup(void* Parameter)
+{
+    DispatchProof* proof = (DispatchProof*)Parameter;
+
+    DispatchBuild(proof);
+
+    for (OpenerState* opener : { &proof->OpenerA, &proof->OpenerB })
+    {
+        opener->FileObject.FileName.Length = 0;
+        KmSchedSpawn(VolumeOpenerThread, opener);
+    }
+}
+
+void VolumeOpenTeardown(void* Parameter)
+{
+    DispatchProof* proof = (DispatchProof*)Parameter;
+
+    proof->Violations += (1 != proof->OpenerA.Ran || 1 != proof->OpenerB.Ran || 0 != proof->Vcb->ShareAccess.OpenCount);
+
+    BlorgNodeDereference(BlorgNodeTableLookup(&proof->Path));
+    DispatchProofTeardown(proof);
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingOfVolumeHandlesMiscountsThem)
+{
+    static DispatchProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(VolumeOpenSetup, VolumeOpenTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Violations) << "a volume handle was refused, or left counted once closed";
+}
+
 struct ParkedOpenProof
 {
     DispatchProof Dispatch;
