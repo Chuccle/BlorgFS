@@ -511,6 +511,8 @@ live gets its long lifetime.
 later stands.
 A read never turns fast I/O on under an exclusive oplock, which
 `DispatchSchedTest.cpp` proves too.
+`StatisticsSchedTest.cpp` proves that a slow fetch is never reported half
+written.
 `ReadSchedTest.cpp` proves that closing a handle never takes its cache map
 from a read, for each way a cached read uses one, and that the map is torn
 down once the last has finished.
