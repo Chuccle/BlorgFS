@@ -459,9 +459,15 @@ A proof explores one switch point per lock operation unless
 `KmSchedSetAtomicYields` makes one of every interlocked and unlocked access
 too. A new proof should go through `Prove` in `SchedProof.h`, which sets it
 with weak memory, the reduction and race detection. At lock granularity a
-value read just before a lock is taken and one read just after it are the
-same step, so a ticket checked outside the bucket lock passed every path
-cache proof.
+value read just before a lock is taken exclusive and one read just after it
+are the same step, so a ticket checked outside the bucket lock passed every
+path cache proof.
+
+An acquisition that waits is a step only once it can be made. A step for
+each attempt that finds the lock held leaves its thread where waiting does,
+and made one proof 1,467,810 runs instead of 561. A shim whose claim others
+can see without waiting for it (a resource, which can be tried) is a switch
+point after the claim too.
 
 A plain field makes no switch point, so a lock that is missing altogether
 is not seen as an interleaving. Register the access (`KmSchedNoteAccess`)

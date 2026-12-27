@@ -289,7 +289,7 @@ if ($runsProofs) {
     $ok = (Invoke-TestExe 'SocketSandbox.exe'   'proof:socket'    300  $proofFilter 'build:SocketSandbox') -and $ok
     $ok = (Invoke-TestExe 'DispatchSandbox.exe' 'proof:dispatch'  600  $proofFilter 'build:DispatchSandbox') -and $ok
 
-    $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'proof:nodetable' 1800 $proofFilter 'build:NodeTableSandbox') -and $ok
+    $ok = (Invoke-TestExe 'NodeTableSandbox.exe' 'proof:nodetable' 300 $proofFilter 'build:NodeTableSandbox') -and $ok
 
     $ok = (Invoke-TestExe 'ClientFuzz.exe' 'proof:client-fuzz' 900 '50000' 'build:ClientFuzz') -and $ok
 }

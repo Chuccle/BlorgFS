@@ -424,15 +424,23 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MOD
 
     if (KmSchedActive())
     {
-        KmSchedAtomicYield();
+        if (!Timeout)
+        {
+            KmSchedWaitUntilClaim(EventSignalledPredicate, event, EventClaim, event, "event");
+            KmSchedYield();
+            return STATUS_SUCCESS;
+        }
+
+        KmSchedYield();
         KmSchedNoteFootprint(event, 1, 1);
 
-        if (Timeout && !event->Signalled)
+        if (!event->Signalled)
         {
             return STATUS_TIMEOUT;
         }
 
-        KmSchedWaitUntilClaim(EventSignalledPredicate, event, EventClaim, event, "event");
+        EventClaim(event);
+        KmSchedYield();
         return STATUS_SUCCESS;
     }
 
