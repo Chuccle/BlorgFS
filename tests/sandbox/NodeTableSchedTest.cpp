@@ -6,6 +6,7 @@ extern "C" {
 }
 
 #include "InsertUnderVcb.h"
+#include "SchedProof.h"
 
 namespace
 {
@@ -841,6 +842,85 @@ TEST_F(NodeTableSchedTest, NoInterleavingStrandsAnIdleNode)
     EXPECT_GT(proof.Reaped, 0) << "no execution reaped the node";
 
     printf("[  sched   ] drop proof: %d runs, max depth %d\n", result.Schedules, result.MaxDepth);
+}
+
+struct ReapProof
+{
+    PDEVICE_OBJECT Volume;
+    UNICODE_STRING Paths[2];
+    PCOMMON_CONTEXT Node;
+
+    long Stranded;
+};
+
+void ReapDropThread(void* Parameter)
+{
+    BlorgNodeDereference(((ReapProof*)Parameter)->Node);
+}
+
+void ReapWorkerThread(void* Parameter)
+{
+    (void)Parameter;
+
+    ShimDrainWorkItems();
+}
+
+void ReapProofSetup(void* Parameter)
+{
+    ReapProof* proof = (ReapProof*)Parameter;
+    PDCB root = BlorgGetVolumeDeviceExtension(proof->Volume)->RootDcb;
+    DIRECTORY_ENTRY_METADATA meta = {};
+
+    for (const UNICODE_STRING& path : proof->Paths)
+    {
+        proof->Node = nullptr;
+        InsertUnderVcb(root, &path, &meta, proof->Volume, &proof->Node);
+        BlorgNodeTablePublish(proof->Node);
+
+        if (&path == &proof->Paths[0])
+        {
+            BlorgNodeDereference(proof->Node);
+        }
+    }
+
+    KmSchedSpawn(ReapDropThread, proof);
+    KmSchedSpawn(ReapWorkerThread, proof);
+}
+
+void ReapProofTeardown(void* Parameter)
+{
+    ReapProof* proof = (ReapProof*)Parameter;
+
+    while (ShimDrainWorkItems() > 0)
+    {
+    }
+
+    for (const UNICODE_STRING& path : proof->Paths)
+    {
+        PCOMMON_CONTEXT left = BlorgNodeTableLookup(&path);
+
+        if (left)
+        {
+            proof->Stranded++;
+            BlorgNodeDereference(left);
+        }
+    }
+
+    while (ShimDrainWorkItems() > 0)
+    {
+    }
+}
+
+TEST_F(NodeTableSchedTest, NoInterleavingStrandsANodeDroppedDuringAReap)
+{
+    ReapProof proof = {};
+    proof.Volume = Volume;
+    proof.Paths[0] = MakePath(L"\\reaped.bin");
+    proof.Paths[1] = MakePath(L"\\dropped.bin");
+
+    ASSERT_NO_FATAL_FAILURE(Prove(ReapProofSetup, ReapProofTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Stranded) << "a node dropped during a pass was left idle and unreaped";
 }
 
 namespace {
