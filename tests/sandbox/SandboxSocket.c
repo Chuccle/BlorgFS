@@ -453,6 +453,19 @@ ULONG SandboxSocketsParked(VOID)
     return count;
 }
 
+static LONG ReceiveDeadlines = 0;
+
+LONG SandboxReceiveDeadlines(VOID)
+{
+    return InterlockedCompareExchange(&ReceiveDeadlines, 0, 0);
+}
+
+VOID BlorgStartWskReceiveDeadline(PKSOCKET Socket)
+{
+    (void)Socket;
+    InterlockedIncrement(&ReceiveDeadlines);
+}
+
 NTSTATUS BlorgReceiveWskAsync(PKSOCKET Socket, PVOID Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
 {
     return SandboxReceiveCommon(Socket, (unsigned char*)Buffer, Length, Flags, CompletionRoutine, CompletionContext);

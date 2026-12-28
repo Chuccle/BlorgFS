@@ -112,6 +112,11 @@ protected:
         EXPECT_EQ(1, LastAcquire.Calls);
         EXPECT_TRUE(NT_SUCCESS(LastAcquire.Status));
 
+        if (LastAcquire.Socket)
+        {
+            BlorgStartWskReceiveDeadline(LastAcquire.Socket);
+        }
+
         return LastAcquire.Socket;
     }
 };
@@ -183,6 +188,47 @@ TEST_F(SocketKernelTest, ReceiveThatNeverCompletesTimesOut)
         << "a timed-out operation must surface as IO_TIMEOUT, not the "
            "STATUS_CANCELLED the IRP actually completed with";
     EXPECT_EQ(1u, WskModelCancelled());
+
+    BlorgCloseWskSocketAsync(socket);
+}
+
+TEST_F(SocketKernelTest, BytesThatDripInDoNotMoveTheReceiveDeadline)
+{
+    PKSOCKET socket = AcquireSocket();
+    ASSERT_NE(nullptr, socket);
+
+    static const unsigned char byte[] = "a";
+    WSK_MODEL_BEHAVIOUR drip = Behaviour(WskModelInline, STATUS_SUCCESS, 1, byte, 1);
+    WskModelSetReceiveBehaviour(&drip);
+
+    unsigned char buffer[64] = {};
+
+    for (int i = 0; i < 2; ++i)
+    {
+        ASSERT_EQ(STATUS_PENDING, BlorgReceiveWskAsync(socket, buffer, sizeof(buffer), 0, RecordCompletion, nullptr));
+        KmAdvanceTime(10000);
+    }
+
+    WSK_MODEL_BEHAVIOUR never = Behaviour(WskModelNever);
+    WskModelSetReceiveBehaviour(&never);
+    LastCompletion = {};
+
+    ASSERT_EQ(STATUS_PENDING, BlorgReceiveWskAsync(socket, buffer, sizeof(buffer), 0, RecordCompletion, nullptr));
+    KmAdvanceTime(SOCKET_RECEIVE_TIMEOUT_MS - 20000 - 1);
+    WskModelPumpCancellations();
+    EXPECT_EQ(0, LastCompletion.Calls);
+
+    KmAdvanceTime(2);
+    WskModelPumpCancellations();
+    EXPECT_EQ(1, LastCompletion.Calls);
+    EXPECT_EQ(STATUS_IO_TIMEOUT, LastCompletion.Status);
+
+    WskModelSetReceiveBehaviour(&drip);
+    EXPECT_EQ(STATUS_IO_TIMEOUT, BlorgReceiveWskAsync(socket, buffer, sizeof(buffer), 0, RecordCompletion, nullptr))
+        << "the deadline has passed, whatever the server still sends";
+
+    BlorgStartWskReceiveDeadline(socket);
+    EXPECT_EQ(STATUS_PENDING, BlorgReceiveWskAsync(socket, buffer, sizeof(buffer), 0, RecordCompletion, nullptr));
 
     BlorgCloseWskSocketAsync(socket);
 }

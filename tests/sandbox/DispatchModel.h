@@ -58,8 +58,6 @@ VOID IoReleaseVpbSpinLock(KIRQL Irql);
 VOID ObReferenceObject(PVOID Object);
 VOID ObDereferenceObject(PVOID Object);
 
-ULONG64 KeQueryInterruptTime(VOID);
-VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns);
 
 #define OBJ_KERNEL_HANDLE    0x00000200L
 

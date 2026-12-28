@@ -1682,6 +1682,35 @@ TEST_F(HttpClientTest, AListingLargerThanItsLimitIsRefused)
     EXPECT_EQ(STATUS_INVALID_PARAMETER, LastDirInfo.Status);
 }
 
+TEST_F(HttpClientTest, OnlyHeadersAndWholePiecesOfABodyMoveTheDeadline)
+{
+    const std::vector<unsigned char> body(2 * SOCKET_RECEIVE_PIECE + 4096, 'B');
+    std::vector<unsigned char> target(body.size());
+    std::string response = "HTTP/1.1 206 Partial Content\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+    response.append(body.begin(), body.end());
+
+    std::vector<SANDBOX_STEP> steps;
+
+    for (SIZE_T at = 0, take; at < response.size(); at += take)
+    {
+        take = (at < 200) ? 1 : min(response.size() - at, C_CAST(SIZE_T, 100000));
+        steps.push_back({ SandboxStepDeliver, C_CAST(const unsigned char*, response.data()) + at, take, STATUS_SUCCESS, TRUE });
+    }
+
+    SandboxSetPeerScript(steps.data(), steps.size());
+
+    const LONG before = SandboxReceiveDeadlines();
+
+    ASSERT_EQ(STATUS_PENDING, Read(target.data(), target.size()));
+    Drain();
+
+    EXPECT_EQ(STATUS_SUCCESS, LastRead.Status);
+    EXPECT_TRUE(body == target);
+    EXPECT_EQ(4, SandboxReceiveDeadlines() - before) << "the request, the headers and two whole pieces";
+
+    FreeMdl();
+}
+
 SIZE_T BufferedReadBlock;
 std::string BufferedReadBody;
 

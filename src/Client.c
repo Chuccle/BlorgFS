@@ -1392,6 +1392,7 @@ static VOID HttpOnSend(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Comple
     }
 
     ctx->SendDoneQpc = BlorgStatisticsNow();
+    BlorgStartWskReceiveDeadline(ctx->Socket);
     ctx->Stage = HttpStageReceive;
     HttpKick(ctx);
 }
@@ -1400,6 +1401,25 @@ static VOID HttpOnSend(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Comple
 
 #define HTTP_STACK_SAFETY_MARGIN  (PAGE_SIZE * 2)
 #define HTTP_STACK_EXPAND_SIZE    (PAGE_SIZE * 8)
+
+static VOID HttpAddReceived(HTTP_CONTEXT* Ctx, ULONG Bytes)
+{
+    const SIZE_T before = Ctx->Length - Ctx->BodyOffset;
+
+    Ctx->Length += Bytes;
+
+    if (Ctx->BodyOffset && (before / SOCKET_RECEIVE_PIECE) != ((Ctx->Length - Ctx->BodyOffset) / SOCKET_RECEIVE_PIECE))
+    {
+        BlorgStartWskReceiveDeadline(Ctx->Socket);
+    }
+}
+
+static ULONG HttpNextPieceLength(const HTTP_CONTEXT* Ctx)
+{
+    const ULONG received = Ctx->Length - C_CAST(ULONG, Ctx->BodyOffset);
+
+    return min(C_CAST(ULONG, Ctx->BodyEndOffset) - Ctx->Length, SOCKET_RECEIVE_PIECE - (received % SOCKET_RECEIVE_PIECE));
+}
 
 static VOID HttpIssueReceiveExpandedCallout(PVOID Parameter)
 {
@@ -1474,7 +1494,7 @@ static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
             Ctx->Socket,
             Ctx->TargetMdl,
             Ctx->Length - C_CAST(ULONG, Ctx->BodyOffset),
-            C_CAST(ULONG, Ctx->BodyEndOffset) - Ctx->Length,
+            HttpNextPieceLength(Ctx),
             WSK_FLAG_WAITALL,
             HttpOnReceive,
             Ctx);
@@ -1484,7 +1504,7 @@ static VOID HttpIssueReceive(HTTP_CONTEXT* Ctx)
         result = BlorgReceiveWskAsync(
             Ctx->Socket,
             Ctx->Buffer + Ctx->Length,
-            C_CAST(ULONG, Ctx->BodyEndOffset) - Ctx->Length,
+            HttpNextPieceLength(Ctx),
             WSK_FLAG_WAITALL,
             HttpOnReceive,
             Ctx);
@@ -1512,7 +1532,7 @@ static VOID HttpOnReceive(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Com
         return;
     }
 
-    ctx->Length += C_CAST(ULONG, BytesTransferred);
+    HttpAddReceived(ctx, C_CAST(ULONG, BytesTransferred));
 
     ctx->Stage = HttpStageReadResponse;
     HttpKick(ctx);
@@ -1677,7 +1697,7 @@ static VOID HttpIssueTlsReceive(HTTP_CONTEXT* Ctx)
             RtlCopyMemory(spillDest, socket->TlsPlaintextScratch, contentLen);
         }
 
-        Ctx->Length += contentLen;
+        HttpAddReceived(Ctx, contentLen);
 
         if (0 == Ctx->BodyOffset || Ctx->Length >= Ctx->BodyEndOffset)
         {
@@ -1789,6 +1809,7 @@ static VOID HttpReadResponse(HTTP_CONTEXT* Ctx)
         }
 
         Ctx->HeadersQpc = BlorgStatisticsNow();
+        BlorgStartWskReceiveDeadline(Ctx->Socket);
     }
 
     if (Ctx->Length > Ctx->BodyEndOffset)

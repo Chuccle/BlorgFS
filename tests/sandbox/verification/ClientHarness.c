@@ -172,3 +172,50 @@ void HttpRespellPathHarness(void)
         }
     }
 }
+
+static KSOCKET Peer;
+static ULONG Deadlines;
+
+VOID BlorgStartWskReceiveDeadline(PKSOCKET Socket)
+{
+    __CPROVER_assert(&Peer == Socket, "of the request's own socket");
+    Deadlines++;
+}
+
+void HttpReceivePieceHarness(void)
+{
+    HTTP_CONTEXT* ctx = malloc(sizeof(HTTP_CONTEXT));
+    ULONG headers;
+    ULONG end;
+    ULONG length;
+    ULONG arrived;
+
+    __CPROVER_assume(NULL != ctx);
+    __CPROVER_assume(0 < headers && headers <= length && length < end);
+
+    ctx->Socket = &Peer;
+    ctx->BodyOffset = headers;
+    ctx->BodyEndOffset = end;
+    ctx->Length = length;
+
+    const ULONG piece = HttpNextPieceLength(ctx);
+
+    __CPROVER_assert(0 < piece && piece <= end - length, "asks for some of the body and nothing past it");
+    __CPROVER_assert(piece <= SOCKET_RECEIVE_PIECE, "and no more than one deadline allows for");
+    __CPROVER_assume(0 < arrived && arrived <= piece);
+
+    HttpAddReceived(ctx, arrived);
+
+    __CPROVER_assert(length + arrived == ctx->Length, "what arrived is counted");
+
+    if (0 == (ctx->Length - headers) % SOCKET_RECEIVE_PIECE)
+    {
+        __CPROVER_assert(1 == Deadlines, "a whole piece gives the next one its own time");
+        REACHED("a piece was completed");
+    }
+    else
+    {
+        __CPROVER_assert(0 == Deadlines, "and less gives none");
+        REACHED("a piece was left unfinished");
+    }
+}
