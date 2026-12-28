@@ -1406,6 +1406,17 @@ handle `IRP_MN_DISMOUNT_VOLUME`, tear down the FCB/DCB tree, clear
 reboot between driver deploys is mandatory**, which `Deploy-ToVM.ps1` does
 not currently do on its own.
 
+### Known environmental issue: a CI guest on an AMD runner freezes
+
+A Windows guest in GitHub Actions sometimes stops for good within five minutes
+of a start: SSH times out during the banner exchange, QEMU still runs and no dump
+is written. It is not BlorgFS. Four of 7 guests on AMD runners froze with the
+driver not loaded, none of 9 on Intel ones (2026-12-28). A processor is stuck in
+Windows' kernel integrity check (PatchGuard) with interrupts off, and others can
+wait for it with a driver on their stack. To confirm it, run
+`blorg guest qmp inject-nmi`: the dump says bugcheck 0x109 with a fourth parameter
+of 0x115, or 0x80. The runner's processor is in `/proc/cpuinfo`.
+
 ### Known environmental issue: NMI_HARDWARE_FAILURE (bugcheck 0x80)
 
 This VMware/AMD-virtualization setup occasionally bugchecks with
