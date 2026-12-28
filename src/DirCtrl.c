@@ -258,7 +258,7 @@ static VOID DirCtrlComplete(NTSTATUS Status, PDIRECTORY_INFO DirInfo, PVOID Call
 // Locked and marked pending first: the query finishes on another thread.
 static NTSTATUS DirCtrlFetch(PIRP Irp, const DCB* Dcb)
 {
-    NTSTATUS result = BlorgPrePostIrp(NULL, Irp);
+    NTSTATUS result = BlorgPrePostIrp(Irp);
 
     if (!NT_SUCCESS(result))
     {

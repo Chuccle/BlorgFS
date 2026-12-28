@@ -34,7 +34,7 @@ NTSTATUS BlorgFsdPostRequest(PIRP Irp);
 
 VOID BlorgFspDispatch(PIRP Irp);
 
-NTSTATUS BlorgPrePostIrp(PVOID Context, PIRP Irp);
+NTSTATUS BlorgPrePostIrp(PIRP Irp);
 
 VOID BlorgOplockPrePostIrp(PVOID Context, PIRP Irp);
 
