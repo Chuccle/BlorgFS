@@ -1653,6 +1653,35 @@ TEST_F(HttpClientTest, AZeroCopyReadGrowsItsHeaderBufferOnlyOnceHeadersFillIt)
         << "a read whose headers fit the buffer must not regrow it";
 }
 
+TEST_F(HttpClientTest, AReadLargerThanAnyPooledResponseLandsInTheCallersPages)
+{
+    const std::vector<unsigned char> body(64 * 1024 * 1024 + 4096, 'B');
+    std::vector<unsigned char> target(body.size());
+    const std::string headers = "HTTP/1.1 206 Partial Content\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+
+    Respond(headers.c_str(), body.data(), body.size());
+
+    ASSERT_EQ(STATUS_PENDING, Read(target.data(), target.size()));
+    Drain();
+
+    EXPECT_EQ(STATUS_SUCCESS, LastRead.Status);
+    EXPECT_TRUE(body == target);
+
+    FreeMdl();
+}
+
+TEST_F(HttpClientTest, AListingLargerThanItsLimitIsRefused)
+{
+    Respond("HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n", "", 0);
+
+    wchar_t literal[] = L"\\media";
+    UNICODE_STRING path = MakePath(literal);
+    ASSERT_EQ(STATUS_PENDING, BlorgHttpGetDirectoryInfo(&path, 0, OnDirInfo, nullptr));
+    Drain();
+
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, LastDirInfo.Status);
+}
+
 SIZE_T BufferedReadBlock;
 std::string BufferedReadBody;
 

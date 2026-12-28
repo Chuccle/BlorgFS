@@ -789,6 +789,7 @@ Win32 error it expects (a missing file is `FileNotFound`, a missing
 directory `DirectoryNotFound`, a delete or rename write protected, reading past
 the end returns 0 bytes); a range one handle locks cannot be read through
 another (`locks`); a file reopens by its handle (`mapped`);
+one unbuffered read of 72 MB returns the file's bytes (`mapped`);
 files and folders the host creates, removes, grows and
 replaces under the mounted volume show up on `B:` through the change feed and are reported to a `FileSystemWatcher`
 (`changes`, driven from the host by `change_corpus` in `tools/blorg`); the
@@ -1943,6 +1944,9 @@ The rest of what was compared with NTFS answers the same.
 A 404 with `x-not-found: folder` is `STATUS_OBJECT_PATH_NOT_FOUND`, and the path
 cache keeps which of the two it was. A 400 is an invalid name. A failure with no
 meaning of its own, a 500 or 503 among them, is `STATUS_UNEXPECTED_NETWORK_ERROR`.
+
+`HTTP_MAX_CONTENT_LENGTH` bounds only answers held in pool. A file's data goes to
+the reader's own pages, which are as large as the read.
 
 A 416 means the file shrank on the server while a handle was open, and is
 `STATUS_FILE_INVALID`. Never let a paging read inside the size the driver holds
