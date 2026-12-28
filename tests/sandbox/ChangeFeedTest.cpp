@@ -475,9 +475,11 @@ TEST_F(ChangeFeedPollTest, APollThatCannotBeIssuedFailsWithoutWaiting)
 {
     GoLive();
 
-    ShimFailNextWorkItem();
+    ShimPoolFailAt(0);
 
     ULONG backoff = BlorgChangeFeedPoll();
+
+    ShimPoolFailAt(-1);
 
     EXPECT_EQ(1000u, backoff);
     EXPECT_EQ(0, global.ChangeFeedLive);

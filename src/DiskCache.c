@@ -248,8 +248,6 @@ static VOID DiskCacheReadFetched(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID
             BLORGFS_STAT_INC(DiskCacheStale);
             refetch = DISK_CACHE_READ_STALE;
         }
-
-        BlorgFreeHttpFile(FileBuffer);
     }
     else
     {

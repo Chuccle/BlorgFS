@@ -292,7 +292,8 @@ correct drift when you find it.
 - **Queue work with `IoAllocateWorkItem`/`IoQueueWorkItem`, never
   `ExQueueWorkItem`.** Both run on the system's workers, but only the Io form
   references the device object until the routine returns, which is what stops
-  the driver unloading under it.
+  the driver unloading under it. A block that lives as long as its work item
+  can hold it (`IoInitializeWorkItem`): an HTTP request's does.
 - **An IRP marked pending is answered `STATUS_PENDING`,** even when the step
   it was marked for failed to start. Returning the failure as well makes the
   I/O manager finish the request twice. Dispatch routines complete through
@@ -557,7 +558,9 @@ size:
 - `Create.c`: a path let through has no empty name, dot name or slash in it, and
   only `::$DATA` and a closing backslash are taken off.
 - `Client.c`: a path is respelled only as Windows would take it for the same
-  name, whole and in place.
+  name, whole and in place. A request, its work item and its answer stay within
+  one block however large the work item is, and what an answer outgrows it for
+  is freed once.
 - `DirCtrl.c`, `FileInfo.c`, `VolumeInfo.c`: a reply ends inside the caller's
   buffer and holds no byte the driver did not write.
 - `Statistics.c`: a reset leaves nothing of the last window but the fetches in
@@ -1766,6 +1769,28 @@ powershell -File tools/Invoke-BlorgChecks.ps1 -Tier Perf -PerfFile B:\media\big.
 The driver runs in a VM for testing — `deploy\Deploy-ToVM.ps1` builds, copies,
 and installs it via vmrun. Run the `Perf` tier inside the guest, where the
 volume is mounted.
+
+### What an allocation costs
+
+Measured at driver load in the test guest (3 processors, Release, Verifier
+off), nanoseconds for one allocation and its free, on one thread and then on
+each of three doing nothing else:
+
+| Block | One thread | Three threads |
+|---|---|---|
+| 120 bytes zeroed, pool | 119 | 154 |
+| 120 bytes zeroed, lookaside list | 39 | 415 |
+| 2,048 bytes, pool | 88 | 468 |
+| 4,096 bytes, pool | 283 | 2,276 |
+| 4,080 bytes with 300 zeroed, lookaside list | 40 | 434 |
+| MDL, pages locked and unlocked | 208 | 621 |
+| MDL, built for nonpaged pool | 60 | 68 |
+
+So keep a block on a hot path under a page with its pool header, and give it a
+lookaside list for its size, not by default: every processor shares the list's
+head, and for small blocks the pool wins once threads meet there. An HTTP
+request is one such block (`HTTP_CONTEXT_BLOCK_BYTES`). None of this shows in a
+whole request, which takes hundreds of microseconds.
 
 ## Metadata caching: current state
 

@@ -47,8 +47,6 @@ NTSTATUS BlorgHttpGetFileMdl(
     PVOID CallerContext
 );
 
-VOID BlorgFreeHttpFile(PFILE_BUFFER FileBuffer);
-
 NTSTATUS BlorgHttpGetChanges(
     ULONG64 Epoch,
     ULONG64 Since,

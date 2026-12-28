@@ -117,6 +117,12 @@ BOOLEAN RtlEqualUnicodeString(PCUNICODE_STRING String1, PCUNICODE_STRING String2
 
 static VOID CopyBytes(PVOID Destination, const VOID* Source, SIZE_T Length)
 {
+    if (NULL == Asked.Buffer)
+    {
+        __CPROVER_assert(__CPROVER_w_ok(Destination, Length) && __CPROVER_r_ok(Source, Length), "both buffers hold what arrived");
+        return;
+    }
+
     __CPROVER_assert(Same && 0 == Freed, "only a spelling of the same name is taken");
     __CPROVER_assert(Destination == Asked.Buffer && Source == Decoded, "over the one asked by");
     __CPROVER_assert(Length == Asked.Length && Length == (1 + Converted) * sizeof(WCHAR), "all of it");
@@ -218,4 +224,115 @@ void HttpReceivePieceHarness(void)
         __CPROVER_assert(0 == Deadlines, "and less gives none");
         REACHED("a piece was left unfinished");
     }
+}
+
+unsigned char KmAcquireLock(KM_LOCK* Lock)
+{
+    return PASSIVE_LEVEL;
+}
+
+void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql)
+{
+}
+
+LONG64 BlorgStatisticsNow(VOID)
+{
+    LONG64 now;
+
+    return now;
+}
+
+static ULONG WorkItemBytes;
+static PVOID Block;
+static ULONG Returned;
+
+ULONG IoSizeofWorkItem(VOID)
+{
+    return WorkItemBytes;
+}
+
+VOID IoInitializeWorkItem(PVOID IoObject, PIO_WORKITEM IoWorkItem)
+{
+    __CPROVER_assert(C_CAST(PVOID, IoWorkItem) == C_CAST(PCHAR, Block) + sizeof(HTTP_CONTEXT), "the work item follows the context");
+    __CPROVER_assert(__CPROVER_w_ok(IoWorkItem, WorkItemBytes), "within the block");
+}
+
+VOID IoUninitializeWorkItem(PIO_WORKITEM IoWorkItem)
+{
+    __CPROVER_assert(C_CAST(PVOID, IoWorkItem) == C_CAST(PCHAR, Block) + sizeof(HTTP_CONTEXT) && 0 == Returned, "the same one, before its block goes");
+}
+
+PVOID ExAllocateFromNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside)
+{
+    BOOLEAN fails;
+
+    Block = fails ? NULL : malloc(HTTP_CONTEXT_BLOCK_BYTES);
+
+    return Block;
+}
+
+VOID ExFreeToNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside, PVOID Entry)
+{
+    __CPROVER_assert(NULL != Block && Entry == Block, "the block goes back whole");
+    Returned++;
+}
+
+void HttpContextHarness(void)
+{
+    ULONG itemBytes;
+    ULONG length;
+    SIZE_T required;
+    HTTP_OPERATION operation;
+    int expected;
+
+    __CPROVER_assume(0 < itemBytes && itemBytes <= HTTP_WORK_ITEM_MAX_BYTES && 0 == itemBytes % 8);
+    WorkItemBytes = itemBytes;
+    HttpRequests.Open = TRUE;
+
+    HTTP_CONTEXT* ctx = HttpAllocateContext(operation, expected);
+
+    if (!ctx)
+    {
+        __CPROVER_assert(NULL == Block, "only a failed allocation refuses a request");
+        REACHED("no block was left");
+        return;
+    }
+
+    PCHAR const first = ctx->Buffer;
+
+    __CPROVER_assert(first == C_CAST(PCHAR, Block) + sizeof(HTTP_CONTEXT) + WorkItemBytes, "the response follows the work item");
+    __CPROVER_assert(512 <= ctx->Capacity && __CPROVER_w_ok(first, ctx->Capacity), "and stays within the block");
+
+    __CPROVER_assume(length <= ctx->Capacity);
+    ctx->Length = length;
+
+    const NTSTATUS grown = HttpGrowBufferIfNeeded(ctx, required);
+
+    __CPROVER_assert(length == ctx->Length && length <= ctx->Capacity, "what arrived still fits");
+    __CPROVER_assert(__CPROVER_w_ok(ctx->Buffer, ctx->Capacity), "in a buffer as large as it says");
+
+    if (!NT_SUCCESS(grown))
+    {
+        __CPROVER_assert(first == ctx->Buffer, "a failure keeps the buffer it had");
+        REACHED("the buffer could not grow");
+    }
+    else
+    {
+        __CPROVER_assert(required <= ctx->Capacity, "a success makes room");
+
+        if (first == ctx->Buffer)
+        {
+            __CPROVER_assert(NULL == Decoded, "without a second block if there was room");
+            REACHED("the response fitted the block");
+        }
+        else
+        {
+            REACHED("the response moved to a buffer of its own");
+        }
+    }
+
+    HttpFreeContext(ctx);
+
+    __CPROVER_assert(1 == Returned, "the block is given back once");
+    __CPROVER_assert((NULL != Decoded) == Freed, "and so is a buffer outside it");
 }
