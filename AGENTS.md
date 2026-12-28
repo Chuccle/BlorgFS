@@ -391,7 +391,8 @@ correct drift when you find it.
   network.** A cached read that misses is finished by the cache manager
   (`ReadCachedAsync`), or fetched into the caller's buffer if the cache manager
   will not take it; every other fetch completes from its own completion.
-  Only a synchronous caller waits, on its own thread. Closing a handle does not
+  Only a synchronous caller waits, on its own thread. The change feed is the
+  one exception: its thread waits for each poll. Closing a handle does not
   wait for its reads: the last one tears down the cache map it uses
   (`ReadAcquireCacheMap`). `Fsp.c` posts to the system's workers what cannot
   run where it is: a create or query whose lock is held, a request whose oplock
@@ -1377,9 +1378,7 @@ Both drain gates still reading their initial standing reference of 1 (they
 were then counts that started at 1; the request gate is now `HttpRequests`,
 whose `Open` says the same) proves `BlorgDriverUnload` **was never
 entered** — each drain releases that reference as its first action. That
-rules out the two unbounded `KeWaitForSingleObject`
-drains in `Client.c`, which is the intuitive suspect and the
-wrong ones.
+rules out the drains, the intuitive suspect and the wrong one.
 
 The actual chain:
 
@@ -1587,7 +1586,8 @@ mistakes compound.
 
 `deploy\Deploy-ToVM.ps1` defaults to `-Configuration Debug`. A Debug driver
 is unoptimised and compiles `BLORGFS_PRINT` in (it is a runtime check on
-`global.LogLevel`, not a no-op), so it is the wrong binary to time:
+`global.LogLevel`, not a no-op; `ed BlorgFS!global.LogLevel 1` in a debugger
+turns the trace on), so it is the wrong binary to time:
 
 ```bash
 powershell -File deploy/Deploy-ToVM.ps1 -ForBenchmark
