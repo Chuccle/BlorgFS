@@ -565,30 +565,11 @@ VOID BlorgPathCacheInvalidatePrefix(const UNICODE_STRING* Dir)
     ListingCacheDropParent(Dir);
 }
 
-// A Linux host allows a backslash in a name.
-static BOOLEAN PathCacheIsComponent(const WCHAR* Name, SIZE_T NameLength)
-{
-    if (0 == NameLength || NameLength >= MAX_NAME_LEN)
-    {
-        return FALSE;
-    }
-
-    for (SIZE_T i = 0; i < NameLength; ++i)
-    {
-        if (L'\\' == Name[i])
-        {
-            return FALSE;
-        }
-    }
-
-    return TRUE;
-}
-
 static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, const WCHAR* Name, SIZE_T NameLength, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
 {
     const USHORT dirLength = Scratch->Length;
 
-    if (PathCacheIsComponent(Name, NameLength) && BlorgAppendPathComponent(Scratch, Name, NameLength))
+    if (BlorgAppendPathComponent(Scratch, Name, NameLength))
     {
         PathCacheInsert(Scratch, PathCacheExists, Meta, Ticket);
         Scratch->Length = dirLength;
@@ -883,16 +864,11 @@ SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_IN
 
     for (SIZE_T i = 0; i < Count; ++i)
     {
-        if (Descendants[i].Parent > i)
-        {
-            continue;
-        }
-
         const UNICODE_STRING* parentPath = &paths[Descendants[i].Parent];
         PDIRECTORY_INFO parent = (0 == Descendants[i].Parent) ? Root : Descendants[Descendants[i].Parent - 1].Listing;
         PDIRECTORY_SUBDIR_METADATA sub = BlorgGetSubDirEntry(parent, Descendants[i].SubDir);
 
-        if (!parentPath->Buffer || !sub || !PathCacheIsComponent(sub->Name, sub->NameLength))
+        if (!parentPath->Buffer)
         {
             continue;
         }

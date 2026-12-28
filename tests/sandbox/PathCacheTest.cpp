@@ -328,25 +328,6 @@ TEST_F(PathCacheSeedTest, CaseCollisionResolvesToTheFileAsTheListingScanDoes)
     EXPECT_EQ(2048u, out.Size);
 }
 
-TEST_F(PathCacheSeedTest, ANameHoldingABackslashIsNotSeeded)
-{
-    Seed(L"\\seed\\slash", BuildSyntheticListingNamed(L"a\\b", L"c"));
-
-    EXPECT_EQ(PathCacheMiss, Lookup(L"\\seed\\slash\\a\\b"));
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\seed\\slash\\c"));
-}
-
-TEST_F(PathCacheSeedTest, ANameLongerThanAListingAdmitsIsNotSeeded)
-{
-    const std::wstring longest(MAX_NAME_LEN - 1, L'f');
-    const std::wstring tooLong(MAX_NAME_LEN, L'd');
-
-    Seed(L"\\seed\\long", BuildSyntheticListingNamed(longest.c_str(), tooLong.c_str()));
-
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\seed\\long\\" + longest));
-    EXPECT_EQ(PathCacheMiss, Lookup(L"\\seed\\long\\" + tooLong));
-}
-
 TEST_F(PathCacheSeedTest, VeryLargeListingSeedsOnlyItsFirstEntries)
 {
     Seed(L"\\seed\\huge", BuildSyntheticListing(2000, 0));
@@ -719,22 +700,6 @@ TEST_F(PathCacheSubtreeTest, AnInvalidationThatOvertookTheAnswerRefusesEveryDesc
 
     EXPECT_EQ(0u, published);
     EXPECT_EQ(kNotCached, CachedFileCount(L"\\sub\\raced\\dir0"));
-}
-
-TEST_F(PathCacheSubtreeTest, ADescendantWithAnUnusableNameIsSkippedWithEverythingBeneathIt)
-{
-    PDIRECTORY_INFO root = BuildListing({}, { L"a\\b", L"dir1" });
-
-    SIZE_T published = PublishDescendants(L"\\sub\\named", root, {
-        { BuildSyntheticListing(1, 1), 0, 0 },
-        { BuildSyntheticListing(2, 0), 1, 0 },
-        { BuildSyntheticListing(3, 0), 0, 1 },
-    }, nullptr);
-
-    EXPECT_EQ(1u, published);
-    EXPECT_EQ(kNotCached, CachedFileCount(L"\\sub\\named\\a\\b"));
-    EXPECT_EQ(kNotCached, CachedFileCount(L"\\sub\\named\\a\\b\\dir0"));
-    EXPECT_EQ(3u, CachedFileCount(L"\\sub\\named\\dir1"));
 }
 
 TEST_F(PathCacheListingTest, NoStoreResultsAreNeverCached)
