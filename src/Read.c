@@ -1403,8 +1403,6 @@ NTSTATUS BlorgFspRead(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 // DriverContext[3] holds the arrival time, [2] the fetch's.
 NTSTATUS BlorgRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
@@ -1414,44 +1412,37 @@ NTSTATUS BlorgRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     BOOLEAN topLevel = BlorgIsIrpTopLevel(Irp);
 
     FsRtlEnterFileSystem();
-    switch (BlorgDeviceKind(DeviceObject))
+
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject))
     {
-        case BlorgDeviceVolume:
+        BlorgSetupIrpContext(Irp, IoIsOperationSynchronous(Irp));
+
+        if (speculative)
         {
-            BlorgSetupIrpContext(Irp, IoIsOperationSynchronous(Irp));
-
-            if (speculative)
-            {
-                BlorgSetIrpContextFlag(Irp, IRP_CONTEXT_FLAG_SPECULATIVE_READ);
-            }
-
-            const BOOLEAN userRead = !BooleanFlagOn(Irp->Flags, IRP_PAGING_IO);
-            const LONG64 arrivedQpc = userRead ? BlorgStatisticsNow() : 0;
-
-            if (userRead)
-            {
-                Irp->Tail.Overlay.DriverContext[3] = C_CAST(PVOID, C_CAST(ULONG_PTR, arrivedQpc));
-            }
-
-            result = BlorgVolumeRead(Irp, irpSp);
-
-            if (STATUS_PENDING != result)
-            {
-                ReadRecordUserLatency(ReadFileFcb(irpSp->FileObject), arrivedQpc);
-                result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
-            }
-
-            break;
+            BlorgSetIrpContextFlag(Irp, IRP_CONTEXT_FLAG_SPECULATIVE_READ);
         }
 
-        case BlorgDeviceDisk:
-        case BlorgDeviceFileSystem:
-        default:
+        const BOOLEAN userRead = !BooleanFlagOn(Irp->Flags, IRP_PAGING_IO);
+        const LONG64 arrivedQpc = userRead ? BlorgStatisticsNow() : 0;
+
+        if (userRead)
         {
-            result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
-            break;
+            Irp->Tail.Overlay.DriverContext[3] = C_CAST(PVOID, C_CAST(ULONG_PTR, arrivedQpc));
+        }
+
+        result = BlorgVolumeRead(Irp, irpSp);
+
+        if (STATUS_PENDING != result)
+        {
+            ReadRecordUserLatency(ReadFileFcb(irpSp->FileObject), arrivedQpc);
         }
     }
+
+    if (STATUS_PENDING != result)
+    {
+        result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
+    }
+
     FsRtlExitFileSystem();
 
     if (topLevel)

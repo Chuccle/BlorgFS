@@ -630,27 +630,19 @@ NTSTATUS BlorgDirectoryControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     BOOLEAN topLevel = BlorgIsIrpTopLevel(Irp);
 
     FsRtlEnterFileSystem();
-    switch (BlorgDeviceKind(DeviceObject))
-    {
-        case BlorgDeviceVolume:
-        {
-            BlorgSetupIrpContext(Irp, IoIsOperationSynchronous(Irp));
 
-            result = BlorgVolumeDirectoryControl(Irp, irpSp);
-            if (STATUS_PENDING != result)
-            {
-                result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
-            }
-            break;
-        }
-        case BlorgDeviceDisk:
-        case BlorgDeviceFileSystem:
-        default:
-        {
-            result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
-            break;
-        }
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject))
+    {
+        BlorgSetupIrpContext(Irp, IoIsOperationSynchronous(Irp));
+
+        result = BlorgVolumeDirectoryControl(Irp, irpSp);
     }
+
+    if (STATUS_PENDING != result)
+    {
+        result = BlorgCompleteDispatched(Irp, result, IO_DISK_INCREMENT);
+    }
+
     FsRtlExitFileSystem();
 
     if (topLevel)
