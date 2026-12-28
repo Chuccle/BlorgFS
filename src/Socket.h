@@ -42,7 +42,7 @@ VOID BlorgCleanupWskClient(VOID);
 
 NTSTATUS BlorgResolveWskAddress(const UNICODE_STRING* NodeName, const UNICODE_STRING* ServiceName, const ADDRINFOEXW* Hints, PSOCKADDR_STORAGE RemoteAddress);
 
-NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket);
+VOID BlorgReleaseReusableWskSocket(PKSOCKET Socket);
 
 #define BLORGFS_SOCKET_PREWARM_COUNT 32
 
@@ -50,7 +50,7 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count);
 
 VOID BlorgDrainWskSocketPrewarm(VOID);
 
-NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket);
+VOID BlorgCloseWskSocketAsync(PKSOCKET Socket);
 
 // Every receive until the next call must end within SOCKET_RECEIVE_TIMEOUT_MS of
 // this one, so a server cannot hold a request by sending a byte now and then.

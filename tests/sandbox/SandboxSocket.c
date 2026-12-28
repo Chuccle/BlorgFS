@@ -580,13 +580,8 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
     return STATUS_PENDING;
 }
 
-NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
+VOID BlorgReleaseReusableWskSocket(PKSOCKET Socket)
 {
-    if (!Socket)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
     NoteSocketModelStep();
     NotePoolUnderItsLock();
     SocketsPooled++;
@@ -594,22 +589,15 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
     if (PooledSocket)
     {
         SandboxDestroySocket(Socket);
-        return STATUS_SUCCESS;
+        return;
     }
 
     SocketState(Socket)->Pooled = TRUE;
     PooledSocket = Socket;
-
-    return STATUS_SUCCESS;
 }
 
-NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
+VOID BlorgCloseWskSocketAsync(PKSOCKET Socket)
 {
-    if (!Socket)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
     NoteSocketModelStep();
 
     if (SocketState(Socket)->Closed)
@@ -621,8 +609,6 @@ NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
     SocketState(Socket)->Closed = TRUE;
 
     SandboxDestroySocket(Socket);
-
-    return STATUS_PENDING;
 }
 
 static NTSTATUS ClientInitStatus = STATUS_SUCCESS;

@@ -914,7 +914,7 @@ TEST_F(SocketKernelTest, ReleaseIntoAFullPoolClosesTheSocket)
         ASSERT_NE(nullptr, socket);
 
         closesBeforeLast = WskModelCloses();
-        ASSERT_TRUE(NT_SUCCESS(BlorgReleaseReusableWskSocket(socket)));
+        BlorgReleaseReusableWskSocket(socket);
         ++released;
     }
 
