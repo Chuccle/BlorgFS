@@ -515,7 +515,9 @@ elsewhere: reads held for another file's fetches, reads the cache manager
 refuses, reads and opens an oplock break parks, and oplock requests, refused or
 granted and then broken, are each finished once.
 `PathCacheSchedTest.cpp` proves that no stamp from before the change feed went
-live gets its long lifetime.
+live gets its long lifetime, that a file opened from a listing an invalidation
+overtook is not current, and that once a directory is listed again no open gets
+an earlier answer.
 `DispatchSchedTest.cpp` proves that of two answers about a file the one read
 later stands.
 A read never turns fast I/O on under an exclusive oplock, which
@@ -1772,8 +1774,8 @@ remove them; both are in-memory only and both are lost on unload.
 
 | Cache | Answers | Kept for, feed down | Kept for, feed live |
 |---|---|---|---|
-| Path cache | An open's exists/not-found and metadata, without a fileinfo GET | 4 s (`PATH_CACHE_TTL_100NS`) | 5 min (`PATH_CACHE_FEED_TTL_100NS`), which the server's reset once a minute cuts to about one; a not-found stays 4 s, since the server's watcher can miss a create |
-| Listing cache | A directory query, without a dirinfo GET; an open's not-found from its parent's listing | Fresh 4 s, then served stale 26 s more while one background refetch replaces it | Fresh 5 min, cut to about one by the same reset, then the same 26 s of stale |
+| Path cache | An open's exists/not-found and metadata, without a fileinfo GET, for a path asked about by itself | 4 s (`PATH_CACHE_TTL_100NS`) | 5 min (`PATH_CACHE_FEED_TTL_100NS`), which the server's reset once a minute cuts to about one; a not-found stays 4 s, since the server's watcher can miss a create |
+| Listing cache | A directory query, without a dirinfo GET; while fresh, the same for an open of anything in the directory | Fresh 4 s, then served stale 26 s more while one background refetch replaces it | Fresh 5 min, cut to about one by the same reset, then the same 26 s of stale |
 
 A listing is an immutable, reference-counted snapshot. Each handle
 enumerates the one it took on its initial query until it restarts the
@@ -1787,15 +1789,15 @@ held the budget and new ones were refused room. Only directory queries take
 a stale listing: an open's not-found does not, since a stale listing would
 hide a file the server has gained.
 
-A published listing seeds the path cache with its children and drops the
-directory's other children. With the feed down it also drops everything
-deeper, since a child directory may have been replaced; with the feed live
-it keeps what is deeper, because the feed reports such a change and drops
-the subtree itself, and dropping it on every listing emptied the path cache
-beneath a directory each time it was re-listed, the whole volume's for the
-root. The cost is a window: entries beneath a child the new listing no
-longer names stay until the feed's report of that child's removal is
-applied, which is the feed's delay, not the long lifetime.
+An open looks in its parent's listing first and in the path cache only when
+there is no fresh one (`BlorgPathCacheLookup`), so a name is held once and the
+listing wins over an answer read earlier. Nothing a listing answers is copied
+into the path cache. When the listing goes, its names go with it: the feed drops
+it when one file in the directory changes, and an open of any other then asks
+the server, once, until the directory is listed again. A listing the cache has no
+room for answers nothing. What the path cache was asked beneath a directory
+stays when the directory is listed again, until its own lifetime or the feed
+ends it.
 
 **The rule a change must keep: every result read from the server is
 inserted with the ticket taken before it was read.** Every invalidation
@@ -1805,10 +1807,10 @@ argument in full). Without it, a fetch issued before a change and
 completing after the invalidation for it caches the old answer for a full
 TTL. A result read from the cache instead of the server keeps the ticket
 of the fetch behind it: a lookup hands back the sequence its entry was
-inserted under, so a child seeded from a cached listing is refused if any
+inserted under, so a file opened from a cached listing is not current if any
 invalidation ran since that listing was fetched, not only since the
 lookup. Otherwise an invalidation that had advanced the sequence but not
-yet swept the parent's bucket let a create re-cache the old child under
+yet swept the parent's bucket would let a create stamp the old file with
 the new sequence. Two fetches of one directory resolve the other way round: the
 later-issued one wins whichever completes first. `PathCacheSchedTest`
 proves the first across every interleaving, and
@@ -1904,8 +1906,8 @@ outlives its last handle while the cache manager holds the file's pages. The
 warm open path (`CreateNodeIsCurrent` in `Create.c`) trusts it only while its
 metadata stamp passes the path cache's own rule
 (`BlorgPathCacheTicketCurrent`: no invalidation since, younger than the
-lifetime), or the path cache holds the same size and write time. Otherwise
-the open resolves cold and `CreateFcbRefresh` purges the old pages and takes
+lifetime), or the caches hold the same size and write time.
+Otherwise the open resolves cold and `CreateFcbRefresh` purges the old pages and takes
 the new size, so a file that changed on the server reopens as it is now:
 NFS's close-to-open rule. A stamp taken from a cached path entry is the
 ticket of the read behind that entry, not of the lookup, so an invalidation
@@ -1933,7 +1935,7 @@ FCB. Folders above an open file have no node of their own.
 
 **A folder is checked on reopen too.** A DCB stays while a handle to it is open,
 so one the server has deleted could otherwise be opened for as long. It is
-trusted only while the path cache holds a folder of that name with the same write
+trusted only while the caches hold a folder of that name with the same write
 time; otherwise the open asks the server, and the folder takes the new time. Where
 the server has a file in place of a folder, or the reverse, the old node leaves
 the node table and lives on for its open handles only. The one exception is a
@@ -2005,9 +2007,7 @@ string crosses the wire. `HttpDecodeDescendants` keeps the decodable
 prefix and never fails the answer over them; `DirCtrlPublish` takes them
 off the listing before it is shared and publishes each to the listing
 cache under the fetch's one ticket, so an invalidation that overtook the
-fetch refuses them all. They do not seed the path cache: an open beneath
-resolves from its parent's cached listing (`Create.c`), and the path cache
-holds 4096 entries. Background refreshes stay single listings.
+fetch refuses them all. Background refreshes stay single listings.
 `PerfHarness stats` reports `listings prefetched`.
 
 ## Read-ahead policy: current state

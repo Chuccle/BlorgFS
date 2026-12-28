@@ -348,41 +348,6 @@ static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* File
     ExFreePool(netCtx);
 }
 
-static BOOLEAN CreateFindEntryByName(PDIRECTORY_INFO Listing, PUNICODE_STRING Name, PDIRECTORY_ENTRY_METADATA Out)
-{
-    SIZE_T entry;
-
-    if (!BlorgFindDirectoryEntry(Listing, Name, &entry))
-    {
-        return FALSE;
-    }
-
-    UNICODE_STRING listed;
-    BlorgGetDirectoryEntryName(Listing, entry, &listed);
-    RtlCopyMemory(Name->Buffer, listed.Buffer, Name->Length);
-
-    if (entry < Listing->FileCount)
-    {
-        PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(Listing, entry);
-
-        Out->Size = file->Size;
-        Out->CreationTime = file->CreationTime;
-        Out->LastAccessedTime = file->LastAccessedTime;
-        Out->LastModifiedTime = file->LastModifiedTime;
-        Out->IsDirectory = FALSE;
-        return TRUE;
-    }
-
-    PDIRECTORY_SUBDIR_METADATA sub = BlorgGetSubDirEntry(Listing, entry - Listing->FileCount);
-
-    Out->Size = 0;
-    Out->CreationTime = sub->CreationTime;
-    Out->LastAccessedTime = sub->LastAccessedTime;
-    Out->LastModifiedTime = sub->LastModifiedTime;
-    Out->IsDirectory = TRUE;
-    return TRUE;
-}
-
 // Cleared before anything can pend: the answer is on CreateComplete's stack.
 static const UNICODE_STRING* CreateTakeNetResult(PIRP Irp, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket)
 {
@@ -456,49 +421,14 @@ static PATH_CACHE_RESULT CreateResolveCached(PUNICODE_STRING Path, PDIRECTORY_EN
 {
     const PATH_CACHE_RESULT cached = BlorgPathCacheLookup(Path, Meta, Ticket, Path->Buffer);
 
-    if (PathCacheMiss != cached)
+    BlorgPathCacheCountLookup(cached);
+
+    if (PathCacheExists == cached)
     {
-        BLORGFS_LOG("Create path-cache HIT (exists=%u): %wZ\n", PathCacheExists == cached, Path);
-        BlorgPathCacheCountLookup(cached);
-
-        if (PathCacheExists == cached)
-        {
-            BLORGFS_STAT_INC(CreateHits);
-        }
-
-        return cached;
+        BLORGFS_STAT_INC(CreateHits);
     }
 
-    UNICODE_STRING parentPath, leaf;
-
-    if (!BlorgSplitPath(Path, &parentPath, &leaf))
-    {
-        return PathCacheMiss;
-    }
-
-    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&parentPath, FALSE, NULL, NULL, Ticket, parentPath.Buffer);
-
-    if (!listing)
-    {
-        return PathCacheMiss;
-    }
-
-    const BOOLEAN found = CreateFindEntryByName(listing, &leaf, Meta);
-
-    BlorgReleaseDirectoryInfo(listing);
-    BlorgPathCacheCountLookup(PathCacheMiss);
-    BLORGFS_LOG("Create listing HIT (exists=%u): %wZ\n", found, Path);
-
-    if (!found)
-    {
-        BlorgPathCacheInsertNotFound(Path, Ticket);
-        return PathCacheNotFound;
-    }
-
-    BLORGFS_STAT_INC(CreateHits);
-    BlorgPathCacheInsertExists(Path, Meta, Ticket);
-
-    return PathCacheExists;
+    return cached;
 }
 
 static NTSTATUS CreateIssueLookup(PIRP Irp, const UNICODE_STRING* Path)
@@ -616,7 +546,6 @@ static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, PUNICODE_STRI
         return CreateOpenResolved(Irp, IrpSp, Path, Meta, Ticket, VolumeDeviceObject);
     }
 
-    BlorgPathCacheCountLookup(PathCacheMiss);
     BLORGFS_LOG("Create cache MISS -> network: %wZ\n", Path);
 
     IoMarkIrpPending(Irp);

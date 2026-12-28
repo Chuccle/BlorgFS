@@ -804,7 +804,8 @@ TEST_F(DirCtrlTest, NetworkSubtreePublishesDescendantListings)
     for (const ExpectedListing& item : expected)
     {
         UNICODE_STRING path = Path(item.Path);
-        PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&path, FALSE, nullptr, nullptr, nullptr, nullptr);
+        BOOLEAN stale, owed;
+        PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&path, &stale, &owed);
         ASSERT_NE(nullptr, listing) << item.Path;
         PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(listing, 0);
         EXPECT_NE(nullptr, file);

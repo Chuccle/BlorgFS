@@ -478,13 +478,12 @@ VOID BlorgPathCacheInsertExists(const UNICODE_STRING* Path, const DIRECTORY_ENTR
 VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, const PATH_CACHE_TICKET* Ticket);
 VOID BlorgPathCacheInsertFolderNotFound(const UNICODE_STRING* Path, const PATH_CACHE_TICKET* Ticket);
 
-PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN AllowStale, _Out_opt_ PBOOLEAN Stale, _Out_opt_ PBOOLEAN RefreshOwed, _Inout_opt_ PPATH_CACHE_TICKET Ticket, _Out_writes_bytes_opt_(Dir->Length) PWCH Spelling);
+PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, _Out_ PBOOLEAN Stale, _Out_ PBOOLEAN RefreshOwed);
 BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listing, const PATH_CACHE_TICKET* Ticket);
 SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_INFO Root, const DIRECTORY_DESCENDANT* Descendants, SIZE_T Count, const PATH_CACHE_TICKET* Ticket);
 
 VOID BlorgPathCacheInvalidate(const UNICODE_STRING* Path);
 VOID BlorgPathCacheInvalidatePrefix(const UNICODE_STRING* Dir);
-VOID BlorgPathCacheSeedListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listing, const PATH_CACHE_TICKET* Ticket);
 VOID BlorgPathCacheInvalidateAll(VOID);
 VOID BlorgPathCacheFollowFeed(BOOLEAN Live);
 

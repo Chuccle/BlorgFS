@@ -504,7 +504,7 @@ TEST_F(CreateDirectoryTest, LeafNotInCachedParentListingReturnsObjectNameNotFoun
            "without falling through to a network lookup";
 }
 
-TEST_F(CreateDirectoryTest, EntrySeededFromACachedListingIsAsOldAsTheListing)
+TEST_F(CreateDirectoryTest, AnOpenAnsweredByAListingLeavesNothingThatOutlivesIt)
 {
     constexpr ULONG64 kSecond = 10ULL * 1000ULL * 1000ULL;
 
@@ -1577,8 +1577,8 @@ TEST_F(FcbReopenTest, ACreateAnsweredByItsParentsListingIsCountedOnce)
     EXPECT_EQ(successesBefore + 1, Stats->SuccessfulCreates);
     EXPECT_EQ(failuresBefore + 1, Stats->FailedCreates);
     EXPECT_EQ(lookupsBefore + 2, Stats->MetaDataReads);
-    EXPECT_EQ(missesBefore + 2, Stats->PathCacheMisses);
-    EXPECT_EQ(hitsBefore, Stats->PathCacheHits);
+    EXPECT_EQ(missesBefore, Stats->PathCacheMisses);
+    EXPECT_EQ(hitsBefore + 2, Stats->PathCacheHits);
 
     CreateOpener again;
     PrepareOpener(&again, Path(L"\\media\\ghost.bin"), FILE_READ_DATA, kShareAll, 0);
@@ -1587,8 +1587,8 @@ TEST_F(FcbReopenTest, ACreateAnsweredByItsParentsListingIsCountedOnce)
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, again.CreateIrp.IoStatus.Status);
     EXPECT_EQ(failuresBefore + 2, Stats->FailedCreates);
     EXPECT_EQ(lookupsBefore + 3, Stats->MetaDataReads);
-    EXPECT_EQ(hitsBefore + 1, Stats->PathCacheHits) << "a path-cache answer was not counted as a hit";
-    EXPECT_EQ(missesBefore + 2, Stats->PathCacheMisses);
+    EXPECT_EQ(hitsBefore + 3, Stats->PathCacheHits);
+    EXPECT_EQ(missesBefore, Stats->PathCacheMisses);
 
     CloseOpener(&found);
 }
