@@ -345,6 +345,23 @@ TEST_F(KernelModelTest, PoolOverrunIsDetected)
     EXPECT_EQ(KmViolationPool, KmTakeViolation()) << "the guard did not catch a one-byte overrun";
 }
 
+TEST_F(KernelModelTest, AnMdlBuiltOverPagedPoolIsDetected)
+{
+    PVOID block = ExAllocatePoolUninitialized(PagedPool, 16, 'tseT');
+    ASSERT_NE(nullptr, block);
+
+    PMDL mdl = IoAllocateMdl(block, 16, FALSE, FALSE, nullptr);
+    ASSERT_NE(nullptr, mdl);
+
+    KmExpectViolation(KmViolationPool);
+    MmBuildMdlForNonPagedPool(mdl);
+
+    EXPECT_EQ(KmViolationPool, KmTakeViolation());
+
+    IoFreeMdl(mdl);
+    ExFreePool(block);
+}
+
 TEST_F(KernelModelTest, DoubleFreeIsDetected)
 {
     PVOID block = ExAllocatePoolZero(NonPagedPoolNx, 32, 'tseT');
