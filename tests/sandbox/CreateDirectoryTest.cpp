@@ -99,7 +99,7 @@ protected:
         {
             if (IsDirectory)
             {
-                BlorgPathCacheInsertExists(&name, &meta, nullptr);
+                BlorgPathCacheInsertExists(&name, &meta, TicketNow());
             }
             else
             {
@@ -118,7 +118,7 @@ protected:
         PDIRECTORY_INFO listing = BuildSyntheticListingNamed(fileName, subdirName);
 
         ASSERT_NE(nullptr, listing);
-        EXPECT_TRUE(BlorgPathCachePublishListing(&dirName, listing, nullptr));
+        EXPECT_TRUE(BlorgPathCachePublishListing(&dirName, listing, TicketNow()));
         BlorgReleaseDirectoryInfo(listing);
     }
 
@@ -239,7 +239,7 @@ TEST_F(CreateDirectoryTest, AColdDirectoryOpenTakesTheTimesTheServerReported)
         meta.LastModifiedTime = directory.Created + 2;
 
         UNICODE_STRING path = Path(directory.Name);
-        BlorgPathCacheInsertExists(&path, &meta, nullptr);
+        BlorgPathCacheInsertExists(&path, &meta, TicketNow());
 
         CreateOpener opener;
         PrepareOpener(&opener, path, FILE_LIST_DIRECTORY, kShareAll, 0);
@@ -949,7 +949,7 @@ protected:
         DIRECTORY_ENTRY_METADATA meta = {};
         meta.Size = size;
         meta.LastModifiedTime = lastModified;
-        BlorgPathCacheInsertExists(&path, &meta, nullptr);
+        BlorgPathCacheInsertExists(&path, &meta, TicketNow());
     }
 
     NTSTATUS Redrive(CreateOpener* opener, const wchar_t* path, const PATH_CACHE_TICKET& ticket, BOOLEAN noStore)
@@ -1049,7 +1049,7 @@ TEST_F(FcbReopenTest, FileResolvedFromACachedListingIsStampedWithTheListingsAge)
     PDIRECTORY_INFO listing = BuildSyntheticListingNamed(L"fresh.bin", L"sub");
     ASSERT_NE(nullptr, listing);
     UNICODE_STRING media = Path(L"\\media");
-    EXPECT_TRUE(BlorgPathCachePublishListing(&media, listing, nullptr));
+    EXPECT_TRUE(BlorgPathCachePublishListing(&media, listing, TicketNow()));
     BlorgReleaseDirectoryInfo(listing);
 
     ShimAdvanceInterruptTime(3 * kSecond);
@@ -1129,7 +1129,7 @@ TEST_F(FcbReopenTest, AFileReplacedByADirectoryIsOpenedAsTheDirectory)
     DIRECTORY_ENTRY_METADATA meta = {};
     meta.IsDirectory = TRUE;
     meta.LastModifiedTime = 7;
-    BlorgPathCacheInsertExists(&path, &meta, nullptr);
+    BlorgPathCacheInsertExists(&path, &meta, TicketNow());
 
     const LONG purgesBefore = ShimCachePurges();
 
@@ -1169,7 +1169,7 @@ TEST_F(FcbReopenTest, ADirectoryReplacedByAFileIsOpenedAsTheFileWithAllThatWasIn
     meta.Size = 9;
     meta.LastModifiedTime = 7;
     BlorgPathCacheInvalidatePrefix(&folder);
-    BlorgPathCacheInsertExists(&folder, &meta, nullptr);
+    BlorgPathCacheInsertExists(&folder, &meta, TicketNow());
 
     CreateOpener file;
     PrepareOpener(&file, folder, FILE_READ_DATA, kShareAll, FILE_NON_DIRECTORY_FILE);
@@ -1197,7 +1197,7 @@ TEST_F(FcbReopenTest, ADirectoryRemovedOnTheServerIsNotFoundWhileAFileInItIsHeld
 
     UNICODE_STRING folder = Path(L"\\media");
     BlorgPathCacheInvalidatePrefix(&folder);
-    BlorgPathCacheInsertNotFound(&folder, nullptr);
+    BlorgPathCacheInsertNotFound(&folder, TicketNow());
 
     CreateOpener opener;
     PrepareOpener(&opener, folder, FILE_LIST_DIRECTORY, kShareAll, 0);
@@ -1396,7 +1396,7 @@ TEST_F(FcbReopenTest, ReopenOfAFileRemovedOnTheServerIsNotFound)
 
     UNICODE_STRING path = Path(L"\\media\\clip.bin");
     BlorgPathCacheInvalidate(&path);
-    BlorgPathCacheInsertNotFound(&path, nullptr);
+    BlorgPathCacheInsertNotFound(&path, TicketNow());
 
     CreateOpener second;
     EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, Open(&second))
@@ -1584,7 +1584,7 @@ TEST_F(FcbReopenTest, AnOpenThatWillNotWaitForABreakIsStillOpened)
     DIRECTORY_ENTRY_METADATA meta = {};
     meta.Size = 4096;
     UNICODE_STRING unopened = Path(L"\\media\\unopened.bin");
-    BlorgPathCacheInsertExists(&unopened, &meta, nullptr);
+    BlorgPathCacheInsertExists(&unopened, &meta, TicketNow());
 
     for (const wchar_t* path : { L"\\media\\clip.bin", L"\\media\\unopened.bin" })
     {
@@ -1667,7 +1667,7 @@ TEST_F(CreateDirectoryTest, AnOpenThroughAListingTakesTheFirstEntryOfItsNameFile
     PDIRECTORY_INFO listing = BuildListing({ L"Clip.bin", L"clip.BIN" }, { L"CLIP.BIN" });
     ASSERT_NE(nullptr, listing);
     UNICODE_STRING media = Path(L"\\media");
-    EXPECT_TRUE(BlorgPathCachePublishListing(&media, listing, nullptr));
+    EXPECT_TRUE(BlorgPathCachePublishListing(&media, listing, TicketNow()));
     BlorgReleaseDirectoryInfo(listing);
 
     CreateOpener opener;
@@ -1690,7 +1690,7 @@ TEST_F(CreateDirectoryTest, AnOpenInALargeListingFindsItsOwnEntry)
     PDIRECTORY_INFO listing = BuildSyntheticListing(5000, 100);
     ASSERT_NE(nullptr, listing);
     UNICODE_STRING media = Path(L"\\Media");
-    EXPECT_TRUE(BlorgPathCachePublishListing(&media, listing, nullptr));
+    EXPECT_TRUE(BlorgPathCachePublishListing(&media, listing, TicketNow()));
     BlorgReleaseDirectoryInfo(listing);
 
     CreateOpener file;

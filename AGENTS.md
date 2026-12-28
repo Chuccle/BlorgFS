@@ -1809,8 +1809,8 @@ later-issued one wins whichever completes first. `PathCacheSchedTest`
 proves the first across every interleaving, and
 `PathCacheListingTest.LaterIssuedFetchWinsWhicheverCompletesFirst` the
 second in both completion orders. The change feed below invalidates
-through the same calls and inherits the guarantee, as a write path will;
-anything that inserts without a ticket does not.
+through the same calls and inherits the guarantee, as a write path will. Every
+insert takes a ticket, so none can go without it.
 
 `PerfHarness stats` reports `listings hit/stale/miss` and the background
 refreshes issued.

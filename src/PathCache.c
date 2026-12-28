@@ -96,9 +96,9 @@ static PATH_CACHE_BUCKET* ListingCacheBucket(const UNICODE_STRING* Path)
 
 // An invalidation advances the sequence before it takes any bucket lock, so an
 // insert either sees the advance or is swept.
-static BOOLEAN PathCacheTicketHonoured(_In_opt_ const PATH_CACHE_TICKET* Ticket)
+static BOOLEAN PathCacheTicketHonoured(const PATH_CACHE_TICKET* Ticket)
 {
-    return !Ticket || (Ticket->Sequence == ReadNoFence64(&PathCache.Sequence));
+    return Ticket->Sequence == ReadNoFence64(&PathCache.Sequence);
 }
 
 static VOID PathCacheAdvanceSequence(VOID)
@@ -311,7 +311,7 @@ VOID BlorgPathCacheCountLookup(PATH_CACHE_RESULT Result)
     }
 }
 
-static VOID PathCacheInsert(const UNICODE_STRING* Path, PATH_CACHE_RESULT Result, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+static VOID PathCacheInsert(const UNICODE_STRING* Path, PATH_CACHE_RESULT Result, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket)
 {
     if (!PathCache.Ready || !Path || 0 == Path->Length || !Path->Buffer ||
         Path->Length > PATH_CACHE_MAX_PATH_BYTES || (Meta && Meta->NoStore))
@@ -331,7 +331,8 @@ static VOID PathCacheInsert(const UNICODE_STRING* Path, PATH_CACHE_RESULT Result
     const ULONG64 lifetime = PathCacheLifetime();
 
     newEntry->Result = Result;
-    newEntry->IssueTime = Ticket ? Ticket->IssueTime : now;
+    newEntry->Sequence = Ticket->Sequence;
+    newEntry->IssueTime = Ticket->IssueTime;
 
     if (Meta)
     {
@@ -365,7 +366,6 @@ static VOID PathCacheInsert(const UNICODE_STRING* Path, PATH_CACHE_RESULT Result
             PathCacheRemoveEntry(bucket, CONTAINING_RECORD(bucket->List.Flink, PATH_CACHE_ENTRY, Link));
         }
 
-        newEntry->Sequence = Ticket ? Ticket->Sequence : ReadNoFence64(&PathCache.Sequence);
         InsertTailList(&bucket->List, &newEntry->Link);
         bucket->Count++;
         newEntry = NULL;
@@ -379,17 +379,17 @@ static VOID PathCacheInsert(const UNICODE_STRING* Path, PATH_CACHE_RESULT Result
     }
 }
 
-VOID BlorgPathCacheInsertExists(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+VOID BlorgPathCacheInsertExists(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket)
 {
     PathCacheInsert(Path, PathCacheExists, Meta, Ticket);
 }
 
-VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+VOID BlorgPathCacheInsertNotFound(const UNICODE_STRING* Path, const PATH_CACHE_TICKET* Ticket)
 {
     PathCacheInsert(Path, PathCacheNotFound, NULL, Ticket);
 }
 
-VOID BlorgPathCacheInsertFolderNotFound(const UNICODE_STRING* Path, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+VOID BlorgPathCacheInsertFolderNotFound(const UNICODE_STRING* Path, const PATH_CACHE_TICKET* Ticket)
 {
     PathCacheInsert(Path, PathCacheFolderNotFound, NULL, Ticket);
 }
@@ -565,7 +565,7 @@ VOID BlorgPathCacheInvalidatePrefix(const UNICODE_STRING* Dir)
     ListingCacheDropParent(Dir);
 }
 
-static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, const WCHAR* Name, SIZE_T NameLength, const DIRECTORY_ENTRY_METADATA* Meta, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, const WCHAR* Name, SIZE_T NameLength, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket)
 {
     const USHORT dirLength = Scratch->Length;
 
@@ -578,7 +578,7 @@ static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, const WCHAR* Name, SIZE_
 
 // Inserted last to first, so names equal but for case resolve as a listing
 // lookup would.
-VOID BlorgPathCacheSeedListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listing, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+VOID BlorgPathCacheSeedListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listing, const PATH_CACHE_TICKET* Ticket)
 {
     if (!PathCache.Ready || !Dir || 0 == Dir->Length || !Dir->Buffer)
     {
@@ -735,7 +735,7 @@ static VOID ListingCacheReapDead(ULONG64 Now, ULONG64 Lifetime)
     }
 }
 
-BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listing, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listing, const PATH_CACHE_TICKET* Ticket)
 {
     if (!PathCache.Ready || !Dir || 0 == Dir->Length || !Dir->Buffer ||
         Dir->Length > PATH_CACHE_MAX_PATH_BYTES || !Listing || Listing->NoStore)
@@ -748,13 +748,13 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
 
     const ULONG64 now = KeQueryInterruptTime();
     const ULONG64 lifetime = PathCacheLifetime();
-    const ULONG64 issueTime = Ticket ? Ticket->IssueTime : now;
     const LONG64 bytes = C_CAST(LONG64, Listing->Bytes);
 
     if (newEntry)
     {
         newEntry->Listing = Listing;
-        newEntry->IssueTime = issueTime;
+        newEntry->IssueTime = Ticket->IssueTime;
+        newEntry->Sequence = Ticket->Sequence;
     }
 
     if (newEntry && ReadNoFence64(&PathCache.ListingBytes) + bytes > LISTING_CACHE_MAX_BYTES)
@@ -766,11 +766,6 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
 
     NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
-
-    if (newEntry)
-    {
-        newEntry->Sequence = Ticket ? Ticket->Sequence : ReadNoFence64(&PathCache.Sequence);
-    }
 
     BOOLEAN current = PathCacheTicketHonoured(Ticket);
     PLISTING_CACHE_ENTRY existing = NULL;
@@ -793,7 +788,7 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
         e = next;
     }
 
-    if (existing && existing->IssueTime > issueTime)
+    if (existing && existing->IssueTime > Ticket->IssueTime)
     {
         current = FALSE;
     }
@@ -844,7 +839,7 @@ BOOLEAN BlorgPathCachePublishListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO 
     return current;
 }
 
-SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_INFO Root, const DIRECTORY_DESCENDANT* Descendants, SIZE_T Count, _In_opt_ const PATH_CACHE_TICKET* Ticket)
+SIZE_T BlorgPathCachePublishDescendants(const UNICODE_STRING* Dir, PDIRECTORY_INFO Root, const DIRECTORY_DESCENDANT* Descendants, SIZE_T Count, const PATH_CACHE_TICKET* Ticket)
 {
     if (!PathCache.Ready || !Dir || 0 == Dir->Length || !Dir->Buffer || !Descendants || 0 == Count)
     {

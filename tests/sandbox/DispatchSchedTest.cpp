@@ -335,7 +335,7 @@ void ParkedOpenSetup(void* Parameter)
 
     DIRECTORY_ENTRY_METADATA meta = {};
     meta.Size = 4096;
-    BlorgPathCacheInsertExists(&proof->Dispatch.Path, &meta, nullptr);
+    BlorgPathCacheInsertExists(&proof->Dispatch.Path, &meta, TicketNow());
 
     ShimForceNextOplockCheck(STATUS_PENDING);
 
@@ -895,7 +895,7 @@ void FolderSetup(void* Parameter)
 
     DIRECTORY_ENTRY_METADATA meta = {};
     meta.IsDirectory = TRUE;
-    BlorgPathCacheInsertExists(&folder, &meta, nullptr);
+    BlorgPathCacheInsertExists(&folder, &meta, TicketNow());
 
     answers->After.Meta.IsDirectory = !proof->Replaced;
     answers->After.Meta.LastModifiedTime = 7;
@@ -1210,7 +1210,7 @@ void DirCtrlProofSetup(void* Parameter)
     BlorgCreateCCB(&proof->Ccb, proof->Volume);
 
     PDIRECTORY_INFO listing = BuildSyntheticListing(2, 1);
-    BlorgPathCachePublishListing(&proof->Dcb->FullPath, listing, nullptr);
+    BlorgPathCachePublishListing(&proof->Dcb->FullPath, listing, TicketNow());
     BlorgReleaseDirectoryInfo(listing);
 
     KmSchedAllowRaces(&proof->Ccb->Flags, sizeof(proof->Ccb->Flags), 0);

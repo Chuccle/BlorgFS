@@ -6,6 +6,21 @@
 #include <string>
 #include <vector>
 
+struct TicketNow
+{
+    PATH_CACHE_TICKET Ticket;
+
+    TicketNow()
+    {
+        BlorgPathCacheTakeTicket(&Ticket);
+    }
+
+    operator const PATH_CACHE_TICKET*() const
+    {
+        return &Ticket;
+    }
+};
+
 inline PDIRECTORY_INFO BuildListing(const std::vector<std::wstring>& Files, const std::vector<std::wstring>& SubDirs)
 {
     SIZE_T nameBytes = 0;

@@ -30,7 +30,7 @@ void InsertThread(void* Parameter)
 {
     PathCacheProof* proof = (PathCacheProof*)Parameter;
 
-    BlorgPathCacheInsertExists(&proof->Inserted, &proof->Meta, nullptr);
+    BlorgPathCacheInsertExists(&proof->Inserted, &proof->Meta, TicketNow());
 
     InterlockedIncrement(&proof->InsertRan);
 }
@@ -78,7 +78,7 @@ void PathCacheProofSetup(void* Parameter)
     proof->Meta = {};
     proof->Meta.Size = 4096;
 
-    BlorgPathCacheInsertExists(&proof->Invalidated, &proof->Meta, nullptr);
+    BlorgPathCacheInsertExists(&proof->Invalidated, &proof->Meta, TicketNow());
 
     KmSchedSpawn(InsertThread, proof);
     KmSchedSpawn(InvalidateThread, proof);
@@ -420,7 +420,7 @@ void RefreshClaimSetup(void* Parameter)
     proof->Dir.MaximumLength = proof->Dir.Length;
 
     PDIRECTORY_INFO listing = BuildSyntheticListing(1, 0);
-    BlorgPathCachePublishListing(&proof->Dir, listing, nullptr);
+    BlorgPathCachePublishListing(&proof->Dir, listing, TicketNow());
     BlorgReleaseDirectoryInfo(listing);
 
     ShimAdvanceInterruptTime(5ULL * 10ULL * 1000ULL * 1000ULL);
@@ -643,7 +643,7 @@ void ListingBudgetFirstThread(void* Parameter)
 {
     ListingBudgetProof* proof = (ListingBudgetProof*)Parameter;
 
-    BlorgPathCachePublishListing(&proof->First, proof->Listing, nullptr);
+    BlorgPathCachePublishListing(&proof->First, proof->Listing, TicketNow());
 
     InterlockedIncrement(&proof->PublishesRan);
 }
@@ -652,7 +652,7 @@ void ListingBudgetSecondThread(void* Parameter)
 {
     ListingBudgetProof* proof = (ListingBudgetProof*)Parameter;
 
-    BlorgPathCachePublishListing(&proof->Second, proof->Listing, nullptr);
+    BlorgPathCachePublishListing(&proof->Second, proof->Listing, TicketNow());
 
     InterlockedIncrement(&proof->PublishesRan);
 }
