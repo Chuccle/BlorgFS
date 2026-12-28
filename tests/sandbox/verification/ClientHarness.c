@@ -24,6 +24,7 @@ static struct
 static UNICODE_STRING Asked;
 static PWCH Decoded;
 static ULONG Converted;
+static WCHAR Server[ANSWER_MAX];
 static BOOLEAN Refused;
 static BOOLEAN Same;
 static ULONG Freed;
@@ -62,13 +63,36 @@ NTSTATUS RtlUTF8ToUnicodeN(PWSTR Destination, ULONG DestinationBytes, PULONG Wri
     for (ULONG i = 0; i < chars; ++i)
     {
         WCHAR unit;
-        Destination[i] = unit;
+        Destination[i] = Server[i] = unit;
     }
 
     Converted = chars;
     *Written = chars * sizeof(WCHAR);
 
     return STATUS_SUCCESS;
+}
+
+static BOOLEAN ServerNameEndsAt(ULONG Index)
+{
+    return Index == Converted || L'/' == Server[Index];
+}
+
+static BOOLEAN ServerPathStaysInFolder(void)
+{
+    BOOLEAN stays = TRUE;
+
+    for (ULONG i = 0; i < Converted; ++i)
+    {
+        const BOOLEAN dots = L'.' == Server[i] && (0 == i || L'/' == Server[i - 1]) &&
+            (ServerNameEndsAt(i + 1) || (L'.' == Server[i + 1] && ServerNameEndsAt(i + 2)));
+
+        if (dots || L'\\' == Server[i] || L'\0' == Server[i])
+        {
+            stays = FALSE;
+        }
+    }
+
+    return stays;
 }
 
 BOOLEAN RtlEqualUnicodeString(PCUNICODE_STRING String1, PCUNICODE_STRING String2, BOOLEAN CaseInSensitive)
@@ -83,6 +107,8 @@ BOOLEAN RtlEqualUnicodeString(PCUNICODE_STRING String1, PCUNICODE_STRING String2
     {
         __CPROVER_assert(L'/' != Decoded[i], "with no separator of the server's");
     }
+
+    __CPROVER_assert(ServerPathStaysInFolder(), "nor a name that leaves its folder");
 
     Same = equal && String1->Length == String2->Length;
 
@@ -133,6 +159,11 @@ void HttpRespellPathHarness(void)
         {
             __CPROVER_assert(!Same && NULL != Decoded, "another name is no answer");
             REACHED("another name was refused");
+        }
+        else if (STATUS_OBJECT_NAME_INVALID == status)
+        {
+            __CPROVER_assert(!ServerPathStaysInFolder(), "only a name that leaves its folder is invalid");
+            REACHED("a name that leaves its folder was refused");
         }
         else
         {

@@ -1101,6 +1101,33 @@ std::wstring EntryPath(const CHANGE_ENTRY& Entry)
     return std::wstring(Entry.Path.Buffer, Entry.Path.Length / sizeof(WCHAR));
 }
 
+static std::string Renamed(const char* body, SIZE_T length, const std::string& from, const std::string& to)
+{
+    std::string changed(body, length);
+    const size_t at = changed.find(from);
+
+    EXPECT_NE(std::string::npos, at);
+    EXPECT_EQ(from.size(), to.size());
+
+    return changed.replace(at, to.size(), to);
+}
+
+TEST_F(HttpClientTest, AChangeOfANameThatLeavesItsFolderIsLeftOut)
+{
+    const std::string body = Renamed(kChangeBatch, sizeof(kChangeBatch) - 1, "media/a.bin", "media/..\\.b");
+    char headers[128];
+    sprintf_s(headers, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", body.size());
+    Respond(headers, body.data(), body.size());
+
+    ASSERT_EQ(STATUS_PENDING, BlorgHttpGetChanges(7, 41, OnChanges, nullptr));
+    Drain();
+
+    ASSERT_EQ(STATUS_SUCCESS, LastChanges.Status);
+    ASSERT_EQ(4u, LastChanges.Batch->Count);
+    EXPECT_EQ(L"\\", EntryPath(LastChanges.Batch->Entries[0]));
+    EXPECT_EQ(L"\\media\\new dir", EntryPath(LastChanges.Batch->Entries[1]));
+}
+
 TEST_F(HttpClientTest, ChangeBatchArrivesInTheVolumesOwnSpelling)
 {
     char headers[128];
@@ -1364,6 +1391,41 @@ TEST_F(HttpClientSubtreeTest, ListingsArriveInOrderUpToAParentNotYetDecoded)
     PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(descendants[2].Listing, 0);
     EXPECT_EQ(L"c.bin", std::wstring(file->Name, file->NameLength));
     EXPECT_EQ(nullptr, descendants[2].Listing->Descendants);
+}
+
+TEST_F(HttpClientSubtreeTest, ANameThatLeavesItsFolderIsLeftOutOfTheListing)
+{
+    for (const char* name : { "..\\ab", "../ab", "\\b.in" })
+    {
+        const std::string body = Renamed(kSubtreeOutOfOrder, sizeof(kSubtreeOutOfOrder) - 1, "r.bin", name);
+        PDIRECTORY_INFO root = List(64, body.data(), body.size());
+        ASSERT_NE(nullptr, root);
+
+        EXPECT_EQ(0u, root->FileCount);
+        EXPECT_EQ(2u, root->SubDirCount);
+        EXPECT_EQ(3u, root->DescendantCount);
+
+        wchar_t lookup[] = L"a";
+        UNICODE_STRING asked = MakePath(lookup);
+        SIZE_T entry = 1;
+        EXPECT_TRUE(BlorgFindDirectoryEntry(root, &asked, &entry));
+        EXPECT_EQ(0u, entry);
+
+        BlorgReleaseDirectoryInfo(root);
+        LastDirInfo = {};
+    }
+}
+
+TEST_F(HttpClientSubtreeTest, ListingsBeneathAFolderWithASubfolderLeftOutAreNotDecoded)
+{
+    const std::string name("\x01\0\0\0a\0", 6);
+    const std::string body = Renamed(kSubtreeOutOfOrder, sizeof(kSubtreeOutOfOrder) - 1, name, std::string("\x01\0\0\0.\0", 6));
+    PDIRECTORY_INFO root = List(64, body.data(), body.size());
+    ASSERT_NE(nullptr, root);
+
+    ASSERT_EQ(1u, root->SubDirCount);
+    EXPECT_EQ(L"b", std::wstring(BlorgGetSubDirEntry(root, 0)->Name));
+    EXPECT_EQ(0u, root->DescendantCount);
 }
 
 TEST_F(HttpClientSubtreeTest, ADescendantNamingASubdirectoryItsParentLacksEndsTheDecode)

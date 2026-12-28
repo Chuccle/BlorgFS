@@ -506,6 +506,36 @@ static PCHAR HttpEncodePath(PCHAR Cursor, const CHAR* Utf8, ULONG Length)
     return Cursor;
 }
 
+// The names in a path of the server's, or 0 if one could lead a program out of
+// its folder: a Linux file can be named "..\evil".
+static SIZE_T HttpCountNames(const WCHAR* Path, SIZE_T Length)
+{
+    SIZE_T names = 0;
+
+    for (SIZE_T start = 0, end = 0; end <= Length; ++end)
+    {
+        if (end < Length && L'/' != Path[end])
+        {
+            if (L'\\' == Path[end] || L'\0' == Path[end])
+            {
+                return 0;
+            }
+
+            continue;
+        }
+
+        if (start < end && 3 > end - start && L'.' == Path[start] && L'.' == Path[end - 1])
+        {
+            return 0;
+        }
+
+        ++names;
+        start = end + 1;
+    }
+
+    return names;
+}
+
 static NTSTATUS HttpDecodeName(flatbuffers_string_t Utf8, PWCH* Cursor, PWCH* Name, PSIZE_T NameLength)
 {
     ULONG nameBytes = 0;
@@ -519,6 +549,11 @@ static NTSTATUS HttpDecodeName(flatbuffers_string_t Utf8, PWCH* Cursor, PWCH* Na
     if (!NT_SUCCESS(status))
     {
         return status;
+    }
+
+    if (1 != HttpCountNames(*Cursor, nameBytes / sizeof(WCHAR)))
+    {
+        return STATUS_OBJECT_NAME_INVALID;
     }
 
     *Name = *Cursor;
@@ -577,12 +612,19 @@ static NTSTATUS HttpDecodeListing(BlorgMetaFlat_Directory_table_t Directory, SIZ
 
     PWCH cursor = C_CAST(PWCH, C_CAST(PUCHAR, dirInfo) + dirInfo->NamesOffset);
 
+    SIZE_T kept = 0;
+
     for (SIZE_T i = 0; i < filesCount; ++i)
     {
         BlorgMetaFlat_FileEntryMetadata_table_t flatFileEntry = BlorgMetaFlat_FileEntryMetadata_vec_at(flatFileEntries, i);
-        PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(dirInfo, i);
+        PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(dirInfo, kept);
 
         NTSTATUS status = HttpDecodeName(BlorgMetaFlat_FileEntryMetadata_name(flatFileEntry), &cursor, &file->Name, &file->NameLength);
+
+        if (STATUS_OBJECT_NAME_INVALID == status)
+        {
+            continue;
+        }
 
         if (!NT_SUCCESS(status))
         {
@@ -595,14 +637,23 @@ static NTSTATUS HttpDecodeListing(BlorgMetaFlat_Directory_table_t Directory, SIZ
         file->CreationTime = BlorgMetaFlat_FileEntryMetadata_created(flatFileEntry);
         file->LastAccessedTime = BlorgMetaFlat_FileEntryMetadata_accessed(flatFileEntry);
         file->LastModifiedTime = BlorgMetaFlat_FileEntryMetadata_modified(flatFileEntry);
+        ++kept;
     }
+
+    dirInfo->FileCount = kept;
+    kept = 0;
 
     for (SIZE_T i = 0; i < subdirCount; ++i)
     {
         BlorgMetaFlat_SubdirectoryMetadata_table_t flatSubdirEntry = BlorgMetaFlat_SubdirectoryMetadata_vec_at(flatSubdirEntries, i);
-        PDIRECTORY_SUBDIR_METADATA sub = BlorgGetSubDirEntry(dirInfo, i);
+        PDIRECTORY_SUBDIR_METADATA sub = BlorgGetSubDirEntry(dirInfo, kept);
 
         NTSTATUS status = HttpDecodeName(BlorgMetaFlat_SubdirectoryMetadata_name(flatSubdirEntry), &cursor, &sub->Name, &sub->NameLength);
+
+        if (STATUS_OBJECT_NAME_INVALID == status)
+        {
+            continue;
+        }
 
         if (!NT_SUCCESS(status))
         {
@@ -614,7 +665,10 @@ static NTSTATUS HttpDecodeListing(BlorgMetaFlat_Directory_table_t Directory, SIZ
         sub->CreationTime = BlorgMetaFlat_SubdirectoryMetadata_created(flatSubdirEntry);
         sub->LastAccessedTime = BlorgMetaFlat_SubdirectoryMetadata_accessed(flatSubdirEntry);
         sub->LastModifiedTime = BlorgMetaFlat_SubdirectoryMetadata_modified(flatSubdirEntry);
+        ++kept;
     }
+
+    dirInfo->SubDirCount = kept;
 
     BlorgIndexDirectoryInfo(dirInfo);
 
@@ -667,6 +721,14 @@ static VOID HttpDecodeDescendants(BlorgMetaFlat_Directory_table_t Directory, SIZ
             (parent <= decoded) ? descendants[parent - 1].Listing : NULL;
 
         if (!parentListing || subDir >= parentListing->SubDirCount)
+        {
+            break;
+        }
+
+        BlorgMetaFlat_Directory_table_t flatParent = (0 == parent) ? Directory :
+            BlorgMetaFlat_Descendant_listing(BlorgMetaFlat_Descendant_vec_at(flatDescendants, parent - 1));
+
+        if (BlorgMetaFlat_SubdirectoryMetadata_vec_len(BlorgMetaFlat_Directory_subdirectories(flatParent)) != parentListing->SubDirCount)
         {
             break;
         }
@@ -764,6 +826,11 @@ static NTSTATUS HttpDecodePath(flatbuffers_string_t Utf8, PWCH Buffer, PUNICODE_
     if (chars * sizeof(WCHAR) > MAXUSHORT)
     {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (0 == HttpCountNames(Buffer + 1, chars - 1))
+    {
+        return STATUS_OBJECT_NAME_INVALID;
     }
 
     for (SIZE_T i = 1; i < chars; ++i)
@@ -911,7 +978,6 @@ static NTSTATUS HttpDeserializeChangeBatch(HTTP_CONTEXT* Ctx, PCHANGE_BATCH* Out
     batch->Generation = BlorgMetaFlat_ChangeBatch_generation(flatBatch);
     batch->Reset = reset;
     batch->Entries = C_CAST(PCHANGE_ENTRY, batch + 1);
-    batch->Count = count;
 
     PWCH cursor = C_CAST(PWCH, batch->Entries + count);
     SIZE_T entry = 0;
@@ -920,10 +986,15 @@ static NTSTATUS HttpDeserializeChangeBatch(HTTP_CONTEXT* Ctx, PCHANGE_BATCH* Out
     {
         SIZE_T listLength = lists[k] ? flatbuffers_string_vec_len(lists[k]) : 0;
 
-        for (SIZE_T i = 0; i < listLength; ++i, ++entry)
+        for (SIZE_T i = 0; i < listLength; ++i)
         {
             PUNICODE_STRING path = &batch->Entries[entry].Path;
             NTSTATUS status = HttpDecodePath(flatbuffers_string_vec_at(lists[k], i), cursor, path);
+
+            if (STATUS_OBJECT_NAME_INVALID == status)
+            {
+                continue;
+            }
 
             if (!NT_SUCCESS(status))
             {
@@ -933,8 +1004,11 @@ static NTSTATUS HttpDeserializeChangeBatch(HTTP_CONTEXT* Ctx, PCHANGE_BATCH* Out
 
             batch->Entries[entry].Kind = kinds[k];
             cursor += path->Length / sizeof(WCHAR);
+            ++entry;
         }
     }
+
+    batch->Count = entry;
 
     *OutBatch = batch;
     return STATUS_SUCCESS;
