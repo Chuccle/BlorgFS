@@ -674,7 +674,6 @@ static VOID ReadComplete(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerC
 
         if (!target)
         {
-            BlorgFreeHttpFile(FileBuffer);
             BLORGFS_STAT_INC(FetchesFailed);
             ReadRecordUserLatency(NULL, arrivedQpc);
             BlorgCompleteRequest(irp, STATUS_INSUFFICIENT_RESOURCES, IO_DISK_INCREMENT);
@@ -722,8 +721,6 @@ static VOID ReadComplete(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerC
         FileBuffer,
         C_CAST(ULONG64, irpSp->Parameters.Read.ByteOffset.QuadPart),
         C_CAST(ULONG, FileBuffer->BodyBufferSize));
-
-    BlorgFreeHttpFile(FileBuffer);
 
     ReadSucceeded(irp, arrivedQpc);
 }

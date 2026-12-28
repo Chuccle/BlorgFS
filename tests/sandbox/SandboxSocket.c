@@ -363,6 +363,13 @@ static NTSTATUS SandboxConsume(
     return STATUS_SUCCESS;
 }
 
+static LONG Receives = 0;
+
+LONG SandboxReceives(VOID)
+{
+    return InterlockedCompareExchange(&Receives, 0, 0);
+}
+
 static NTSTATUS SandboxReceiveCommon(
     PKSOCKET Socket,
     unsigned char* Destination,
@@ -375,6 +382,7 @@ static NTSTATUS SandboxReceiveCommon(
     BOOLEAN completeInline = TRUE;
 
     NoteSocketModelStep();
+    InterlockedIncrement(&Receives);
 
     NTSTATUS status = SandboxConsume(
         SocketState(Socket)->Peer,

@@ -928,7 +928,7 @@ TEST_F(HttpClientTest, ARangeIsWrittenAtEveryWidthAtDispatchLevel)
     FreeMdl();
 }
 
-TEST_F(HttpClientTest, AZeroCopyReadMakesThreeAllocations)
+TEST_F(HttpClientTest, AZeroCopyReadMakesTwoAllocations)
 {
     static const SANDBOX_STEP script[] =
     {
@@ -952,7 +952,7 @@ TEST_F(HttpClientTest, AZeroCopyReadMakesThreeAllocations)
     Drain();
 
     EXPECT_EQ(STATUS_SUCCESS, LastRead.Status);
-    EXPECT_EQ(3, ShimPoolAllocations() - before);
+    EXPECT_EQ(2, ShimPoolAllocations() - before);
 
     FreeMdl();
 }
@@ -1711,27 +1711,25 @@ TEST_F(HttpClientTest, OnlyHeadersAndWholePiecesOfABodyMoveTheDeadline)
     FreeMdl();
 }
 
-SIZE_T BufferedReadBlock;
 std::string BufferedReadBody;
 
 void OnBufferedFileRead(NTSTATUS Status, PFILE_BUFFER FileBuffer, PVOID CallerContext)
 {
     OnFileRead(Status, FileBuffer, CallerContext);
 
-    if (NT_SUCCESS(Status) && FileBuffer->BaseAddress)
+    if (NT_SUCCESS(Status) && FileBuffer->BodyBuffer)
     {
-        BufferedReadBlock = ShimPoolBlockSize(FileBuffer->BaseAddress);
         BufferedReadBody.assign(FileBuffer->BodyBuffer, FileBuffer->BodyBufferSize);
-
-        BlorgFreeHttpFile(FileBuffer);
     }
 }
 
-TEST_F(HttpClientTest, ABufferedFetchHoldsOnlyItsHeadersAndBody)
+TEST_F(HttpClientTest, ABufferedFetchTakesItsHeadersAndBodyInOneReceive)
 {
-    static const SANDBOX_STEP script[] =
+    const std::string body(16 * 1024, 'B');
+    const std::string response = "HTTP/1.1 206 Partial Content\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    const SANDBOX_STEP script[] =
     {
-        DELIVER("HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\n\r\nABCDEFGH")
+        { SandboxStepDeliver, C_CAST(const unsigned char*, response.data()), response.size(), STATUS_SUCCESS, TRUE }
     };
 
     SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
@@ -1739,16 +1737,17 @@ TEST_F(HttpClientTest, ABufferedFetchHoldsOnlyItsHeadersAndBody)
     wchar_t path[] = L"/media/file.bin";
     UNICODE_STRING pathString = MakePath(path);
 
-    BufferedReadBlock = 0;
     BufferedReadBody.clear();
 
-    ASSERT_EQ(STATUS_PENDING, BlorgHttpGetFile(FileRequest(pathString).get(), 0, 8, OnBufferedFileRead, nullptr));
+    const LONG before = SandboxReceives();
+
+    ASSERT_EQ(STATUS_PENDING, BlorgHttpGetFile(FileRequest(pathString).get(), 0, body.size(), OnBufferedFileRead, nullptr));
 
     Drain();
 
     EXPECT_EQ(STATUS_SUCCESS, LastRead.Status);
-    EXPECT_EQ("ABCDEFGH", BufferedReadBody);
-    EXPECT_GE(8u + 4096u, BufferedReadBlock) << "a buffered fetch is floored past its own headers and body";
+    EXPECT_TRUE(body == BufferedReadBody);
+    EXPECT_EQ(1, SandboxReceives() - before);
 }
 
 TEST_F(HttpClientTest, AnAlertOnAPooledTlsConnectionIsRetriedOnceOnAFreshOne)
@@ -2191,9 +2190,9 @@ TEST_F(HttpClientTlsTest, ABufferedBodyIsGrownOnceAndNotAgainForItsLastRecordsTy
 
         std::vector<std::vector<unsigned char>> records;
 
-        for (size_t at = 0; at < response.size(); at += 2048)
+        for (size_t at = 0; at < response.size(); at += 1024)
         {
-            records.push_back(SealRecord(records.size(), 0x17, response.substr(at, 2048)));
+            records.push_back(SealRecord(records.size(), 0x17, response.substr(at, 1024)));
         }
 
         DeliverInPieces({ Join(records) });

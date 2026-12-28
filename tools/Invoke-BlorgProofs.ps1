@@ -170,6 +170,14 @@ $proofs = @(
         Break    = 'SOCKET_RECEIVE_PIECE - (received % SOCKET_RECEIVE_PIECE)', 'SOCKET_RECEIVE_PIECE'
     }
     @{
+        Name     = 'HttpContext'
+        Source   = 'Client'
+        Function = 'HttpContextHarness'
+        Unwind   = 3
+        Covers   = 'a request''s block, a work item of any size up to 512 bytes and a response of any length'
+        Break    = 'Ctx->Buffer != HttpInlineBuffer(Ctx)', 'TRUE'
+    }
+    @{
         Name     = 'FileInfoQuery'
         Source   = 'FileInfo'
         Function = 'FileInfoQueryHarness'

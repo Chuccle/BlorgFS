@@ -773,18 +773,19 @@ TEST_F(CreateDirectoryTest, RelativeOpenThatAsksTheServerFreesItsJoinedPath)
 
     const size_t before = ShimPoolOutstanding();
 
-    CreateOpener missOpener;
-    PrepareOpener(&missOpener, Path(L"nowhere.bin"), FILE_READ_DATA, kShareAll, 0);
-    missOpener.FileObject.RelatedFileObject = &parentOpener.FileObject;
+    for (LONG site = 1; site < 4; ++site)
+    {
+        CreateOpener missOpener;
+        PrepareOpener(&missOpener, Path(L"nowhere.bin"), FILE_READ_DATA, kShareAll, 0);
+        missOpener.FileObject.RelatedFileObject = &parentOpener.FileObject;
 
-    ShimFailNextWorkItem();
-    ShimCallDriver(BlorgCreate, Volume, &missOpener.CreateIrp);
+        ShimPoolFailAt(site);
+        ShimCallDriver(BlorgCreate, Volume, &missOpener.CreateIrp);
+        ShimPoolFailAt(-1);
 
-    ASSERT_EQ(STATUS_INSUFFICIENT_RESOURCES, missOpener.CreateIrp.IoStatus.Status)
-        << "this test needs the create to reach the lookup and be refused there";
-
-    EXPECT_EQ(before, ShimPoolOutstanding())
-        << "the joined path was not freed";
+        EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, missOpener.CreateIrp.IoStatus.Status) << "allocation " << site;
+        EXPECT_EQ(before, ShimPoolOutstanding()) << "leaked when allocation " << site << " failed";
+    }
 
     CloseOpener(&parentOpener);
 }
@@ -1963,19 +1964,25 @@ TEST_F(CreateNetworkTest, LookupThatFailsToIssueFailsTheCreateAndFreesItsContext
     const SIZE_T poolBefore = ShimPoolOutstanding();
     const ULONG socketsBefore = SandboxSocketsCreated();
 
-    ShimFailNextWorkItem();
+    for (LONG site = 0; site < 3; ++site)
+    {
+        ShimPoolFailAt(site);
 
-    CreateOpener opener;
-    EXPECT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\never.bin"));
-    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
-    EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, opener.CreateIrp.IoStatus.Status);
+        CreateOpener opener;
+        EXPECT_EQ(STATUS_PENDING, SendToTheNetwork(&opener, L"\\media\\never.bin"));
 
-    Drain();
+        ShimPoolFailAt(-1);
 
-    EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
-    EXPECT_EQ(socketsBefore, SandboxSocketsCreated());
-    EXPECT_EQ(poolBefore, ShimPoolOutstanding())
-        << "the lookup's context leaked when the lookup was never issued";
+        EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
+        EXPECT_EQ(STATUS_INSUFFICIENT_RESOURCES, opener.CreateIrp.IoStatus.Status);
+
+        Drain();
+
+        EXPECT_EQ(1u, opener.CreateIrp.CompletionCount);
+        EXPECT_EQ(socketsBefore, SandboxSocketsCreated());
+        EXPECT_EQ(poolBefore, ShimPoolOutstanding())
+            << "the lookup's context leaked when allocation " << site << " failed and the lookup was never issued";
+    }
 
     DIRECTORY_ENTRY_METADATA cached = {};
     EXPECT_EQ(PathCacheMiss, Cached(L"\\media\\never.bin", &cached));
