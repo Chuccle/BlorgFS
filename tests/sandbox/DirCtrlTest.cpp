@@ -85,7 +85,7 @@ protected:
     void Publish(PDIRECTORY_INFO listing)
     {
         ASSERT_NE(nullptr, listing);
-        EXPECT_TRUE(BlorgPathCachePublishListing(&Dcb->FullPath, listing, nullptr));
+        EXPECT_TRUE(BlorgPathCachePublishListing(&Dcb->FullPath, listing, TicketNow()));
         BlorgReleaseDirectoryInfo(listing);
     }
 

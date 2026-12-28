@@ -56,7 +56,7 @@ TEST_F(PathCacheTest, InsertExistsThenLookupHitsWithMetadataWithinTtl)
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\media\\movies\\alpha.mkv");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(123456789ULL, FALSE);
 
-    BlorgPathCacheInsertExists(&path, &meta, nullptr);
+    BlorgPathCacheInsertExists(&path, &meta, TicketNow());
 
     DIRECTORY_ENTRY_METADATA out = {};
     EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, &out, nullptr, nullptr));
@@ -71,7 +71,7 @@ TEST_F(PathCacheTest, InsertNotFoundThenLookupReturnsNotFoundWithinTtl)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\media\\movies\\missing.mkv");
 
-    BlorgPathCacheInsertNotFound(&path, nullptr);
+    BlorgPathCacheInsertNotFound(&path, TicketNow());
 
     EXPECT_EQ(PathCacheNotFound, BlorgPathCacheLookup(&path, nullptr, nullptr, nullptr));
 }
@@ -89,8 +89,8 @@ TEST_F(PathCacheTest, ReinsertingACachedPathRefreshesItInPlace)
     DIRECTORY_ENTRY_METADATA first = MakeMeta(111, FALSE);
     DIRECTORY_ENTRY_METADATA second = MakeMeta(222, TRUE);
 
-    BlorgPathCacheInsertExists(&path, &first, nullptr);
-    BlorgPathCacheInsertExists(&path, &second, nullptr);
+    BlorgPathCacheInsertExists(&path, &first, TicketNow());
+    BlorgPathCacheInsertExists(&path, &second, TicketNow());
 
     DIRECTORY_ENTRY_METADATA out = {};
     EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, &out, nullptr, nullptr));
@@ -103,7 +103,7 @@ TEST_F(PathCacheTest, LookupAfterTtlExpiryMisses)
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\media\\movies\\beta.mkv");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(42, FALSE);
 
-    BlorgPathCacheInsertExists(&path, &meta, nullptr);
+    BlorgPathCacheInsertExists(&path, &meta, TicketNow());
     ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, nullptr, nullptr, nullptr))
         << "sanity: the entry must be live before it can prove expiry";
 
@@ -118,8 +118,8 @@ TEST_F(PathCacheTest, TargetedInvalidationRemovesExactlyThatPath)
     UNICODE_STRING bystander = RTL_CONSTANT_STRING(L"\\media\\movies\\delta.mkv");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(7, FALSE);
 
-    BlorgPathCacheInsertExists(&victim, &meta, nullptr);
-    BlorgPathCacheInsertExists(&bystander, &meta, nullptr);
+    BlorgPathCacheInsertExists(&victim, &meta, TicketNow());
+    BlorgPathCacheInsertExists(&bystander, &meta, TicketNow());
 
     BlorgPathCacheInvalidate(&victim);
 
@@ -149,11 +149,11 @@ TEST_F(PathCacheTest, PrefixInvalidationRemovesSubtreeButNotSiblings)
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(9, FALSE);
     DIRECTORY_ENTRY_METADATA dirMeta = MakeMeta(0, TRUE);
 
-    BlorgPathCacheInsertExists(&inDirA, &meta, nullptr);
-    BlorgPathCacheInsertExists(&inDirB, &meta, nullptr);
-    BlorgPathCacheInsertExists(&dirItself, &dirMeta, nullptr);
-    BlorgPathCacheInsertExists(&sibling, &meta, nullptr);
-    BlorgPathCacheInsertExists(&unrelated, &meta, nullptr);
+    BlorgPathCacheInsertExists(&inDirA, &meta, TicketNow());
+    BlorgPathCacheInsertExists(&inDirB, &meta, TicketNow());
+    BlorgPathCacheInsertExists(&dirItself, &dirMeta, TicketNow());
+    BlorgPathCacheInsertExists(&sibling, &meta, TicketNow());
+    BlorgPathCacheInsertExists(&unrelated, &meta, TicketNow());
 
     BlorgPathCacheInvalidatePrefix(&dir);
 
@@ -174,8 +174,8 @@ TEST_F(PathCacheTest, RootPrefixInvalidationRemovesItsChildren)
     UNICODE_STRING rootChild = RTL_CONSTANT_STRING(L"\\rootlevel.bin");
     UNICODE_STRING deeperChild = RTL_CONSTANT_STRING(L"\\media\\nested.bin");
 
-    BlorgPathCacheInsertNotFound(&rootChild, nullptr);
-    BlorgPathCacheInsertNotFound(&deeperChild, nullptr);
+    BlorgPathCacheInsertNotFound(&rootChild, TicketNow());
+    BlorgPathCacheInsertNotFound(&deeperChild, TicketNow());
 
     ASSERT_EQ(PathCacheNotFound, BlorgPathCacheLookup(&rootChild, nullptr, nullptr, nullptr))
         << "sanity: the negative entry must be live before invalidation can prove anything";
@@ -195,7 +195,7 @@ TEST_F(PathCacheTest, NonRootPrefixInvalidationRemovesItsChildren)
     UNICODE_STRING dir = RTL_CONSTANT_STRING(L"\\media");
     UNICODE_STRING child = RTL_CONSTANT_STRING(L"\\media\\controlcase.bin");
 
-    BlorgPathCacheInsertNotFound(&child, nullptr);
+    BlorgPathCacheInsertNotFound(&child, TicketNow());
     ASSERT_EQ(PathCacheNotFound, BlorgPathCacheLookup(&child, nullptr, nullptr, nullptr));
 
     BlorgPathCacheInvalidatePrefix(&dir);
@@ -223,7 +223,7 @@ TEST_F(PathCacheTest, InsertUnderPressureEvictsRatherThanGrowingUnbounded)
 
     for (int i = 0; i < kPaths; ++i)
     {
-        BlorgPathCacheInsertExists(&paths[i], &meta, nullptr);
+        BlorgPathCacheInsertExists(&paths[i], &meta, TicketNow());
     }
 
     EXPECT_EQ(PathCacheExists, BlorgPathCacheLookup(&paths[kPaths - 1], nullptr, nullptr, nullptr))
@@ -258,7 +258,7 @@ protected:
     static void Seed(const std::wstring& Dir, PDIRECTORY_INFO Listing)
     {
         UNICODE_STRING dir = Path(Dir);
-        BlorgPathCacheSeedListing(&dir, Listing, nullptr);
+        BlorgPathCacheSeedListing(&dir, Listing, TicketNow());
         BlorgReleaseDirectoryInfo(Listing);
     }
 
@@ -294,9 +294,9 @@ TEST_F(PathCacheSeedTest, KeepsTheDirectoryReplacesStaleChildrenDropsDeeperEntri
     UNICODE_STRING grandchild = RTL_CONSTANT_STRING(L"\\seed\\keep\\dir0\\inner.bin");
     DIRECTORY_ENTRY_METADATA dirMeta = MakeMeta(0, TRUE);
 
-    BlorgPathCacheInsertExists(&dir, &dirMeta, nullptr);
-    BlorgPathCacheInsertNotFound(&staleChild, nullptr);
-    BlorgPathCacheInsertNotFound(&grandchild, nullptr);
+    BlorgPathCacheInsertExists(&dir, &dirMeta, TicketNow());
+    BlorgPathCacheInsertNotFound(&staleChild, TicketNow());
+    BlorgPathCacheInsertNotFound(&grandchild, TicketNow());
 
     Seed(L"\\seed\\keep", BuildSyntheticListing(1, 1));
 
@@ -366,7 +366,7 @@ protected:
 
 TEST_F(PathCacheListingTest, FreshListingIsServedWithoutOwingARefresh)
 {
-    Publish(L"\\lst\\fresh", BuildSyntheticListing(2, 0), nullptr, TRUE);
+    Publish(L"\\lst\\fresh", BuildSyntheticListing(2, 0), TicketNow(), TRUE);
 
     BOOLEAN stale = TRUE;
     BOOLEAN owed = TRUE;
@@ -382,7 +382,7 @@ TEST_F(PathCacheListingTest, FreshListingIsServedWithoutOwingARefresh)
 
 TEST_F(PathCacheListingTest, StaleListingAnswersOnlyQueriesAndOwesOneRefresh)
 {
-    Publish(L"\\lst\\stale", BuildSyntheticListing(1, 0), nullptr, TRUE);
+    Publish(L"\\lst\\stale", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
     ShimAdvanceInterruptTime(5 * kSecond);
 
     EXPECT_EQ(nullptr, LookupListing(L"\\lst\\stale", FALSE))
@@ -406,7 +406,7 @@ TEST_F(PathCacheListingTest, StaleListingAnswersOnlyQueriesAndOwesOneRefresh)
 
 TEST_F(PathCacheListingTest, ListingPastTheStaleWindowIsGone)
 {
-    Publish(L"\\lst\\old", BuildSyntheticListing(1, 0), nullptr, TRUE);
+    Publish(L"\\lst\\old", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
     ShimAdvanceInterruptTime(31 * kSecond);
 
     EXPECT_EQ(nullptr, LookupListing(L"\\lst\\old", TRUE));
@@ -488,9 +488,9 @@ TEST_F(PathCacheListingTest, AnEntryReadFromACachedListingCarriesItsFetchTicket)
 
 TEST_F(PathCacheListingTest, InvalidatingAChildDropsTheParentsListing)
 {
-    Publish(L"\\lst\\parent", BuildSyntheticListing(1, 0), nullptr, TRUE);
-    Publish(L"\\lst\\parent\\dir0", BuildSyntheticListing(1, 0), nullptr, TRUE);
-    Publish(L"\\lst\\sibling", BuildSyntheticListing(1, 0), nullptr, TRUE);
+    Publish(L"\\lst\\parent", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
+    Publish(L"\\lst\\parent\\dir0", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
+    Publish(L"\\lst\\sibling", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
 
     UNICODE_STRING child = RTL_CONSTANT_STRING(L"\\lst\\parent\\dir0");
     BlorgPathCacheInvalidate(&child);
@@ -523,7 +523,7 @@ TEST_F(PathCacheListingTest, EveryListingOfADeepTreeStaysCached)
 
     for (const auto& dir : dirs)
     {
-        Publish(dir, BuildSyntheticListing(5, 0), nullptr, TRUE);
+        Publish(dir, BuildSyntheticListing(5, 0), TicketNow(), TRUE);
     }
 
     int missing = 0;
@@ -547,7 +547,7 @@ TEST_F(PathCacheListingTest, DeadListingsDoNotHoldTheByteBudget)
         wchar_t buf[64];
         swprintf_s(buf, L"\\budget\\full\\d%03d", published);
 
-        Publish(buf, BuildSyntheticListing(2000, 0, 250), nullptr, TRUE);
+        Publish(buf, BuildSyntheticListing(2000, 0, 250), TicketNow(), TRUE);
 
         PDIRECTORY_INFO listing = LookupListing(buf, FALSE);
         const bool kept = (nullptr != listing);
@@ -563,7 +563,7 @@ TEST_F(PathCacheListingTest, DeadListingsDoNotHoldTheByteBudget)
 
     ShimAdvanceInterruptTime(60 * kSecond);
 
-    Publish(L"\\budget\\after", BuildSyntheticListing(2000, 0, 250), nullptr, TRUE);
+    Publish(L"\\budget\\after", BuildSyntheticListing(2000, 0, 250), TicketNow(), TRUE);
 
     PDIRECTORY_INFO listing = LookupListing(L"\\budget\\after", FALSE);
     EXPECT_NE(nullptr, listing) << "a listing was refused room held only by expired listings";
@@ -572,7 +572,7 @@ TEST_F(PathCacheListingTest, DeadListingsDoNotHoldTheByteBudget)
 
 TEST_F(PathCacheListingTest, SnapshotOutlivesItsCacheEntry)
 {
-    Publish(L"\\lst\\held", BuildSyntheticListing(3, 0), nullptr, TRUE);
+    Publish(L"\\lst\\held", BuildSyntheticListing(3, 0), TicketNow(), TRUE);
 
     PDIRECTORY_INFO held = LookupListing(L"\\lst\\held", FALSE);
     ASSERT_NE(nullptr, held);
@@ -595,7 +595,7 @@ TEST_F(PathCacheListingTest, AListingTheBudgetCannotHoldEvictsNothing)
     {
         wchar_t buf[64];
         swprintf_s(buf, L"\\budget\\small\\d%03d", i);
-        Publish(buf, BuildSyntheticListing(1, 0), nullptr, TRUE);
+        Publish(buf, BuildSyntheticListing(1, 0), TicketNow(), TRUE);
     }
 
     for (int i = 0; i < 1000; ++i)
@@ -613,7 +613,7 @@ TEST_F(PathCacheListingTest, AListingTheBudgetCannotHoldEvictsNothing)
         BlorgReleaseDirectoryInfo(listing);
     }
 
-    Publish(L"\\budget\\huge", BuildSyntheticListing(70000, 0, 250), nullptr, TRUE);
+    Publish(L"\\budget\\huge", BuildSyntheticListing(70000, 0, 250), TicketNow(), TRUE);
 
     PDIRECTORY_INFO huge = LookupListing(L"\\budget\\huge", FALSE);
     EXPECT_EQ(nullptr, huge);
@@ -667,7 +667,7 @@ TEST_F(PathCacheSubtreeTest, DescendantsAreCachedUnderThePathsTheirParentsName)
         { BuildSyntheticListing(2, 1), 0, 1 },
         { BuildSyntheticListing(3, 0), 1, 0 },
         { BuildSyntheticListing(4, 0), 0, 0 },
-    }, nullptr);
+    }, TicketNow());
 
     EXPECT_EQ(3u, published);
     EXPECT_EQ(2u, CachedFileCount(L"\\sub\\root\\dir1"));
@@ -680,7 +680,7 @@ TEST_F(PathCacheSubtreeTest, DescendantsOfTheVolumeRootTakeSingleSeparatorPaths)
 {
     SIZE_T published = PublishDescendants(L"\\", BuildSyntheticListing(0, 1), {
         { BuildSyntheticListing(5, 0), 0, 0 },
-    }, nullptr);
+    }, TicketNow());
 
     EXPECT_EQ(1u, published);
     EXPECT_EQ(5u, CachedFileCount(L"\\dir0"));
@@ -708,14 +708,14 @@ TEST_F(PathCacheListingTest, NoStoreResultsAreNeverCached)
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(1, FALSE);
     meta.NoStore = TRUE;
 
-    BlorgPathCacheInsertExists(&file, &meta, nullptr);
+    BlorgPathCacheInsertExists(&file, &meta, TicketNow());
     EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\nostore\\file0.bin"));
 
     PDIRECTORY_INFO listing = BuildSyntheticListing(1, 0);
     ASSERT_NE(nullptr, listing);
     listing->NoStore = TRUE;
 
-    Publish(L"\\lst\\nostore", listing, nullptr, FALSE);
+    Publish(L"\\lst\\nostore", listing, TicketNow(), FALSE);
     EXPECT_EQ(nullptr, LookupListing(L"\\lst\\nostore", TRUE));
     EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\nostore\\file0.bin"))
         << "a refused listing must not seed its children either";
@@ -736,8 +736,8 @@ TEST_F(PathCacheFeedTest, LiveFeedKeepsEntriesPastTheShortTtl)
 
     UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\long\\file.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(5, FALSE);
-    BlorgPathCacheInsertExists(&file, &meta, nullptr);
-    Publish(L"\\feed\\long", BuildSyntheticListing(1, 0), nullptr, TRUE);
+    BlorgPathCacheInsertExists(&file, &meta, TicketNow());
+    Publish(L"\\feed\\long", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
 
     ShimAdvanceInterruptTime(60 * kSecond);
 
@@ -756,7 +756,7 @@ TEST_F(PathCacheFeedTest, LiveFeedLifetimeIsStillBounded)
 
     UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\bounded\\file.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(5, FALSE);
-    BlorgPathCacheInsertExists(&file, &meta, nullptr);
+    BlorgPathCacheInsertExists(&file, &meta, TicketNow());
 
     ShimAdvanceInterruptTime(6 * 60 * kSecond);
 
@@ -770,8 +770,8 @@ TEST_F(PathCacheFeedTest, LiveFeedKeepsANotFoundOnlyForTheShortTtl)
     UNICODE_STRING missing = RTL_CONSTANT_STRING(L"\\feed\\link\\missing.bin");
     UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\link\\file.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(5, FALSE);
-    BlorgPathCacheInsertNotFound(&missing, nullptr);
-    BlorgPathCacheInsertExists(&file, &meta, nullptr);
+    BlorgPathCacheInsertNotFound(&missing, TicketNow());
+    BlorgPathCacheInsertExists(&file, &meta, TicketNow());
 
     ShimAdvanceInterruptTime(5 * kSecond);
 
@@ -785,8 +785,8 @@ TEST_F(PathCacheFeedTest, FeedGoingDownShortensEntriesAlreadyHeld)
 
     UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\down\\file.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(5, FALSE);
-    BlorgPathCacheInsertExists(&file, &meta, nullptr);
-    Publish(L"\\feed\\down", BuildSyntheticListing(1, 0), nullptr, TRUE);
+    BlorgPathCacheInsertExists(&file, &meta, TicketNow());
+    Publish(L"\\feed\\down", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
 
     ShimAdvanceInterruptTime(10 * kSecond);
     ASSERT_EQ(PathCacheExists, Lookup(L"\\feed\\down\\file.bin"));
@@ -806,8 +806,8 @@ TEST_F(PathCacheFeedTest, GoingLiveDropsWhatWasReadBeforeIt)
 {
     UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\before\\file.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(5, FALSE);
-    BlorgPathCacheInsertExists(&file, &meta, nullptr);
-    Publish(L"\\feed\\before", BuildSyntheticListing(1, 0), nullptr, TRUE);
+    BlorgPathCacheInsertExists(&file, &meta, TicketNow());
+    Publish(L"\\feed\\before", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
 
     PATH_CACHE_TICKET ticket;
     BlorgPathCacheTakeTicket(&ticket);
@@ -830,8 +830,8 @@ TEST_F(PathCacheFeedTest, LiveFeedListingKeepsEntriesBelowItsChildren)
     UNICODE_STRING grandchild = RTL_CONSTANT_STRING(L"\\feed\\keep\\dir0\\inner.bin");
     UNICODE_STRING vanished = RTL_CONSTANT_STRING(L"\\feed\\keep\\gone.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(5, FALSE);
-    BlorgPathCacheInsertExists(&grandchild, &meta, nullptr);
-    BlorgPathCacheInsertExists(&vanished, &meta, nullptr);
+    BlorgPathCacheInsertExists(&grandchild, &meta, TicketNow());
+    BlorgPathCacheInsertExists(&vanished, &meta, TicketNow());
 
     Seed(L"\\feed\\keep", BuildSyntheticListing(1, 1));
 

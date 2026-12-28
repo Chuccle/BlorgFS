@@ -110,13 +110,13 @@ protected:
         UNICODE_STRING path = Path(Text);
         DIRECTORY_ENTRY_METADATA meta = {};
         meta.Size = 1;
-        BlorgPathCacheInsertExists(&path, &meta, nullptr);
+        BlorgPathCacheInsertExists(&path, &meta, TicketNow());
     }
 
     static void NotFound(const std::wstring& Text)
     {
         UNICODE_STRING path = Path(Text);
-        BlorgPathCacheInsertNotFound(&path, nullptr);
+        BlorgPathCacheInsertNotFound(&path, TicketNow());
     }
 
     static PATH_CACHE_RESULT Lookup(const std::wstring& Text)
@@ -130,7 +130,7 @@ protected:
         UNICODE_STRING dir = Path(Dir);
         PDIRECTORY_INFO listing = BuildSyntheticListing(1, 0);
         ASSERT_NE(nullptr, listing);
-        EXPECT_TRUE(BlorgPathCachePublishListing(&dir, listing, nullptr));
+        EXPECT_TRUE(BlorgPathCachePublishListing(&dir, listing, TicketNow()));
         BlorgReleaseDirectoryInfo(listing);
     }
 
