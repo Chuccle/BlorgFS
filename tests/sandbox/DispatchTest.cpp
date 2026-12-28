@@ -173,7 +173,7 @@ TEST(DispatchSandbox, PrePostIrpLocksAnUnlockedUserBufferBeforeItIsQueued)
 
     ASSERT_EQ(nullptr, irp.MdlAddress) << "the point of the test is the NULL case";
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgPrePostIrp(nullptr, &irp));
+    EXPECT_EQ(STATUS_SUCCESS, BlorgPrePostIrp(&irp));
 
     ASSERT_NE(nullptr, irp.MdlAddress)
         << "the buffer was not locked, so a worker in another process context "
@@ -202,7 +202,7 @@ TEST(DispatchSandbox, PrePostIrpBuildsNoMdlWhenThereIsNothingToLock)
     irp.StackLocation = &stack;
     irp.RequestorMode = KernelMode;
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgPrePostIrp(nullptr, &irp));
+    EXPECT_EQ(STATUS_SUCCESS, BlorgPrePostIrp(&irp));
     EXPECT_EQ(nullptr, irp.MdlAddress);
 
     unsigned char buffer[64] = {};
@@ -216,7 +216,7 @@ TEST(DispatchSandbox, PrePostIrpBuildsNoMdlWhenThereIsNothingToLock)
     paging.RequestorMode = KernelMode;
     stack.Parameters.Read.Length = sizeof(buffer);
 
-    EXPECT_EQ(STATUS_SUCCESS, BlorgPrePostIrp(nullptr, &paging));
+    EXPECT_EQ(STATUS_SUCCESS, BlorgPrePostIrp(&paging));
     EXPECT_EQ(existing, paging.MdlAddress) << "an existing MDL was replaced";
 
     ShimReleaseIrpMdl(&paging);

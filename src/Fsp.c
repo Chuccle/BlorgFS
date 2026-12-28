@@ -106,18 +106,8 @@ static NTSTATUS FspPost(PIRP Irp)
     return STATUS_PENDING;
 }
 
-NTSTATUS BlorgPrePostIrp(
-    PVOID Context,
-    PIRP Irp
-)
+NTSTATUS BlorgPrePostIrp(PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(Context);
-
-    if (!Irp)
-    {
-        return STATUS_SUCCESS;
-    }
-
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
 
     if (IRP_MJ_READ == irpSp->MajorFunction)
@@ -137,17 +127,18 @@ NTSTATUS BlorgPrePostIrp(
 // returns.
 VOID BlorgOplockPrePostIrp(PVOID Context, PIRP Irp)
 {
-    BlorgPrePostIrp(Context, Irp);
+    UNREFERENCED_PARAMETER(Context);
 
     if (Irp)
     {
+        BlorgPrePostIrp(Irp);
         IoMarkIrpPending(Irp);
     }
 }
 
 NTSTATUS BlorgFsdPostRequest(PIRP Irp)
 {
-    const NTSTATUS lockStatus = BlorgPrePostIrp(NULL, Irp);
+    const NTSTATUS lockStatus = BlorgPrePostIrp(Irp);
 
     return NT_SUCCESS(lockStatus) ? FspPost(Irp) : lockStatus;
 }
