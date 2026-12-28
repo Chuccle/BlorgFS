@@ -11,26 +11,28 @@ static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT
     switch (GET_NODE_TYPE(node))
     {
         case BLORGFS_FCB_SIGNATURE:
-        case BLORGFS_DCB_SIGNATURE:
-        case BLORGFS_ROOT_DCB_SIGNATURE:
         {
-            if (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node))
-            {
-                BlorgReadCloseCacheMap(fileObject);
-            }
+            PFCB fcb = C_CAST(PFCB, node);
+
+            BlorgReadCloseCacheMap(fileObject);
 
             ExAcquireResourceExclusiveLite(node->Header.Resource, TRUE);
             IoRemoveShareAccess(fileObject, &node->ShareAccess);
-
-            if (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node))
-            {
-                C_CAST(PFCB, node)->UncleanCount--;
-                FsRtlFastUnlockAll(&C_CAST(PFCB, node)->FileLock, fileObject, IoGetRequestorProcess(Irp), NULL);
-            }
-
+            fcb->UncleanCount--;
+            FsRtlFastUnlockAll(&fcb->FileLock, fileObject, IoGetRequestorProcess(Irp), NULL);
             FsRtlCheckOplock(&node->Header.Oplock, Irp, NULL, NULL, NULL);
             BlorgUpdateFastIoPossible(node);
+            ExReleaseResourceLite(node->Header.Resource);
 
+            return STATUS_SUCCESS;
+        }
+        case BLORGFS_DCB_SIGNATURE:
+        case BLORGFS_ROOT_DCB_SIGNATURE:
+        {
+            ExAcquireResourceExclusiveLite(node->Header.Resource, TRUE);
+            IoRemoveShareAccess(fileObject, &node->ShareAccess);
+            FsRtlCheckOplock(&node->Header.Oplock, Irp, NULL, NULL, NULL);
+            BlorgUpdateFastIoPossible(node);
             ExReleaseResourceLite(node->Header.Resource);
 
             return STATUS_SUCCESS;
@@ -52,28 +54,16 @@ static NTSTATUS CleanupVolume(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT
 
 NTSTATUS BlorgCleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS result = STATUS_INVALID_DEVICE_REQUEST;
 
     FsRtlEnterFileSystem();
-    switch (BlorgDeviceKind(DeviceObject))
+
+    if (BlorgDeviceVolume == BlorgDeviceKind(DeviceObject))
     {
-        case BlorgDeviceVolume:
-        {
-            result = CleanupVolume(Irp, irpSp, DeviceObject);
-            break;
-        }
-        case BlorgDeviceDisk:
-        {
-            break;
-        }
-        case BlorgDeviceFileSystem:
-        {
-            break;
-        }
+        result = CleanupVolume(Irp, irpSp, DeviceObject);
     }
+
     FsRtlExitFileSystem();
 
     return BlorgCompleteDispatched(Irp, result, IO_NO_INCREMENT);
