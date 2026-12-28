@@ -1542,6 +1542,9 @@ public static class BlorgMapped {
     static extern bool ReadFile(IntPtr file, IntPtr buffer, uint length, out uint read, IntPtr overlapped);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr ReOpenFile(IntPtr file, uint access, uint share, uint flags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetFilePointerEx(IntPtr file, long distance, IntPtr newPosition, uint method);
 
     [DllImport("kernel32.dll")]
@@ -1601,6 +1604,16 @@ public static class BlorgMapped {
             VirtualFree(buffer, UIntPtr.Zero, 0x8000);
             CloseHandle(file);
         }
+    }
+
+    public static int ReopenError(string path) {
+        IntPtr file = CreateFile(path, 0x80000000, 1, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (file == new IntPtr(-1)) { throw new IOException("CreateFile failed: " + Marshal.GetLastWin32Error()); }
+        IntPtr again = ReOpenFile(file, 0x80000000, 1, 0);
+        int error = (again == new IntPtr(-1)) ? Marshal.GetLastWin32Error() : 0;
+        if (error == 0) { CloseHandle(again); }
+        CloseHandle(file);
+        return error;
     }
 
     // FAT_STATISTICS's NonCachedReads and NonCachedDiskReads from
@@ -1666,6 +1679,9 @@ public static class BlorgMapped {
                 $served = $reads -gt 0 -and 2 * $fetched -le $reads
             }
             if (-not $served) { $failures += "no non-cached pass had half its reads served by the disk cache" }
+            $reopened = [BlorgMapped]::ReopenError($file)
+            "ReOpenFile: error $reopened" | Write-StepLog -Log $log
+            if ($reopened -ne 0) { $failures += "ReOpenFile failed with $reopened" }
             if ($failures) { return $failures -join '; ' }
             $true
         } | Out-Null

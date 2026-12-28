@@ -788,7 +788,8 @@ break parks (`transmit`);
 Win32 error it expects (a missing file is `FileNotFound`, a missing
 directory `DirectoryNotFound`, a delete or rename write protected, reading past
 the end returns 0 bytes); a range one handle locks cannot be read through
-another (`locks`); files and folders the host creates, removes, grows and
+another (`locks`); a file reopens by its handle (`mapped`);
+files and folders the host creates, removes, grows and
 replaces under the mounted volume show up on `B:` through the change feed and are reported to a `FileSystemWatcher`
 (`changes`, driven from the host by `change_corpus` in `tools/blorg`); the
 service is still RUNNING. A bugcheck or unexplained reboot anywhere

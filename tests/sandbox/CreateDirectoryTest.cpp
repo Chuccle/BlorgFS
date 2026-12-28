@@ -573,6 +573,31 @@ TEST_F(CreateDirectoryTest, RelativeOpenBuildsJoinedPathWithinItsAllocation)
     CloseOpener(&parentOpener);
 }
 
+TEST_F(CreateDirectoryTest, AnEmptyNameRelativeToAFileOpensThatFile)
+{
+    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
+    PCOMMON_CONTEXT file = MakePublishedNode(L"\\media\\clip.bin", FALSE);
+    ASSERT_NE(nullptr, file);
+
+    CreateOpener first;
+    PrepareOpener(&first, Path(L"\\media\\clip.bin"), FILE_READ_DATA, kShareAll, 0);
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &first.CreateIrp));
+
+    CreateOpener reopened;
+    PrepareOpener(&reopened, Path(L""), FILE_READ_DATA, kShareAll, 0);
+    reopened.FileObject.RelatedFileObject = &first.FileObject;
+    ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &reopened.CreateIrp));
+    EXPECT_EQ(file, reopened.FileObject.FsContext);
+
+    CreateOpener below;
+    PrepareOpener(&below, Path(L"x"), FILE_READ_DATA, kShareAll, 0);
+    below.FileObject.RelatedFileObject = &first.FileObject;
+    EXPECT_EQ(STATUS_INVALID_PARAMETER, ShimCallDriver(BlorgCreate, Volume, &below.CreateIrp));
+
+    CloseOpener(&reopened);
+    CloseOpener(&first);
+}
+
 TEST_F(CreateDirectoryTest, RootRelativeOpenDoesNotDoubleTheSeparator)
 {
     PCOMMON_CONTEXT leaf = MakePublishedNode(L"\\clip.bin", FALSE);
