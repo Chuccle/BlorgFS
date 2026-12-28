@@ -137,7 +137,8 @@ protected:
     static bool HasListing(const std::wstring& Dir)
     {
         UNICODE_STRING dir = Path(Dir);
-        PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&dir, TRUE, nullptr, nullptr, nullptr, nullptr);
+        BOOLEAN stale, owed;
+        PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&dir, &stale, &owed);
         BlorgReleaseDirectoryInfo(listing);
         return nullptr != listing;
     }

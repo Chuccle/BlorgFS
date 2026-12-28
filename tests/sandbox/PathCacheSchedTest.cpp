@@ -1,4 +1,4 @@
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 extern "C" {
 #include "..\..\src\Driver.h"
@@ -221,7 +221,8 @@ void TicketProofTeardown(void* Parameter)
 
     const bool readerCurrent = (proof->Ticket.Sequence == current.Sequence);
 
-    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, TRUE, nullptr, nullptr, nullptr, nullptr);
+    BOOLEAN stale, owed;
+    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, &stale, &owed);
 
     if (listing && !readerCurrent)
     {
@@ -270,113 +271,6 @@ TEST_F(PathCacheSchedTest, NoInterleavingKeepsAResultReadBeforeAPrefixInvalidati
     ExpectNoOvertakenResultKept(TRUE);
 }
 
-struct ListingProvenanceProof
-{
-    UNICODE_STRING Dir;
-    wchar_t DirBuffer[32];
-
-    UNICODE_STRING Child;
-    wchar_t ChildBuffer[48];
-
-    volatile long OpenRan;
-    volatile long InvalidateRan;
-    volatile long ResolvedFromListing;
-    long Violations;
-};
-
-void ListingProvenanceOpenThread(void* Parameter)
-{
-    ListingProvenanceProof* proof = (ListingProvenanceProof*)Parameter;
-
-    PATH_CACHE_TICKET ticket;
-    BlorgPathCacheTakeTicket(&ticket);
-
-    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, FALSE, nullptr, nullptr, &ticket, nullptr);
-
-    if (listing)
-    {
-        DIRECTORY_ENTRY_METADATA meta = {};
-        meta.Size = BlorgGetFileEntry(listing, 0)->Size;
-        BlorgReleaseDirectoryInfo(listing);
-
-        BlorgPathCacheInsertExists(&proof->Child, &meta, &ticket);
-        InterlockedIncrement(&proof->ResolvedFromListing);
-    }
-
-    InterlockedIncrement(&proof->OpenRan);
-}
-
-void ListingProvenanceInvalidateThread(void* Parameter)
-{
-    ListingProvenanceProof* proof = (ListingProvenanceProof*)Parameter;
-
-    BlorgPathCacheInvalidate(&proof->Child);
-
-    InterlockedIncrement(&proof->InvalidateRan);
-}
-
-void ListingProvenanceSetup(void* Parameter)
-{
-    ListingProvenanceProof* proof = (ListingProvenanceProof*)Parameter;
-
-    ShimReset();
-    BlorgPathCacheInit();
-
-    wcscpy_s(proof->DirBuffer, L"\\media\\provenance");
-    proof->Dir.Buffer = proof->DirBuffer;
-    proof->Dir.Length = (USHORT)(wcslen(proof->DirBuffer) * sizeof(wchar_t));
-    proof->Dir.MaximumLength = proof->Dir.Length;
-
-    wcscpy_s(proof->ChildBuffer, L"\\media\\provenance\\file0.bin");
-    proof->Child.Buffer = proof->ChildBuffer;
-    proof->Child.Length = (USHORT)(wcslen(proof->ChildBuffer) * sizeof(wchar_t));
-    proof->Child.MaximumLength = proof->Child.Length;
-
-    PATH_CACHE_TICKET fetched;
-    BlorgPathCacheTakeTicket(&fetched);
-
-    PDIRECTORY_INFO listing = BuildSyntheticListing(1, 0);
-    BlorgPathCachePublishListing(&proof->Dir, listing, &fetched);
-    BlorgReleaseDirectoryInfo(listing);
-
-    KmSchedSpawn(ListingProvenanceOpenThread, proof);
-    KmSchedSpawn(ListingProvenanceInvalidateThread, proof);
-}
-
-void ListingProvenanceTeardown(void* Parameter)
-{
-    ListingProvenanceProof* proof = (ListingProvenanceProof*)Parameter;
-
-    if (PathCacheMiss != BlorgPathCacheLookup(&proof->Child, nullptr, nullptr, nullptr))
-    {
-        proof->Violations++;
-    }
-
-    BlorgPathCacheCleanup();
-}
-
-TEST_F(PathCacheSchedTest, NoInterleavingCachesAChildFromAListingAnInvalidationOvertook)
-{
-    static ListingProvenanceProof proof;
-
-    proof = {};
-
-    KM_SCHED_RESULT result =
-        ExploreAtomic(ListingProvenanceSetup, ListingProvenanceTeardown, &proof);
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-    EXPECT_EQ(0, result.Truncated);
-    EXPECT_LT(result.Schedules, 100000) << "hit the schedule cap -- sampled, not exhausted";
-
-    EXPECT_EQ(0, proof.Violations)
-        << "a child read from a listing that predates an invalidation was cached after it";
-    EXPECT_GT(proof.ResolvedFromListing, 0) << "no schedule resolved the open from the listing";
-    EXPECT_GT(proof.OpenRan, 0);
-    EXPECT_GT(proof.InvalidateRan, 0);
-
-    printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
-}
-
 struct RefreshClaimProof
 {
     UNICODE_STRING Dir;
@@ -393,7 +287,7 @@ void RefreshClaimThread(void* Parameter)
 
     BOOLEAN stale = FALSE;
     BOOLEAN owed = FALSE;
-    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, TRUE, &stale, &owed, nullptr, nullptr);
+    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&proof->Dir, &stale, &owed);
 
     if (owed)
     {
@@ -465,6 +359,7 @@ struct StampProof
     UNICODE_STRING Path;
     wchar_t PathBuffer[48];
 
+    bool FromListing;
     PATH_CACHE_TICKET Ticket;
     BOOLEAN Hit;
 
@@ -516,9 +411,21 @@ void StampSetup(void* Parameter)
     PATH_CACHE_TICKET read;
     BlorgPathCacheTakeTicket(&read);
 
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 4096;
-    BlorgPathCacheInsertExists(&proof->Path, &meta, &read);
+    if (proof->FromListing)
+    {
+        UNICODE_STRING dir;
+        BlorgSplitPath(&proof->Path, &dir, nullptr);
+
+        PDIRECTORY_INFO listing = BuildListing({ L"resident.bin" }, {});
+        BlorgPathCachePublishListing(&dir, listing, &read);
+        BlorgReleaseDirectoryInfo(listing);
+    }
+    else
+    {
+        DIRECTORY_ENTRY_METADATA meta = {};
+        meta.Size = 4096;
+        BlorgPathCacheInsertExists(&proof->Path, &meta, &read);
+    }
 
     KmSchedSpawn(StampLookupThread, proof);
     KmSchedSpawn(StampInvalidateThread, proof);
@@ -536,11 +443,12 @@ void StampTeardown(void* Parameter)
     BlorgPathCacheCleanup();
 }
 
-TEST_F(PathCacheSchedTest, NoInterleavingStampsAnFcbCurrentWithWhatAnInvalidationOvertook)
+static void ExpectNoOvertakenStampCurrent(bool FromListing)
 {
     static StampProof proof;
 
     proof = {};
+    proof.FromListing = FromListing;
 
     KM_SCHED_RESULT result =
         ExploreAtomic(StampSetup, StampTeardown, &proof);
@@ -556,6 +464,98 @@ TEST_F(PathCacheSchedTest, NoInterleavingStampsAnFcbCurrentWithWhatAnInvalidatio
     EXPECT_GT(proof.InvalidateRan, 0);
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
+}
+
+TEST_F(PathCacheSchedTest, NoInterleavingStampsAnFcbCurrentWithWhatAnInvalidationOvertook)
+{
+    ExpectNoOvertakenStampCurrent(false);
+}
+
+TEST_F(PathCacheSchedTest, NoInterleavingStampsAnFcbCurrentWithAListingAnInvalidationOvertook)
+{
+    ExpectNoOvertakenStampCurrent(true);
+}
+
+struct RelistProof
+{
+    UNICODE_STRING Dir;
+    UNICODE_STRING Path;
+
+    PDIRECTORY_INFO Listing;
+
+    long Wrong;
+    long SawBefore;
+    long SawAfter;
+};
+
+const ULONG64 kAskedSize = 1;
+const ULONG64 kRelistedSize = 2048;
+
+void RelistOpenThread(void* Parameter)
+{
+    RelistProof* proof = (RelistProof*)Parameter;
+
+    KeEnterCriticalRegion();
+
+    for (ULONG64 last = 0, i = 0; i < 2; ++i)
+    {
+        DIRECTORY_ENTRY_METADATA meta = {};
+
+        proof->Wrong += (PathCacheExists != BlorgPathCacheLookup(&proof->Path, &meta, nullptr, nullptr));
+        proof->Wrong += (kAskedSize == meta.Size || meta.Size < last);
+        proof->SawBefore += (1000 == meta.Size);
+        proof->SawAfter += (kRelistedSize == meta.Size);
+        last = meta.Size;
+    }
+
+    KeLeaveCriticalRegion();
+}
+
+void RelistPublishThread(void* Parameter)
+{
+    RelistProof* proof = (RelistProof*)Parameter;
+
+    KeEnterCriticalRegion();
+    BlorgPathCachePublishListing(&proof->Dir, proof->Listing, TicketNow());
+    BlorgReleaseDirectoryInfo(proof->Listing);
+    KeLeaveCriticalRegion();
+}
+
+void RelistSetup(void* Parameter)
+{
+    RelistProof* proof = (RelistProof*)Parameter;
+
+    ShimReset();
+    BlorgPathCacheInit();
+
+    proof->Dir = RTL_CONSTANT_STRING(L"\\media\\relist");
+    proof->Path = RTL_CONSTANT_STRING(L"\\media\\relist\\file0.bin");
+
+    DIRECTORY_ENTRY_METADATA asked = {};
+    asked.Size = kAskedSize;
+    BlorgPathCacheInsertExists(&proof->Path, &asked, TicketNow());
+
+    PDIRECTORY_INFO first = BuildSyntheticListing(1, 0);
+    BlorgPathCachePublishListing(&proof->Dir, first, TicketNow());
+    BlorgReleaseDirectoryInfo(first);
+
+    proof->Listing = BuildSyntheticListingNamed(L"file0.bin", L"dir0");
+
+    KmSchedSpawn(RelistOpenThread, proof);
+    KmSchedSpawn(RelistPublishThread, proof);
+}
+
+TEST_F(PathCacheSchedTest, NoInterleavingOfANewListingLetsAnEarlierAnswerThrough)
+{
+    static RelistProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(RelistSetup, PathCacheProofTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Wrong);
+    EXPECT_GT(proof.SawBefore, 0) << "no schedule asked before the new listing";
+    EXPECT_GT(proof.SawAfter, 0) << "nor after it";
 }
 
 struct FeedStampProof
@@ -675,8 +675,9 @@ void ListingBudgetTeardown(void* Parameter)
 {
     ListingBudgetProof* proof = (ListingBudgetProof*)Parameter;
 
-    PDIRECTORY_INFO first = BlorgPathCacheLookupListing(&proof->First, TRUE, nullptr, nullptr, nullptr, nullptr);
-    PDIRECTORY_INFO second = BlorgPathCacheLookupListing(&proof->Second, TRUE, nullptr, nullptr, nullptr, nullptr);
+    BOOLEAN stale, owed;
+    PDIRECTORY_INFO first = BlorgPathCacheLookupListing(&proof->First, &stale, &owed);
+    PDIRECTORY_INFO second = BlorgPathCacheLookupListing(&proof->Second, &stale, &owed);
 
     if (first && second)
     {

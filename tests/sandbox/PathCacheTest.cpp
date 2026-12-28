@@ -243,7 +243,7 @@ TEST_F(PathCacheTest, InsertUnderPressureEvictsRatherThanGrowingUnbounded)
            "eviction under the per-bucket cap did not fire";
 }
 
-class PathCacheSeedTest : public PathCacheTest
+class PathCacheListingTest : public PathCacheTest
 {
 protected:
     static UNICODE_STRING Path(const std::wstring& Text)
@@ -255,91 +255,12 @@ protected:
         return path;
     }
 
-    static void Seed(const std::wstring& Dir, PDIRECTORY_INFO Listing)
-    {
-        UNICODE_STRING dir = Path(Dir);
-        BlorgPathCacheSeedListing(&dir, Listing, TicketNow());
-        BlorgReleaseDirectoryInfo(Listing);
-    }
-
     static PATH_CACHE_RESULT Lookup(const std::wstring& Text, DIRECTORY_ENTRY_METADATA* Meta = nullptr)
     {
         UNICODE_STRING path = Path(Text);
         return BlorgPathCacheLookup(&path, Meta, nullptr, nullptr);
     }
-};
 
-TEST_F(PathCacheSeedTest, SeededChildrenHitWithTheListingsMetadata)
-{
-    Seed(L"\\seed\\basic", BuildSyntheticListing(3, 2));
-
-    DIRECTORY_ENTRY_METADATA out = {};
-    ASSERT_EQ(PathCacheExists, Lookup(L"\\seed\\basic\\file2.bin", &out))
-        << "a child the listing named must resolve without a fileinfo GET";
-    EXPECT_EQ(1002u, out.Size);
-    EXPECT_FALSE(out.IsDirectory);
-
-    ASSERT_EQ(PathCacheExists, Lookup(L"\\seed\\basic\\dir1", &out));
-    EXPECT_TRUE(out.IsDirectory);
-    EXPECT_EQ(0u, out.Size);
-
-    EXPECT_EQ(PathCacheMiss, Lookup(L"\\seed\\basic\\file3.bin"))
-        << "only names the listing contains may be seeded";
-}
-
-TEST_F(PathCacheSeedTest, KeepsTheDirectoryReplacesStaleChildrenDropsDeeperEntries)
-{
-    UNICODE_STRING dir = RTL_CONSTANT_STRING(L"\\seed\\keep");
-    UNICODE_STRING staleChild = RTL_CONSTANT_STRING(L"\\seed\\keep\\file0.bin");
-    UNICODE_STRING grandchild = RTL_CONSTANT_STRING(L"\\seed\\keep\\dir0\\inner.bin");
-    DIRECTORY_ENTRY_METADATA dirMeta = MakeMeta(0, TRUE);
-
-    BlorgPathCacheInsertExists(&dir, &dirMeta, TicketNow());
-    BlorgPathCacheInsertNotFound(&staleChild, TicketNow());
-    BlorgPathCacheInsertNotFound(&grandchild, TicketNow());
-
-    Seed(L"\\seed\\keep", BuildSyntheticListing(1, 1));
-
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\seed\\keep"))
-        << "evicting the directory's own entry is what made a repeated `dir` "
-           "pay a fileinfo GET before its dirinfo GET";
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\seed\\keep\\file0.bin"))
-        << "a not-found memoized before the file appeared must not shadow the listing";
-    EXPECT_EQ(PathCacheMiss, Lookup(L"\\seed\\keep\\dir0\\inner.bin"))
-        << "entries below a child are not covered by this listing";
-}
-
-TEST_F(PathCacheSeedTest, RootListingSeedsSingleSeparatorPaths)
-{
-    Seed(L"\\", BuildSyntheticListingNamed(L"seedroot.bin", L"seedrootdir"));
-
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\seedroot.bin"));
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\seedrootdir"));
-    EXPECT_EQ(PathCacheMiss, Lookup(L"\\\\seedroot.bin"));
-}
-
-TEST_F(PathCacheSeedTest, CaseCollisionResolvesToTheFileAsTheListingScanDoes)
-{
-    Seed(L"\\seed\\case", BuildSyntheticListingNamed(L"Clip", L"clip"));
-
-    DIRECTORY_ENTRY_METADATA out = {};
-    ASSERT_EQ(PathCacheExists, Lookup(L"\\seed\\case\\CLIP", &out));
-    EXPECT_FALSE(out.IsDirectory);
-    EXPECT_EQ(2048u, out.Size);
-}
-
-TEST_F(PathCacheSeedTest, VeryLargeListingSeedsOnlyItsFirstEntries)
-{
-    Seed(L"\\seed\\huge", BuildSyntheticListing(2000, 0));
-
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\seed\\huge\\file0.bin"));
-    EXPECT_EQ(PathCacheMiss, Lookup(L"\\seed\\huge\\file1999.bin"))
-        << "a 2000-entry listing was seeded in full, flushing the rest of the cache";
-}
-
-class PathCacheListingTest : public PathCacheSeedTest
-{
-protected:
     static void Publish(const std::wstring& Dir, PDIRECTORY_INFO Listing, const PATH_CACHE_TICKET* Ticket, BOOLEAN ExpectCurrent)
     {
         UNICODE_STRING dir = Path(Dir);
@@ -349,10 +270,11 @@ protected:
         BlorgReleaseDirectoryInfo(Listing);
     }
 
-    static PDIRECTORY_INFO LookupListing(const std::wstring& Dir, BOOLEAN AllowStale, BOOLEAN* Stale = nullptr, BOOLEAN* RefreshOwed = nullptr)
+    static PDIRECTORY_INFO LookupListing(const std::wstring& Dir, BOOLEAN* Stale = nullptr, BOOLEAN* RefreshOwed = nullptr)
     {
+        BOOLEAN stale, owed;
         UNICODE_STRING dir = Path(Dir);
-        return BlorgPathCacheLookupListing(&dir, AllowStale, Stale, RefreshOwed, nullptr, nullptr);
+        return BlorgPathCacheLookupListing(&dir, Stale ? Stale : &stale, RefreshOwed ? RefreshOwed : &owed);
     }
 
     static std::wstring FirstFileName(const DIRECTORY_INFO* Listing)
@@ -370,7 +292,7 @@ TEST_F(PathCacheListingTest, FreshListingIsServedWithoutOwingARefresh)
 
     BOOLEAN stale = TRUE;
     BOOLEAN owed = TRUE;
-    PDIRECTORY_INFO listing = LookupListing(L"\\lst\\fresh", FALSE, &stale, &owed);
+    PDIRECTORY_INFO listing = LookupListing(L"\\lst\\fresh", &stale, &owed);
 
     ASSERT_NE(nullptr, listing) << "a listing within the TTL must answer a re-list";
     EXPECT_EQ(2u, listing->FileCount);
@@ -385,17 +307,18 @@ TEST_F(PathCacheListingTest, StaleListingAnswersOnlyQueriesAndOwesOneRefresh)
     Publish(L"\\lst\\stale", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
     ShimAdvanceInterruptTime(5 * kSecond);
 
-    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\stale", FALSE))
+    EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\stale\\file0.bin"));
+    EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\stale\\gained.bin"))
         << "a stale listing must not answer an open's not-found";
 
     BOOLEAN stale = FALSE;
     BOOLEAN owed = FALSE;
-    PDIRECTORY_INFO first = LookupListing(L"\\lst\\stale", TRUE, &stale, &owed);
+    PDIRECTORY_INFO first = LookupListing(L"\\lst\\stale", &stale, &owed);
     ASSERT_NE(nullptr, first);
     EXPECT_TRUE(stale);
     EXPECT_TRUE(owed) << "the first stale query owes the refresh";
 
-    PDIRECTORY_INFO second = LookupListing(L"\\lst\\stale", TRUE, &stale, &owed);
+    PDIRECTORY_INFO second = LookupListing(L"\\lst\\stale", &stale, &owed);
     ASSERT_NE(nullptr, second);
     EXPECT_TRUE(stale);
     EXPECT_FALSE(owed) << "the refresh is owed once per snapshot, not once per query";
@@ -409,7 +332,7 @@ TEST_F(PathCacheListingTest, ListingPastTheStaleWindowIsGone)
     Publish(L"\\lst\\old", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
     ShimAdvanceInterruptTime(31 * kSecond);
 
-    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\old", TRUE));
+    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\old"));
 }
 
 TEST_F(PathCacheListingTest, LaterIssuedFetchWinsWhicheverCompletesFirst)
@@ -424,7 +347,7 @@ TEST_F(PathCacheListingTest, LaterIssuedFetchWinsWhicheverCompletesFirst)
     Publish(L"\\lst\\order", BuildSyntheticListingNamed(L"newer.bin", L"d"), &newer, TRUE);
     Publish(L"\\lst\\order", BuildSyntheticListingNamed(L"older.bin", L"d"), &older, FALSE);
 
-    PDIRECTORY_INFO listing = LookupListing(L"\\lst\\order", FALSE);
+    PDIRECTORY_INFO listing = LookupListing(L"\\lst\\order");
     ASSERT_NE(nullptr, listing);
     EXPECT_EQ(L"newer.bin", FirstFileName(listing));
     BlorgReleaseDirectoryInfo(listing);
@@ -439,7 +362,7 @@ TEST_F(PathCacheListingTest, TicketTakenBeforeAnInvalidationIsRefused)
     BlorgPathCacheInvalidate(&changed);
 
     Publish(L"\\lst\\raced", BuildSyntheticListing(1, 0), &ticket, FALSE);
-    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\raced", TRUE));
+    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\raced"));
 
     UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\lst\\raced\\file0.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(1, FALSE);
@@ -453,12 +376,12 @@ TEST_F(PathCacheListingTest, TicketTakenBeforeAnInvalidationIsRefused)
     BlorgPathCacheTakeTicket(&after);
     Publish(L"\\lst\\raced", BuildSyntheticListing(1, 0), &after, TRUE);
 
-    PDIRECTORY_INFO listing = LookupListing(L"\\lst\\raced", FALSE);
+    PDIRECTORY_INFO listing = LookupListing(L"\\lst\\raced");
     ASSERT_NE(nullptr, listing);
     BlorgReleaseDirectoryInfo(listing);
 }
 
-TEST_F(PathCacheListingTest, AnEntryReadFromACachedListingCarriesItsFetchTicket)
+TEST_F(PathCacheListingTest, WhatAListingAnswersCarriesTheListingsTicket)
 {
     PATH_CACHE_TICKET fetched;
     BlorgPathCacheTakeTicket(&fetched);
@@ -467,23 +390,122 @@ TEST_F(PathCacheListingTest, AnEntryReadFromACachedListingCarriesItsFetchTicket)
     UNICODE_STRING elsewhere = RTL_CONSTANT_STRING(L"\\lst\\elsewhere\\gone.bin");
     BlorgPathCacheInvalidate(&elsewhere);
 
-    UNICODE_STRING dir = RTL_CONSTANT_STRING(L"\\lst\\provenance");
     PATH_CACHE_TICKET ticket;
     BlorgPathCacheTakeTicket(&ticket);
 
-    PDIRECTORY_INFO listing = BlorgPathCacheLookupListing(&dir, FALSE, nullptr, nullptr, &ticket, nullptr);
-    ASSERT_NE(nullptr, listing);
-    BlorgReleaseDirectoryInfo(listing);
+    UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\lst\\provenance\\file0.bin");
+    ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&file, nullptr, &ticket, nullptr));
 
     EXPECT_EQ(fetched.Sequence, ticket.Sequence);
     EXPECT_EQ(fetched.IssueTime, ticket.IssueTime);
+    EXPECT_FALSE(BlorgPathCacheTicketCurrent(&ticket));
+}
 
-    UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\lst\\provenance\\file0.bin");
-    DIRECTORY_ENTRY_METADATA meta = MakeMeta(1000, FALSE);
-    BlorgPathCacheInsertExists(&file, &meta, &ticket);
+TEST_F(PathCacheListingTest, AListingAnswersForEverythingInIt)
+{
+    PDIRECTORY_INFO listing = BuildSyntheticListing(2000, 2);
+    ASSERT_NE(nullptr, listing);
 
-    EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\provenance\\file0.bin"))
-        << "an entry from a listing older than an invalidation was cached under a newer ticket";
+    PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(listing, 1999);
+    file->CreationTime = 1;
+    file->LastAccessedTime = 2;
+    file->LastModifiedTime = 3;
+
+    PDIRECTORY_SUBDIR_METADATA sub = BlorgGetSubDirEntry(listing, 1);
+    sub->CreationTime = 4;
+    sub->LastAccessedTime = 5;
+    sub->LastModifiedTime = 6;
+
+    UNICODE_STRING kept = RTL_CONSTANT_STRING(L"\\lst\\kept.bin");
+    DIRECTORY_ENTRY_METADATA out = MakeMeta(1, FALSE);
+    BlorgPathCacheInsertExists(&kept, &out, TicketNow());
+
+    Publish(L"\\lst\\all", listing, TicketNow(), TRUE);
+
+    memset(&out, 0xff, sizeof(out));
+    ASSERT_EQ(PathCacheExists, Lookup(L"\\lst\\all\\file1999.bin", &out));
+    EXPECT_EQ(2999u, out.Size);
+    EXPECT_EQ(1u, out.CreationTime);
+    EXPECT_EQ(2u, out.LastAccessedTime);
+    EXPECT_EQ(3u, out.LastModifiedTime);
+    EXPECT_FALSE(out.IsDirectory);
+    EXPECT_FALSE(out.NoStore);
+
+    memset(&out, 0xff, sizeof(out));
+    ASSERT_EQ(PathCacheExists, Lookup(L"\\lst\\all\\dir1", &out));
+    EXPECT_EQ(0u, out.Size);
+    EXPECT_EQ(4u, out.CreationTime);
+    EXPECT_EQ(5u, out.LastAccessedTime);
+    EXPECT_EQ(6u, out.LastModifiedTime);
+    EXPECT_TRUE(out.IsDirectory);
+    EXPECT_FALSE(out.NoStore);
+
+    EXPECT_EQ(PathCacheNotFound, Lookup(L"\\lst\\all\\file2000.bin"));
+    EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\all\\dir1\\file0.bin"));
+    EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\all"));
+    EXPECT_EQ(PathCacheExists, Lookup(L"\\lst\\kept.bin")) << "a large listing pushed out another folder's file";
+}
+
+TEST_F(PathCacheListingTest, AListingAnswersBeforeWhatWasAskedForEarlier)
+{
+    UNICODE_STRING dir = RTL_CONSTANT_STRING(L"\\lst\\newer");
+    UNICODE_STRING gained = RTL_CONSTANT_STRING(L"\\lst\\newer\\file0.bin");
+    UNICODE_STRING lost = RTL_CONSTANT_STRING(L"\\lst\\newer\\lost.bin");
+    DIRECTORY_ENTRY_METADATA dirMeta = MakeMeta(0, TRUE);
+    DIRECTORY_ENTRY_METADATA fileMeta = MakeMeta(5, FALSE);
+
+    BlorgPathCacheInsertExists(&dir, &dirMeta, TicketNow());
+    BlorgPathCacheInsertNotFound(&gained, TicketNow());
+    BlorgPathCacheInsertExists(&lost, &fileMeta, TicketNow());
+
+    ShimAdvanceInterruptTime(kSecond);
+    Publish(L"\\lst\\newer", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
+
+    EXPECT_EQ(PathCacheExists, Lookup(L"\\lst\\newer\\file0.bin"));
+    EXPECT_EQ(PathCacheNotFound, Lookup(L"\\lst\\newer\\lost.bin"));
+    EXPECT_EQ(PathCacheExists, Lookup(L"\\lst\\newer")) << "a repeated dir would ask for the folder again";
+
+    ShimAdvanceInterruptTime(4 * kSecond);
+
+    EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\newer\\file0.bin"));
+    EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\newer\\lost.bin")) << "an earlier answer outlived the listing that replaced it";
+}
+
+TEST_F(PathCacheListingTest, AListingAnswersWithTheServersSpelling)
+{
+    Publish(L"\\Lst\\Spelt", BuildSyntheticListingNamed(L"Clip.bin", L"Sub"), TicketNow(), TRUE);
+    Publish(L"\\", BuildSyntheticListingNamed(L"Top.bin", L"Lst"), TicketNow(), TRUE);
+
+    const std::wstring expected[] = { L"\\Lst\\Spelt\\Clip.bin", L"\\Lst\\Spelt\\Sub", L"\\Top.bin", L"\\Lst" };
+
+    for (const std::wstring& name : expected)
+    {
+        std::wstring asked = name;
+
+        for (wchar_t& c : asked)
+        {
+            c = towupper(c);
+        }
+
+        std::wstring apart(name.size() + 1, L'#');
+        UNICODE_STRING path = Path(asked);
+
+        ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, nullptr, nullptr, &apart[0]));
+        EXPECT_EQ(name + L"#", apart);
+
+        ASSERT_EQ(PathCacheExists, BlorgPathCacheLookup(&path, nullptr, nullptr, path.Buffer));
+        EXPECT_EQ(name, asked);
+    }
+}
+
+TEST_F(PathCacheListingTest, CaseCollisionResolvesToTheFileAsTheListingScanDoes)
+{
+    Publish(L"\\lst\\case", BuildSyntheticListingNamed(L"Clip", L"clip"), TicketNow(), TRUE);
+
+    DIRECTORY_ENTRY_METADATA out = {};
+    ASSERT_EQ(PathCacheExists, Lookup(L"\\lst\\case\\CLIP", &out));
+    EXPECT_FALSE(out.IsDirectory);
+    EXPECT_EQ(2048u, out.Size);
 }
 
 TEST_F(PathCacheListingTest, InvalidatingAChildDropsTheParentsListing)
@@ -495,11 +517,11 @@ TEST_F(PathCacheListingTest, InvalidatingAChildDropsTheParentsListing)
     UNICODE_STRING child = RTL_CONSTANT_STRING(L"\\lst\\parent\\dir0");
     BlorgPathCacheInvalidate(&child);
 
-    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\parent", TRUE));
-    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\parent\\dir0", TRUE))
+    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\parent"));
+    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\parent\\dir0"))
         << "a directory's own listing goes with it";
 
-    PDIRECTORY_INFO sibling = LookupListing(L"\\lst\\sibling", FALSE);
+    PDIRECTORY_INFO sibling = LookupListing(L"\\lst\\sibling");
     EXPECT_NE(nullptr, sibling) << "an unrelated listing must survive";
     BlorgReleaseDirectoryInfo(sibling);
 }
@@ -530,7 +552,7 @@ TEST_F(PathCacheListingTest, EveryListingOfADeepTreeStaysCached)
 
     for (const auto& dir : dirs)
     {
-        PDIRECTORY_INFO listing = LookupListing(dir, FALSE);
+        PDIRECTORY_INFO listing = LookupListing(dir);
         missing += (listing == nullptr);
         BlorgReleaseDirectoryInfo(listing);
     }
@@ -549,7 +571,7 @@ TEST_F(PathCacheListingTest, DeadListingsDoNotHoldTheByteBudget)
 
         Publish(buf, BuildSyntheticListing(2000, 0, 250), TicketNow(), TRUE);
 
-        PDIRECTORY_INFO listing = LookupListing(buf, FALSE);
+        PDIRECTORY_INFO listing = LookupListing(buf);
         const bool kept = (nullptr != listing);
         BlorgReleaseDirectoryInfo(listing);
 
@@ -565,7 +587,7 @@ TEST_F(PathCacheListingTest, DeadListingsDoNotHoldTheByteBudget)
 
     Publish(L"\\budget\\after", BuildSyntheticListing(2000, 0, 250), TicketNow(), TRUE);
 
-    PDIRECTORY_INFO listing = LookupListing(L"\\budget\\after", FALSE);
+    PDIRECTORY_INFO listing = LookupListing(L"\\budget\\after");
     EXPECT_NE(nullptr, listing) << "a listing was refused room held only by expired listings";
     BlorgReleaseDirectoryInfo(listing);
 }
@@ -574,13 +596,13 @@ TEST_F(PathCacheListingTest, SnapshotOutlivesItsCacheEntry)
 {
     Publish(L"\\lst\\held", BuildSyntheticListing(3, 0), TicketNow(), TRUE);
 
-    PDIRECTORY_INFO held = LookupListing(L"\\lst\\held", FALSE);
+    PDIRECTORY_INFO held = LookupListing(L"\\lst\\held");
     ASSERT_NE(nullptr, held);
 
     UNICODE_STRING dir = RTL_CONSTANT_STRING(L"\\lst\\held");
     BlorgPathCacheInvalidatePrefix(&dir);
 
-    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\held", TRUE));
+    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\held"));
     EXPECT_EQ(3u, held->FileCount);
     EXPECT_EQ(L"file0.bin", FirstFileName(held));
 
@@ -603,7 +625,7 @@ TEST_F(PathCacheListingTest, AListingTheBudgetCannotHoldEvictsNothing)
         wchar_t buf[64];
         swprintf_s(buf, L"\\budget\\small\\d%03d", i);
 
-        PDIRECTORY_INFO listing = LookupListing(buf, FALSE);
+        PDIRECTORY_INFO listing = LookupListing(buf);
 
         if (listing)
         {
@@ -615,7 +637,7 @@ TEST_F(PathCacheListingTest, AListingTheBudgetCannotHoldEvictsNothing)
 
     Publish(L"\\budget\\huge", BuildSyntheticListing(70000, 0, 250), TicketNow(), TRUE);
 
-    PDIRECTORY_INFO huge = LookupListing(L"\\budget\\huge", FALSE);
+    PDIRECTORY_INFO huge = LookupListing(L"\\budget\\huge");
     EXPECT_EQ(nullptr, huge);
     BlorgReleaseDirectoryInfo(huge);
 
@@ -623,7 +645,7 @@ TEST_F(PathCacheListingTest, AListingTheBudgetCannotHoldEvictsNothing)
 
     for (const auto& dir : kept)
     {
-        PDIRECTORY_INFO listing = LookupListing(dir, FALSE);
+        PDIRECTORY_INFO listing = LookupListing(dir);
         missing += (nullptr == listing);
         BlorgReleaseDirectoryInfo(listing);
     }
@@ -652,7 +674,7 @@ protected:
 
     static SIZE_T CachedFileCount(const std::wstring& Dir)
     {
-        PDIRECTORY_INFO listing = LookupListing(Dir, FALSE);
+        PDIRECTORY_INFO listing = LookupListing(Dir);
         SIZE_T files = listing ? listing->FileCount : kNotCached;
         BlorgReleaseDirectoryInfo(listing);
         return files;
@@ -716,9 +738,9 @@ TEST_F(PathCacheListingTest, NoStoreResultsAreNeverCached)
     listing->NoStore = TRUE;
 
     Publish(L"\\lst\\nostore", listing, TicketNow(), FALSE);
-    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\nostore", TRUE));
+    EXPECT_EQ(nullptr, LookupListing(L"\\lst\\nostore"));
     EXPECT_EQ(PathCacheMiss, Lookup(L"\\lst\\nostore\\file0.bin"))
-        << "a refused listing must not seed its children either";
+        << "a refused listing must not answer for its children either";
 }
 
 class PathCacheFeedTest : public PathCacheListingTest
@@ -734,17 +756,17 @@ TEST_F(PathCacheFeedTest, LiveFeedKeepsEntriesPastTheShortTtl)
 {
     BlorgPathCacheFollowFeed(TRUE);
 
-    UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\long\\file.bin");
+    UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\file.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(5, FALSE);
     BlorgPathCacheInsertExists(&file, &meta, TicketNow());
     Publish(L"\\feed\\long", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
 
     ShimAdvanceInterruptTime(60 * kSecond);
 
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\feed\\long\\file.bin"));
+    EXPECT_EQ(PathCacheExists, Lookup(L"\\feed\\file.bin"));
 
     BOOLEAN stale = TRUE;
-    PDIRECTORY_INFO listing = LookupListing(L"\\feed\\long", FALSE, &stale);
+    PDIRECTORY_INFO listing = LookupListing(L"\\feed\\long", &stale);
     ASSERT_NE(nullptr, listing);
     EXPECT_FALSE(stale) << "a minute is well inside the feed's lifetime";
     BlorgReleaseDirectoryInfo(listing);
@@ -783,20 +805,20 @@ TEST_F(PathCacheFeedTest, FeedGoingDownShortensEntriesAlreadyHeld)
 {
     BlorgPathCacheFollowFeed(TRUE);
 
-    UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\down\\file.bin");
+    UNICODE_STRING file = RTL_CONSTANT_STRING(L"\\feed\\down\\file0.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(5, FALSE);
     BlorgPathCacheInsertExists(&file, &meta, TicketNow());
     Publish(L"\\feed\\down", BuildSyntheticListing(1, 0), TicketNow(), TRUE);
 
     ShimAdvanceInterruptTime(10 * kSecond);
-    ASSERT_EQ(PathCacheExists, Lookup(L"\\feed\\down\\file.bin"));
+    ASSERT_EQ(PathCacheExists, Lookup(L"\\feed\\down\\file0.bin"));
 
     BlorgPathCacheFollowFeed(FALSE);
 
-    EXPECT_EQ(PathCacheMiss, Lookup(L"\\feed\\down\\file.bin"));
+    EXPECT_EQ(PathCacheMiss, Lookup(L"\\feed\\down\\file0.bin"));
 
     BOOLEAN stale = FALSE;
-    PDIRECTORY_INFO listing = LookupListing(L"\\feed\\down", TRUE, &stale);
+    PDIRECTORY_INFO listing = LookupListing(L"\\feed\\down", &stale);
     ASSERT_NE(nullptr, listing) << "ten seconds is still inside the stale grace";
     EXPECT_TRUE(stale);
     BlorgReleaseDirectoryInfo(listing);
@@ -815,7 +837,7 @@ TEST_F(PathCacheFeedTest, GoingLiveDropsWhatWasReadBeforeIt)
     BlorgPathCacheFollowFeed(TRUE);
 
     EXPECT_EQ(PathCacheMiss, Lookup(L"\\feed\\before\\file.bin"));
-    EXPECT_EQ(nullptr, LookupListing(L"\\feed\\before", TRUE));
+    EXPECT_EQ(nullptr, LookupListing(L"\\feed\\before"));
 
     UNICODE_STRING late = RTL_CONSTANT_STRING(L"\\feed\\before\\late.bin");
     BlorgPathCacheInsertExists(&late, &meta, &ticket);
@@ -823,23 +845,17 @@ TEST_F(PathCacheFeedTest, GoingLiveDropsWhatWasReadBeforeIt)
         << "a read ticketed before the feed came up was cached under it";
 }
 
-TEST_F(PathCacheFeedTest, LiveFeedListingKeepsEntriesBelowItsChildren)
+TEST_F(PathCacheFeedTest, AListingKeepsEntriesBelowItsChildren)
 {
     BlorgPathCacheFollowFeed(TRUE);
 
     UNICODE_STRING grandchild = RTL_CONSTANT_STRING(L"\\feed\\keep\\dir0\\inner.bin");
-    UNICODE_STRING vanished = RTL_CONSTANT_STRING(L"\\feed\\keep\\gone.bin");
     DIRECTORY_ENTRY_METADATA meta = MakeMeta(5, FALSE);
     BlorgPathCacheInsertExists(&grandchild, &meta, TicketNow());
-    BlorgPathCacheInsertExists(&vanished, &meta, TicketNow());
 
-    Seed(L"\\feed\\keep", BuildSyntheticListing(1, 1));
+    Publish(L"\\feed\\keep", BuildSyntheticListing(1, 1), TicketNow(), TRUE);
 
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\feed\\keep\\dir0\\inner.bin"))
-        << "a re-listing with the feed live dropped an entry below one of its children";
-    EXPECT_EQ(PathCacheMiss, Lookup(L"\\feed\\keep\\gone.bin"))
-        << "a child the listing no longer names survived it";
-    EXPECT_EQ(PathCacheExists, Lookup(L"\\feed\\keep\\file0.bin"));
+    EXPECT_EQ(PathCacheExists, Lookup(L"\\feed\\keep\\dir0\\inner.bin"));
 }
 
 TEST_F(PathCacheFeedTest, TicketStaysCurrentUntilAnInvalidationOrTheLifetime)

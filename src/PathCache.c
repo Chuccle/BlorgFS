@@ -11,8 +11,6 @@
 // A bound: the server's watcher can miss a change.
 #define PATH_CACHE_FEED_TTL_100NS  (5LL * 60LL * 10LL * 1000LL * 1000LL)
 
-#define PATH_CACHE_SEED_MAX        ((PATH_CACHE_BUCKETS * PATH_CACHE_MAX_PER_BUCKET) / 4u)
-
 #define LISTING_CACHE_BUCKET_BITS  8u
 #define LISTING_CACHE_BUCKETS      (1u << LISTING_CACHE_BUCKET_BITS)
 #define LISTING_CACHE_MAX_PER_BUCKET 8u
@@ -246,6 +244,108 @@ BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket)
            (PathCacheAge(issueTime, KeQueryInterruptTime()) < lifetime);
 }
 
+static PLISTING_CACHE_ENTRY ListingCacheFind(PATH_CACHE_BUCKET* Bucket, const UNICODE_STRING* Dir)
+{
+    for (PLIST_ENTRY e = Bucket->List.Flink; e != &Bucket->List; e = e->Flink)
+    {
+        PLISTING_CACHE_ENTRY entry = CONTAINING_RECORD(e, LISTING_CACHE_ENTRY, Link);
+
+        if (RtlEqualUnicodeString(&entry->Path, Dir, TRUE))
+        {
+            return entry;
+        }
+    }
+
+    return NULL;
+}
+
+static VOID ListingCacheGetMetadata(PDIRECTORY_INFO Listing, SIZE_T Entry, PDIRECTORY_ENTRY_METADATA Meta)
+{
+    if (Entry < Listing->FileCount)
+    {
+        const DIRECTORY_FILE_METADATA* file = BlorgGetFileEntry(Listing, Entry);
+
+        *Meta = (DIRECTORY_ENTRY_METADATA)
+        {
+            .Size = file->Size,
+            .CreationTime = file->CreationTime,
+            .LastAccessedTime = file->LastAccessedTime,
+            .LastModifiedTime = file->LastModifiedTime
+        };
+        return;
+    }
+
+    const DIRECTORY_SUBDIR_METADATA* sub = BlorgGetSubDirEntry(Listing, Entry - Listing->FileCount);
+
+    *Meta = (DIRECTORY_ENTRY_METADATA)
+    {
+        .CreationTime = sub->CreationTime,
+        .LastAccessedTime = sub->LastAccessedTime,
+        .LastModifiedTime = sub->LastModifiedTime,
+        .IsDirectory = TRUE
+    };
+}
+
+static PATH_CACHE_RESULT ListingCacheLookupChild(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket, _Out_writes_bytes_opt_(Path->Length) PWCH Spelling)
+{
+    UNICODE_STRING dir, leaf;
+
+    if (!BlorgSplitPath(Path, &dir, &leaf))
+    {
+        return PathCacheMiss;
+    }
+
+    PATH_CACHE_BUCKET* bucket = ListingCacheBucket(&dir);
+    const ULONG64 now = KeQueryInterruptTime();
+    const ULONG64 lifetime = PathCacheLifetime();
+    PATH_CACHE_RESULT result = PathCacheMiss;
+
+    NT_ASSERT(KeAreApcsDisabled());
+    ExAcquirePushLockShared(&bucket->Lock);
+
+    const LISTING_CACHE_ENTRY* entry = ListingCacheFind(bucket, &dir);
+
+    if (entry && (PathCacheAge(entry->IssueTime, now) < lifetime))
+    {
+        SIZE_T child;
+
+        if (BlorgFindDirectoryEntry(entry->Listing, &leaf, &child))
+        {
+            result = PathCacheExists;
+
+            if (Meta)
+            {
+                ListingCacheGetMetadata(entry->Listing, child, Meta);
+            }
+            if (Ticket)
+            {
+                Ticket->IssueTime = entry->IssueTime;
+                Ticket->Sequence = entry->Sequence;
+            }
+            if (Spelling)
+            {
+                UNICODE_STRING name;
+                BlorgGetDirectoryEntryName(entry->Listing, child, &name);
+
+                PWCH spelledLeaf = Spelling + ((Path->Length - name.Length) / sizeof(WCHAR));
+
+                RtlCopyMemory(Spelling, entry->Path.Buffer, entry->Path.Length);
+                spelledLeaf[-1] = L'\\';
+                RtlCopyMemory(spelledLeaf, name.Buffer, name.Length);
+            }
+        }
+        else
+        {
+            result = PathCacheNotFound;
+        }
+    }
+
+    ExReleasePushLockShared(&bucket->Lock);
+
+    return result;
+}
+
+// The listing first: what the path cache holds can be older.
 PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_ENTRY_METADATA Meta, _Inout_opt_ PPATH_CACHE_TICKET Ticket, _Out_writes_bytes_opt_(Path->Length) PWCH Spelling)
 {
     if (!PathCache.Ready || !Path || 0 == Path->Length || !Path->Buffer)
@@ -253,10 +353,16 @@ PATH_CACHE_RESULT BlorgPathCacheLookup(const UNICODE_STRING* Path, PDIRECTORY_EN
         return PathCacheMiss;
     }
 
+    PATH_CACHE_RESULT result = ListingCacheLookupChild(Path, Meta, Ticket, Spelling);
+
+    if (PathCacheMiss != result)
+    {
+        return result;
+    }
+
     PATH_CACHE_BUCKET* bucket = PathCacheBucket(Path);
     ULONG64 now = KeQueryInterruptTime();
     ULONG64 lifetime = PathCacheLifetime();
-    PATH_CACHE_RESULT result = PathCacheMiss;
 
     NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockShared(&bucket->Lock);
@@ -401,15 +507,11 @@ static VOID ListingCacheDrop(const UNICODE_STRING* Dir)
     NT_ASSERT(KeAreApcsDisabled());
     ExAcquirePushLockExclusive(&bucket->Lock);
 
-    for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
-    {
-        PLISTING_CACHE_ENTRY entry = CONTAINING_RECORD(e, LISTING_CACHE_ENTRY, Link);
+    PLISTING_CACHE_ENTRY entry = ListingCacheFind(bucket, Dir);
 
-        if (RtlEqualUnicodeString(&entry->Path, Dir, TRUE))
-        {
-            ListingCacheRemoveEntry(bucket, entry);
-            break;
-        }
+    if (entry)
+    {
+        ListingCacheRemoveEntry(bucket, entry);
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
@@ -476,24 +578,7 @@ static BOOLEAN PathCacheIsUnder(const UNICODE_STRING* Dir, const UNICODE_STRING*
            (L'\\' == Path->Buffer[Dir->Length / sizeof(WCHAR)]);
 }
 
-static BOOLEAN PathCacheIsBelowChild(const UNICODE_STRING* Dir, const UNICODE_STRING* Path)
-{
-    const USHORT dirChars = Dir->Length / sizeof(WCHAR);
-    const USHORT pathChars = Path->Length / sizeof(WCHAR);
-    const BOOLEAN dirEndsWithSeparator = (0 < dirChars) && (L'\\' == Dir->Buffer[dirChars - 1]);
-
-    for (USHORT i = dirEndsWithSeparator ? dirChars : dirChars + 1; i < pathChars; i++)
-    {
-        if (L'\\' == Path->Buffer[i])
-        {
-            return TRUE;
-        }
-    }
-
-    return FALSE;
-}
-
-static VOID PathCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir, BOOLEAN KeepDir, BOOLEAN ChildrenOnly)
+static VOID PathCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir)
 {
     for (ULONG i = 0; i < PATH_CACHE_BUCKETS; i++)
     {
@@ -509,10 +594,7 @@ static VOID PathCacheDropUnder(_In_opt_ const UNICODE_STRING* Dir, BOOLEAN KeepD
             PPATH_CACHE_ENTRY entry = CONTAINING_RECORD(e, PATH_CACHE_ENTRY, Link);
             PLIST_ENTRY next = e->Flink;
 
-            if (!Dir ||
-                (PathCacheIsUnder(Dir, &entry->Path) &&
-                 !(KeepDir && entry->Path.Length == Dir->Length) &&
-                 !(ChildrenOnly && PathCacheIsBelowChild(Dir, &entry->Path))))
+            if (!Dir || PathCacheIsUnder(Dir, &entry->Path))
             {
                 PathCacheRemoveEntry(bucket, entry);
             }
@@ -560,91 +642,17 @@ VOID BlorgPathCacheInvalidatePrefix(const UNICODE_STRING* Dir)
     }
 
     PathCacheAdvanceSequence();
-    PathCacheDropUnder(Dir, FALSE, FALSE);
+    PathCacheDropUnder(Dir);
     ListingCacheDropUnder(Dir);
     ListingCacheDropParent(Dir);
 }
 
-static VOID PathCacheSeedEntry(PUNICODE_STRING Scratch, const WCHAR* Name, SIZE_T NameLength, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket)
+PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, _Out_ PBOOLEAN Stale, _Out_ PBOOLEAN RefreshOwed)
 {
-    const USHORT dirLength = Scratch->Length;
-
-    if (BlorgAppendPathComponent(Scratch, Name, NameLength))
-    {
-        PathCacheInsert(Scratch, PathCacheExists, Meta, Ticket);
-        Scratch->Length = dirLength;
-    }
-}
-
-// Inserted last to first, so names equal but for case resolve as a listing
-// lookup would.
-VOID BlorgPathCacheSeedListing(const UNICODE_STRING* Dir, PDIRECTORY_INFO Listing, const PATH_CACHE_TICKET* Ticket)
-{
-    if (!PathCache.Ready || !Dir || 0 == Dir->Length || !Dir->Buffer)
-    {
-        return;
-    }
-
-    PathCacheDropUnder(Dir, TRUE, 0 != ReadAcquire(&global.ChangeFeedLive));
-
-    if (Dir->Length > PATH_CACHE_MAX_PATH_BYTES)
-    {
-        return;
-    }
-
-    UNICODE_STRING scratch;
-    scratch.Buffer = C_CAST(PWCH, ExAllocatePoolUninitialized(PagedPool, PATH_CACHE_MAX_PATH_BYTES, PATH_CACHE_TAG));
-
-    if (!scratch.Buffer)
-    {
-        return;
-    }
-
-    scratch.MaximumLength = PATH_CACHE_MAX_PATH_BYTES;
-    RtlCopyMemory(scratch.Buffer, Dir->Buffer, Dir->Length);
-
-    scratch.Length = Dir->Length;
-
-    const SIZE_T files = (Listing->FileCount < PATH_CACHE_SEED_MAX) ? Listing->FileCount : PATH_CACHE_SEED_MAX;
-    const SIZE_T subDirs = (Listing->SubDirCount < PATH_CACHE_SEED_MAX - files) ? Listing->SubDirCount : PATH_CACHE_SEED_MAX - files;
-
-    DIRECTORY_ENTRY_METADATA meta;
-    RtlZeroMemory(&meta, sizeof(meta));
-    meta.IsDirectory = TRUE;
-
-    for (SIZE_T i = subDirs; i > 0; i--)
-    {
-        PDIRECTORY_SUBDIR_METADATA sub = BlorgGetSubDirEntry(Listing, i - 1);
-
-        meta.CreationTime = sub->CreationTime;
-        meta.LastAccessedTime = sub->LastAccessedTime;
-        meta.LastModifiedTime = sub->LastModifiedTime;
-
-        PathCacheSeedEntry(&scratch, sub->Name, sub->NameLength, &meta, Ticket);
-    }
-
-    meta.IsDirectory = FALSE;
-
-    for (SIZE_T i = files; i > 0; i--)
-    {
-        PDIRECTORY_FILE_METADATA file = BlorgGetFileEntry(Listing, i - 1);
-
-        meta.Size = file->Size;
-        meta.CreationTime = file->CreationTime;
-        meta.LastAccessedTime = file->LastAccessedTime;
-        meta.LastModifiedTime = file->LastModifiedTime;
-
-        PathCacheSeedEntry(&scratch, file->Name, file->NameLength, &meta, Ticket);
-    }
-
-    ExFreePool(scratch.Buffer);
-}
-
-PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN AllowStale, _Out_opt_ PBOOLEAN Stale, _Out_opt_ PBOOLEAN RefreshOwed, _Inout_opt_ PPATH_CACHE_TICKET Ticket, _Out_writes_bytes_opt_(Dir->Length) PWCH Spelling)
-{
-    BOOLEAN stale = FALSE;
-    BOOLEAN owed = FALSE;
     PDIRECTORY_INFO listing = NULL;
+
+    *Stale = FALSE;
+    *RefreshOwed = FALSE;
 
     if (PathCache.Ready && Dir && 0 < Dir->Length && Dir->Buffer)
     {
@@ -655,53 +663,18 @@ PDIRECTORY_INFO BlorgPathCacheLookupListing(const UNICODE_STRING* Dir, BOOLEAN A
         NT_ASSERT(KeAreApcsDisabled());
         ExAcquirePushLockShared(&bucket->Lock);
 
-        for (PLIST_ENTRY e = bucket->List.Flink; e != &bucket->List; e = e->Flink)
+        PLISTING_CACHE_ENTRY entry = ListingCacheFind(bucket, Dir);
+
+        if (entry && ListingCacheEntryLive(entry, now, lifetime))
         {
-            PLISTING_CACHE_ENTRY entry = CONTAINING_RECORD(e, LISTING_CACHE_ENTRY, Link);
+            listing = entry->Listing;
+            BlorgReferenceDirectoryInfo(listing);
 
-            if (!RtlEqualUnicodeString(&entry->Path, Dir, TRUE))
-            {
-                continue;
-            }
-
-            if (ListingCacheEntryLive(entry, now, lifetime))
-            {
-                stale = (PathCacheAge(entry->IssueTime, now) >= lifetime);
-
-                if (!stale || AllowStale)
-                {
-                    listing = entry->Listing;
-                    BlorgReferenceDirectoryInfo(listing);
-
-                    if (Ticket)
-                    {
-                        Ticket->IssueTime = entry->IssueTime;
-                        Ticket->Sequence = entry->Sequence;
-                    }
-
-                    if (Spelling)
-                    {
-                        RtlCopyMemory(Spelling, entry->Path.Buffer, entry->Path.Length);
-                    }
-
-                    owed = stale && (0 == InterlockedCompareExchange(&entry->RefreshClaimed, 1, 0));
-                }
-            }
-
-            break;
+            *Stale = (PathCacheAge(entry->IssueTime, now) >= lifetime);
+            *RefreshOwed = *Stale && (0 == InterlockedCompareExchange(&entry->RefreshClaimed, 1, 0));
         }
 
         ExReleasePushLockShared(&bucket->Lock);
-    }
-
-    if (Stale)
-    {
-        *Stale = stale && (NULL != listing);
-    }
-
-    if (RefreshOwed)
-    {
-        *RefreshOwed = owed;
     }
 
     return listing;
@@ -919,7 +892,7 @@ VOID BlorgPathCacheInvalidateAll(VOID)
     }
 
     PathCacheAdvanceSequence();
-    PathCacheDropUnder(NULL, FALSE, FALSE);
+    PathCacheDropUnder(NULL);
     ListingCacheDropUnder(NULL);
 }
 

@@ -202,10 +202,7 @@ static VOID DirCtrlPublish(const UNICODE_STRING* Dir, PDIRECTORY_INFO DirInfo, c
     SIZE_T count = 0;
     PDIRECTORY_DESCENDANT descendants = BlorgTakeDescendants(DirInfo, &count);
 
-    if (BlorgPathCachePublishListing(Dir, DirInfo, Ticket))
-    {
-        BlorgPathCacheSeedListing(Dir, DirInfo, Ticket);
-    }
+    BlorgPathCachePublishListing(Dir, DirInfo, Ticket);
 
     if (descendants)
     {
@@ -516,7 +513,7 @@ static NTSTATUS DirCtrlQuery(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     if (!ReadPointerAcquire(C_CAST(PVOID volatile*, &ccb->Entries)))
     {
         BOOLEAN stale = FALSE;
-        PDIRECTORY_INFO snapshot = BlorgPathCacheLookupListing(&dcb->FullPath, TRUE, &stale, &refreshOwed, NULL, NULL);
+        PDIRECTORY_INFO snapshot = BlorgPathCacheLookupListing(&dcb->FullPath, &stale, &refreshOwed);
 
         if (!snapshot)
         {
