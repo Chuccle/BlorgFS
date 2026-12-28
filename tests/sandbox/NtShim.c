@@ -1352,6 +1352,18 @@ VOID ShimAdvancePerformanceCounter(LONG64 Ticks)
     InterlockedExchangeAdd64(&PerformanceTicks, Ticks);
 }
 
+static volatile LONG64 InterruptTimeOffset = 0;
+
+ULONG64 KeQueryInterruptTime(VOID)
+{
+    return (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart + (ULONG64)InterruptTimeOffset + (ULONG64)KmTime();
+}
+
+VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns)
+{
+    InterlockedExchangeAdd64(&InterruptTimeOffset, (LONG64)Ticks100ns);
+}
+
 PETHREAD PsGetCurrentThread(VOID)
 {
     return (PETHREAD)(ULONG_PTR)KmSchedThreadId();

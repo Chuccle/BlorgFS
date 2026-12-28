@@ -5,6 +5,11 @@
 
 #define SOCKET_TAG 'kSPB'
 
+#define SOCKET_TICKS(Milliseconds) C_CAST(ULONG64, (Milliseconds) * 10000ull)
+
+// Leaves time to issue the IRP before the timer can cancel it.
+#define SOCKET_MIN_RECEIVE_MS 1000
+
 static WSK_REGISTRATION SocketWskRegistration;
 static WSK_PROVIDER_NPI SocketWskProviderNpi;
 
@@ -200,10 +205,10 @@ static VOID SocketReleaseExpiredContext(PKSOCKET_ASYNC_CONTEXT AsyncContext)
 }
 
 // Armed before the operation is issued, so its completion cannot miss it.
-static VOID SocketArmTimeout(PKSOCKET_ASYNC_CONTEXT AsyncContext, ULONG TimeoutMs)
+static VOID SocketArmTimeout(PKSOCKET_ASYNC_CONTEXT AsyncContext, ULONG64 Timeout)
 {
     LARGE_INTEGER dueTime;
-    dueTime.QuadPart = -C_CAST(LONGLONG, TimeoutMs) * 10 * 1000;
+    dueTime.QuadPart = -C_CAST(LONGLONG, Timeout);
 
     KeSetTimer(&AsyncContext->Timer, dueTime, &AsyncContext->Dpc);
 }
@@ -626,16 +631,31 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS SocketIssueTransfer(PKSOCKET Socket, PKSOCKET_ASYNC_CONTEXT AsyncContext, PWSK_BUF Buffer, ULONG Flags, BOOLEAN Send)
+VOID BlorgStartWskReceiveDeadline(PKSOCKET Socket)
 {
+    Socket->ReceiveDeadline = KeQueryInterruptTime() + SOCKET_TICKS(SOCKET_RECEIVE_TIMEOUT_MS);
+}
+
+// Zero once the deadline has passed.
+static ULONG64 SocketReceiveTimeLeft(const KSOCKET* Socket)
+{
+    const ULONG64 now = KeQueryInterruptTime();
+
+    return (now >= Socket->ReceiveDeadline)
+        ? 0
+        : max(Socket->ReceiveDeadline - now, SOCKET_TICKS(SOCKET_MIN_RECEIVE_MS));
+}
+
+static NTSTATUS SocketIssueTransfer(PKSOCKET Socket, PKSOCKET_ASYNC_CONTEXT AsyncContext, PWSK_BUF Buffer, ULONG Flags, ULONG64 Timeout, BOOLEAN Send)
+{
+    SocketArmTimeout(AsyncContext, Timeout);
+
     if (Send)
     {
-        SocketArmTimeout(AsyncContext, SOCKET_SEND_TIMEOUT_MS);
         Socket->WskDispatch->WskSend(Socket->WskSocket, Buffer, Flags, AsyncContext->Irp);
     }
     else
     {
-        SocketArmTimeout(AsyncContext, SOCKET_RECEIVE_TIMEOUT_MS);
         Socket->WskDispatch->WskReceive(Socket->WskSocket, Buffer, Flags, AsyncContext->Irp);
     }
 
@@ -653,6 +673,13 @@ static NTSTATUS SocketTransferBuffer(
     PVOID CompletionContext
 )
 {
+    const ULONG64 timeout = Send ? SOCKET_TICKS(SOCKET_SEND_TIMEOUT_MS) : SocketReceiveTimeLeft(Socket);
+
+    if (0 == timeout)
+    {
+        return STATUS_IO_TIMEOUT;
+    }
+
     PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(SocketAsyncCompletionRoutine, CompletionContext);
 
     if (!asyncContext)
@@ -688,7 +715,7 @@ static NTSTATUS SocketTransferBuffer(
         .Mdl = asyncContext->Mdl
     };
 
-    return SocketIssueTransfer(Socket, asyncContext, &wskBuffer, Flags, Send);
+    return SocketIssueTransfer(Socket, asyncContext, &wskBuffer, Flags, timeout, Send);
 }
 
 NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext)
@@ -711,6 +738,13 @@ NTSTATUS BlorgReceiveWskAsyncMdl(
     PVOID CompletionContext
 )
 {
+    const ULONG64 timeout = SocketReceiveTimeLeft(Socket);
+
+    if (0 == timeout)
+    {
+        return STATUS_IO_TIMEOUT;
+    }
+
     PKSOCKET_ASYNC_CONTEXT asyncContext = SocketAllocateAsyncContext(SocketAsyncCompletionRoutine, CompletionContext);
 
     if (!asyncContext)
@@ -727,7 +761,7 @@ NTSTATUS BlorgReceiveWskAsyncMdl(
         .Mdl = Mdl
     };
 
-    return SocketIssueTransfer(Socket, asyncContext, &wskBuffer, Flags, FALSE);
+    return SocketIssueTransfer(Socket, asyncContext, &wskBuffer, Flags, timeout, FALSE);
 }
 
 static NTSTATUS SocketConnectAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
@@ -839,7 +873,7 @@ NTSTATUS BlorgAcquireReusableWskSocketAsync(
 
     localAddress.ss_family = RemoteAddress->sa_family;
 
-    SocketArmTimeout(asyncContext, SOCKET_CONNECT_TIMEOUT_MS);
+    SocketArmTimeout(asyncContext, SOCKET_TICKS(SOCKET_CONNECT_TIMEOUT_MS));
 
     SocketWskProviderNpi.Dispatch->WskSocketConnect(
         SocketWskProviderNpi.Client,

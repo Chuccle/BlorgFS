@@ -914,6 +914,11 @@ BOOLEAN KmCancelTimer(KM_TIMER* Timer)
     return wasArmed;
 }
 
+long long KmTime(void)
+{
+    return VirtualNow;
+}
+
 int KmAdvanceTime(long long Milliseconds)
 {
     KmEnsureDpcCs();

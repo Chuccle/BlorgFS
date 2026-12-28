@@ -1508,9 +1508,10 @@ Test-NetConnection -ComputerName 10.0.50.17 -Port 8080
 
 Note that a driver pointed at a dead backend also makes service **stop**
 pathological: every in-flight request has to burn its full socket timeout
-(connect 4s per attempt, up to 4 attempts / send 15s / receive 30s,
-`Socket.c` and `HTTP_CONNECT_ATTEMPTS` in `Client.c`) before unload can
-proceed, so `STOP_PENDING` can persist for minutes and look like a hang.
+(connect 4s per attempt, up to 4 attempts / send 15s / receive 30s for the
+headers and for each 1 MB of the body, `Socket.c` and `HTTP_CONNECT_ATTEMPTS`
+in `Client.c`) before unload can proceed, so `STOP_PENDING` can persist for
+minutes and look like a hang.
 
 ### Solved: the vendor IOCTLs returned `ERROR_INVALID_FUNCTION` (device type)
 
@@ -1944,6 +1945,13 @@ The rest of what was compared with NTFS answers the same.
 A 404 with `x-not-found: folder` is `STATUS_OBJECT_PATH_NOT_FOUND`, and the path
 cache keeps which of the two it was. A 400 is an invalid name. A failure with no
 meaning of its own, a 500 or 503 among them, is `STATUS_UNEXPECTED_NETWORK_ERROR`.
+
+**A server cannot hold a request by sending a byte now and then.** A request gets
+`SOCKET_RECEIVE_TIMEOUT_MS` for its headers and the same again for each
+`SOCKET_RECEIVE_PIECE` of its body, however many receives that takes, and then
+fails with `STATUS_IO_TIMEOUT`. A TLS handshake gets it once. So a server slower
+than about 35 KB/s fails reads, and one long read lasts as long as it is large.
+`BlorgStartWskReceiveDeadline` is the only thing that gives more time.
 
 `HTTP_MAX_CONTENT_LENGTH` bounds only answers held in pool. A file's data goes to
 the reader's own pages, which are as large as the read.

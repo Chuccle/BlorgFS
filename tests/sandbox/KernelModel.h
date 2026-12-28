@@ -118,6 +118,8 @@ BOOLEAN KmCancelTimer(KM_TIMER* Timer);
 
 int KmAdvanceTime(long long Milliseconds);
 
+long long KmTime(void);
+
 void KmResetClock(void);
 
 typedef enum _KM_OBJECT

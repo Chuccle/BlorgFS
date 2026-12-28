@@ -54,6 +54,7 @@ VOID SandboxFailNextHandshakesWith(ULONG Count, NTSTATUS Status);
 
 VOID SandboxResetHandshakes(VOID);
 ULONG SandboxHandshakesStarted(VOID);
+LONG SandboxReceiveDeadlines(VOID);
 ULONG SandboxHandshakesAbovePassive(VOID);
 
 VOID SandboxSetTrafficKeys(const UCHAR* ClientKey, const UCHAR* ClientIv, const UCHAR* ServerKey, const UCHAR* ServerIv);

@@ -11,6 +11,9 @@ typedef VOID(*PKSOCKET_COMPLETION_ROUTINE)(
 #define SOCKET_SEND_TIMEOUT_MS     15000
 #define SOCKET_RECEIVE_TIMEOUT_MS  30000
 
+// What must arrive in each SOCKET_RECEIVE_TIMEOUT_MS of a body.
+#define SOCKET_RECEIVE_PIECE       (1024u * 1024u)
+
 typedef struct _KSOCKET
 {
     PWSK_SOCKET	WskSocket;
@@ -18,6 +21,8 @@ typedef struct _KSOCKET
     const WSK_PROVIDER_CONNECTION_DISPATCH* WskDispatch;
 
     SOCKADDR_STORAGE RemoteAddress;
+
+    ULONG64 ReceiveDeadline;
 
     LIST_ENTRY PoolEntry;
 
@@ -46,6 +51,10 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count);
 VOID BlorgDrainWskSocketPrewarm(VOID);
 
 NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket);
+
+// Every receive until the next call must end within SOCKET_RECEIVE_TIMEOUT_MS of
+// this one, so a server cannot hold a request by sending a byte now and then.
+VOID BlorgStartWskReceiveDeadline(PKSOCKET Socket);
 
 // One operation at a time on a socket.
 NTSTATUS BlorgSendWskAsync(PKSOCKET Socket, const void* Buffer, ULONG Length, ULONG Flags, PKSOCKET_COMPLETION_ROUTINE CompletionRoutine, PVOID CompletionContext);

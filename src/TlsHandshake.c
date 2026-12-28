@@ -270,6 +270,7 @@ static VOID TlsHandshakeOnSendClientHello(NTSTATUS Status, ULONG_PTR BytesTransf
         return;
     }
 
+    BlorgStartWskReceiveDeadline(ctx->Socket);
     TlsHandshakeReceive(ctx);
 }
 

@@ -322,6 +322,8 @@ typedef enum _WAIT_TYPE { WaitAll, WaitAny } WAIT_TYPE;
 LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER PerformanceFrequency);
 
 VOID ShimAdvancePerformanceCounter(LONG64 Ticks);
+ULONG64 KeQueryInterruptTime(VOID);
+VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns);
 
 #define FILESYSTEM_STATISTICS_TYPE_FAT  2
 

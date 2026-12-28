@@ -119,6 +119,7 @@ void WatchdogSetup(void* Parameter)
     }
 
     proof->Socket = socket;
+    BlorgStartWskReceiveDeadline(socket);
 
     WSK_MODEL_BEHAVIOUR deferred = Behaviour(WskModelDeferred, STATUS_SUCCESS, 4);
     WskModelSetReceiveBehaviour(&deferred);
@@ -303,6 +304,7 @@ void EndSetup(void* Parameter)
         WSK_MODEL_BEHAVIOUR receive = Behaviour(WskModelDeferred, STATUS_SUCCESS, 4);
         WskModelSetReceiveBehaviour(&receive);
 
+        BlorgStartWskReceiveDeadline(proof->Socket);
         BlorgReceiveWskAsync(proof->Socket, proof->Buffer, sizeof(proof->Buffer), 0, EndTransfer, proof);
     }
 

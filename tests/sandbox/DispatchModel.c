@@ -742,18 +742,6 @@ NTSTATUS ZwClose(HANDLE Handle)
     return STATUS_SUCCESS;
 }
 
-static volatile LONG64 InterruptTimeOffset = 0;
-
-ULONG64 KeQueryInterruptTime(VOID)
-{
-    return (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart + (ULONG64)InterruptTimeOffset;
-}
-
-VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns)
-{
-    InterlockedExchangeAdd64(&InterruptTimeOffset, (LONG64)Ticks100ns);
-}
-
 VOID RtlInitUnicodeString(PUNICODE_STRING Destination, PCWSTR Source)
 {
     Destination->Buffer = (PWSTR)Source;

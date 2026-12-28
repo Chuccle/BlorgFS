@@ -162,6 +162,14 @@ $proofs = @(
         Break    = 'RtlEqualUnicodeString(&spelled, Path, TRUE)', 'TRUE'
     }
     @{
+        Name     = 'HttpReceivePiece'
+        Source   = 'Client'
+        Function = 'HttpReceivePieceHarness'
+        Unwind   = 3
+        Covers   = 'any receive of a body of any length'
+        Break    = 'SOCKET_RECEIVE_PIECE - (received % SOCKET_RECEIVE_PIECE)', 'SOCKET_RECEIVE_PIECE'
+    }
+    @{
         Name     = 'FileInfoQuery'
         Source   = 'FileInfo'
         Function = 'FileInfoQueryHarness'
