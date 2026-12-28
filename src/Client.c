@@ -21,7 +21,8 @@
 
 #define HTTP_MDL_INITIAL_RECV_CAPACITY 2048
 
-// The server is untrusted: this bounds the pool one response can take.
+// The server is untrusted: this bounds the pool one response can take. A file's
+// data goes to the reader's own pages, so it does not apply there.
 #define HTTP_MAX_CONTENT_LENGTH C_CAST(SIZE_T, (64 * 1024 * 1024))
 
 #define HTTP_MAX_HEADER_BYTES C_CAST(ULONG, (64 * 1024))
@@ -1920,7 +1921,7 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
         return status;
     }
 
-    if (contentLength > HTTP_MAX_CONTENT_LENGTH)
+    if (!Ctx->TargetMdl && contentLength > HTTP_MAX_CONTENT_LENGTH)
     {
         BLORGFS_PRINT(
             "HttpParseHeaders() - Content-Length %Iu exceeds policy maximum %Iu, rejecting\n",
@@ -1932,7 +1933,7 @@ static NTSTATUS HttpParseHeaders(HTTP_CONTEXT* Ctx)
 
     SIZE_T bodyEndOffset;
 
-    if (!HttpCheckedAddSizeT(Ctx->BodyOffset, contentLength, &bodyEndOffset))
+    if (!HttpCheckedAddSizeT(Ctx->BodyOffset, contentLength, &bodyEndOffset) || MAXULONG < bodyEndOffset)
     {
         BLORGFS_PRINT("HttpParseHeaders() - BodyOffset + ContentLength overflow, rejecting\n");
         return STATUS_INVALID_PARAMETER;

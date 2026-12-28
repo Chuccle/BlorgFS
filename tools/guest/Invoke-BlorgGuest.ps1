@@ -1606,6 +1606,24 @@ public static class BlorgMapped {
         }
     }
 
+    public static byte[] OneNonCachedRead(string path, uint length) {
+        IntPtr file = CreateFile(path, 0x80000000, 1, IntPtr.Zero, 3, 0x20000000, IntPtr.Zero);
+        if (file == new IntPtr(-1)) { throw new IOException("CreateFile failed: " + Marshal.GetLastWin32Error()); }
+        IntPtr buffer = VirtualAlloc(IntPtr.Zero, new UIntPtr(length), 0x3000, 0x04);
+        try {
+            uint read;
+            if (!ReadFile(file, buffer, length, out read, IntPtr.Zero)) {
+                throw new IOException("one read of " + length + " bytes failed: " + Marshal.GetLastWin32Error());
+            }
+            var result = new byte[read];
+            Marshal.Copy(buffer, result, 0, (int)read);
+            return result;
+        } finally {
+            VirtualFree(buffer, UIntPtr.Zero, 0x8000);
+            CloseHandle(file);
+        }
+    }
+
     public static int ReopenError(string path) {
         IntPtr file = CreateFile(path, 0x80000000, 1, IntPtr.Zero, 3, 0, IntPtr.Zero);
         if (file == new IntPtr(-1)) { throw new IOException("CreateFile failed: " + Marshal.GetLastWin32Error()); }
@@ -1679,6 +1697,11 @@ public static class BlorgMapped {
                 $served = $reads -gt 0 -and 2 * $fetched -le $reads
             }
             if (-not $served) { $failures += "no non-cached pass had half its reads served by the disk cache" }
+            $large = "${Drive}:\large\backlog.bin"
+            $one = [BlorgMapped]::OneNonCachedRead($large, 72MB)
+            $at = [BlorgMapped]::FirstDifference($one, [BlorgMapped]::NonCached($large, 72MB))
+            "one non-cached read of 72 MB: $($one.Length) bytes, first difference $at" | Write-StepLog -Log $log
+            if ($at -ge 0) { $failures += "one non-cached read of 72 MB differs at $at" }
             $reopened = [BlorgMapped]::ReopenError($file)
             "ReOpenFile: error $reopened" | Write-StepLog -Log $log
             if ($reopened -ne 0) { $failures += "ReOpenFile failed with $reopened" }
