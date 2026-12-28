@@ -520,6 +520,8 @@ overtook is not current, and that once a directory is listed again no open gets
 an earlier answer.
 `DispatchSchedTest.cpp` proves that of two answers about a file the one read
 later stands.
+It proves too that a file is not reopened as it was once its last handle has
+closed.
 A read never turns fast I/O on under an exclusive oplock, which
 `DispatchSchedTest.cpp` proves too.
 It proves as well that fast I/O is never left unquestioned over a lock, that a
@@ -1907,6 +1909,9 @@ warm open path (`CreateNodeIsCurrent` in `Create.c`) trusts it only while its
 metadata stamp passes the path cache's own rule
 (`BlorgPathCacheTicketCurrent`: no invalidation since, younger than the
 lifetime), or the caches hold the same size and write time.
+It checks and opens under one hold of the file's resource, which every change to
+the stamp, the version and the open count takes too, so no handle it goes by
+closes in between.
 Otherwise the open resolves cold and `CreateFcbRefresh` purges the old pages and takes
 the new size, so a file that changed on the server reopens as it is now:
 NFS's close-to-open rule. A stamp taken from a cached path entry is the

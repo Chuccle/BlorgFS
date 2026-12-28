@@ -237,11 +237,10 @@ VOID BlorgPathCacheTakeTicket(PPATH_CACHE_TICKET Ticket)
 BOOLEAN BlorgPathCacheTicketCurrent(const PATH_CACHE_TICKET* Ticket)
 {
     const ULONG64 lifetime = PathCacheLifetime();
-    const ULONG64 issueTime = C_CAST(ULONG64, ReadNoFence64(C_CAST(LONG64 volatile*, &Ticket->IssueTime)));
 
-    return (0 != issueTime) &&
-           (ReadNoFence64(&Ticket->Sequence) == ReadNoFence64(&PathCache.Sequence)) &&
-           (PathCacheAge(issueTime, KeQueryInterruptTime()) < lifetime);
+    return (0 != Ticket->IssueTime) &&
+           PathCacheTicketHonoured(Ticket) &&
+           (PathCacheAge(Ticket->IssueTime, KeQueryInterruptTime()) < lifetime);
 }
 
 static PLISTING_CACHE_ENTRY ListingCacheFind(PATH_CACHE_BUCKET* Bucket, const UNICODE_STRING* Dir)
