@@ -1311,6 +1311,14 @@ TEST_F(FcbReopenTest, WhatCcPagesInDuringARefreshIsOfTheNewVersion)
     ShimCallDriver(BlorgClose, Volume, &opener.CloseIrp);
 }
 
+TEST_F(FcbReopenTest, AFileTooLargeForWindowsToCacheIsRefused)
+{
+    ServerChanged((1ull << 48) + 1, 7);
+
+    CreateOpener opener;
+    EXPECT_EQ(STATUS_FILE_TOO_LARGE, Open(&opener));
+}
+
 TEST_F(FcbReopenTest, ASectionThatCannotGrowKeepsTheOldCopy)
 {
     CreateOpener opener;

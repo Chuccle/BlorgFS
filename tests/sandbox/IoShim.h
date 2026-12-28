@@ -28,6 +28,9 @@ extern "C" {
 #ifndef STATUS_FILE_CLOSED
 #define STATUS_FILE_CLOSED               ((NTSTATUS)0xC0000128L)
 #endif
+#ifndef STATUS_FILE_TOO_LARGE
+#define STATUS_FILE_TOO_LARGE            ((NTSTATUS)0xC0000904L)
+#endif
 #ifndef STATUS_FILE_INVALID
 #define STATUS_FILE_INVALID              ((NTSTATUS)0xC0000098L)
 #endif

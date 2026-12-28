@@ -530,6 +530,9 @@ static NTSTATUS CreateIssueLookup(PIRP Irp, const UNICODE_STRING* Path)
     return result;
 }
 
+// Windows stops answering when it caches a file of 2^54 bytes or more.
+#define CREATE_MAX_FILE_SIZE (1ull << 48)
+
 static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket, const DEVICE_OBJECT* VolumeDeviceObject)
 {
     if (Meta->IsDirectory && FlagOn(IrpSp->Parameters.Create.Options, FILE_NON_DIRECTORY_FILE))
@@ -540,6 +543,11 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
     if (!Meta->IsDirectory && FlagOn(IrpSp->Parameters.Create.Options, FILE_DIRECTORY_FILE))
     {
         return STATUS_NOT_A_DIRECTORY;
+    }
+
+    if (!Meta->IsDirectory && Meta->Size > CREATE_MAX_FILE_SIZE)
+    {
+        return STATUS_FILE_TOO_LARGE;
     }
 
     PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
