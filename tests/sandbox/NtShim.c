@@ -76,15 +76,8 @@ typedef struct _SHIM_POOL_HEADER
 static SRWLOCK PagedLock = SRWLOCK_INIT;
 static LIST_ENTRY PagedBlocks = { &PagedBlocks, &PagedBlocks };
 
-// Paged memory may be out whenever it is touched, so at DISPATCH_LEVEL any
-// touch is a fault that cannot be served.
-VOID ShimRequireResident(const void* Address, SIZE_T Length)
+static const SHIM_POOL_HEADER* FindPagedBlock(const void* Address, SIZE_T Length)
 {
-    if (KmGetIrql() < DISPATCH_LEVEL)
-    {
-        return;
-    }
-
     AcquireSRWLockShared(&PagedLock);
 
     const SHIM_POOL_HEADER* found = NULL;
@@ -101,6 +94,15 @@ VOID ShimRequireResident(const void* Address, SIZE_T Length)
     }
 
     ReleaseSRWLockShared(&PagedLock);
+
+    return found;
+}
+
+// Paged memory may be out whenever it is touched, so at DISPATCH_LEVEL any
+// touch is a fault that cannot be served.
+VOID ShimRequireResident(const void* Address, SIZE_T Length)
+{
+    const SHIM_POOL_HEADER* found = (KmGetIrql() < DISPATCH_LEVEL) ? NULL : FindPagedBlock(Address, Length);
 
     if (found)
     {
@@ -677,6 +679,11 @@ VOID MmUnlockPages(PMDL Mdl)
 
 VOID MmBuildMdlForNonPagedPool(PMDL Mdl)
 {
+    if (FindPagedBlock(Mdl->Base, Mdl->Length))
+    {
+        KmReportViolation(KmViolationPool, "MmBuildMdlForNonPagedPool on paged pool");
+    }
+
     Mdl->BuiltForNonPaged = TRUE;
 }
 
