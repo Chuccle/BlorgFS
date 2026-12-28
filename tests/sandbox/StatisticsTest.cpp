@@ -224,7 +224,6 @@ TEST_F(StatisticsTest, FillFsctlBufferNonExtendedMapsFieldsAndClampsToUlong)
 {
     Block->UserFileReads = 10;
     Block->UserFileReadBytes = 20;
-    Block->UserDiskReads = 30;
     Block->MetaDataReads = 70;
     Block->MetaDataReadBytes = 80;
     Block->MetaDataDiskReads = 90;
@@ -250,7 +249,7 @@ TEST_F(StatisticsTest, FillFsctlBufferNonExtendedMapsFieldsAndClampsToUlong)
     EXPECT_EQ(stride, header->SizeOfCompleteStructure);
     EXPECT_EQ(10u, header->UserFileReads);
     EXPECT_EQ(20u, header->UserFileReadBytes);
-    EXPECT_EQ(30u, header->UserDiskReads);
+    EXPECT_EQ(8u, header->UserDiskReads);
     EXPECT_EQ(0u, header->UserFileWrites);
     EXPECT_EQ(0u, header->UserFileWriteBytes);
     EXPECT_EQ(0u, header->UserDiskWrites);

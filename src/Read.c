@@ -842,7 +842,6 @@ static NTSTATUS ReadIssueFetch(PIRP Irp, ULONG Length)
         C_CAST(PVOID, C_CAST(ULONG_PTR, BlorgStatisticsNow()));
 
     BLORGFS_STAT_INC(FetchesIssued);
-    BLORGFS_STAT_INC(UserDiskReads);
     BLORGFS_STAT_INC(NonCachedDiskReads);
 
     NTSTATUS fetchStatus = ((Length <= READ_BUFFERED_FETCH_MAX) && BlorgDiskCacheLive()) ?
@@ -877,7 +876,6 @@ static BOOLEAN ReadFromDiskCache(PIRP Irp, PFCB Fcb, const DISK_CACHE_KEY* Key, 
 
     if (started && (0 != fetches))
     {
-        BLORGFS_STAT_INC(UserDiskReads);
         BLORGFS_STAT_INC(NonCachedDiskReads);
     }
 
