@@ -1936,6 +1936,7 @@ The rest of what was compared with NTFS answers the same.
 | An open by file id | `STATUS_NOT_IMPLEMENTED` | Nothing maps an id back to a path |
 | A file's id | A 64-bit hash of its path as the server spells it (`BlorgFileIndex`), in listings and handles alike | Nothing is stored for it. It changes when the file is renamed on the server, and two files can share one by chance |
 | A delete, a rename or delete on close | `STATUS_MEDIA_WRITE_PROTECTED` | The volume is read-only |
+| A name with a backslash, which a Linux host can hold | Left out of listings and change notices, and cannot be opened | A program would join `..\evil` to its folder and be led out of it |
 | A file of more than 2^48 bytes | `STATUS_FILE_TOO_LARGE` | Windows was seen to stop answering when it cached one of 2^54 |
 
 A 404 with `x-not-found: folder` is `STATUS_OBJECT_PATH_NOT_FOUND`, and the path
