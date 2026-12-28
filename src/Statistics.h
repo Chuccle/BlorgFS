@@ -39,7 +39,6 @@ typedef struct _BLORGFS_STATISTICS
 {
     ULONG64 UserFileReads;
     ULONG64 UserFileReadBytes;
-    ULONG64 UserDiskReads;
     ULONG64 MetaDataReads;
     ULONG64 MetaDataReadBytes;
     ULONG64 MetaDataDiskReads;
@@ -179,7 +178,7 @@ typedef struct _BLORGFS_STATISTICS
 
 #define BLORGFS_STATS_FLAG_CHANGE_FEED_LIVE 0x00000002
 
-#define BLORGFS_STATISTICS_VERSION 23
+#define BLORGFS_STATISTICS_VERSION 24
 
 typedef struct _BLORGFS_STATISTICS_RESPONSE
 {

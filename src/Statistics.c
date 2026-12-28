@@ -377,7 +377,7 @@ NTSTATUS BlorgStatisticsFillFsctlBuffer(
 
             header->UserFileReads = source->UserFileReads;
             header->UserFileReadBytes = source->UserFileReadBytes;
-            header->UserDiskReads = source->UserDiskReads;
+            header->UserDiskReads = source->NonCachedDiskReads;
             header->MetaDataReads = source->MetaDataReads;
             header->MetaDataReadBytes = source->MetaDataReadBytes;
             header->MetaDataDiskReads = source->MetaDataDiskReads;
@@ -392,7 +392,7 @@ NTSTATUS BlorgStatisticsFillFsctlBuffer(
 
             header->UserFileReads = StatisticsClampToUlong(source->UserFileReads);
             header->UserFileReadBytes = StatisticsClampToUlong(source->UserFileReadBytes);
-            header->UserDiskReads = StatisticsClampToUlong(source->UserDiskReads);
+            header->UserDiskReads = StatisticsClampToUlong(source->NonCachedDiskReads);
             header->MetaDataReads = StatisticsClampToUlong(source->MetaDataReads);
             header->MetaDataReadBytes = StatisticsClampToUlong(source->MetaDataReadBytes);
             header->MetaDataDiskReads = StatisticsClampToUlong(source->MetaDataDiskReads);
