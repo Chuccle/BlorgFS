@@ -927,6 +927,90 @@ TEST_F(DispatchSchedTest, NoInterleavingFreesAFileWhosePurgeClosesTheLastHandleC
     EXPECT_EQ(0, proof.NeverClosed) << "a schedule purged nothing";
 }
 
+struct ReopenProof
+{
+    TwoAnswersProof Answers;
+    bool LastClosed;
+
+    long KeptOld;
+    long Joined;
+    long Refreshed;
+};
+
+void ReopenCloseThread(void* Parameter)
+{
+    ReopenProof* proof = (ReopenProof*)Parameter;
+    DispatchProof* dispatch = &proof->Answers.Dispatch;
+    OpenerState* opener = &dispatch->OpenerA;
+    PCOMMON_CONTEXT node = (PCOMMON_CONTEXT)opener->FileObject.FsContext;
+
+    ShimCallDriver(BlorgCleanup, dispatch->Volume, &opener->CleanupIrp);
+
+    FsRtlEnterFileSystem();
+    ExAcquireResourceSharedLite(node->Header.Resource, TRUE);
+    proof->LastClosed = (0 == node->ShareAccess.OpenCount);
+    ExReleaseResourceLite(node->Header.Resource);
+    FsRtlExitFileSystem();
+
+    ShimCallDriver(BlorgClose, dispatch->Volume, &opener->CloseIrp);
+    opener->CreateIrp.CompletionCount = 0;
+    ShimDrainWorkItems();
+}
+
+void ReopenOpenThread(void* Parameter)
+{
+    OpenerThreadB(&((ReopenProof*)Parameter)->Answers.Dispatch);
+}
+
+void ReopenSetup(void* Parameter)
+{
+    ReopenProof* proof = (ReopenProof*)Parameter;
+    TwoAnswersProof* answers = &proof->Answers;
+    DispatchProof* dispatch = &answers->Dispatch;
+
+    DispatchBuild(dispatch);
+    ShimCallDriver(BlorgCreate, dispatch->Volume, &dispatch->OpenerA.CreateIrp);
+    memset(&((PFCB)dispatch->Node)->MetaTicket, 0, sizeof(PATH_CACHE_TICKET));
+
+    answers->After.Meta.Size = kSizeAfter;
+    BlorgPathCacheInsertExists(&dispatch->Path, &answers->After.Meta, TicketNow());
+
+    KmSchedSpawn(ReopenCloseThread, proof);
+    KmSchedSpawn(ReopenOpenThread, proof);
+}
+
+void ReopenTeardown(void* Parameter)
+{
+    ReopenProof* proof = (ReopenProof*)Parameter;
+    DispatchProof* dispatch = &proof->Answers.Dispatch;
+
+    dispatch->Node = (PCOMMON_CONTEXT)dispatch->OpenerB.FileObject.FsContext;
+
+    const bool refreshed = ((LONGLONG)kSizeAfter == dispatch->Node->Header.FileSize.QuadPart);
+
+    proof->KeptOld += proof->LastClosed && !refreshed;
+    proof->Joined += !refreshed;
+    proof->Refreshed += refreshed;
+
+    DispatchProofTeardown(dispatch);
+    BlorgPathCacheCleanup();
+    BlorgPathCacheInit();
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingReopensAnOldVersionOnceItsLastHandleHasClosed)
+{
+    static ReopenProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(ReopenSetup, ReopenTeardown, &proof));
+
+    EXPECT_EQ(0, proof.KeptOld) << "an open went by a handle that had closed before it was counted";
+    EXPECT_EQ(0, proof.Answers.Dispatch.Violations);
+    EXPECT_GT(proof.Joined, 0) << "no schedule opened the file beside the old handle";
+    EXPECT_GT(proof.Refreshed, 0) << "no schedule opened it after the close";
+}
+
 const USHORT kFolderBytes = sizeof(L"\\media") - sizeof(WCHAR);
 
 struct FolderProof

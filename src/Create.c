@@ -45,13 +45,15 @@ static NTSTATUS CreateBreakHandleOplockOnSharingViolation(POPLOCK Oplock, PIRP I
     return (STATUS_SUCCESS == breakStatus) ? ShareStatus : breakStatus;
 }
 
-// Under the resource OplockRequest grants with, so no grant lands between the
-// break and the bump.
+// The caller holds the resource OplockRequest grants with, so no grant lands
+// between the break and the bump.
 static NTSTATUS CreateOpenNode(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTEXT Node, const DEVICE_OBJECT* VolumeDeviceObject)
 {
     PFILE_OBJECT fileObject = IrpSp->FileObject;
     const ACCESS_MASK* desiredAccess = &IrpSp->Parameters.Create.SecurityContext->DesiredAccess;
     const BOOLEAN isDirectory = (BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(Node));
+
+    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(Node->Header.Resource));
 
     if (isDirectory && FlagOn(IrpSp->Parameters.Create.Options, FILE_NON_DIRECTORY_FILE))
     {
@@ -68,13 +70,10 @@ static NTSTATUS CreateOpenNode(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTE
         return STATUS_ACCESS_DENIED;
     }
 
-    ExAcquireResourceExclusiveLite(Node->Header.Resource, TRUE);
-
     const NTSTATUS oplockStatus = FsRtlCheckOplock(&Node->Header.Oplock, Irp, NULL, BlorgOplockComplete, BlorgOplockPrePostIrp);
 
     if (STATUS_SUCCESS != oplockStatus && STATUS_OPLOCK_BREAK_IN_PROGRESS != oplockStatus)
     {
-        ExReleaseResourceLite(Node->Header.Resource);
         return oplockStatus;
     }
 
@@ -84,7 +83,6 @@ static NTSTATUS CreateOpenNode(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTE
 
     if (!NT_SUCCESS(result))
     {
-        ExReleaseResourceLite(Node->Header.Resource);
         return result;
     }
 
@@ -93,7 +91,6 @@ static NTSTATUS CreateOpenNode(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTE
     if (!NT_SUCCESS(result))
     {
         result = CreateBreakHandleOplockOnSharingViolation(&Node->Header.Oplock, Irp, result);
-        ExReleaseResourceLite(Node->Header.Resource);
         BlorgFreeFileContext(ccb, VolumeDeviceObject);
         return result;
     }
@@ -107,8 +104,6 @@ static NTSTATUS CreateOpenNode(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTE
         fileObject->SectionObjectPointer = &fcb->NonPaged->SectionObjectPointers;
     }
 
-    ExReleaseResourceLite(Node->Header.Resource);
-
 #pragma warning(suppress: 28175)
     fileObject->Vpb = global.DiskDeviceObject->Vpb;
     fileObject->FsContext = Node;
@@ -118,9 +113,13 @@ static NTSTATUS CreateOpenNode(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTE
     return oplockStatus;
 }
 
+// Takes over the caller's hold on the node's resource, and its reference unless
+// the open succeeds.
 static NTSTATUS CreateOpenReferenced(PIRP Irp, PIO_STACK_LOCATION IrpSp, PCOMMON_CONTEXT Node, const DEVICE_OBJECT* VolumeDeviceObject)
 {
     const NTSTATUS result = CreateOpenNode(Irp, IrpSp, Node, VolumeDeviceObject);
+
+    ExReleaseResourceLite(Node->Header.Resource);
 
     if (!NT_SUCCESS(result) || STATUS_PENDING == result)
     {
@@ -167,8 +166,10 @@ static BOOLEAN CreateNodeIsCurrent(PCOMMON_CONTEXT Node)
 {
     const BOOLEAN isFile = (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(Node));
 
+    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(Node->Header.Resource));
+
     if (isFile &&
-        ((0 != ReadNoFence(C_CAST(LONG*, &Node->ShareAccess.OpenCount))) ||
+        ((0 != Node->ShareAccess.OpenCount) ||
          BlorgPathCacheTicketCurrent(&C_CAST(PFCB, Node)->MetaTicket)))
     {
         return TRUE;
@@ -181,16 +182,9 @@ static BOOLEAN CreateNodeIsCurrent(PCOMMON_CONTEXT Node)
         return FALSE;
     }
 
-    ExAcquireResourceSharedLite(Node->Header.PagingIoResource, TRUE);
-
-    const BOOLEAN isCurrent =
-        (isFile == !cached.IsDirectory) &&
-        (!isFile || (C_CAST(LONGLONG, cached.Size) == Node->Header.FileSize.QuadPart)) &&
-        (cached.LastModifiedTime == Node->LastModifiedTime);
-
-    ExReleaseResourceLite(Node->Header.PagingIoResource);
-
-    return isCurrent;
+    return (isFile == !cached.IsDirectory) &&
+           (!isFile || (C_CAST(LONGLONG, cached.Size) == Node->Header.FileSize.QuadPart)) &&
+           (cached.LastModifiedTime == Node->LastModifiedTime);
 }
 
 static VOID CreateFcbSetVersion(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta)
@@ -264,21 +258,18 @@ static BOOLEAN CreateFcbTakeVersion(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Me
 
 static VOID CreateFcbRefresh(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket, PFILE_OBJECT FileObject)
 {
-    ExAcquireResourceExclusiveLite(Fcb->Header.Resource, TRUE);
+    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(Fcb->Header.Resource));
 
     if (Ticket->IssueTime < Fcb->MetaTicket.IssueTime)
     {
-        ExReleaseResourceLite(Fcb->Header.Resource);
         return;
     }
 
-    WriteNoFence64(&Fcb->MetaTicket.Sequence, Ticket->Sequence);
-    WriteNoFence64(C_CAST(LONG64 volatile*, &Fcb->MetaTicket.IssueTime), C_CAST(LONG64, Ticket->IssueTime));
+    Fcb->MetaTicket = *Ticket;
 
     if ((C_CAST(LONGLONG, Meta->Size) == Fcb->Header.FileSize.QuadPart) &&
         (Meta->LastModifiedTime == Fcb->LastModifiedTime))
     {
-        ExReleaseResourceLite(Fcb->Header.Resource);
         return;
     }
 
@@ -290,8 +281,6 @@ static VOID CreateFcbRefresh(PFCB Fcb, const DIRECTORY_ENTRY_METADATA* Meta, con
     {
         BLORGFS_STAT_INC(FcbRefreshesDeferred);
     }
-
-    ExReleaseResourceLite(Fcb->Header.Resource);
 }
 
 typedef struct _CREATE_NET_CONTEXT
@@ -493,6 +482,8 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
         return result;
     }
 
+    ExAcquireResourceExclusiveLite(node->Header.Resource, TRUE);
+
     // Referenced already: a purge can close the last file object Cc kept.
     if (Meta->IsDirectory)
     {
@@ -514,18 +505,29 @@ static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, PUNICODE_STRI
 {
     if ((sizeof(WCHAR) == Path->Length) && (L'\\' == Path->Buffer[0]))
     {
-        return CreateOpenNode(Irp, IrpSp, C_CAST(PCOMMON_CONTEXT, BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->RootDcb), VolumeDeviceObject);
+        PCOMMON_CONTEXT root = C_CAST(PCOMMON_CONTEXT, BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->RootDcb);
+
+        ExAcquireResourceExclusiveLite(root->Header.Resource, TRUE);
+
+        const NTSTATUS result = CreateOpenNode(Irp, IrpSp, root, VolumeDeviceObject);
+
+        ExReleaseResourceLite(root->Header.Resource);
+
+        return result;
     }
 
     PCOMMON_CONTEXT node = BlorgNodeTableLookup(Path);
 
     if (node)
     {
+        ExAcquireResourceExclusiveLite(node->Header.Resource, TRUE);
+
         if (CreateNodeIsCurrent(node))
         {
             return CreateOpenReferenced(Irp, IrpSp, node, VolumeDeviceObject);
         }
 
+        ExReleaseResourceLite(node->Header.Resource);
         BlorgNodeDereference(node);
     }
 
