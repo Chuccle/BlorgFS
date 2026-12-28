@@ -408,7 +408,7 @@ static const UNICODE_STRING* CreateTakeNetResult(PIRP Irp, PDIRECTORY_ENTRY_META
 }
 
 // Not the related FileName, which is only a leaf if that open was relative
-// itself.
+// itself. ReOpenFile opens an empty name relative to the file.
 static NTSTATUS CreateJoinRelatedPath(const FILE_OBJECT* FileObject, PUNICODE_STRING Path)
 {
     const UNICODE_STRING* name = &FileObject->FileName;
@@ -420,7 +420,8 @@ static NTSTATUS CreateJoinRelatedPath(const FILE_OBJECT* FileObject, PUNICODE_ST
     }
 
     if ((BLORGFS_DCB_SIGNATURE != GET_NODE_TYPE(related)) &&
-        (BLORGFS_ROOT_DCB_SIGNATURE != GET_NODE_TYPE(related)))
+        (BLORGFS_ROOT_DCB_SIGNATURE != GET_NODE_TYPE(related)) &&
+        ((BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(related)) || (0 < name->Length)))
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -442,7 +443,11 @@ static NTSTATUS CreateJoinRelatedPath(const FILE_OBJECT* FileObject, PUNICODE_ST
     Path->MaximumLength = C_CAST(USHORT, capacity);
     Path->Length = related->FullPath.Length;
     RtlCopyMemory(Path->Buffer, related->FullPath.Buffer, related->FullPath.Length);
-    BlorgAppendPathComponent(Path, name->Buffer, name->Length / sizeof(WCHAR));
+
+    if (0 < name->Length)
+    {
+        BlorgAppendPathComponent(Path, name->Buffer, name->Length / sizeof(WCHAR));
+    }
 
     return STATUS_SUCCESS;
 }
