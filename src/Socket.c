@@ -416,18 +416,11 @@ static NTSTATUS SocketCloseAsyncCompletionRoutine(PDEVICE_OBJECT DeviceObject, P
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-NTSTATUS BlorgCloseWskSocketAsync(PKSOCKET Socket)
+VOID BlorgCloseWskSocketAsync(PKSOCKET Socket)
 {
-    if (!Socket)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
     IoSetCompletionRoutine(Socket->CloseIrp, SocketCloseAsyncCompletionRoutine, Socket, TRUE, TRUE, TRUE);
 
     Socket->WskDispatch->WskCloseSocket(Socket->WskSocket, Socket->CloseIrp);
-
-    return STATUS_PENDING;
 }
 
 static SIZE_T SocketAddressLength(const SOCKADDR* Address)
@@ -605,13 +598,8 @@ VOID BlorgPrewarmSocketPool(const SOCKADDR* RemoteAddress, ULONG Count)
     SocketPrewarmPump(0);
 }
 
-NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
+VOID BlorgReleaseReusableWskSocket(PKSOCKET Socket)
 {
-    if (!Socket)
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-
     KIRQL oldIrql;
     KeAcquireSpinLock(&SocketPool.Lock, &oldIrql);
 
@@ -619,7 +607,8 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
     {
         KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
         BLORGFS_STAT_INC(ConnectionsClosedPoolFull);
-        return BlorgCloseWskSocketAsync(Socket);
+        BlorgCloseWskSocketAsync(Socket);
+        return;
     }
 
     InsertHeadList(&SocketPool.List, &Socket->PoolEntry);
@@ -627,8 +616,6 @@ NTSTATUS BlorgReleaseReusableWskSocket(PKSOCKET Socket)
     KeReleaseSpinLock(&SocketPool.Lock, oldIrql);
 
     BLORGFS_STAT_INC(ConnectionsReleasedToPool);
-
-    return STATUS_SUCCESS;
 }
 
 VOID BlorgStartWskReceiveDeadline(PKSOCKET Socket)
