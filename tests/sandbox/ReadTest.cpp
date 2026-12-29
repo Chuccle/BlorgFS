@@ -46,7 +46,6 @@ protected:
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateFCB(&Fcb, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, kFileSize));
 
-        InitializeListHead(&Fcb->Links);
 
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateFCB(&VcbNode, (CSHORT)BLORGFS_VCB_SIGNATURE, nullptr, Volume, 0));
@@ -176,7 +175,6 @@ TEST_F(ReadTest, ReadingAFolderIsNoValidRequestAsOnNtfs)
     PDCB folder = nullptr;
     UNICODE_STRING name = Path(L"\\media");
     ASSERT_EQ(STATUS_SUCCESS, BlorgCreateDCB(&folder, (CSHORT)BLORGFS_DCB_SIGNATURE, &name, Volume));
-    InitializeListHead(&folder->Links);
 
     ReadRequest* req = PrepareRead(C_CAST(PFCB, folder), 0, 4096, 0, 0, NewBuffer(4096));
 
@@ -261,7 +259,6 @@ TEST_F(ReadTest, UnrepresentableReadEndIsRefusedRatherThanWrapped)
 
     ASSERT_EQ(STATUS_SUCCESS,
         BlorgCreateFCB(&huge, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, MAXLONGLONG));
-    InitializeListHead(&huge->Links);
 
     const ULONG length = 4096;
     const ULONG64 offset = MAXLONGLONG - 1024;
@@ -561,7 +558,6 @@ protected:
         UNICODE_STRING name = Path(L"\\media\\copy.bin");
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateFCB(&CopyFcb, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, kFileSize));
-        InitializeListHead(&CopyFcb->Links);
 
         global.ReadFairBudget = 4;
         BlorgStatisticsReset();
@@ -1195,7 +1191,6 @@ TEST_F(ReadFairTest, FirstFetchesStopAtTheMost)
         UNICODE_STRING name = Path(L"\\media\\small.bin");
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateFCB(&file, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, kFileSize));
-        InitializeListHead(&file->Links);
         reads.push_back(ReadAhead(file, NewBuffer(4)));
     }
 
@@ -1759,7 +1754,6 @@ TEST_F(ReadAdaptTest, NothingGrowsWhileTheLinkIsBusy)
     UNICODE_STRING name = Path(L"\\media\\other.bin");
     ASSERT_EQ(STATUS_SUCCESS,
         BlorgCreateFCB(&other, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, kFileSize));
-    InitializeListHead(&other->Links);
 
     for (ULONG i = 0; i < 6; ++i)
     {

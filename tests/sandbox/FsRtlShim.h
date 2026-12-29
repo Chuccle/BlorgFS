@@ -105,8 +105,6 @@ BOOLEAN FsRtlFastCheckLockForRead(
     PFILE_LOCK FileLock, PLARGE_INTEGER FileOffset, PLARGE_INTEGER Length,
     ULONG Key, PFILE_OBJECT FileObject, PVOID ProcessId);
 
-NTSTATUS FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING FirstName, PUNICODE_STRING RemainingName);
-
 struct _DEVICE_OBJECT;
 
 struct _DEVICE_OBJECT* StructsModelCreateVolume(VOID);

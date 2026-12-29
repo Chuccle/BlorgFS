@@ -2,8 +2,6 @@
 
 static ULONG NodeTableBucketIndexFor(const UNICODE_STRING* Path);
 
-static VOID NodeChildUnlink(PCOMMON_CONTEXT Node);
-
 VOID BlorgInitializeNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject)
 {
     PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
@@ -91,12 +89,6 @@ static NTSTATUS NodeInitialize(PCOMMON_CONTEXT Node, CSHORT NodeType, CSHORT Nod
 
 static VOID NodeUninitialize(PCOMMON_CONTEXT Node, const DEVICE_OBJECT* VolumeDeviceObject)
 {
-    if (Node->ParentDcb)
-    {
-        NodeChildUnlink(Node);
-        RemoveEntryList(&Node->Links);
-    }
-
     FsRtlUninitializeOplock(&Node->Header.Oplock);
     FsRtlTeardownPerStreamContexts(&Node->Header);
     ExDeleteResourceLite(&Node->NonPaged->HdrPagingIoResource);
@@ -174,8 +166,6 @@ NTSTATUS BlorgCreateDCB(_Outptr_result_nullonfailure_ DCB** Dcb, CSHORT NodeType
         return result;
     }
 
-    InitializeListHead(&dcb->ChildrenList);
-
     *Dcb = dcb;
 
     return STATUS_SUCCESS;
@@ -239,10 +229,6 @@ VOID BlorgFreeFileContext(PVOID Context, const DEVICE_OBJECT* VolumeDeviceObject
     }
 }
 
-// A reference is taken under the bucket lock; a node is retired under the VCB
-// exclusive and that lock with none held.
-
-#define NODE_TABLE_BUCKET_BITS 8u
 #define NODE_TABLE_BUCKETS     (1u << NODE_TABLE_BUCKET_BITS)
 
 typedef struct DECLSPEC_ALIGN(CACHE_LINE_SIZE) _NODE_TABLE_BUCKET
@@ -255,21 +241,7 @@ typedef struct DECLSPEC_ALIGN(CACHE_LINE_SIZE) _NODE_TABLE_BUCKET
 C_ASSERT(sizeof(EX_PUSH_LOCK) != sizeof(PVOID) ||
          CACHE_LINE_SIZE == sizeof(NODE_TABLE_BUCKET));
 
-typedef struct _NODE_REAP_STATE
-{
-    // Not a spin lock: the list links are in paged nodes.
-    EX_PUSH_LOCK      Lock;
-    SINGLE_LIST_ENTRY List;
-    PIO_WORKITEM      WorkItem;
-
-    LONG              Queued;
-    LONG              ShuttingDown;
-} NODE_REAP_STATE;
-
 static NODE_TABLE_BUCKET NodeTable[NODE_TABLE_BUCKETS];
-static NODE_REAP_STATE NodeReap;
-
-static IO_WORKITEM_ROUTINE NodeReapWorker;
 
 // Mixed: the low six bits of x65599 are only an alternating sum.
 ULONG BlorgHashPath(const UNICODE_STRING* Path)
@@ -304,106 +276,137 @@ static ULONG NodeTableBucketIndexFor(const UNICODE_STRING* Path)
     return BlorgHashPath(Path) >> (32u - NODE_TABLE_BUCKET_BITS);
 }
 
-// Queued and ShuttingDown are tested under one lock, or teardown could free the
-// item first.
-static VOID NodeReapKick(VOID)
+VOID BlorgNodeTableInit(VOID)
 {
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquirePushLockExclusive(&NodeReap.Lock);
-
-    if (NodeReap.Queued)
+    for (ULONG i = 0; i < NODE_TABLE_BUCKETS; i++)
     {
-        ExReleasePushLockExclusive(&NodeReap.Lock);
-        return;
+        ExInitializePushLock(&NodeTable[i].Lock);
+        InitializeListHead(&NodeTable[i].List);
     }
-
-    if (NodeReap.ShuttingDown)
-    {
-        ExReleasePushLockExclusive(&NodeReap.Lock);
-        return;
-    }
-
-    NodeReap.Queued = TRUE;
-
-    ExReleasePushLockExclusive(&NodeReap.Lock);
-
-    IoQueueWorkItem(NodeReap.WorkItem, NodeReapWorker, DelayedWorkQueue, NULL);
 }
 
-static VOID NodeDeferReap(PCOMMON_CONTEXT Node)
+static PCOMMON_CONTEXT NodeTableFind(const NODE_TABLE_BUCKET* Bucket, const UNICODE_STRING* Path)
 {
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquirePushLockExclusive(&NodeReap.Lock);
-    PushEntryList(&NodeReap.List, &Node->ReapLink);
-    ExReleasePushLockExclusive(&NodeReap.Lock);
-
-    NodeReapKick();
-}
-
-static BOOLEAN NodeTableTryRetire(PCOMMON_CONTEXT Node)
-{
-    NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
-    BOOLEAN retired = FALSE;
-
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquirePushLockExclusive(&bucket->Lock);
-
-    if (0 == Node->RefCount && !Node->OnReapList)
-    {
-        if (Node->TableLink.Flink)
-        {
-            RemoveEntryList(&Node->TableLink);
-            Node->TableLink.Flink = NULL;
-        }
-
-        retired = TRUE;
-    }
-
-    ExReleasePushLockExclusive(&bucket->Lock);
-
-    return retired;
-}
-
-VOID BlorgNodeTablePublish(PCOMMON_CONTEXT Node)
-{
-    NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquirePushLockExclusive(&bucket->Lock);
-
-    Node->RefCount++;
-
-    if (NULL == Node->TableLink.Flink)
-    {
-        InsertTailList(&bucket->List, &Node->TableLink);
-    }
-
-    ExReleasePushLockExclusive(&bucket->Lock);
-}
-
-PCOMMON_CONTEXT BlorgNodeTableLookup(const UNICODE_STRING* Path)
-{
-    NODE_TABLE_BUCKET* bucket = &NodeTable[NodeTableBucketIndexFor(Path)];
-    PCOMMON_CONTEXT found = NULL;
-
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquirePushLockExclusive(&bucket->Lock);
-
-    for (PLIST_ENTRY entry = bucket->List.Flink; entry != &bucket->List; entry = entry->Flink)
+    for (PLIST_ENTRY entry = Bucket->List.Flink; entry != &Bucket->List; entry = entry->Flink)
     {
         PCOMMON_CONTEXT node = CONTAINING_RECORD(entry, COMMON_CONTEXT, TableLink);
 
         if (node->FullPath.Length == Path->Length &&
             RtlEqualUnicodeString(&node->FullPath, Path, TRUE))
         {
-            node->RefCount++;
-            found = node;
-            break;
+            return node;
         }
+    }
+
+    return NULL;
+}
+
+PCOMMON_CONTEXT BlorgNodeTableLookup(const UNICODE_STRING* Path)
+{
+    NODE_TABLE_BUCKET* bucket = &NodeTable[NodeTableBucketIndexFor(Path)];
+
+    NT_ASSERT(KeAreApcsDisabled());
+    ExAcquirePushLockExclusive(&bucket->Lock);
+
+    PCOMMON_CONTEXT found = NodeTableFind(bucket, Path);
+
+    if (found)
+    {
+        found->RefCount++;
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
 
     return found;
+}
+
+// A node of the other kind lives on for its open handles only.
+static PCOMMON_CONTEXT NodeTableFindOrInsert(PCOMMON_CONTEXT Node)
+{
+    NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
+
+    NT_ASSERT(KeAreApcsDisabled());
+    ExAcquirePushLockExclusive(&bucket->Lock);
+
+    PCOMMON_CONTEXT found = NodeTableFind(bucket, &Node->FullPath);
+
+    if (found && GET_NODE_TYPE(found) != GET_NODE_TYPE(Node))
+    {
+        RemoveEntryList(&found->TableLink);
+        InitializeListHead(&found->TableLink);
+        found = NULL;
+    }
+
+    if (!found)
+    {
+        InsertTailList(&bucket->List, &Node->TableLink);
+        found = Node;
+    }
+
+    found->RefCount++;
+
+    ExReleasePushLockExclusive(&bucket->Lock);
+
+    return found;
+}
+
+_Success_(return >= 0)
+NTSTATUS BlorgNodeTableOpen(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket, const DEVICE_OBJECT* VolumeDeviceObject, _Outptr_result_nullonfailure_ PCOMMON_CONTEXT* Node)
+{
+    PCOMMON_CONTEXT node = BlorgNodeTableLookup(Path);
+
+    if (node)
+    {
+        if (Meta->IsDirectory == (BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)))
+        {
+            *Node = node;
+            return STATUS_SUCCESS;
+        }
+
+        BlorgNodeDereference(node);
+    }
+
+    *Node = NULL;
+
+    NTSTATUS result;
+
+    if (Meta->IsDirectory)
+    {
+        PDCB dcb;
+
+        result = BlorgCreateDCB(&dcb, BLORGFS_DCB_SIGNATURE, Path, VolumeDeviceObject);
+        node = C_CAST(PCOMMON_CONTEXT, dcb);
+    }
+    else
+    {
+        PFCB fcb;
+
+        result = BlorgCreateFCB(&fcb, BLORGFS_FCB_SIGNATURE, Path, VolumeDeviceObject, Meta->Size);
+        node = C_CAST(PCOMMON_CONTEXT, fcb);
+
+        if (NT_SUCCESS(result))
+        {
+            fcb->MetaTicket = *Ticket;
+        }
+    }
+
+    if (!NT_SUCCESS(result))
+    {
+        return result;
+    }
+
+    node->CreationTime = Meta->CreationTime;
+    node->LastAccessedTime = Meta->LastAccessedTime;
+    node->LastModifiedTime = Meta->LastModifiedTime;
+
+    *Node = NodeTableFindOrInsert(node);
+
+    if (node != *Node)
+    {
+        BlorgFreeFileContext(node, VolumeDeviceObject);
+    }
+
+    return STATUS_SUCCESS;
 }
 
 VOID BlorgNodeDereference(PCOMMON_CONTEXT Node)
@@ -415,171 +418,19 @@ VOID BlorgNodeDereference(PCOMMON_CONTEXT Node)
 
     Node->RefCount--;
 
-    const BOOLEAN idle = (0 == Node->RefCount && !Node->OnReapList);
+    const BOOLEAN last = (0 == Node->RefCount);
 
-    if (idle)
+    if (last)
     {
-        Node->OnReapList = TRUE;
+        RemoveEntryList(&Node->TableLink);
     }
 
     ExReleasePushLockExclusive(&bucket->Lock);
 
-    if (idle)
+    if (last)
     {
-        NodeDeferReap(Node);
+        BlorgFreeFileContext(Node, Node->VolumeDeviceObject);
     }
-}
-
-NTSTATUS BlorgNodeTableInit(PDEVICE_OBJECT VolumeDeviceObject)
-{
-    for (ULONG i = 0; i < NODE_TABLE_BUCKETS; i++)
-    {
-        ExInitializePushLock(&NodeTable[i].Lock);
-        InitializeListHead(&NodeTable[i].List);
-    }
-
-    ExInitializePushLock(&NodeReap.Lock);
-    NodeReap.List.Next = NULL;
-    NodeReap.Queued = 0;
-    NodeReap.ShuttingDown = 0;
-    NodeReap.WorkItem = IoAllocateWorkItem(VolumeDeviceObject);
-
-    return NodeReap.WorkItem ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
-}
-
-VOID BlorgNodeTableTeardown(VOID)
-{
-    if (NodeReap.ShuttingDown)
-    {
-        return;
-    }
-
-    LARGE_INTEGER interval = { .QuadPart = -10LL * 10 * 1000 };
-
-    KeEnterCriticalRegion();
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquirePushLockExclusive(&NodeReap.Lock);
-    NodeReap.ShuttingDown = TRUE;
-
-    while (NodeReap.Queued)
-    {
-        ExReleasePushLockExclusive(&NodeReap.Lock);
-        KeDelayExecutionThread(KernelMode, FALSE, &interval);
-        ExAcquirePushLockExclusive(&NodeReap.Lock);
-    }
-
-    PSINGLE_LIST_ENTRY entry = NodeReap.List.Next;
-    NodeReap.List.Next = NULL;
-    ExReleasePushLockExclusive(&NodeReap.Lock);
-    KeLeaveCriticalRegion();
-
-    while (entry)
-    {
-        PCOMMON_CONTEXT node = CONTAINING_RECORD(entry, COMMON_CONTEXT, ReapLink);
-        entry = entry->Next;
-        node->OnReapList = FALSE;
-    }
-
-    if (NodeReap.WorkItem)
-    {
-        IoFreeWorkItem(NodeReap.WorkItem);
-        NodeReap.WorkItem = NULL;
-    }
-
-    for (ULONG i = 0; i < NODE_TABLE_BUCKETS; i++)
-    {
-        InitializeListHead(&NodeTable[i].List);
-    }
-}
-
-VOID BlorgReapEmptyAncestorDcbs(PDCB Dcb, const DEVICE_OBJECT* VolumeDeviceObject)
-{
-    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb->Header.Resource));
-
-    while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(Dcb)) &&
-           IsListEmpty(&Dcb->ChildrenList) &&
-           NodeTableTryRetire(C_CAST(PCOMMON_CONTEXT, Dcb)))
-    {
-        PDCB parentDcb = Dcb->ParentDcb;
-
-        BlorgFreeFileContext(Dcb, VolumeDeviceObject);
-
-        Dcb = parentDcb;
-    }
-}
-
-static VOID NodeReapWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
-{
-    UNREFERENCED_PARAMETER(Context);
-
-    PVCB vcb = BlorgGetVolumeDeviceExtension(DeviceObject)->Vcb;
-
-    FsRtlEnterFileSystem();
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquirePushLockExclusive(&NodeReap.Lock);
-    PSINGLE_LIST_ENTRY entry = NodeReap.List.Next;
-    NodeReap.List.Next = NULL;
-    ExReleasePushLockExclusive(&NodeReap.Lock);
-
-    if (entry)
-    {
-        ExAcquireResourceExclusiveLite(vcb->Header.Resource, TRUE);
-
-        while (entry)
-        {
-            PCOMMON_CONTEXT node = CONTAINING_RECORD(entry, COMMON_CONTEXT, ReapLink);
-            entry = entry->Next;
-
-            NODE_TABLE_BUCKET* bucket = &NodeTable[node->TableBucketIndex];
-            BOOLEAN freeNode = FALSE;
-
-            NT_ASSERT(KeAreApcsDisabled());
-            ExAcquirePushLockExclusive(&bucket->Lock);
-
-            if ((0 == node->RefCount) &&
-                ((BLORGFS_DCB_SIGNATURE != GET_NODE_TYPE(node)) ||
-                 IsListEmpty(&C_CAST(PDCB, node)->ChildrenList)))
-            {
-                if (node->TableLink.Flink)
-                {
-                    RemoveEntryList(&node->TableLink);
-                    node->TableLink.Flink = NULL;
-                }
-
-                freeNode = TRUE;
-            }
-            else
-            {
-                node->OnReapList = FALSE;
-            }
-
-            ExReleasePushLockExclusive(&bucket->Lock);
-
-            if (freeNode)
-            {
-                PDCB parentDcb = node->ParentDcb;
-                PDEVICE_OBJECT volumeDeviceObject = node->VolumeDeviceObject;
-
-                BlorgFreeFileContext(node, volumeDeviceObject);
-                BlorgReapEmptyAncestorDcbs(parentDcb, volumeDeviceObject);
-            }
-        }
-
-        ExReleaseResourceLite(vcb->Header.Resource);
-    }
-
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquirePushLockExclusive(&NodeReap.Lock);
-    NodeReap.Queued = FALSE;
-    BOOLEAN pending = (NULL != NodeReap.List.Next);
-    ExReleasePushLockExclusive(&NodeReap.Lock);
-
-    if (pending)
-    {
-        NodeReapKick();
-    }
-
-    FsRtlExitFileSystem();
 }
 
 _Success_(return)
@@ -630,244 +481,4 @@ BOOLEAN BlorgAppendPathComponent(PUNICODE_STRING Path, const WCHAR* Name, SIZE_T
     Path->Length = C_CAST(USHORT, (nameStart + NameLength) * sizeof(WCHAR));
 
     return TRUE;
-}
-
-static inline BOOLEAN NodeArePathComponentsEqual(const UNICODE_STRING* Component1, const UNICODE_STRING* Component2)
-{
-    if (Component1->Length != Component2->Length)
-    {
-        return FALSE;
-    }
-
-    return RtlEqualUnicodeString(Component1, Component2, TRUE);
-}
-
-static PCOMMON_CONTEXT NodeChildren[NODE_CHILD_BUCKETS];
-
-static VOID NodeChildLink(PCOMMON_CONTEXT Node)
-{
-    UNICODE_STRING name = { 0 };
-    BlorgSplitPath(&Node->FullPath, NULL, &name);
-    PCOMMON_CONTEXT* bucket = &NodeChildren[BlorgNodeChildBucket(Node->ParentDcb, &name)];
-
-    Node->ChildNext = *bucket;
-    *bucket = Node;
-}
-
-static VOID NodeChildUnlink(PCOMMON_CONTEXT Node)
-{
-    UNICODE_STRING name = { 0 };
-    BlorgSplitPath(&Node->FullPath, NULL, &name);
-
-    for (PCOMMON_CONTEXT* link = &NodeChildren[BlorgNodeChildBucket(Node->ParentDcb, &name)]; *link; link = &(*link)->ChildNext)
-    {
-        if (Node == *link)
-        {
-            *link = Node->ChildNext;
-            Node->ChildNext = NULL;
-            return;
-        }
-    }
-}
-
-static VOID NodeUnname(PCOMMON_CONTEXT Node)
-{
-    NODE_TABLE_BUCKET* bucket = &NodeTable[Node->TableBucketIndex];
-
-    NodeChildUnlink(Node);
-
-    NT_ASSERT(KeAreApcsDisabled());
-    ExAcquirePushLockExclusive(&bucket->Lock);
-
-    if (Node->TableLink.Flink)
-    {
-        RemoveEntryList(&Node->TableLink);
-        Node->TableLink.Flink = NULL;
-    }
-
-    ExReleasePushLockExclusive(&bucket->Lock);
-}
-
-// For a file replaced by a folder, or the reverse: no path finds the node or
-// anything under it any more, and each goes with its last handle.
-VOID BlorgDetachNode(PCOMMON_CONTEXT Node)
-{
-    PCOMMON_CONTEXT node = Node;
-
-    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(Node->VolumeDeviceObject)->Vcb->Header.Resource));
-
-    for (;;)
-    {
-        NodeUnname(node);
-
-        if (BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node) && !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
-        {
-            node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
-            continue;
-        }
-
-        while (node != Node && node->Links.Flink == &node->ParentDcb->ChildrenList)
-        {
-            node = C_CAST(PCOMMON_CONTEXT, node->ParentDcb);
-        }
-
-        if (node == Node)
-        {
-            return;
-        }
-
-        node = CONTAINING_RECORD(node->Links.Flink, COMMON_CONTEXT, Links);
-    }
-}
-
-static PCOMMON_CONTEXT NodeSearchByName(const DCB* ParentDcb, const UNICODE_STRING* Name)
-{
-    for (PCOMMON_CONTEXT child = NodeChildren[BlorgNodeChildBucket(ParentDcb, Name)]; child; child = child->ChildNext)
-    {
-        if (C_CAST(const DCB*, child->ParentDcb) != ParentDcb)
-        {
-            continue;
-        }
-
-        UNICODE_STRING lastComponent = { 0 };
-        BlorgSplitPath(&child->FullPath, NULL, &lastComponent);
-
-        if (NodeArePathComponentsEqual(Name, &lastComponent))
-        {
-            return child;
-        }
-    }
-
-    return NULL;
-}
-
-PCOMMON_CONTEXT BlorgSearchByPath(const DCB* ParentDcb, const UNICODE_STRING* Path)
-{
-    const DCB* currentDcb = ParentDcb;
-    UNICODE_STRING remainingPath = *Path;
-    UNICODE_STRING component, nextRemainingPart;
-
-    while (0 < remainingPath.Length)
-    {
-        FsRtlDissectName(remainingPath, &component, &nextRemainingPart);
-
-        PCOMMON_CONTEXT matchingChild = NodeSearchByName(currentDcb, &component);
-
-        if (!matchingChild)
-        {
-            return NULL;
-        }
-
-        if (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(matchingChild))
-        {
-            return (nextRemainingPart.Length == 0) ? matchingChild : NULL;
-        }
-
-        currentDcb = C_CAST(PDCB, matchingChild);
-        remainingPath = nextRemainingPart;
-    }
-
-    return C_CAST(PCOMMON_CONTEXT, currentDcb);
-}
-
-NTSTATUS BlorgInsertByPath(PDCB ParentDcb, const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* DirEntryInfo, const DEVICE_OBJECT* VolumeDeviceObject, PCOMMON_CONTEXT* Out)
-{
-    NT_ASSERT(ExIsResourceAcquiredExclusiveLite(BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->Vcb->Header.Resource));
-
-    *Out = NULL;
-    UNICODE_STRING remainingPath = *Path;
-    UNICODE_STRING firstPart, remainingPart;
-    PDCB currentDcb = ParentDcb;
-    PCOMMON_CONTEXT lastCreated = NULL;
-
-    while (0 < remainingPath.Length)
-    {
-        FsRtlDissectName(remainingPath, &firstPart, &remainingPart);
-
-        BOOLEAN isLastComponent = (0 == remainingPart.Length);
-        PCOMMON_CONTEXT existing = NodeSearchByName(currentDcb, &firstPart);
-
-        if (existing)
-        {
-            if (isLastComponent)
-            {
-                break;
-            }
-
-            if (BLORGFS_FCB_SIGNATURE != GET_NODE_TYPE(existing))
-            {
-                currentDcb = C_CAST(PDCB, existing);
-                remainingPath = remainingPart;
-                continue;
-            }
-
-            BlorgDetachNode(existing);
-        }
-
-        NTSTATUS status;
-
-        if (isLastComponent && !DirEntryInfo->IsDirectory)
-        {
-            PFCB newFcb;
-
-            status = BlorgCreateFCB(&newFcb, BLORGFS_FCB_SIGNATURE, Path, VolumeDeviceObject, DirEntryInfo->Size);
-
-            if (!NT_SUCCESS(status))
-            {
-                BlorgReapEmptyAncestorDcbs(currentDcb, VolumeDeviceObject);
-                return status;
-            }
-
-            newFcb->LastAccessedTime = DirEntryInfo->LastAccessedTime;
-            newFcb->LastModifiedTime = DirEntryInfo->LastModifiedTime;
-            newFcb->CreationTime = DirEntryInfo->CreationTime;
-
-            newFcb->ParentDcb = currentDcb;
-            InsertTailList(&currentDcb->ChildrenList, &newFcb->Links);
-            NodeChildLink(C_CAST(PCOMMON_CONTEXT, newFcb));
-
-            lastCreated = C_CAST(PCOMMON_CONTEXT, newFcb);
-            break;
-        }
-
-        USHORT partialLength = isLastComponent
-            ? Path->Length
-            : C_CAST(USHORT, Path->Length - (remainingPart.Length + sizeof(WCHAR)));
-
-        UNICODE_STRING partialPath =
-        {
-            .Length = partialLength,
-            .MaximumLength = partialLength,
-            .Buffer = Path->Buffer
-        };
-
-        PDCB newDcb;
-
-        status = BlorgCreateDCB(&newDcb, BLORGFS_DCB_SIGNATURE, &partialPath, VolumeDeviceObject);
-
-        if (!NT_SUCCESS(status))
-        {
-            BlorgReapEmptyAncestorDcbs(currentDcb, VolumeDeviceObject);
-            return status;
-        }
-
-        newDcb->ParentDcb = currentDcb;
-
-#pragma warning(suppress: 28182)
-        InsertTailList(&currentDcb->ChildrenList, &newDcb->Links);
-        NodeChildLink(C_CAST(PCOMMON_CONTEXT, newDcb));
-
-        lastCreated = C_CAST(PCOMMON_CONTEXT, newDcb);
-
-        if (isLastComponent)
-        {
-            break;
-        }
-
-        currentDcb = newDcb;
-        remainingPath = remainingPart;
-    }
-
-    *Out = lastCreated;
-    return STATUS_SUCCESS;
 }

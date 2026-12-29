@@ -522,12 +522,12 @@ A read never turns fast I/O on under an exclusive oplock, which
 `DispatchSchedTest.cpp` proves too.
 It proves as well that fast I/O is never left unquestioned over a lock, that a
 query never mixes two versions of a file, that a replaced file or folder is not
-opened against half of an update nor lost while something in it closes, and that
+opened against half of an update nor lost while its last handle closes, and that
 no watcher misses a loss of the change feed.
 `StatisticsSchedTest.cpp` proves that a slow fetch is never reported half
 written.
-`NodeTableSchedTest.cpp` proves that no reap runs once the node table is torn
-down.
+`NodeTableSchedTest.cpp` proves that opens racing the last close share one node
+of the kind each asked for, that none is freed in use, and that none is left.
 `ReadSchedTest.cpp` proves that closing a handle never takes its cache map
 from a read, for each way a cached read uses one, and that the map is torn
 down once the last has finished.
@@ -1400,7 +1400,7 @@ The actual chain:
    delete never completes, and `BlorgDriverUnload` never runs.
 
 Fix direction (not yet implemented): give the volume a real dismount path —
-handle `IRP_MN_DISMOUNT_VOLUME`, tear down the FCB/DCB tree, clear
+handle `IRP_MN_DISMOUNT_VOLUME`, free the root and volume nodes, clear
 `VPB_MOUNTED`, and let FltMgr detach. Until then, **a guest
 reboot between driver deploys is mandatory**, which `Deploy-ToVM.ps1` does
 not currently do on its own.
@@ -1918,15 +1918,24 @@ Their use is checked before the FCB takes the new version, not left to the purge
 to refuse: what they page in between is the new version, or, past a new end,
 zeros (`STATUS_END_OF_FILE`) that then stay in the old copy.
 
-**A folder is checked on reopen too.** A DCB stays while anything in it is open,
+**`NodeTable` is the only index of what is open.** A node enters it already
+referenced by the open that made it and is freed by the close that drops the last
+reference, both under its bucket's push lock, so a node in the table is always
+referenced and nothing sweeps idle ones. `CcPurgeCacheSection` and
+`MmFlushImageSection` can close the last file object Cc or Mm kept, from inside
+the open that called them, so an open takes its reference before it refreshes the
+FCB. Folders above an open file have no node of their own.
+
+**A folder is checked on reopen too.** A DCB stays while a handle to it is open,
 so one the server has deleted could otherwise be opened for as long. It is
 trusted only while the path cache holds a folder of that name with the same write
 time; otherwise the open asks the server, and the folder takes the new time. Where
-the server has a file in place of a folder, or the reverse, the old node and all
-beneath it leave the node table (`BlorgDetachNode`) and live on for their open
-handles only. The one exception is a file that has a handle open: opens of its
-path keep getting it until the last handle closes. The root is never checked, so
-it reports 0 for its times, and mounting does not wait for the server.
+the server has a file in place of a folder, or the reverse, the old node leaves
+the node table and lives on for its open handles only. The one exception is a
+file that has a handle open, itself or a folder above it replaced or not: opens
+of its path keep getting it until the last handle closes. The root is never
+checked, so it reports 0 for its times, and mounting does not wait for the
+server.
 
 **Index a path-keyed table by the top bits of `BlorgHashPath`, never by
 masking `RtlHashUnicodeString` directly.** Its default is x65599, and 65599

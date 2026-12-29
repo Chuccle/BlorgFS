@@ -111,22 +111,6 @@ static NTSTATUS DriverCreateDiskDeviceObject(PDRIVER_OBJECT DriverObject, PDEVIC
     return result;
 }
 
-static VOID DriverFreeFileContextTree(PDCB RootDcb, PDEVICE_OBJECT VolumeDeviceObject)
-{
-    while (!IsListEmpty(&RootDcb->ChildrenList))
-    {
-        PCOMMON_CONTEXT node = CONTAINING_RECORD(RootDcb->ChildrenList.Flink, COMMON_CONTEXT, Links);
-
-        while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)) &&
-               !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
-        {
-            node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
-        }
-
-        BlorgFreeFileContext(node, VolumeDeviceObject);
-    }
-}
-
 static VOID DriverDeleteVolumeNodes(PDEVICE_OBJECT VolumeDeviceObject)
 {
     PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
@@ -138,7 +122,6 @@ static VOID DriverDeleteVolumeNodes(PDEVICE_OBJECT VolumeDeviceObject)
 
     if (devExt->RootDcb)
     {
-        DriverFreeFileContextTree(devExt->RootDcb, VolumeDeviceObject);
         BlorgFreeFileContext(devExt->RootDcb, VolumeDeviceObject);
     }
 
@@ -174,6 +157,7 @@ NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJE
     RtlZeroMemory(devExt, sizeof(BLORGFS_VDO_DEVICE_EXTENSION));
 
     BlorgInitializeNodeLookasides(volumeDeviceObject);
+    BlorgNodeTableInit();
 
     UNICODE_STRING rootDcbPath = RTL_CONSTANT_STRING(L"\\");
 
@@ -182,11 +166,6 @@ NTSTATUS BlorgCreateVolumeDeviceObject(PDRIVER_OBJECT DriverObject, PDEVICE_OBJE
     if (NT_SUCCESS(result))
     {
         result = BlorgCreateFCB(&devExt->Vcb, BLORGFS_VCB_SIGNATURE, NULL, volumeDeviceObject, 0);
-    }
-
-    if (NT_SUCCESS(result))
-    {
-        result = BlorgNodeTableInit(volumeDeviceObject);
     }
 
     if (!NT_SUCCESS(result))
@@ -217,7 +196,6 @@ static VOID DriverDeleteVolumeDeviceObject(PDEVICE_OBJECT VolumeDeviceObject)
         BlorgChangeFeedStop();
         FsRtlNotifyUninitializeSync(&BlorgGetVolumeDeviceExtension(VolumeDeviceObject)->NotifySync);
 
-        BlorgNodeTableTeardown();
         DriverDeleteVolumeNodes(VolumeDeviceObject);
     }
 }

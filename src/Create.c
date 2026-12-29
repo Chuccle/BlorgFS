@@ -161,8 +161,8 @@ static NTSTATUS CreateOpenVcb(PIRP Irp, PIO_STACK_LOCATION IrpSp, PVCB Vcb)
     return STATUS_SUCCESS;
 }
 
-// A node outlives its handles, a file's while Cc or Mm reference it and a
-// folder's while it has children, so it can hold an old version.
+// A file's node outlives its handles while Cc or Mm reference it, so it can hold
+// an old version, and so can a folder's while a handle is open.
 static BOOLEAN CreateNodeIsCurrent(PCOMMON_CONTEXT Node)
 {
     const BOOLEAN isFile = (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(Node));
@@ -555,30 +555,15 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
         return STATUS_FILE_TOO_LARGE;
     }
 
-    PBLORGFS_VDO_DEVICE_EXTENSION devExt = BlorgGetVolumeDeviceExtension(VolumeDeviceObject);
-    NTSTATUS result;
+    PCOMMON_CONTEXT node;
+    const NTSTATUS result = BlorgNodeTableOpen(Path, Meta, Ticket, VolumeDeviceObject, &node);
 
-    ExAcquireResourceExclusiveLite(devExt->Vcb->Header.Resource, TRUE);
-
-    PCOMMON_CONTEXT node = BlorgSearchByPath(devExt->RootDcb, Path);
-
-    if (node && (BLORGFS_FCB_SIGNATURE == GET_NODE_TYPE(node)) != !Meta->IsDirectory)
+    if (!NT_SUCCESS(result))
     {
-        BlorgDetachNode(node);
-        node = NULL;
+        return result;
     }
 
-    if (!node)
-    {
-        result = BlorgInsertByPath(devExt->RootDcb, Path, Meta, VolumeDeviceObject, &node);
-
-        if (!NT_SUCCESS(result))
-        {
-            ExReleaseResourceLite(devExt->Vcb->Header.Resource);
-            return result;
-        }
-    }
-
+    // Referenced already: a purge can close the last file object Cc kept.
     if (Meta->IsDirectory)
     {
         ExAcquireResourceExclusiveLite(node->Header.PagingIoResource, TRUE);
@@ -592,13 +577,7 @@ static NTSTATUS CreateOpenResolved(PIRP Irp, PIO_STACK_LOCATION IrpSp, const UNI
         CreateFcbRefresh(C_CAST(PFCB, node), Meta, Ticket, IrpSp->FileObject);
     }
 
-    BlorgNodeTablePublish(node);
-
-    result = CreateOpenReferenced(Irp, IrpSp, node, VolumeDeviceObject);
-
-    ExReleaseResourceLite(devExt->Vcb->Header.Resource);
-
-    return result;
+    return CreateOpenReferenced(Irp, IrpSp, node, VolumeDeviceObject);
 }
 
 static NTSTATUS CreateOpenPath(PIRP Irp, PIO_STACK_LOCATION IrpSp, PUNICODE_STRING Path, BOOLEAN Resolved, PDIRECTORY_ENTRY_METADATA Meta, PPATH_CACHE_TICKET Ticket, const DEVICE_OBJECT* VolumeDeviceObject)

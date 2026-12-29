@@ -35,7 +35,6 @@ protected:
         UNICODE_STRING fileName = Path(L"\\media\\clip.bin");
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateFCB(&Fcb, (CSHORT)BLORGFS_FCB_SIGNATURE, &fileName, Volume, kFileSize));
-        InitializeListHead(&Fcb->Links);
         Fcb->CreationTime = 100;
         Fcb->LastAccessedTime = 200;
         Fcb->LastModifiedTime = 300;
@@ -43,7 +42,6 @@ protected:
         UNICODE_STRING dirName = Path(L"\\media");
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateDCB(&Dcb, (CSHORT)BLORGFS_DCB_SIGNATURE, &dirName, Volume));
-        InitializeListHead(&Dcb->Links);
         Dcb->CreationTime = 400;
         Dcb->LastAccessedTime = 500;
         Dcb->LastModifiedTime = 600;
@@ -280,7 +278,6 @@ TEST_F(FileInfoTest, StandardInformationReportsTheRootAsADirectory)
     UNICODE_STRING rootName = Path(L"\\");
     ASSERT_EQ(STATUS_SUCCESS,
         BlorgCreateDCB(&root, (CSHORT)BLORGFS_ROOT_DCB_SIGNATURE, &rootName, Volume));
-    InitializeListHead(&root->Links);
 
     FILE_STANDARD_INFORMATION buffer{};
     QueryRequest* req = PrepareFileQuery(root, FileStandardInformation, &buffer, sizeof(buffer));

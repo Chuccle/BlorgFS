@@ -4,6 +4,7 @@
 #include <cwchar>
 #include <initializer_list>
 #include <string>
+#include <vector>
 
 extern "C" {
 #include "SandboxSocket.h"
@@ -12,7 +13,7 @@ NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT Vo
 }
 
 #include "ListingBuilder.h"
-#include "InsertUnderVcb.h"
+#include "OpenNode.h"
 
 namespace
 {
@@ -34,7 +35,7 @@ protected:
         DiskDevice.Vpb = &DiskVpb;
         global.DiskDeviceObject = &DiskDevice;
 
-        ASSERT_EQ(STATUS_SUCCESS, BlorgNodeTableInit(Volume));
+        BlorgNodeTableInit();
 
         UNICODE_STRING rootName = Path(L"\\");
 
@@ -51,9 +52,13 @@ protected:
     {
         ShimDrainWorkItems();
 
-        BlorgNodeTableTeardown();
+        for (PCOMMON_CONTEXT node : Kept)
+        {
+            BlorgNodeDereference(node);
+        }
 
-        FreeTree();
+        BlorgFreeFileContext(Root, Volume);
+        BlorgFreeFileContext(Vcb, Volume);
 
         BlorgPathCacheCleanup();
 
@@ -62,38 +67,15 @@ protected:
         KmAssertQuiescent("CreateDirectoryTest teardown");
     }
 
-    void FreeTree()
-    {
-        while (!IsListEmpty(&Root->ChildrenList))
-        {
-            PCOMMON_CONTEXT node = CONTAINING_RECORD(Root->ChildrenList.Flink, COMMON_CONTEXT, Links);
-
-            while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)) &&
-                   !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
-            {
-                node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
-            }
-
-            BlorgFreeFileContext(node, Volume);
-        }
-
-        BlorgFreeFileContext(Root, Volume);
-        Root = nullptr;
-
-        BlorgFreeFileContext(Vcb, Volume);
-        Vcb = nullptr;
-    }
-
-    PCOMMON_CONTEXT MakePublishedNode(const wchar_t* path, BOOLEAN IsDirectory)
+    // Resident for the whole test, as if Cc kept a file object of it.
+    PCOMMON_CONTEXT MakeNode(const wchar_t* path, BOOLEAN IsDirectory)
     {
         DIRECTORY_ENTRY_METADATA meta = {};
         meta.Size = 4096;
         meta.IsDirectory = IsDirectory;
 
         UNICODE_STRING name = Path(path);
-        PCOMMON_CONTEXT node = nullptr;
-
-        EXPECT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
+        PCOMMON_CONTEXT node = OpenNode(&name, &meta, Volume);
 
         if (node)
         {
@@ -106,7 +88,7 @@ protected:
                 BlorgPathCacheTakeTicket(&C_CAST(PFCB, node)->MetaTicket);
             }
 
-            PublishIdle(node);
+            Kept.push_back(node);
         }
 
         return node;
@@ -198,13 +180,14 @@ protected:
     PDEVICE_OBJECT Volume = nullptr;
     PDCB Root = nullptr;
     PFCB Vcb = nullptr;
+    std::vector<PCOMMON_CONTEXT> Kept;
     DEVICE_OBJECT DiskDevice{};
     VPB DiskVpb{};
 };
 
 TEST_F(CreateDirectoryTest, OpenExistingDcbSucceedsWithReadOnlyAccessMask)
 {
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT node = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, node);
 
     CreateOpener opener;
@@ -257,9 +240,9 @@ TEST_F(CreateDirectoryTest, AColdDirectoryOpenTakesTheTimesTheServerReported)
 
 TEST_F(CreateDirectoryTest, DirectoryReadOnlyMaskAllowsChildMutationBitsThatFileMaskDenies)
 {
-    PCOMMON_CONTEXT dir = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT dir = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, dir);
-    PCOMMON_CONTEXT file = MakePublishedNode(L"\\clip.bin", FALSE);
+    PCOMMON_CONTEXT file = MakeNode(L"\\clip.bin", FALSE);
     ASSERT_NE(nullptr, file);
 
     const ACCESS_MASK childMutationBits = FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE | FILE_DELETE_CHILD;
@@ -286,9 +269,9 @@ TEST_F(CreateDirectoryTest, DirectoryReadOnlyMaskAllowsChildMutationBitsThatFile
 
 TEST_F(CreateDirectoryTest, MaximumAllowedIsInsideTheReadOnlyMask)
 {
-    PCOMMON_CONTEXT dir = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT dir = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, dir);
-    PCOMMON_CONTEXT file = MakePublishedNode(L"\\clip.bin", FALSE);
+    PCOMMON_CONTEXT file = MakeNode(L"\\clip.bin", FALSE);
     ASSERT_NE(nullptr, file);
 
     CreateOpener dirOpener;
@@ -321,9 +304,9 @@ TEST_F(CreateDirectoryTest, ReadOnlyAccessMaskIsDecidedBitByBit)
     const ACCESS_MASK permittedOnADirectory =
         permittedOnAFile | FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE | FILE_DELETE_CHILD;
 
-    PCOMMON_CONTEXT dir = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT dir = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, dir);
-    PCOMMON_CONTEXT file = MakePublishedNode(L"\\clip.bin", FALSE);
+    PCOMMON_CONTEXT file = MakeNode(L"\\clip.bin", FALSE);
     ASSERT_NE(nullptr, file);
 
     for (int bit = 0; bit < 32; ++bit)
@@ -373,7 +356,7 @@ TEST_F(CreateDirectoryTest, ReadOnlyAccessMaskIsDecidedBitByBit)
 
 TEST_F(CreateDirectoryTest, OpenExistingDcbDeniesAccessOutsideReadOnlyMask)
 {
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT node = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, node);
 
     CreateOpener opener;
@@ -384,13 +367,13 @@ TEST_F(CreateDirectoryTest, OpenExistingDcbDeniesAccessOutsideReadOnlyMask)
     EXPECT_EQ(STATUS_ACCESS_DENIED, opener.CreateIrp.IoStatus.Status);
     EXPECT_EQ(nullptr, opener.FileObject.FsContext)
         << "a denied open must not wire up the file object";
-    EXPECT_EQ(0, node->RefCount)
+    EXPECT_EQ(1, node->RefCount)
         << "CreateIsAccessPermitted must reject before CreateOpenNode takes a reference";
 }
 
 TEST_F(CreateDirectoryTest, AnOpenThatWouldRenameOrDeleteIsRefusedAsWriteProtected)
 {
-    MakePublishedNode(L"\\media", TRUE);
+    MakeNode(L"\\media", TRUE);
 
     for (const bool rename : { true, false })
     {
@@ -431,7 +414,7 @@ TEST_F(CreateDirectoryTest, OpenRootDcbDeniesAccessOutsideReadOnlyMask)
 
 TEST_F(CreateDirectoryTest, SharingViolationOnDirectoryOpenTriggersOplockBreakAndPreservesStatus)
 {
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\media\\locked", TRUE);
+    PCOMMON_CONTEXT node = MakeNode(L"\\media\\locked", TRUE);
     ASSERT_NE(nullptr, node);
 
     CreateOpener first;
@@ -451,14 +434,14 @@ TEST_F(CreateDirectoryTest, SharingViolationOnDirectoryOpenTriggersOplockBreakAn
     PDCB dcb = C_CAST(PDCB, node);
     EXPECT_EQ(1u, dcb->ShareAccess.OpenCount)
         << "the second, rejected opener must not have been counted";
-    EXPECT_EQ(1, node->RefCount);
+    EXPECT_EQ(2, node->RefCount);
 
     CloseOpener(&first);
 }
 
 TEST_F(CreateDirectoryTest, SharingViolationWithCompleteIfOplockedSkipsTheOplockBreak)
 {
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\media\\locked", TRUE);
+    PCOMMON_CONTEXT node = MakeNode(L"\\media\\locked", TRUE);
     ASSERT_NE(nullptr, node);
 
     CreateOpener first;
@@ -478,7 +461,7 @@ TEST_F(CreateDirectoryTest, SharingViolationWithCompleteIfOplockedSkipsTheOplock
 
 TEST_F(CreateDirectoryTest, NewSubdirectoryResolvedThroughCachedParentListingIsOpenedAndPublished)
 {
-    PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT parent = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, parent);
 
     PublishListing(L"\\media", L"clip.bin", L"movies");
@@ -507,7 +490,7 @@ TEST_F(CreateDirectoryTest, NewSubdirectoryResolvedThroughCachedParentListingIsO
 
 TEST_F(CreateDirectoryTest, LeafNotInCachedParentListingReturnsObjectNameNotFound)
 {
-    PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT parent = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, parent);
 
     PublishListing(L"\\media", L"clip.bin", L"movies");
@@ -525,7 +508,7 @@ TEST_F(CreateDirectoryTest, EntrySeededFromACachedListingIsAsOldAsTheListing)
 {
     constexpr ULONG64 kSecond = 10ULL * 1000ULL * 1000ULL;
 
-    PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT parent = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, parent);
 
     PublishListing(L"\\media", L"clip.bin", L"movies");
@@ -546,10 +529,10 @@ TEST_F(CreateDirectoryTest, EntrySeededFromACachedListingIsAsOldAsTheListing)
 
 TEST_F(CreateDirectoryTest, RelativeOpenBuildsJoinedPathWithinItsAllocation)
 {
-    PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT parent = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, parent);
 
-    PCOMMON_CONTEXT leaf = MakePublishedNode(L"\\media\\clip.bin", FALSE);
+    PCOMMON_CONTEXT leaf = MakeNode(L"\\media\\clip.bin", FALSE);
     ASSERT_NE(nullptr, leaf);
 
     CreateOpener parentOpener;
@@ -575,8 +558,8 @@ TEST_F(CreateDirectoryTest, RelativeOpenBuildsJoinedPathWithinItsAllocation)
 
 TEST_F(CreateDirectoryTest, AnEmptyNameRelativeToAFileOpensThatFile)
 {
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
-    PCOMMON_CONTEXT file = MakePublishedNode(L"\\media\\clip.bin", FALSE);
+    ASSERT_NE(nullptr, MakeNode(L"\\media", TRUE));
+    PCOMMON_CONTEXT file = MakeNode(L"\\media\\clip.bin", FALSE);
     ASSERT_NE(nullptr, file);
 
     CreateOpener first;
@@ -600,7 +583,7 @@ TEST_F(CreateDirectoryTest, AnEmptyNameRelativeToAFileOpensThatFile)
 
 TEST_F(CreateDirectoryTest, RootRelativeOpenDoesNotDoubleTheSeparator)
 {
-    PCOMMON_CONTEXT leaf = MakePublishedNode(L"\\clip.bin", FALSE);
+    PCOMMON_CONTEXT leaf = MakeNode(L"\\clip.bin", FALSE);
     ASSERT_NE(nullptr, leaf);
 
     CreateOpener rootOpener;
@@ -623,14 +606,14 @@ TEST_F(CreateDirectoryTest, RootRelativeOpenDoesNotDoubleTheSeparator)
     CloseOpener(&rootOpener);
 }
 
-TEST_F(CreateDirectoryTest, ColdRelativeOpenWalksFromTheRootNotTheParent)
+TEST_F(CreateDirectoryTest, ColdRelativeOpenIsAnsweredByItsWholePath)
 {
-    PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT parent = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, parent);
 
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\media", TRUE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media\\media", TRUE));
 
-    PCOMMON_CONTEXT nested = MakePublishedNode(L"\\media\\media\\clip.bin", FALSE);
+    PCOMMON_CONTEXT nested = MakeNode(L"\\media\\media\\clip.bin", FALSE);
     ASSERT_NE(nullptr, nested);
 
     PublishListing(L"\\media", L"clip.bin", L"media");
@@ -656,7 +639,6 @@ TEST_F(CreateDirectoryTest, ColdRelativeOpenWalksFromTheRootNotTheParent)
 
     UNICODE_STRING expected = Path(L"\\media\\clip.bin");
     EXPECT_TRUE(RtlEqualUnicodeString(&expected, &opened->FullPath, TRUE));
-    EXPECT_EQ(parent, C_CAST(PCOMMON_CONTEXT, opened->ParentDcb));
     EXPECT_EQ(2048, opened->Header.FileSize.QuadPart)
         << "the size must come from \\media's listing entry";
 
@@ -666,10 +648,10 @@ TEST_F(CreateDirectoryTest, ColdRelativeOpenWalksFromTheRootNotTheParent)
 
 TEST_F(CreateDirectoryTest, RelativeOpenAgainstARelativelyOpenedDirectoryUsesItsFullPath)
 {
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\movies", TRUE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media", TRUE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media\\movies", TRUE));
 
-    PCOMMON_CONTEXT leaf = MakePublishedNode(L"\\media\\movies\\clip.bin", FALSE);
+    PCOMMON_CONTEXT leaf = MakeNode(L"\\media\\movies\\clip.bin", FALSE);
     ASSERT_NE(nullptr, leaf);
 
     CreateOpener mediaOpener;
@@ -704,9 +686,9 @@ TEST_F(CreateDirectoryTest, RelativeOpenAgainstARelativelyOpenedDirectoryUsesIts
 
 TEST_F(CreateDirectoryTest, ANameIsCheckedBeforeItIsLookedUp)
 {
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\clip.bin", FALSE));
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\what? a: b.bin", FALSE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media", TRUE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media\\clip.bin", FALSE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media\\what? a: b.bin", FALSE));
 
     const struct
     {
@@ -750,7 +732,7 @@ TEST_F(CreateDirectoryTest, ANameIsCheckedBeforeItIsLookedUp)
 
 TEST_F(CreateDirectoryTest, ARelativeNameIsCheckedWithItsJoinedPathFreed)
 {
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media", TRUE));
 
     CreateOpener parent;
     PrepareOpener(&parent, Path(L"\\media"), FILE_LIST_DIRECTORY, kShareAll, 0);
@@ -770,7 +752,7 @@ TEST_F(CreateDirectoryTest, ARelativeNameIsCheckedWithItsJoinedPathFreed)
 
 TEST_F(CreateDirectoryTest, AnOpenByFileIdIsRefusedNotReadAsAName)
 {
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media", TRUE));
 
     CreateOpener opener;
     PrepareOpener(&opener, Path(L"\\media"), FILE_READ_DATA, kShareAll, FILE_OPEN_BY_FILE_ID);
@@ -780,7 +762,7 @@ TEST_F(CreateDirectoryTest, AnOpenByFileIdIsRefusedNotReadAsAName)
 
 TEST_F(CreateDirectoryTest, RelativeOpenThatAsksTheServerFreesItsJoinedPath)
 {
-    PCOMMON_CONTEXT parent = MakePublishedNode(L"\\media", TRUE);
+    PCOMMON_CONTEXT parent = MakeNode(L"\\media", TRUE);
     ASSERT_NE(nullptr, parent);
 
     CreateOpener parentOpener;
@@ -807,87 +789,16 @@ TEST_F(CreateDirectoryTest, RelativeOpenThatAsksTheServerFreesItsJoinedPath)
     CloseOpener(&parentOpener);
 }
 
-TEST_F(CreateDirectoryTest, AFolderFoundWhereAFileWasTakesItsPlace)
+TEST_F(CreateDirectoryTest, AnOpenRefusedOnceItsNodeExistsLeavesNoNode)
 {
-    PCOMMON_CONTEXT dir = MakePublishedNode(L"\\media", TRUE);
-    ASSERT_NE(nullptr, dir);
-
-    PCOMMON_CONTEXT file = MakePublishedNode(L"\\media\\clip.bin", FALSE);
-    ASSERT_NE(nullptr, file);
-
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 128;
-    meta.IsDirectory = FALSE;
-
-    UNICODE_STRING throughTheFile = Path(L"\\media\\clip.bin\\inner.bin");
-    PCOMMON_CONTEXT inserted = reinterpret_cast<PCOMMON_CONTEXT>(~0ull);
-
-    NTSTATUS status = InsertUnderVcb(Root, &throughTheFile, &meta, Volume, &inserted);
-
-    EXPECT_EQ(STATUS_SUCCESS, status);
-    EXPECT_EQ(inserted, BlorgSearchByPath(Root, &throughTheFile));
-
-    UNICODE_STRING filePath = Path(L"\\media\\clip.bin");
-    EXPECT_EQ(C_CAST(PCOMMON_CONTEXT, inserted->ParentDcb), BlorgSearchByPath(Root, &filePath));
-    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&filePath)) << "the file is still opened by its path";
-
-    UNICODE_STRING mediaPath = Path(L"\\media");
-    EXPECT_EQ(dir, BlorgSearchByPath(Root, &mediaPath));
-}
-
-TEST_F(CreateDirectoryTest, InsertByPathTreatsAnExistingFileLeafAsAlreadyPresent)
-{
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
-
-    PCOMMON_CONTEXT file = MakePublishedNode(L"\\media\\clip.bin", FALSE);
-    ASSERT_NE(nullptr, file);
-
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 128;
-    meta.IsDirectory = FALSE;
-
-    UNICODE_STRING samePath = Path(L"\\media\\clip.bin");
-    PCOMMON_CONTEXT inserted = reinterpret_cast<PCOMMON_CONTEXT>(~0ull);
-
-    EXPECT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &samePath, &meta, Volume, &inserted));
-    EXPECT_EQ(nullptr, inserted) << "nothing new is created for a path that already resolves";
-}
-
-TEST_F(CreateDirectoryTest, FailedColdOpenDefersItsInsertedNodeForReap)
-{
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 1024;
-
-    UNICODE_STRING clipPath = Path(L"\\clip.bin");
-
-    PCOMMON_CONTEXT node = nullptr;
-    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &clipPath, &meta, Volume, &node));
-    ASSERT_NE(nullptr, node);
-
     PublishListing(L"\\", L"clip.bin", L"movies");
 
     CreateOpener opener;
-    PrepareOpener(&opener, clipPath,
-        FILE_READ_DATA | FILE_WRITE_DATA, kShareAll, 0);
+    PrepareOpener(&opener, Path(L"\\clip.bin"), FILE_READ_DATA | FILE_WRITE_DATA, kShareAll, 0);
+    EXPECT_EQ(STATUS_ACCESS_DENIED, ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp));
 
-    ShimCallDriver(BlorgCreate, Volume, &opener.CreateIrp);
-
-    ASSERT_EQ(STATUS_ACCESS_DENIED, opener.CreateIrp.IoStatus.Status)
-        << "the open must fail after resolving the node for this path to be exercised";
-
-    SIZE_T postOpen = ShimPoolOutstanding();
-
-    ShimDrainWorkItems();
-
-    UNICODE_STRING clipSeed = Path(L"\\clip.bin");
-    BlorgPathCacheInvalidate(&clipSeed);
-
-    ExAcquireResourceExclusiveLite(Vcb->Header.Resource, TRUE);
-    PCOMMON_CONTEXT stranded = BlorgSearchByPath(Root, &clipPath);
-    ExReleaseResourceLite(Vcb->Header.Resource);
-
-    EXPECT_EQ(nullptr, stranded)
-        << "the resolved node was never reaped after its open failed";
+    const UNICODE_STRING path = Path(L"\\clip.bin");
+    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&path));
 }
 
 struct OpenerRead
@@ -904,8 +815,8 @@ protected:
     {
         CreateDirectoryTest::SetUp();
 
-        ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
-        File = C_CAST(PFCB, MakePublishedNode(L"\\media\\clip.bin", FALSE));
+        ASSERT_NE(nullptr, MakeNode(L"\\media", TRUE));
+        File = C_CAST(PFCB, MakeNode(L"\\media\\clip.bin", FALSE));
         ASSERT_NE(nullptr, File);
 
         Stats = BlorgStatisticsForCurrentProcessor();
@@ -1145,24 +1056,10 @@ TEST_F(FcbReopenTest, AFileReplacedByADirectoryIsOpenedAsTheDirectory)
     ShimCallDriver(BlorgClose, Volume, &first.CloseIrp);
 }
 
-TEST_F(FcbReopenTest, ADirectoryReplacedByAFileIsOpenedAsTheFileWithAllThatWasInItLetGo)
+TEST_F(FcbReopenTest, ADirectoryReplacedByAFileIsOpenedAsTheFileWhileAFileThatWasInItIsHeld)
 {
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\sub", TRUE));
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media\\sub\\deep", TRUE));
-
-    const wchar_t* const inside[] = { L"\\media\\sub\\deep\\in.bin", L"\\media\\sub\\z.bin", L"\\media\\clip.bin" };
-    CreateOpener held[3];
-
-    for (int i = 0; i < 3; ++i)
-    {
-        if (2 != i)
-        {
-            ASSERT_NE(nullptr, MakePublishedNode(inside[i], FALSE));
-        }
-
-        PrepareOpener(&held[i], Path(inside[i]), FILE_READ_DATA, kShareAll, 0);
-        ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &held[i].CreateIrp));
-    }
+    CreateOpener held;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&held));
 
     UNICODE_STRING folder = Path(L"\\media");
     DIRECTORY_ENTRY_METADATA meta = {};
@@ -1176,17 +1073,12 @@ TEST_F(FcbReopenTest, ADirectoryReplacedByAFileIsOpenedAsTheFileWithAllThatWasIn
     ASSERT_EQ(STATUS_SUCCESS, ShimCallDriver(BlorgCreate, Volume, &file.CreateIrp));
     EXPECT_EQ(BLORGFS_FCB_SIGNATURE, GET_NODE_TYPE(file.FileObject.FsContext));
 
-    for (int i = 0; i < 3; ++i)
-    {
-        const UNICODE_STRING path = Path(inside[i]);
+    CreateOpener again;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&again)) << "a file with a handle open is still opened by its path";
+    EXPECT_EQ(File, again.FileObject.FsContext);
 
-        EXPECT_EQ(nullptr, BlorgNodeTableLookup(&path)) << i;
-        CloseOpener(&held[i]);
-    }
-
-    ShimDrainWorkItems();
-    EXPECT_EQ(Root->ChildrenList.Flink, Root->ChildrenList.Blink) << "the old folder outlived the last handle inside it";
-
+    CloseOpener(&again);
+    CloseOpener(&held);
     CloseOpener(&file);
 }
 
@@ -1662,7 +1554,7 @@ TEST_F(FcbReopenTest, ACreateAnsweredByItsParentsListingIsCountedOnce)
 
 TEST_F(CreateDirectoryTest, AnOpenThroughAListingTakesTheFirstEntryOfItsNameFilesFirst)
 {
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media", TRUE));
 
     PDIRECTORY_INFO listing = BuildListing({ L"Clip.bin", L"clip.BIN" }, { L"CLIP.BIN" });
     ASSERT_NE(nullptr, listing);
@@ -1685,7 +1577,7 @@ TEST_F(CreateDirectoryTest, AnOpenThroughAListingTakesTheFirstEntryOfItsNameFile
 
 TEST_F(CreateDirectoryTest, AnOpenInALargeListingFindsItsOwnEntry)
 {
-    ASSERT_NE(nullptr, MakePublishedNode(L"\\media", TRUE));
+    ASSERT_NE(nullptr, MakeNode(L"\\media", TRUE));
 
     PDIRECTORY_INFO listing = BuildSyntheticListing(5000, 100);
     ASSERT_NE(nullptr, listing);
@@ -1862,7 +1754,6 @@ TEST_F(CreateNetworkTest, AnOpenInAnotherCaseTakesTheServersSpelling)
     EXPECT_EQ(L"\\Media\\Net.bin", Spelled(opener.FileObject.FileName));
 
     CloseOpener(&opener);
-    ShimDrainWorkItems();
 
     UNICODE_STRING path = Path(L"\\MEDIA\\net.BIN");
     ASSERT_EQ(nullptr, BlorgNodeTableLookup(&path)) << "the next open must not be answered by the node";
@@ -1897,6 +1788,7 @@ TEST_F(CreateNetworkTest, ARelativeOpenInAnotherCaseTakesTheServersSpelling)
     EXPECT_EQ(L"\\Media\\Net.bin", Opened(opener.FileObject));
 
     CloseOpener(&opener);
+    BlorgNodeDereference(C_CAST(PCOMMON_CONTEXT, related.FsContext));
 }
 
 TEST_F(CreateNetworkTest, AnAnswerForAnotherNameIsNotFound)

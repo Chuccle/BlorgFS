@@ -313,7 +313,6 @@ TEST_F(ChangeFeedTest, AWatchIsEndedByALossButNotByTheRoutineReset)
     const std::wstring text = L"\\cf";
     UNICODE_STRING name = Path(text);
     ASSERT_EQ(STATUS_SUCCESS, BlorgCreateDCB(&dcb, (CSHORT)BLORGFS_DCB_SIGNATURE, &name, Volume));
-    InitializeListHead(&dcb->Links);
     global.VolumeDeviceObject = Volume;
 
     FILE_OBJECT file = {};
