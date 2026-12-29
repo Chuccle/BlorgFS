@@ -556,6 +556,7 @@ struct _IRP
     BOOLEAN Freed;
 
     BOOLEAN Dispatched;
+    int LocksBeneath; // The sender's: a purge can send a close with the FCB held.
 
     BOOLEAN Outstanding;
 

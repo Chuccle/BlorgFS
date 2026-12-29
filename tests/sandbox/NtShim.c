@@ -781,7 +781,7 @@ static ULONG ReplyRoom(const IO_STACK_LOCATION* IrpSp)
 
 static void RequireCompletable(PIRP Irp)
 {
-    if (KmLocksHeld() > 0)
+    if (KmLocksHeld() > Irp->LocksBeneath)
     {
         KmReportViolation(KmViolationLockOrder, "IoCompleteRequest with a lock held");
     }
@@ -849,6 +849,7 @@ NTSTATUS ShimCallDriver(PDRIVER_DISPATCH Dispatch, PDEVICE_OBJECT DeviceObject, 
     void* const outer = KmGetThreadScratch(DISPATCHING_SLOT);
 
     Irp->Dispatched = TRUE;
+    Irp->LocksBeneath = KmLocksHeld();
     Irp->IoStatus.Status = SHIM_STALE_STATUS;
     KmSetThreadScratch(DISPATCHING_SLOT, Irp);
 
