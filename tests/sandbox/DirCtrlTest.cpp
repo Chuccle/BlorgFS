@@ -884,6 +884,36 @@ TEST_F(DirCtrlTest, StaleListingAnswersAtOnceAndOwesOneBackgroundRefresh)
     BlorgFreeFileContext(secondCcb, Volume);
 }
 
+TEST_F(DirCtrlTest, ARefreshThatRunsOutOfPoolLeavesNothing)
+{
+    SeedListing(1, 0);
+
+    for (LONG site = 0; site < 4; ++site)
+    {
+        ShimAdvanceInterruptTime(5ULL * 10ULL * 1000ULL * 1000ULL);
+
+        static const SANDBOX_STEP script[] = { CLOSE_STEP };
+        SandboxSetPeerScript(script, RTL_NUMBER_OF(script));
+
+        PCCB ccb = nullptr;
+        ASSERT_EQ(STATUS_SUCCESS, BlorgCreateCCB(&ccb, Volume));
+
+        const SIZE_T before = ShimPoolOutstanding();
+        unsigned char buffer[512] = {};
+        QueryRequest* query = PrepareQuery(Dcb, ccb, nullptr, FileBothDirectoryInformation, buffer, sizeof(buffer));
+
+        ShimPoolFailAt(site);
+        ShimCallDriver(BlorgDirectoryControl, Volume, &query->Irp);
+        Drain();
+        ShimPoolFailAt(-1);
+
+        EXPECT_EQ(1u, query->Irp.CompletionCount) << "allocation " << site;
+        EXPECT_EQ(before, ShimPoolOutstanding()) << "leaked when allocation " << site << " failed";
+
+        BlorgFreeFileContext(ccb, Volume);
+    }
+}
+
 TEST_F(DirCtrlTest, AQueryThatMayNotWaitForAHeldDirectoryIsPosted)
 {
     SeedListing(2, 1);

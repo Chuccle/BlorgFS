@@ -556,7 +556,8 @@ size:
 - `Registry.c`: no registry reads or writes out of bounds or leaves a setting at
   a value the driver does not accept.
 - `Create.c`: a path let through has no empty name, dot name or slash in it, and
-  only `::$DATA` and a closing backslash are taken off.
+  only `::$DATA` and a closing backslash are taken off. A lookup asks by a copy
+  of the path that lives as long as it does, and one not sent leaves nothing.
 - `Client.c`: a path is respelled only as Windows would take it for the same
   name, whole and in place. A request, its work item and its answer stay within
   one block however large the work item is, and what an answer outgrows it for

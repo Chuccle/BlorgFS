@@ -110,3 +110,70 @@ void CreateParsePathHarness(void)
         REACHED("a closing backslash was dropped");
     }
 }
+
+static PCREATE_NET_CONTEXT Lookup;
+static ULONG Freed;
+static BOOLEAN Issued;
+static UNICODE_STRING Asked;
+
+PVOID ExAllocatePoolZero(POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag)
+{
+    BOOLEAN fails;
+
+    Lookup = fails ? NULL : malloc(NumberOfBytes);
+
+    return Lookup;
+}
+
+VOID ExFreePool(PVOID P)
+{
+    __CPROVER_assert(NULL != Lookup && P == Lookup, "what was allocated is freed");
+    Freed++;
+}
+
+VOID BlorgPathCacheTakeTicket(PPATH_CACHE_TICKET Ticket)
+{
+    __CPROVER_assert(!Issued && __CPROVER_w_ok(Ticket, sizeof(*Ticket)), "the ticket is taken before the server is asked");
+}
+
+NTSTATUS BlorgHttpGetFileInformation(PUNICODE_STRING Path, PBLORG_FILEINFO_COMPLETION CompletionRoutine, PVOID CallerContext)
+{
+    ULONG i;
+
+    __CPROVER_assert(CallerContext == Lookup && Path == &Lookup->Path, "the path asked by lives as long as its lookup");
+    __CPROVER_assert(Path->Length == Asked.Length && __CPROVER_r_ok(Path->Buffer, Path->Length), "and is all there");
+    __CPROVER_assume(i < Asked.Length / sizeof(WCHAR));
+    __CPROVER_assert(Path->Buffer[i] == Asked.Buffer[i], "as it was asked");
+
+    Issued = TRUE;
+
+    BOOLEAN refused;
+
+    return refused ? STATUS_INSUFFICIENT_RESOURCES : STATUS_PENDING;
+}
+
+void CreateIssueLookupHarness(void)
+{
+    USHORT chars;
+    PIRP irp;
+
+    __CPROVER_assume(0 < chars && chars <= PATH_MAX_CHARS);
+
+    Asked.Length = chars * sizeof(WCHAR);
+    Asked.MaximumLength = Asked.Length;
+    Asked.Buffer = malloc(Asked.Length);
+    __CPROVER_assume(NULL != Asked.Buffer);
+
+    const NTSTATUS status = CreateIssueLookup(irp, &Asked);
+
+    if (STATUS_PENDING == status)
+    {
+        __CPROVER_assert(Issued && 0 == Freed && irp == Lookup->Irp, "a lookup in flight keeps its block");
+        REACHED("the server was asked");
+    }
+    else
+    {
+        __CPROVER_assert((NULL != Lookup) == Freed, "one that was not sent leaves nothing");
+        REACHED("the lookup was not sent");
+    }
+}
