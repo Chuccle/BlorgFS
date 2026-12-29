@@ -34,7 +34,8 @@ VOID ShimForceNextOplockRequestExclusive(VOID);
 VOID ShimRefuseNextOplockRequest(VOID);
 VOID ShimForceNextCcCopyReadMiss(VOID);
 
-// Runs where Cc can page data in while it purges a file or sets its sizes.
+// Runs where Cc can page data in, or close a file object it kept, while it
+// purges a file or sets its sizes.
 VOID ShimSetSectionInUse(BOOLEAN InUse);
 VOID ShimSetCachePageInRoutine(VOID (*Routine)(PVOID), PVOID Context);
 VOID ShimForceNextCcAsyncCopyRead(SHIM_CC_ASYNC How, NTSTATUS Status);
