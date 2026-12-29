@@ -1,7 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <climits>
-#include <cstdio>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -10,7 +8,7 @@ extern "C" {
 #include "..\..\src\Driver.h"
 }
 
-#include "InsertUnderVcb.h"
+#include "OpenNode.h"
 
 namespace
 {
@@ -25,72 +23,35 @@ protected:
         Volume = StructsModelCreateVolume();
         ASSERT_NE(nullptr, Volume);
 
-        ASSERT_EQ(STATUS_SUCCESS, BlorgNodeTableInit(Volume));
-
-        UNICODE_STRING rootName = Path(L"\\");
-
-        ASSERT_EQ(STATUS_SUCCESS,
-            BlorgCreateDCB(&Root, (CSHORT)BLORGFS_ROOT_DCB_SIGNATURE, &rootName, Volume));
-        ASSERT_NE(nullptr, Root);
-
-        ASSERT_EQ(STATUS_SUCCESS,
-            BlorgCreateFCB(&Vcb, (CSHORT)BLORGFS_VCB_SIGNATURE, nullptr, Volume, 0));
-        ASSERT_NE(nullptr, Vcb);
-
-        BlorgGetVolumeDeviceExtension(Volume)->RootDcb = Root;
-        BlorgGetVolumeDeviceExtension(Volume)->Vcb = Vcb;
+        BlorgNodeTableInit();
+        PoolBefore = ShimPoolOutstanding();
     }
 
     void TearDown() override
     {
-        BlorgNodeTableTeardown();
-
-        FreeTree();
+        EXPECT_EQ(PoolBefore, ShimPoolOutstanding()) << "a node outlived its last reference";
 
         StructsModelDestroyVolume(Volume);
 
         KmAssertQuiescent("NodeTableTest teardown");
     }
 
-    void FreeTree()
-    {
-        while (!IsListEmpty(&Root->ChildrenList))
-        {
-            PCOMMON_CONTEXT node = CONTAINING_RECORD(Root->ChildrenList.Flink, COMMON_CONTEXT, Links);
-
-            while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)) &&
-                   !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
-            {
-                node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
-            }
-
-            BlorgFreeFileContext(node, Volume);
-        }
-
-        BlorgFreeFileContext(Root, Volume);
-        Root = nullptr;
-
-        BlorgFreeFileContext(Vcb, Volume);
-        Vcb = nullptr;
-    }
-
-    PCOMMON_CONTEXT MakePublishedNode(const wchar_t* path, BOOLEAN IsDirectory = FALSE)
+    PCOMMON_CONTEXT Open(const wchar_t* path, BOOLEAN isDirectory = FALSE)
     {
         DIRECTORY_ENTRY_METADATA meta = {};
-        meta.Size = 4096;
-        meta.IsDirectory = IsDirectory;
+        meta.Size = isDirectory ? 0 : 4096;
+        meta.IsDirectory = isDirectory;
 
-        UNICODE_STRING name = Path(path);
-        PCOMMON_CONTEXT node = nullptr;
+        const UNICODE_STRING name = Path(path);
 
-        EXPECT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
+        return OpenNode(&name, &meta, Volume);
+    }
 
-        if (node)
-        {
-            PublishIdle(node);
-        }
+    static PCOMMON_CONTEXT Lookup(const wchar_t* path)
+    {
+        const UNICODE_STRING name = Path(path);
 
-        return node;
+        return BlorgNodeTableLookup(&name);
     }
 
     static UNICODE_STRING Path(const wchar_t* path)
@@ -103,359 +64,177 @@ protected:
     }
 
     PDEVICE_OBJECT Volume = nullptr;
-    PDCB Root = nullptr;
-    PFCB Vcb = nullptr;
+    SIZE_T PoolBefore = 0;
 };
 
-TEST_F(NodeTableTest, AnInsertWithoutTheVcbResourceIsReported)
+TEST_F(NodeTableTest, AnOpenNodeIsFoundInAnyCaseAndReferenced)
 {
-    UNICODE_STRING name = Path(L"\\unlocked.bin");
+    PCOMMON_CONTEXT node = Open(L"\\Media\\Big.MKV");
+    ASSERT_NE(nullptr, node);
+    EXPECT_EQ(1, node->RefCount);
+
+    EXPECT_EQ(node, Lookup(L"\\media\\big.mkv"));
+    EXPECT_EQ(2, node->RefCount);
+
+    EXPECT_EQ(nullptr, Lookup(L"\\media\\big.mk"));
+    EXPECT_EQ(nullptr, Lookup(L"\\media")) << "nobody opened the folder";
+
+    BlorgNodeDereference(node);
+    BlorgNodeDereference(node);
+}
+
+TEST_F(NodeTableTest, ANewNodeTakesWhatTheServerSaid)
+{
+    const UNICODE_STRING path = Path(L"\\a.bin");
+    const PATH_CACHE_TICKET ticket = { 5, 6 };
     DIRECTORY_ENTRY_METADATA meta = {};
+
+    meta.Size = 4097;
+    meta.CreationTime = 1;
+    meta.LastAccessedTime = 2;
+    meta.LastModifiedTime = 3;
+
     PCOMMON_CONTEXT node = nullptr;
+    ASSERT_EQ(STATUS_SUCCESS, BlorgNodeTableOpen(&path, &meta, &ticket, Volume, &node));
 
-    KmExpectViolation(KmViolationLifetime);
-    EXPECT_EQ(STATUS_SUCCESS, BlorgInsertByPath(Root, &name, &meta, Volume, &node));
-    EXPECT_EQ(KmViolationLifetime, KmTakeViolation());
-}
-
-TEST_F(NodeTableTest, UnpublishedNodeIsNotFound)
-{
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 4096;
-
-    UNICODE_STRING name = Path(L"\\a\\b.txt");
-    PCOMMON_CONTEXT node = nullptr;
-
-    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
-    ASSERT_NE(nullptr, node);
-
-    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name))
-        << "a node that exists in the tree but was never published must not "
-           "be reachable through the lock-free path";
-}
-
-TEST_F(NodeTableTest, PublishedNodeIsFoundAndReferenced)
-{
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
-    ASSERT_NE(nullptr, node);
-
-    UNICODE_STRING name = Path(L"\\a\\b.txt");
-
-    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
-
-    ASSERT_EQ(node, found);
-    EXPECT_EQ(1, found->RefCount) << "lookup must return the node already referenced";
-
-    BlorgNodeDereference(found);
-}
-
-TEST_F(NodeTableTest, LookupIsCaseInsensitiveAndHashAgreesWithCompare)
-{
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\Media\\Big.MKV");
-    ASSERT_NE(nullptr, node);
-
-    UNICODE_STRING lower = Path(L"\\media\\big.mkv");
-
-    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&lower);
-
-    ASSERT_EQ(node, found)
-        << "case-folded lookup missed -- hash and compare disagree";
-
-    BlorgNodeDereference(found);
-}
-
-TEST_F(NodeTableTest, MissReturnsNull)
-{
-    MakePublishedNode(L"\\a\\b.txt");
-
-    UNICODE_STRING other = Path(L"\\a\\c.txt");
-
-    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&other));
-}
-
-TEST_F(NodeTableTest, NodeReferencedWhileQueuedSurvivesReap)
-{
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
-    ASSERT_NE(nullptr, node);
-
-    UNICODE_STRING name = Path(L"\\a\\b.txt");
-
-    ASSERT_EQ(node, BlorgNodeTableLookup(&name));
-    BlorgNodeDereference(node);
-
-    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
-    ASSERT_NE(nullptr, found);
-    EXPECT_TRUE(found->OnReapList);
-
-    ShimDrainWorkItems();
-
-    EXPECT_EQ(1, found->RefCount);
-    EXPECT_FALSE(found->OnReapList);
-    EXPECT_EQ(node, found);
-
-    BlorgNodeDereference(found);
-    ShimDrainWorkItems();
-
-    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
-}
-
-TEST_F(NodeTableTest, LastDereferenceQueuesTheReap)
-{
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
-    ASSERT_NE(nullptr, node);
-
-    UNICODE_STRING name = Path(L"\\a\\b.txt");
-
-    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
-    ASSERT_NE(nullptr, found);
-
-    BlorgNodeDereference(found);
-
-    ShimDrainWorkItems();
-
-    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name))
-        << "an idle node should have been reaped once its last reference dropped";
-}
-
-TEST_F(NodeTableTest, ReferencedNodeIsNotReaped)
-{
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
-    ASSERT_NE(nullptr, node);
-
-    BlorgNodeTablePublish(node);
-
-    UNICODE_STRING name = Path(L"\\a\\b.txt");
-
-    ASSERT_EQ(node, BlorgNodeTableLookup(&name));
-    BlorgNodeDereference(node);
-    ShimDrainWorkItems();
-
-    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
-    ASSERT_NE(nullptr, found) << "a node with an open handle was reaped";
-
-    BlorgNodeDereference(found);
+    EXPECT_EQ(BLORGFS_FCB_SIGNATURE, GET_NODE_TYPE(node));
+    EXPECT_EQ(4097, node->Header.FileSize.QuadPart);
+    EXPECT_EQ(1u, node->CreationTime);
+    EXPECT_EQ(2u, node->LastAccessedTime);
+    EXPECT_EQ(3u, node->LastModifiedTime);
+    EXPECT_EQ(0, memcmp(&ticket, &C_CAST(PFCB, node)->MetaTicket, sizeof(ticket)));
 
     BlorgNodeDereference(node);
-    ShimDrainWorkItems();
 }
 
-TEST_F(NodeTableTest, AnIdleDirectoryWithAChildIsNotReaped)
+TEST_F(NodeTableTest, TheLastDereferenceFreesTheNode)
 {
-    PCOMMON_CONTEXT directory = MakePublishedNode(L"\\a", TRUE);
-    ASSERT_NE(nullptr, directory);
-
-    PCOMMON_CONTEXT child = MakePublishedNode(L"\\a\\b.txt");
-    ASSERT_NE(nullptr, child);
-    ASSERT_EQ(directory, (PCOMMON_CONTEXT)child->ParentDcb);
-
-    BlorgNodeTablePublish(child);
-
-    UNICODE_STRING name = Path(L"\\a");
-
-    ASSERT_EQ(directory, BlorgNodeTableLookup(&name));
-    BlorgNodeDereference(directory);
-    ShimDrainWorkItems();
-
-    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&name);
-    ASSERT_EQ(directory, found) << "a directory with an open file beneath it was reaped";
-
-    BlorgNodeDereference(found);
-    ShimDrainWorkItems();
-
-    BlorgNodeDereference(child);
-    ShimDrainWorkItems();
-
-    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
-}
-
-TEST_F(NodeTableTest, RepeatedOpensBeforeTheReapDoNotDoubleQueue)
-{
-    PCOMMON_CONTEXT node = MakePublishedNode(L"\\a\\b.txt");
+    PCOMMON_CONTEXT node = Open(L"\\a\\b.txt");
     ASSERT_NE(nullptr, node);
 
-    UNICODE_STRING name = Path(L"\\a\\b.txt");
+    volatile LONG freed = 0;
+    ShimWatchFree(node, &freed);
 
-    for (int i = 0; i < 8; ++i)
+    ASSERT_EQ(node, Lookup(L"\\a\\b.txt"));
+    BlorgNodeDereference(node);
+    EXPECT_EQ(0, freed);
+
+    BlorgNodeDereference(node);
+    EXPECT_EQ(1, freed);
+    EXPECT_EQ(nullptr, Lookup(L"\\a\\b.txt"));
+}
+
+TEST_F(NodeTableTest, ASecondOpenGetsTheNodeThatIsThere)
+{
+    for (const BOOLEAN isDirectory : { FALSE, TRUE })
     {
-        ASSERT_EQ(node, BlorgNodeTableLookup(&name));
+        PCOMMON_CONTEXT node = Open(L"\\a\\b", isDirectory);
+        ASSERT_NE(nullptr, node);
+
+        const SIZE_T pool = ShimPoolOutstanding();
+
+        EXPECT_EQ(node, Open(L"\\A\\B", isDirectory));
+        EXPECT_EQ(2, node->RefCount);
+        EXPECT_EQ(pool, ShimPoolOutstanding()) << "the node that lost was kept";
+
+        BlorgNodeDereference(node);
         BlorgNodeDereference(node);
     }
-
-    ShimDrainWorkItems();
-
-    EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
 }
 
-TEST_F(NodeTableTest, DistinctNodesAreFoundAndReapedAcrossBuckets)
+TEST_F(NodeTableTest, ANodeOfTheOtherKindLeavesThePathToTheNewOne)
 {
-    const int kNodes = 160;
+    for (const BOOLEAN isDirectory : { FALSE, TRUE })
+    {
+        for (const bool oldFirst : { true, false })
+        {
+            PCOMMON_CONTEXT old = Open(L"\\a", !isDirectory);
+            ASSERT_NE(nullptr, old);
+            PCOMMON_CONTEXT now = Open(L"\\a", isDirectory);
+            ASSERT_NE(nullptr, now);
+
+            EXPECT_NE(old, now);
+            EXPECT_EQ(isDirectory, BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(now));
+            EXPECT_EQ(now, Lookup(L"\\a"));
+            BlorgNodeDereference(now);
+
+            volatile LONG freed = 0;
+            ShimWatchFree(oldFirst ? old : now, &freed);
+            BlorgNodeDereference(oldFirst ? old : now);
+            EXPECT_EQ(1, freed);
+
+            if (oldFirst)
+            {
+                EXPECT_EQ(now, Lookup(L"\\a"));
+                BlorgNodeDereference(now);
+            }
+            else
+            {
+                EXPECT_EQ(nullptr, Lookup(L"\\a")) << "the old node came back";
+            }
+
+            BlorgNodeDereference(oldFirst ? now : old);
+        }
+    }
+}
+
+TEST_F(NodeTableTest, NodesThatShareABucketLeaveItAlone)
+{
+    const int kNodes = 300;
     std::vector<std::wstring> paths;
+    std::vector<PCOMMON_CONTEXT> nodes;
 
     for (int i = 0; i < kNodes; ++i)
     {
         paths.push_back(L"\\shard\\n" + std::to_wstring(i) + L".bin");
-        ASSERT_NE(nullptr, MakePublishedNode(paths.back().c_str()));
+        nodes.push_back(Open(paths.back().c_str()));
+        ASSERT_NE(nullptr, nodes.back());
     }
 
-    for (const std::wstring& path : paths)
+    for (int i = 0; i < kNodes; i += 2)
     {
-        UNICODE_STRING name = Path(path.c_str());
-        PCOMMON_CONTEXT node = BlorgNodeTableLookup(&name);
-
-        ASSERT_NE(nullptr, node);
-        BlorgNodeDereference(node);
+        BlorgNodeDereference(nodes[i]);
     }
 
-    ShimDrainWorkItems();
-
-    for (const std::wstring& path : paths)
+    for (int i = 0; i < kNodes; ++i)
     {
-        UNICODE_STRING name = Path(path.c_str());
+        EXPECT_EQ((i % 2) ? nodes[i] : nullptr, Lookup(paths[i].c_str())) << i;
+    }
 
-        EXPECT_EQ(nullptr, BlorgNodeTableLookup(&name));
+    for (int i = 1; i < kNodes; i += 2)
+    {
+        BlorgNodeDereference(nodes[i]);
+        BlorgNodeDereference(nodes[i]);
     }
 }
 
-TEST_F(NodeTableTest, TeardownDrainsPublishedNodes)
+TEST_F(NodeTableTest, AnOpenThatRunsOutOfMemoryLeavesNothing)
 {
-    for (int i = 0; i < 16; ++i)
+    for (const BOOLEAN isDirectory : { FALSE, TRUE })
     {
-        wchar_t path[64];
-        swprintf_s(path, L"\\teardown\\n%d.bin", i);
-        MakePublishedNode(path);
-    }
+        LONG failAt = 0;
 
-    EXPECT_GT(ShimPoolOutstanding(), 0u);
-}
-
-TEST_F(NodeTableTest, TeardownCompletedBeforeALateKickRefusesToQueueTheFreedWorkItem)
-{
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 1024;
-
-    UNICODE_STRING name = Path(L"\\late.bin");
-
-    PCOMMON_CONTEXT node = nullptr;
-
-    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &name, &meta, Volume, &node));
-    ASSERT_NE(nullptr, node);
-
-    BlorgNodeTablePublish(node);
-
-    BlorgNodeTableTeardown();
-
-    EXPECT_EQ(0, KmObjectsLive(KmObjectWorkItem))
-        << "teardown must have freed the reap work item";
-
-    BlorgNodeDereference(node);
-
-    EXPECT_EQ(0, KmObjectsLive(KmObjectWorkItem))
-        << "a kick after teardown completed queued the freed work item";
-}
-
-TEST_F(NodeTableTest, ChildrenSharingAChainAreFoundUnderTheirOwnParent)
-{
-    DIRECTORY_ENTRY_METADATA dirMeta = {};
-    dirMeta.IsDirectory = TRUE;
-
-    DIRECTORY_ENTRY_METADATA fileMeta = {};
-    fileMeta.Size = 4096;
-
-    UNICODE_STRING leaf = Path(L"x");
-    std::vector<ULONG> parentOfBucket(NODE_CHILD_BUCKETS, ULONG_MAX);
-    ULONG aIndex = ULONG_MAX;
-    ULONG bIndex = 0;
-
-    for (; bIndex <= NODE_CHILD_BUCKETS; ++bIndex)
-    {
-        wchar_t dir[32] = {};
-        swprintf_s(dir, L"\\d%u", bIndex);
-        UNICODE_STRING dirPath = Path(dir);
-        PCOMMON_CONTEXT parent = nullptr;
-
-        ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &dirPath, &dirMeta, Volume, &parent));
-        ASSERT_NE(nullptr, parent);
-
-        ULONG bucket = BlorgNodeChildBucket(C_CAST(PDCB, parent), &leaf);
-
-        if (ULONG_MAX != parentOfBucket[bucket])
+        for (;; ++failAt)
         {
-            aIndex = parentOfBucket[bucket];
-            break;
+            ASSERT_LT(failAt, 16);
+            ShimPoolFailAt(failAt);
+
+            PCOMMON_CONTEXT node = Open(L"\\a.bin", isDirectory);
+
+            ShimPoolFailAt(-1);
+
+            if (node)
+            {
+                BlorgNodeDereference(node);
+                break;
+            }
+
+            EXPECT_EQ(PoolBefore, ShimPoolOutstanding()) << failAt;
+            EXPECT_EQ(nullptr, Lookup(L"\\a.bin")) << failAt;
         }
 
-        parentOfBucket[bucket] = bIndex;
+        EXPECT_GT(failAt, 0);
     }
-
-    ASSERT_NE(ULONG_MAX, aIndex) << "no two parents put the leaf in one chain";
-
-    wchar_t aChild[40] = {};
-    wchar_t bChild[40] = {};
-    wchar_t aChildUpper[40] = {};
-    wchar_t bChildUpper[40] = {};
-    wchar_t missingChild[40] = {};
-
-    swprintf_s(aChild, L"\\d%u\\x", aIndex);
-    swprintf_s(bChild, L"\\d%u\\x", bIndex);
-    swprintf_s(aChildUpper, L"\\D%u\\X", aIndex);
-    swprintf_s(bChildUpper, L"\\D%u\\X", bIndex);
-    swprintf_s(missingChild, L"\\d%u\\missing", aIndex);
-
-    UNICODE_STRING aChildPath = Path(aChild);
-    UNICODE_STRING bChildPath = Path(bChild);
-    UNICODE_STRING aChildUpperPath = Path(aChildUpper);
-    UNICODE_STRING bChildUpperPath = Path(bChildUpper);
-    PCOMMON_CONTEXT aFile = nullptr;
-    PCOMMON_CONTEXT bFile = nullptr;
-
-    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &aChildPath, &fileMeta, Volume, &aFile));
-    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &bChildPath, &fileMeta, Volume, &bFile));
-    ASSERT_NE(nullptr, aFile);
-    ASSERT_NE(nullptr, bFile);
-
-    EXPECT_EQ(aFile, BlorgSearchByPath(Root, &aChildUpperPath));
-    EXPECT_EQ(bFile, BlorgSearchByPath(Root, &bChildUpperPath));
-
-    UNICODE_STRING missing = Path(missingChild);
-    EXPECT_EQ(nullptr, BlorgSearchByPath(Root, &missing));
-
-    BlorgFreeFileContext(bFile, Volume);
-
-    EXPECT_EQ(nullptr, BlorgSearchByPath(Root, &bChildPath));
-    EXPECT_EQ(aFile, BlorgSearchByPath(Root, &aChildPath))
-        << "unlinking the head of a chain lost the child behind it";
-}
-
-TEST_F(NodeTableTest, AFreedChildLeavesTheChildIndex)
-{
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 4096;
-
-    UNICODE_STRING filePath = Path(L"\\gone\\f.bin");
-    UNICODE_STRING dirPath = Path(L"\\gone");
-    PCOMMON_CONTEXT file = nullptr;
-
-    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &filePath, &meta, Volume, &file));
-    ASSERT_NE(nullptr, file);
-
-    PCOMMON_CONTEXT dir = BlorgSearchByPath(Root, &dirPath);
-
-    ASSERT_NE(nullptr, dir);
-    ASSERT_EQ(file, BlorgSearchByPath(Root, &filePath));
-
-    BlorgFreeFileContext(file, Volume);
-
-    EXPECT_EQ(nullptr, BlorgSearchByPath(Root, &filePath));
-
-    BlorgFreeFileContext(dir, Volume);
-
-    EXPECT_EQ(nullptr, BlorgSearchByPath(Root, &dirPath));
-
-    PCOMMON_CONTEXT again = nullptr;
-
-    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(Root, &filePath, &meta, Volume, &again));
-    EXPECT_NE(nullptr, again);
-    EXPECT_EQ(again, BlorgSearchByPath(Root, &filePath));
 }
 
 TEST_F(NodeTableTest, SplitPathFindsTheParentAndTheLeaf)

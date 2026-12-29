@@ -124,7 +124,6 @@ struct PendedProof
             name.MaximumLength = name.Length;
 
             BlorgCreateFCB(&Files[i], (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, size);
-            InitializeListHead(&Files[i]->Links);
             AllowUnlockedReadState(Files[i]);
         }
 

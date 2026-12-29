@@ -4,8 +4,6 @@ extern "C" {
 #include "SandboxSocket.h"
 }
 
-#include "InsertUnderVcb.h"
-
 namespace
 {
 
@@ -115,23 +113,6 @@ TEST_F(DriverTest, LoadsMountsAndUnloadsLeavingNothing)
     Driver.DriverUnload(&Driver);
 
     ExpectNothingLeft("unload");
-}
-
-TEST_F(DriverTest, UnloadFreesTheNodesStillInTheTree)
-{
-    ASSERT_EQ(STATUS_SUCCESS, Load());
-    ASSERT_EQ(STATUS_SUCCESS, Mount());
-
-    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\media\\films\\one.mkv");
-    DIRECTORY_ENTRY_METADATA meta = {};
-    PCOMMON_CONTEXT node = nullptr;
-
-    ASSERT_EQ(STATUS_SUCCESS, InsertUnderVcb(BlorgGetVolumeDeviceExtension(global.VolumeDeviceObject)->RootDcb,
-        &path, &meta, global.VolumeDeviceObject, &node));
-
-    Driver.DriverUnload(&Driver);
-
-    ExpectNothingLeft("unload with a populated tree");
 }
 
 TEST_F(DriverTest, ConfigurationIsSettledBeforeTheFilesystemIsRegistered)

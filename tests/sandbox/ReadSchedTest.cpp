@@ -100,7 +100,6 @@ void FairSetup(void* Parameter)
     name.MaximumLength = name.Length;
 
     BlorgCreateFCB(&proof->Fcb, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, proof->Volume, 4096);
-    InitializeListHead(&proof->Fcb->Links);
     AllowUnlockedReadState(proof->Fcb);
 
     memset(proof->Reads, 0, sizeof(proof->Reads));
@@ -261,7 +260,6 @@ void CloseSetup(void* Parameter)
     name.MaximumLength = name.Length;
 
     BlorgCreateFCB(&proof->Fcb, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, proof->Volume, 4096);
-    InitializeListHead(&proof->Fcb->Links);
     AllowUnlockedReadState(proof->Fcb);
     proof->Fcb->UncleanCount = 1;
 

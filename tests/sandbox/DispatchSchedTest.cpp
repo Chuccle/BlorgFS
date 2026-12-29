@@ -8,7 +8,7 @@ NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT Vo
 }
 
 #include "ListingBuilder.h"
-#include "InsertUnderVcb.h"
+#include "OpenNode.h"
 #include "SchedProof.h"
 #include "UnlockedReadState.h"
 
@@ -39,7 +39,7 @@ struct DispatchProof
     PDEVICE_OBJECT Volume;
     PDCB Root;
     PFCB Vcb;
-    PCOMMON_CONTEXT Node;
+    PCOMMON_CONTEXT Node; // Referenced, as by a file object Cc keeps.
     UNICODE_STRING Path;
     wchar_t PathBuffer[24];
 
@@ -120,7 +120,7 @@ void DispatchBuild(DispatchProof* proof)
     proof->DiskDevice.Vpb = &proof->DiskVpb;
     global.DiskDeviceObject = &proof->DiskDevice;
 
-    BlorgNodeTableInit(proof->Volume);
+    BlorgNodeTableInit();
 
     UNICODE_STRING rootName;
     rootName.Buffer = const_cast<PWSTR>(L"\\");
@@ -141,11 +141,8 @@ void DispatchBuild(DispatchProof* proof)
     DIRECTORY_ENTRY_METADATA meta = {};
     meta.Size = 4096;
 
-    PCOMMON_CONTEXT node = nullptr;
-    InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node);
-    BlorgPathCacheTakeTicket(&((PFCB)node)->MetaTicket);
-    PublishIdle(node);
-    proof->Node = node;
+    proof->Node = OpenNode(&proof->Path, &meta, proof->Volume);
+    BlorgPathCacheTakeTicket(&((PFCB)proof->Node)->MetaTicket);
 
     PrepareOpener(&proof->OpenerA, proof);
     PrepareOpener(&proof->OpenerB, proof);
@@ -178,7 +175,7 @@ void DispatchProofTeardown(void* Parameter)
             InterlockedIncrement(&proof->Violations);
         }
 
-        if (proof->Node->RefCount != expectedOpens)
+        if (proof->Node->RefCount != expectedOpens + 1)
         {
             InterlockedIncrement(&proof->Violations);
         }
@@ -195,10 +192,13 @@ void DispatchProofTeardown(void* Parameter)
             ShimCallDriver(BlorgClose, proof->Volume, &proof->OpenerB.CloseIrp);
         }
 
-        ShimDrainWorkItems();
-    }
+        BlorgNodeDereference(proof->Node);
 
-    BlorgNodeTableTeardown();
+        if (BlorgNodeTableLookup(&proof->Path))
+        {
+            InterlockedIncrement(&proof->Violations);
+        }
+    }
 
     if (proof->Root)
     {
@@ -278,7 +278,6 @@ void VolumeOpenTeardown(void* Parameter)
 
     proof->Violations += (1 != proof->OpenerA.Ran || 1 != proof->OpenerB.Ran || 0 != proof->Vcb->ShareAccess.OpenCount);
 
-    BlorgNodeDereference(BlorgNodeTableLookup(&proof->Path));
     DispatchProofTeardown(proof);
 }
 
@@ -299,7 +298,8 @@ struct ParkedOpenProof
 
     long Unfinished;
     long AnsweredFirst;
-    long Reaped;
+    long Freed;
+    volatile LONG NodeFreed;
 };
 
 int OpenParked(void* Parameter)
@@ -320,6 +320,7 @@ void OplockHolderThread(void* Parameter)
 
     KmSchedWaitUntilClaim(OpenParked, nullptr, NothingToClaim, nullptr, "an open to be parked");
 
+    BlorgNodeDereference(proof->Dispatch.Node);
     ShimAcknowledgeOplockBreak();
     ShimDrainWorkItems();
 
@@ -337,6 +338,8 @@ void ParkedOpenSetup(void* Parameter)
     meta.Size = 4096;
     BlorgPathCacheInsertExists(&proof->Dispatch.Path, &meta, TicketNow());
 
+    proof->NodeFreed = 0;
+    ShimWatchFree(proof->Dispatch.Node, &proof->NodeFreed);
     ShimForceNextOplockCheck(STATUS_PENDING);
 
     KmSchedSpawn(OpenerThreadA, &proof->Dispatch);
@@ -347,10 +350,10 @@ void ParkedOpenTeardown(void* Parameter)
 {
     ParkedOpenProof* proof = (ParkedOpenProof*)Parameter;
     const IRP* irp = &proof->Dispatch.OpenerA.CreateIrp;
-    PCOMMON_CONTEXT opened = C_CAST(PCOMMON_CONTEXT, proof->Dispatch.OpenerA.FileObject.FsContext);
 
-    proof->Reaped += (opened != proof->Dispatch.Node);
-    proof->Dispatch.Node = opened;
+    ShimWatchFree(nullptr, nullptr);
+    proof->Freed += proof->NodeFreed;
+    proof->Dispatch.Node = BlorgNodeTableLookup(&proof->Dispatch.Path);
     proof->Unfinished += (1 != irp->CompletionCount || STATUS_SUCCESS != irp->IoStatus.Status);
 
     DispatchProofTeardown(&proof->Dispatch);
@@ -369,7 +372,7 @@ TEST_F(DispatchSchedTest, AnOpenParkedByAnOplockIsFinishedOnceHoweverSoonTheHold
     EXPECT_EQ(0, proof.Unfinished) << "a parked open was lost, failed or finished twice";
     EXPECT_EQ(0, proof.Dispatch.Violations) << "the node's counts disagree with the open that succeeded";
     EXPECT_GT(proof.AnsweredFirst, 0) << "no schedule ran the second pass before the first had returned";
-    EXPECT_GT(proof.Reaped, 0) << "no schedule reaped the node between the passes";
+    EXPECT_GT(proof.Freed, 0) << "no schedule freed the node between the passes";
 }
 
 struct OplockRequestProof
@@ -840,6 +843,7 @@ const USHORT kFolderBytes = sizeof(L"\\media") - sizeof(WCHAR);
 struct FolderProof
 {
     TwoAnswersProof Answers;
+    PCOMMON_CONTEXT Folder;
     bool Replaced;
 
     long Unopened;
@@ -868,14 +872,13 @@ void FolderOpenThread(void* Parameter)
     OpenerThreadB(&((FolderProof*)Parameter)->Answers.Dispatch);
 }
 
-void InnerCloseThread(void* Parameter)
+void FolderCloseThread(void* Parameter)
 {
     FolderProof* proof = (FolderProof*)Parameter;
     DispatchProof* dispatch = &proof->Answers.Dispatch;
 
     ShimCallDriver(BlorgCleanup, dispatch->Volume, &dispatch->OpenerB.CleanupIrp);
     ShimCallDriver(BlorgClose, dispatch->Volume, &dispatch->OpenerB.CloseIrp);
-    ShimDrainWorkItems();
     InterlockedIncrement(&proof->Closed);
 }
 
@@ -886,7 +889,8 @@ void FolderSetup(void* Parameter)
     DispatchProof* dispatch = &answers->Dispatch;
 
     DispatchBuild(dispatch);
-    PublishIdle((PCOMMON_CONTEXT)dispatch->Node->ParentDcb);
+    BlorgNodeDereference(dispatch->Node);
+    dispatch->Node = nullptr;
     proof->Closed = 0;
 
     static UNICODE_STRING folder;
@@ -902,15 +906,16 @@ void FolderSetup(void* Parameter)
     BlorgPathCacheTakeTicket(&answers->After.Ticket);
     answers->After.Path = &folder;
     dispatch->OpenerA.FileObject.FileName.Length = kFolderBytes;
+    dispatch->OpenerB.FileObject.FileName.Length = kFolderBytes;
 
     if (proof->Replaced)
     {
         ShimCallDriver(BlorgCreate, dispatch->Volume, &dispatch->OpenerB.CreateIrp);
-        KmSchedSpawn(InnerCloseThread, proof);
+        KmSchedSpawn(FolderCloseThread, proof);
     }
     else
     {
-        dispatch->OpenerB.FileObject.FileName.Length = kFolderBytes;
+        proof->Folder = OpenNode(&folder, &meta, dispatch->Volume);
         KmSchedSpawn(FolderOpenThread, proof);
     }
 
@@ -932,13 +937,11 @@ void FolderTeardown(void* Parameter)
     {
         ShimCallDriver(BlorgCleanup, dispatch->Volume, &dispatch->OpenerB.CleanupIrp);
         ShimCallDriver(BlorgClose, dispatch->Volume, &dispatch->OpenerB.CloseIrp);
-        BlorgNodeDereference(BlorgNodeTableLookup(&dispatch->Path));
+        BlorgNodeDereference(proof->Folder);
     }
 
-    ShimDrainWorkItems();
-    proof->Kept += !IsListEmpty(&dispatch->Root->ChildrenList);
+    proof->Kept += (nullptr != BlorgNodeTableLookup(proof->Answers.After.Path));
 
-    dispatch->Node = nullptr;
     DispatchProofTeardown(dispatch);
     BlorgPathCacheCleanup();
     BlorgPathCacheInit();
@@ -956,7 +959,7 @@ TEST_F(DispatchSchedTest, NoInterleavingOpensAFolderAgainstHalfOfAnUpdate)
     EXPECT_EQ(0, proof.Kept);
 }
 
-TEST_F(DispatchSchedTest, NoInterleavingLosesAFolderReplacedWhileAFileInItCloses)
+TEST_F(DispatchSchedTest, NoInterleavingLosesAFolderReplacedWhileItsLastHandleCloses)
 {
     static FolderProof proof;
 
@@ -967,7 +970,7 @@ TEST_F(DispatchSchedTest, NoInterleavingLosesAFolderReplacedWhileAFileInItCloses
 
     EXPECT_EQ(0, proof.Unopened);
     EXPECT_EQ(0, proof.Kept) << "a node outlived every handle";
-    EXPECT_GT(proof.HeldPast, 0) << "no schedule replaced the folder while the file was open";
+    EXPECT_GT(proof.HeldPast, 0) << "no schedule replaced the folder while its handle was open";
     EXPECT_GT(proof.LetGoFirst, 0) << "nor after it had closed";
 }
 
@@ -1206,7 +1209,6 @@ void DirCtrlProofSetup(void* Parameter)
     dirName.MaximumLength = dirName.Length;
 
     BlorgCreateDCB(&proof->Dcb, (CSHORT)BLORGFS_DCB_SIGNATURE, &dirName, proof->Volume);
-    InitializeListHead(&proof->Dcb->Links);
     BlorgCreateCCB(&proof->Ccb, proof->Volume);
 
     PDIRECTORY_INFO listing = BuildSyntheticListing(2, 1);
@@ -1291,7 +1293,6 @@ void WatchSetup(void* Parameter)
     RtlInitUnicodeString(&name, L"\\media");
 
     BlorgCreateDCB(&folder->Dcb, (CSHORT)BLORGFS_DCB_SIGNATURE, &name, folder->Volume);
-    InitializeListHead(&folder->Dcb->Links);
     BlorgCreateCCB(&folder->Ccb, folder->Volume);
 
     for (QueryState* watch : { &folder->First, &folder->Restart })

@@ -35,7 +35,6 @@ protected:
         UNICODE_STRING dirName = Path(L"\\media");
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateDCB(&Dcb, (CSHORT)BLORGFS_DCB_SIGNATURE, &dirName, Volume));
-        InitializeListHead(&Dcb->Links);
 
         ASSERT_EQ(STATUS_SUCCESS, BlorgCreateCCB(&Ccb, Volume));
 

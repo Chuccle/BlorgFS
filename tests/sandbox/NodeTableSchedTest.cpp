@@ -5,34 +5,11 @@ extern "C" {
 #include "Scheduler.h"
 }
 
-#include "InsertUnderVcb.h"
+#include "OpenNode.h"
 #include "SchedProof.h"
 
 namespace
 {
-
-struct PinProof
-{
-    PDEVICE_OBJECT Volume;
-    PDCB Root;
-    PFCB Vcb;
-
-    PCOMMON_CONTEXT Node;
-    UNICODE_STRING Path;
-
-    volatile long PinHeld;
-    volatile LONG Freed;
-    volatile long Violations;
-
-    volatile long PinsObserved;
-    volatile long RetiresObserved;
-    volatile long LeftBehind;
-    volatile long PoolAtSetup;
-
-    long PinsBefore;
-    long RetiresBefore;
-    long ViolationsBefore;
-};
 
 UNICODE_STRING MakePath(const wchar_t* text)
 {
@@ -73,213 +50,107 @@ static void ExpectReductionReachesFullOutcomes(
         result.Schedules, result.Pruned, result.Outcomes, Full.Outcomes);
 }
 
-void PinningThread(void* Parameter)
+struct TableProof;
+
+struct TableUser
 {
-    PinProof* proof = (PinProof*)Parameter;
+    TableProof* Proof;
+    BOOLEAN Directory;
+    PCOMMON_CONTEXT Has;
+};
 
-    PCOMMON_CONTEXT found = BlorgNodeTableLookup(&proof->Path);
+struct TableProof
+{
+    PDEVICE_OBJECT Volume;
+    UNICODE_STRING Path;
+    BOOLEAN HeldDirectory;
+    int UserCount;
+    TableUser Users[2];
 
-    if (!found)
-    {
-        return;
-    }
+    PCOMMON_CONTEXT Held;
+    volatile LONG HeldFreed;
+    SIZE_T PoolBefore;
+    unsigned Got;
 
-    InterlockedIncrement(&proof->PinsObserved);
-    InterlockedExchange(&proof->PinHeld, 1);
+    long Wrong;
+    long Apart;
+    long LeftBehind;
+    long Kept;
+    long Replaced;
+};
 
-    if (ReadNoFence(&proof->Freed))
-    {
-        InterlockedIncrement(&proof->Violations);
-        InterlockedExchange(&proof->PinHeld, 0);
-        return;
-    }
+PCOMMON_CONTEXT OpenKind(const TableProof* proof, BOOLEAN isDirectory)
+{
+    DIRECTORY_ENTRY_METADATA meta = {};
+    meta.IsDirectory = isDirectory;
 
-    KmSchedNoteFootprint(&found->RefCount, sizeof(found->RefCount), 0);
+    return OpenNode(&proof->Path, &meta, proof->Volume);
+}
 
-    if (found->RefCount <= 0)
-    {
-        InterlockedIncrement(&proof->Violations);
-        InterlockedExchange(&proof->PinHeld, 0);
-        return;
-    }
+void ClosingThread(void* Parameter)
+{
+    BlorgNodeDereference(((TableProof*)Parameter)->Held);
+}
+
+void OpeningThread(void* Parameter)
+{
+    TableUser* user = (TableUser*)Parameter;
+    TableProof* proof = user->Proof;
+    const int self = (int)(user - proof->Users);
+    const PCOMMON_CONTEXT node = OpenKind(proof, user->Directory);
 
     KmSchedYield();
+    KmSchedNoteFootprint(&user->Has, sizeof(user->Has), 1);
+    KmSchedNoteFootprint(&proof->Users[1 - self].Has, sizeof(user->Has), 0);
+    KmSchedNoteFootprint((const void*)&proof->HeldFreed, sizeof(proof->HeldFreed), 0);
 
-    if (ReadNoFence(&proof->Freed))
-    {
-        InterlockedIncrement(&proof->Violations);
-        InterlockedExchange(&proof->PinHeld, 0);
-        return;
-    }
+    const PCOMMON_CONTEXT other = proof->Users[1 - self].Has;
+    const bool kept = (node == proof->Held && !proof->HeldFreed);
 
-    InterlockedExchange(&proof->PinHeld, 0);
+    user->Has = node;
+    proof->Wrong += (user->Directory != (BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)));
+    proof->Apart += (other && other != node && user->Directory == proof->Users[1 - self].Directory);
+    proof->Kept += kept;
+    proof->Replaced += !kept;
+    proof->Got |= (kept ? 1u : 2u) << (2 * self);
 
-    BlorgNodeDereference(found);
+    (void)ReadNoFence((const volatile LONG*)node);
+
+    KmSchedYield();
+    KmSchedNoteFootprint(&user->Has, sizeof(user->Has), 1);
+    user->Has = nullptr;
+
+    BlorgNodeDereference(node);
 }
 
-void RetiringThread(void* Parameter)
+void TableSetup(void* Parameter)
 {
-    PinProof* proof = (PinProof*)Parameter;
+    TableProof* proof = (TableProof*)Parameter;
 
-    BlorgNodeDereference(proof->Node);
+    proof->PoolBefore = ShimPoolOutstanding();
+    proof->HeldFreed = 0;
+    proof->Got = 0;
+    proof->Held = OpenKind(proof, proof->HeldDirectory);
+    ShimWatchFree(proof->Held, &proof->HeldFreed);
 
-    ShimDrainWorkItems();
+    KmSchedSpawn(ClosingThread, proof);
 
-    if (ReadNoFence(&proof->Freed))
+    for (int i = 0; i < proof->UserCount; ++i)
     {
-        InterlockedIncrement(&proof->RetiresObserved);
-
-        if (ReadNoFence(&proof->PinHeld))
-        {
-            InterlockedIncrement(&proof->Violations);
-        }
+        proof->Users[i].Proof = proof;
+        proof->Users[i].Has = nullptr;
+        KmSchedSpawn(OpeningThread, &proof->Users[i]);
     }
 }
 
-void PinProofSetup(void* Parameter)
+void TableTeardown(void* Parameter)
 {
-    PinProof* proof = (PinProof*)Parameter;
-
-    proof->PinHeld = 0;
-    proof->Freed = 0;
-    proof->PinsBefore = proof->PinsObserved;
-    proof->RetiresBefore = proof->RetiresObserved;
-    proof->ViolationsBefore = proof->Violations;
-
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 4096;
-
-    PCOMMON_CONTEXT node = nullptr;
-
-    if (!NT_SUCCESS(InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node)) || !node)
-    {
-        return;
-    }
-
-    BlorgNodeTablePublish(node);
-
-    proof->Node = node;
-
-    ShimWatchFree(node, &proof->Freed);
-
-    KmSchedSpawn(PinningThread, proof);
-    KmSchedSpawn(RetiringThread, proof);
-}
-
-unsigned __int64 PinOutcome(const PinProof* proof)
-{
-    unsigned __int64 outcome =
-        (unsigned __int64)(proof->PinsObserved - proof->PinsBefore) |
-        ((unsigned __int64)(proof->RetiresObserved - proof->RetiresBefore) << 2) |
-        ((unsigned __int64)(proof->Violations - proof->ViolationsBefore) << 4) |
-        ((unsigned __int64)(proof->Freed != 0) << 6) |
-        ((unsigned __int64)(proof->PinHeld != 0) << 7);
-
-    if (!proof->Freed)
-    {
-        outcome |= ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 8) |
-            ((unsigned __int64)(proof->Node->OnReapList != 0) << 16);
-    }
-
-    return outcome;
-}
-
-void PinProofTeardown(void* Parameter)
-{
-    PinProof* proof = (PinProof*)Parameter;
+    TableProof* proof = (TableProof*)Parameter;
 
     ShimWatchFree(nullptr, nullptr);
+    KmSchedNoteOutcome(proof->Got);
 
-    if (!proof->Node)
-    {
-        return;
-    }
-
-    KmSchedNoteOutcome(PinOutcome(proof));
-
-    while (ShimDrainWorkItems() > 0)
-    {
-    }
-
-    PCOMMON_CONTEXT stale = BlorgNodeTableLookup(&proof->Path);
-
-    if (stale)
-    {
-        InterlockedIncrement(&proof->LeftBehind);
-        BlorgNodeDereference(stale);
-        ShimDrainWorkItems();
-    }
-
-    proof->Node = nullptr;
-}
-
-void AncestorRetiringThread(void* Parameter)
-{
-    PinProof* proof = (PinProof*)Parameter;
-
-    FsRtlEnterFileSystem();
-    ExAcquireResourceExclusiveLite(proof->Vcb->Header.Resource, TRUE);
-
-    BlorgReapEmptyAncestorDcbs(C_CAST(PDCB, proof->Node), proof->Volume);
-
-    ExReleaseResourceLite(proof->Vcb->Header.Resource);
-    FsRtlExitFileSystem();
-
-    if (ReadNoFence(&proof->Freed))
-    {
-        InterlockedIncrement(&proof->RetiresObserved);
-
-        if (ReadNoFence(&proof->PinHeld))
-        {
-            InterlockedIncrement(&proof->Violations);
-        }
-    }
-}
-
-void DirectoryPinProofSetup(void* Parameter)
-{
-    PinProof* proof = (PinProof*)Parameter;
-
-    proof->PinHeld = 0;
-    proof->Freed = 0;
-    proof->PinsBefore = proof->PinsObserved;
-    proof->RetiresBefore = proof->RetiresObserved;
-    proof->ViolationsBefore = proof->Violations;
-
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.IsDirectory = TRUE;
-
-    PCOMMON_CONTEXT node = nullptr;
-
-    if (!NT_SUCCESS(InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node)) || !node)
-    {
-        return;
-    }
-
-    PublishIdle(node);
-
-    proof->Node = node;
-
-    ShimWatchFree(node, &proof->Freed);
-
-    KmSchedSpawn(PinningThread, proof);
-    KmSchedSpawn(AncestorRetiringThread, proof);
-}
-
-void FreeNodes(PDCB Root, PDEVICE_OBJECT Volume)
-{
-    while (!IsListEmpty(&Root->ChildrenList))
-    {
-        PCOMMON_CONTEXT node = CONTAINING_RECORD(Root->ChildrenList.Flink, COMMON_CONTEXT, Links);
-
-        while ((BLORGFS_DCB_SIGNATURE == GET_NODE_TYPE(node)) &&
-               !IsListEmpty(&C_CAST(PDCB, node)->ChildrenList))
-        {
-            node = CONTAINING_RECORD(C_CAST(PDCB, node)->ChildrenList.Flink, COMMON_CONTEXT, Links);
-        }
-
-        BlorgFreeFileContext(node, Volume);
-    }
+    proof->LeftBehind += (nullptr != BlorgNodeTableLookup(&proof->Path) || proof->PoolBefore != ShimPoolOutstanding());
 }
 
 class NodeTableSchedTest : public ::testing::Test
@@ -289,723 +160,70 @@ protected:
     {
         ShimReset();
 
-        Volume = StructsModelCreateVolume();
-        ASSERT_NE(nullptr, Volume);
-        ASSERT_EQ(STATUS_SUCCESS, BlorgNodeTableInit(Volume));
-
-        UNICODE_STRING rootName = MakePath(L"\\");
-        ASSERT_EQ(STATUS_SUCCESS,
-            BlorgCreateDCB(&Root, (CSHORT)BLORGFS_ROOT_DCB_SIGNATURE, &rootName, Volume));
-
-        ASSERT_EQ(STATUS_SUCCESS,
-            BlorgCreateFCB(&Vcb, (CSHORT)BLORGFS_VCB_SIGNATURE, nullptr, Volume, 0));
-
-        BlorgGetVolumeDeviceExtension(Volume)->RootDcb = Root;
-        BlorgGetVolumeDeviceExtension(Volume)->Vcb = Vcb;
+        Proof.Volume = StructsModelCreateVolume();
+        ASSERT_NE(nullptr, Proof.Volume);
+        BlorgNodeTableInit();
+        Proof.Path = MakePath(L"\\media\\contended.bin");
     }
 
     void TearDown() override
     {
-        BlorgNodeTableTeardown();
-        FreeNodes(Root, Volume);
-
-        BlorgFreeFileContext(Root, Volume);
-        BlorgFreeFileContext(Vcb, Volume);
-
-        StructsModelDestroyVolume(Volume);
+        StructsModelDestroyVolume(Proof.Volume);
 
         KmAssertQuiescent("NodeTableSchedTest teardown");
     }
 
-    PDEVICE_OBJECT Volume = nullptr;
-    PDCB Root = nullptr;
-    PFCB Vcb = nullptr;
+    TableProof Proof = {};
 };
 
-TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedNode)
+TEST_F(NodeTableSchedTest, NoInterleavingFreesANodeInUseOrLeavesOneBehind)
 {
-    const wchar_t* path = L"\\media\\contended.bin";
-
-    PinProof proof = {};
-    proof.Volume = Volume;
-    proof.Root = Root;
-    proof.Vcb = Vcb;
-    proof.Path = MakePath(path);
-
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(PinProofSetup, PinProofTeardown, &proof, 10000000);
-
-    EXPECT_EQ(0, proof.Violations)
-        << "an interleaving exists in which a pinned node was retired";
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-
-    EXPECT_EQ(0, result.Truncated)
-        << "a schedule hit the depth cap, so the space was not fully explored";
-
-    EXPECT_LT(result.Schedules, 10000000)
-        << "hit the schedule cap -- the space was sampled, not exhausted, "
-           "so this proves nothing";
-
-    printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
-
-    ExpectReductionReachesFullOutcomes(PinProofSetup, PinProofTeardown, &proof, result);
-
-    EXPECT_EQ(0, proof.Violations);
-
-    EXPECT_GT(proof.PinsObserved, 0) << "no schedule ever pinned the node";
-    EXPECT_GT(proof.RetiresObserved, 0) << "no schedule ever retired the node";
-
-    EXPECT_EQ(0, proof.LeftBehind)
-        << "replays left nodes in the table; the next replay is a different program";
-}
-
-struct RevivalProof
-{
-    PDEVICE_OBJECT Volume;
-    PDCB Root;
-    PFCB Vcb;
-
-    PCOMMON_CONTEXT Node;
-    UNICODE_STRING Path;
-
-    volatile long HandleHeld;
-    volatile long Queued;
-    volatile LONG Freed;
-    volatile long Violations;
-
-    volatile long RevivalsObserved;
-    volatile long RevivedWhileQueued;
-    volatile long RetiresObserved;
-    volatile long LeftBehind;
-
-    long RevivalsBefore;
-    long QueuedBefore;
-    long RetiresBefore;
-    long ViolationsBefore;
-};
-
-void RevivingThread(void* Parameter)
-{
-    RevivalProof* proof = (RevivalProof*)Parameter;
-
-    FsRtlEnterFileSystem();
-    ExAcquireResourceExclusiveLite(proof->Vcb->Header.Resource, TRUE);
-
-    PCOMMON_CONTEXT found = BlorgSearchByPath(proof->Root, &proof->Path);
-
-    if (!found)
+    const struct
     {
-        ExReleaseResourceLite(proof->Vcb->Header.Resource);
-        FsRtlExitFileSystem();
-        return;
-    }
-
-    if (ReadNoFence(&proof->Freed))
+        BOOLEAN Held;
+        BOOLEAN First;
+        BOOLEAN Second;
+    } cases[] =
     {
-        InterlockedIncrement(&proof->Violations);
-        ExReleaseResourceLite(proof->Vcb->Header.Resource);
-        FsRtlExitFileSystem();
-        return;
-    }
+        { FALSE, FALSE, FALSE },
+        { TRUE, TRUE, TRUE },
+        { FALSE, FALSE, TRUE },
+        { TRUE, FALSE, TRUE },
+        { FALSE, TRUE, TRUE },
+        { TRUE, FALSE, FALSE },
+    };
 
-    if (ReadNoFence(&proof->Queued))
+    for (const auto& c : cases)
     {
-        InterlockedIncrement(&proof->RevivedWhileQueued);
-    }
+        Proof.HeldDirectory = c.Held;
+        Proof.UserCount = 2;
+        Proof.Users[0] = { nullptr, c.First };
+        Proof.Users[1] = { nullptr, c.Second };
+        Proof.Kept = Proof.Replaced = 0;
 
-    BlorgNodeTablePublish(found);
-    InterlockedExchange(&proof->HandleHeld, 1);
-    InterlockedIncrement(&proof->RevivalsObserved);
+        ASSERT_NO_FATAL_FAILURE(Prove(TableSetup, TableTeardown, &Proof));
 
-    ExReleaseResourceLite(proof->Vcb->Header.Resource);
-    FsRtlExitFileSystem();
-
-    KmSchedYield();
-
-    if (ReadNoFence(&proof->Freed))
-    {
-        InterlockedIncrement(&proof->Violations);
-        InterlockedExchange(&proof->HandleHeld, 0);
-        return;
-    }
-
-    KmSchedNoteFootprint(&found->RefCount, sizeof(found->RefCount), 0);
-
-    if (found->RefCount <= 0)
-    {
-        InterlockedIncrement(&proof->Violations);
-        InterlockedExchange(&proof->HandleHeld, 0);
-        return;
-    }
-
-    InterlockedExchange(&proof->HandleHeld, 0);
-
-    BlorgNodeDereference(found);
-}
-
-void RevivalRetiringThread(void* Parameter)
-{
-    RevivalProof* proof = (RevivalProof*)Parameter;
-
-    BlorgNodeDereference(proof->Node);
-    InterlockedExchange(&proof->Queued, 1);
-
-    ShimDrainWorkItems();
-
-    if (ReadNoFence(&proof->Freed))
-    {
-        InterlockedIncrement(&proof->RetiresObserved);
-
-        if (ReadNoFence(&proof->HandleHeld))
-        {
-            InterlockedIncrement(&proof->Violations);
-        }
+        EXPECT_EQ(0, Proof.Wrong) << "an open got a node of the other kind";
+        EXPECT_EQ(0, Proof.Apart) << "one path had two nodes of one kind";
+        EXPECT_EQ(0, Proof.LeftBehind) << "a node outlived its last handle";
+        EXPECT_EQ(c.Held == c.First || c.Held == c.Second, 0 < Proof.Kept);
+        EXPECT_GT(Proof.Replaced, 0) << "no schedule needed a new node";
     }
 }
 
-void RevivalProofSetup(void* Parameter)
+TEST_F(NodeTableSchedTest, ReductionReachesEveryOutcomeOfAnOpenAgainstTheLastClose)
 {
-    RevivalProof* proof = (RevivalProof*)Parameter;
+    Proof.UserCount = 1;
 
-    ShimReset();
+    const KM_SCHED_RESULT full = KmExploreInterleavings(TableSetup, TableTeardown, &Proof, 1000000);
 
-    proof->HandleHeld = 0;
-    proof->Queued = 0;
-    proof->Freed = 0;
-    proof->RevivalsBefore = proof->RevivalsObserved;
-    proof->QueuedBefore = proof->RevivedWhileQueued;
-    proof->RetiresBefore = proof->RetiresObserved;
-    proof->ViolationsBefore = proof->Violations;
+    ASSERT_EQ(0, full.Deadlocks);
+    EXPECT_EQ(0, full.Truncated);
+    EXPECT_LT(full.Schedules, 1000000) << "hit the schedule cap -- sampled, not exhausted";
+    EXPECT_EQ(2, full.Outcomes);
+    EXPECT_EQ(0, Proof.Wrong + Proof.LeftBehind);
 
-    proof->Volume = StructsModelCreateVolume();
-
-    if (!proof->Volume || !NT_SUCCESS(BlorgNodeTableInit(proof->Volume)))
-    {
-        return;
-    }
-
-    UNICODE_STRING rootName = MakePath(L"\\");
-
-    BlorgCreateDCB(&proof->Root, (CSHORT)BLORGFS_ROOT_DCB_SIGNATURE, &rootName, proof->Volume);
-    BlorgCreateFCB(&proof->Vcb, (CSHORT)BLORGFS_VCB_SIGNATURE, nullptr, proof->Volume, 0);
-
-    if (!proof->Root || !proof->Vcb)
-    {
-        return;
-    }
-
-    BlorgGetVolumeDeviceExtension(proof->Volume)->RootDcb = proof->Root;
-    BlorgGetVolumeDeviceExtension(proof->Volume)->Vcb = proof->Vcb;
-
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 4096;
-
-    PCOMMON_CONTEXT node = nullptr;
-
-    if (!NT_SUCCESS(InsertUnderVcb(proof->Root, &proof->Path, &meta, proof->Volume, &node)) || !node)
-    {
-        return;
-    }
-
-    BlorgNodeTablePublish(node);
-
-    proof->Node = node;
-
-    ShimWatchFree(node, &proof->Freed);
-
-    KmSchedSpawn(RevivingThread, proof);
-    KmSchedSpawn(RevivalRetiringThread, proof);
-}
-
-unsigned __int64 RevivalOutcome(const RevivalProof* proof)
-{
-    unsigned __int64 outcome =
-        (unsigned __int64)(proof->RevivalsObserved - proof->RevivalsBefore) |
-        ((unsigned __int64)(proof->RevivedWhileQueued - proof->QueuedBefore) << 2) |
-        ((unsigned __int64)(proof->RetiresObserved - proof->RetiresBefore) << 4) |
-        ((unsigned __int64)(proof->Violations - proof->ViolationsBefore) << 6) |
-        ((unsigned __int64)(proof->Freed != 0) << 8) |
-        ((unsigned __int64)(proof->HandleHeld != 0) << 9);
-
-    if (!proof->Freed)
-    {
-        outcome |= ((unsigned __int64)(proof->Node->RefCount & 0xFF) << 16) |
-            ((unsigned __int64)(proof->Node->OnReapList != 0) << 24);
-    }
-
-    return outcome;
-}
-
-void RevivalProofTeardown(void* Parameter)
-{
-    RevivalProof* proof = (RevivalProof*)Parameter;
-
-    ShimWatchFree(nullptr, nullptr);
-
-    if (proof->Node)
-    {
-        KmSchedNoteOutcome(RevivalOutcome(proof));
-    }
-
-    while (ShimDrainWorkItems() > 0)
-    {
-    }
-
-    if (proof->Root && !IsListEmpty(&proof->Root->ChildrenList))
-    {
-        InterlockedIncrement(&proof->LeftBehind);
-    }
-
-    BlorgNodeTableTeardown();
-
-    if (proof->Root)
-    {
-        while (!IsListEmpty(&proof->Root->ChildrenList))
-        {
-            PCOMMON_CONTEXT child =
-                CONTAINING_RECORD(proof->Root->ChildrenList.Flink, COMMON_CONTEXT, Links);
-
-            BlorgFreeFileContext(child, proof->Volume);
-        }
-
-        BlorgFreeFileContext(proof->Root, proof->Volume);
-        proof->Root = nullptr;
-    }
-
-    if (proof->Vcb)
-    {
-        BlorgFreeFileContext(proof->Vcb, proof->Volume);
-        proof->Vcb = nullptr;
-    }
-
-    if (proof->Volume)
-    {
-        StructsModelDestroyVolume(proof->Volume);
-        proof->Volume = nullptr;
-    }
-
-    proof->Node = nullptr;
-}
-
-class NodeTableRevivalSchedTest : public ::testing::Test
-{
-protected:
-    void TearDown() override
-    {
-        KmAssertQuiescent("NodeTableRevivalSchedTest teardown");
-    }
-};
-
-TEST_F(NodeTableRevivalSchedTest, NoInterleavingFreesARevivedNode)
-{
-    const wchar_t* path = L"\\revived.bin";
-
-    static RevivalProof proof;
-
-    proof = {};
-    proof.Path = MakePath(path);
-
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(RevivalProofSetup, RevivalProofTeardown, &proof, 10000000);
-
-    EXPECT_EQ(0, proof.Violations)
-        << "an interleaving exists in which a revived node was freed under its opener";
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-
-    EXPECT_EQ(0, result.Truncated)
-        << "a schedule hit the depth cap, so the space was not fully explored";
-
-    EXPECT_LT(result.Schedules, 10000000)
-        << "hit the schedule cap -- the space was sampled, not exhausted";
-
-    printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
-
-    ExpectReductionReachesFullOutcomes(RevivalProofSetup, RevivalProofTeardown, &proof, result);
-
-    EXPECT_EQ(0, proof.Violations);
-
-    EXPECT_GT(proof.RevivalsObserved, 0) << "no schedule ever revived the node";
-    EXPECT_GT(proof.RetiresObserved, 0) << "no schedule ever retired the node";
-
-    EXPECT_GT(proof.RevivedWhileQueued, 0)
-        << "no schedule revived a node that was already claimed for reap";
-
-    EXPECT_EQ(0, proof.LeftBehind)
-        << "replays left nodes in the table; the next replay is a different program";
-}
-
-TEST_F(NodeTableSchedTest, NoAtomicInterleavingRetiresAPinnedNode)
-{
-    const wchar_t* path = L"\\media\\contended.bin";
-
-    PinProof proof = {};
-    proof.Volume = Volume;
-    proof.Root = Root;
-    proof.Vcb = Vcb;
-    proof.Path = MakePath(path);
-
-    KmSchedSetAtomicYields(1);
-    KmSchedSetRaceDetection(1);
-    KmSchedSetWeakMemory(1);
-
-    KM_SCHED_RESULT result =
-        ExploreReduced(PinProofSetup, PinProofTeardown, &proof, 1000000);
-
-    KmSchedSetWeakMemory(0);
-    KmSchedSetAtomicYields(0);
-    KmSchedSetRaceDetection(0);
-
-    EXPECT_EQ(0, proof.Violations)
-        << "an interleaving exists in which a pinned node was retired";
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-    EXPECT_EQ(0, proof.LeftBehind) << "replays left nodes in the table";
-    EXPECT_EQ((long)0, KmSchedRaceCount()) << "the race detector fired on the pin body";
-    EXPECT_EQ(0, result.Truncated) << "a schedule hit the depth cap";
-    EXPECT_LT(result.Schedules, 1000000)
-        << "hit the schedule cap -- the space was sampled, not exhausted";
-
-    EXPECT_GT(proof.PinsObserved, 0);
-    EXPECT_GT(proof.RetiresObserved, 0);
-
-    printf("[  sched   ] atomic pin proof: %d runs, %d pruned, max depth %d, "
-           "%ld pins, %ld retires\n",
-        result.Schedules, result.Pruned, result.MaxDepth,
-        proof.PinsObserved, proof.RetiresObserved);
-}
-
-TEST_F(NodeTableSchedTest, NoInterleavingRetiresAPinnedDirectory)
-{
-    PinProof proof = {};
-    proof.Volume = Volume;
-    proof.Root = Root;
-    proof.Vcb = Vcb;
-    proof.Path = MakePath(L"\\media");
-
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(DirectoryPinProofSetup, PinProofTeardown, &proof, 1000000);
-
-    EXPECT_EQ(0, proof.Violations)
-        << "an interleaving exists in which a pinned directory was retired";
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-    EXPECT_EQ(0, result.Truncated) << "a schedule hit the depth cap";
-    EXPECT_LT(result.Schedules, 1000000)
-        << "hit the schedule cap -- the space was sampled, not exhausted";
-
-    printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
-
-    ExpectReductionReachesFullOutcomes(DirectoryPinProofSetup, PinProofTeardown, &proof, result);
-
-    KmSchedSetAtomicYields(1);
-    KmSchedSetRaceDetection(1);
-    KmSchedSetWeakMemory(1);
-
-    const KM_SCHED_RESULT atomic =
-        ExploreReduced(DirectoryPinProofSetup, PinProofTeardown, &proof, 1000000);
-
-    KmSchedSetWeakMemory(0);
-    KmSchedSetAtomicYields(0);
-    KmSchedSetRaceDetection(0);
-
-    EXPECT_EQ(0, proof.Violations)
-        << "an atomic interleaving exists in which a pinned directory was retired";
-    ASSERT_EQ(0, atomic.Deadlocks) << "an atomic schedule deadlocked;";
-    EXPECT_EQ((long)0, KmSchedRaceCount()) << "the race detector fired on the directory body";
-    EXPECT_EQ(0, atomic.Truncated) << "an atomic schedule hit the depth cap";
-    EXPECT_LT(atomic.Schedules, 1000000)
-        << "hit the schedule cap -- the atomic space was sampled, not exhausted";
-
-    EXPECT_GT(proof.PinsObserved, 0) << "no schedule ever pinned the directory";
-    EXPECT_GT(proof.RetiresObserved, 0) << "no schedule ever retired the directory";
-    EXPECT_EQ(0, proof.LeftBehind)
-        << "replays left nodes in the table; the next replay is a different program";
-
-    printf("[  sched   ] atomic: %d runs, %d pruned, max depth %d, %ld pins, %ld retires\n",
-        atomic.Schedules, atomic.Pruned, atomic.MaxDepth, proof.PinsObserved, proof.RetiresObserved);
-}
-
-struct DropProof
-{
-    PDEVICE_OBJECT Volume;
-    PCOMMON_CONTEXT Node;
-    UNICODE_STRING Path;
-
-    volatile LONG Freed;
-    long Stranded;
-    long Reaped;
-};
-
-void DroppingThread(void* Parameter)
-{
-    BlorgNodeDereference(((DropProof*)Parameter)->Node);
-}
-
-void DropProofSetup(void* Parameter)
-{
-    DropProof* proof = (DropProof*)Parameter;
-
-    proof->Freed = 0;
-    proof->Node = nullptr;
-
-    DIRECTORY_ENTRY_METADATA meta = {};
-    meta.Size = 4096;
-
-    PDCB root = BlorgGetVolumeDeviceExtension(proof->Volume)->RootDcb;
-    PCOMMON_CONTEXT node = nullptr;
-
-    if (!NT_SUCCESS(InsertUnderVcb(root, &proof->Path, &meta, proof->Volume, &node)) || !node)
-    {
-        return;
-    }
-
-    BlorgNodeTablePublish(node);
-
-    if (node != BlorgNodeTableLookup(&proof->Path))
-    {
-        return;
-    }
-
-    proof->Node = node;
-
-    ShimWatchFree(node, &proof->Freed);
-
-    KmSchedSpawn(DroppingThread, proof);
-    KmSchedSpawn(DroppingThread, proof);
-}
-
-void DropProofTeardown(void* Parameter)
-{
-    DropProof* proof = (DropProof*)Parameter;
-
-    if (!proof->Node)
-    {
-        ShimWatchFree(nullptr, nullptr);
-        return;
-    }
-
-    while (ShimDrainWorkItems() > 0)
-    {
-    }
-
-    const bool freed = 0 != proof->Freed;
-
-    ShimWatchFree(nullptr, nullptr);
-    KmSchedNoteOutcome(freed);
-
-    if (freed)
-    {
-        proof->Reaped++;
-    }
-    else
-    {
-        proof->Stranded++;
-
-        if (BlorgNodeTableLookup(&proof->Path))
-        {
-            BlorgNodeDereference(proof->Node);
-        }
-
-        while (ShimDrainWorkItems() > 0)
-        {
-        }
-    }
-
-    proof->Node = nullptr;
-}
-
-TEST_F(NodeTableSchedTest, NoInterleavingStrandsAnIdleNode)
-{
-    DropProof proof = {};
-    proof.Volume = Volume;
-    proof.Path = MakePath(L"\\dropped.bin");
-
-    KmSchedSetAtomicYields(1);
-    KmSchedSetRaceDetection(1);
-    KmSchedSetWeakMemory(1);
-
-    const KM_SCHED_RESULT result =
-        KmExploreInterleavings(DropProofSetup, DropProofTeardown, &proof, 1000000);
-
-    ExpectReductionReachesFullOutcomes(DropProofSetup, DropProofTeardown, &proof, result);
-
-    KmSchedSetWeakMemory(0);
-    KmSchedSetAtomicYields(0);
-    KmSchedSetRaceDetection(0);
-
-    EXPECT_EQ(0, proof.Stranded)
-        << "an execution left the node idle and unreaped";
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-    EXPECT_EQ((long)0, KmSchedRaceCount()) << "the race detector fired on the drop body";
-    EXPECT_EQ(0, result.Truncated) << "a schedule hit the depth cap";
-    EXPECT_LT(result.Schedules, 1000000)
-        << "hit the schedule cap -- the space was sampled, not exhausted";
-    EXPECT_GT(proof.Reaped, 0) << "no execution reaped the node";
-
-    printf("[  sched   ] drop proof: %d runs, max depth %d\n", result.Schedules, result.MaxDepth);
-}
-
-struct ReapProof
-{
-    PDEVICE_OBJECT Volume;
-    UNICODE_STRING Paths[2];
-    PCOMMON_CONTEXT Node;
-
-    long Stranded;
-};
-
-void ReapDropThread(void* Parameter)
-{
-    BlorgNodeDereference(((ReapProof*)Parameter)->Node);
-}
-
-void ReapWorkerThread(void* Parameter)
-{
-    (void)Parameter;
-
-    ShimDrainWorkItems();
-}
-
-void ReapNodes(ReapProof* proof)
-{
-    PDCB root = BlorgGetVolumeDeviceExtension(proof->Volume)->RootDcb;
-    DIRECTORY_ENTRY_METADATA meta = {};
-
-    for (const UNICODE_STRING& path : proof->Paths)
-    {
-        proof->Node = nullptr;
-        InsertUnderVcb(root, &path, &meta, proof->Volume, &proof->Node);
-        BlorgNodeTablePublish(proof->Node);
-
-        if (&path == &proof->Paths[0])
-        {
-            BlorgNodeDereference(proof->Node);
-        }
-    }
-}
-
-void ReapProofSetup(void* Parameter)
-{
-    ReapNodes((ReapProof*)Parameter);
-
-    KmSchedSpawn(ReapDropThread, Parameter);
-    KmSchedSpawn(ReapWorkerThread, Parameter);
-}
-
-void ReapProofTeardown(void* Parameter)
-{
-    ReapProof* proof = (ReapProof*)Parameter;
-
-    while (ShimDrainWorkItems() > 0)
-    {
-    }
-
-    for (const UNICODE_STRING& path : proof->Paths)
-    {
-        PCOMMON_CONTEXT left = BlorgNodeTableLookup(&path);
-
-        if (left)
-        {
-            proof->Stranded++;
-            BlorgNodeDereference(left);
-        }
-    }
-
-    while (ShimDrainWorkItems() > 0)
-    {
-    }
-}
-
-TEST_F(NodeTableSchedTest, NoInterleavingStrandsANodeDroppedDuringAReap)
-{
-    ReapProof proof = {};
-    proof.Volume = Volume;
-    proof.Paths[0] = MakePath(L"\\reaped.bin");
-    proof.Paths[1] = MakePath(L"\\dropped.bin");
-
-    ASSERT_NO_FATAL_FAILURE(Prove(ReapProofSetup, ReapProofTeardown, &proof));
-
-    EXPECT_EQ(0, proof.Stranded) << "a node dropped during a pass was left idle and unreaped";
-}
-
-struct ReapStopProof
-{
-    ReapProof Reap;
-    long Stopped;
-
-    long LeftQueued;
-    long Reaped;
-    long Left;
-};
-
-int ReapMayServe(void* Parameter)
-{
-    const ReapStopProof* proof = (const ReapStopProof*)Parameter;
-
-    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 0);
-
-    return proof->Stopped || ShimPendingWorkItems() > 0;
-}
-
-void ReapServeThread(void* Parameter)
-{
-    do
-    {
-        KmSchedWaitUntilClaim(ReapMayServe, Parameter, [](void*) {}, nullptr, "a pass to run");
-    } while (ShimDrainWorkItems() > 0);
-}
-
-void ReapStopThread(void* Parameter)
-{
-    ReapStopProof* proof = (ReapStopProof*)Parameter;
-
-    BlorgNodeDereference(proof->Reap.Node);
-    BlorgNodeTableTeardown();
-    proof->LeftQueued += ShimPendingWorkItems();
-
-    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 1);
-    proof->Stopped = 1;
-}
-
-void ReapStopSetup(void* Parameter)
-{
-    ReapStopProof* proof = (ReapStopProof*)Parameter;
-
-    BlorgNodeTableInit(proof->Reap.Volume);
-    ReapNodes(&proof->Reap);
-
-    proof->Stopped = 0;
-
-    KmSchedSpawn(ReapStopThread, proof);
-    KmSchedSpawn(ReapServeThread, proof);
-}
-
-void ReapStopTeardown(void* Parameter)
-{
-    ReapStopProof* proof = (ReapStopProof*)Parameter;
-    PDCB root = BlorgGetVolumeDeviceExtension(proof->Reap.Volume)->RootDcb;
-
-    (IsListEmpty(&root->ChildrenList) ? proof->Reaped : proof->Left)++;
-    FreeNodes(root, proof->Reap.Volume);
-}
-
-TEST_F(NodeTableSchedTest, NoInterleavingReapsAfterTheTableIsTornDown)
-{
-    ReapStopProof proof = {};
-    proof.Reap.Volume = Volume;
-    proof.Reap.Paths[0] = MakePath(L"\\reaped.bin");
-    proof.Reap.Paths[1] = MakePath(L"\\dropped.bin");
-
-    BlorgNodeTableTeardown();
-
-    ASSERT_NO_FATAL_FAILURE(Prove(ReapStopSetup, ReapStopTeardown, &proof));
-
-    EXPECT_EQ(0, proof.LeftQueued) << "a pass was still to run when the teardown returned";
-    EXPECT_GT(proof.Reaped, 0) << "no schedule reaped both nodes first";
-    EXPECT_GT(proof.Left, 0) << "no schedule tore the table down with a node still on the list";
+    ExpectReductionReachesFullOutcomes(TableSetup, TableTeardown, &Proof, full);
 }
 
 namespace {
@@ -1082,81 +300,6 @@ TEST_F(NodeTableSchedTest, TheCompilerReportsWhatTheDriverTouches)
 
     EXPECT_GT(KmSchedRaceCount(), 0) << "build the proofs with /p:TraceAccesses=true";
     KmTakeViolation();
-}
-
-TEST_F(NodeTableSchedTest, RandomAtomicPinSmoke)
-{
-    const wchar_t* path = L"\\media\\contended.bin";
-
-    PinProof proof = {};
-    proof.Volume = Volume;
-    proof.Root = Root;
-    proof.Vcb = Vcb;
-    proof.Path = MakePath(path);
-
-    KmSchedSetAtomicYields(1);
-    KmSchedSetRaceDetection(1);
-
-    KM_SCHED_RESULT result =
-        KmExploreInterleavingsSeeded(PinProofSetup, PinProofTeardown, &proof, 50000, 0x5DEECE66u);
-
-    KmSchedSetAtomicYields(0);
-    KmSchedSetRaceDetection(0);
-
-    EXPECT_EQ(0, proof.Violations)
-        << "a sampled interleaving retired a pinned node";
-
-    ASSERT_EQ(0, result.Deadlocks) << "a sampled schedule deadlocked;";
-    EXPECT_EQ((long)0, KmSchedRaceCount())
-        << "the race detector fired on the pin body";
-    EXPECT_EQ(0, result.Truncated) << "a sampled schedule hit the depth cap";
-
-    EXPECT_GT(proof.PinsObserved, 0);
-    EXPECT_GT(proof.RetiresObserved, 0);
-
-    printf("[  sched   ] atomic pin random smoke: %d interleavings, max depth %d\n",
-        result.Schedules, result.MaxDepth);
-}
-
-TEST_F(NodeTableRevivalSchedTest, NoAtomicInterleavingFreesARevivedNode)
-{
-    const wchar_t* path = L"\\revived.bin";
-
-    static RevivalProof proof;
-
-    proof = {};
-    proof.Path = MakePath(path);
-
-    KmSchedSetAtomicYields(1);
-    KmSchedSetRaceDetection(1);
-    KmSchedSetWeakMemory(1);
-
-    KM_SCHED_RESULT result =
-        ExploreReduced(RevivalProofSetup, RevivalProofTeardown, &proof, 1000000);
-
-    KmSchedSetWeakMemory(0);
-    KmSchedSetAtomicYields(0);
-    KmSchedSetRaceDetection(0);
-
-    EXPECT_EQ(0, proof.Violations)
-        << "an interleaving exists in which a revived node was freed under its opener";
-
-    ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
-    EXPECT_EQ(0, proof.LeftBehind) << "replays left nodes linked under the root";
-    EXPECT_EQ((long)0, KmSchedRaceCount()) << "the race detector fired on the revival body";
-    EXPECT_EQ(0, result.Truncated) << "a schedule hit the depth cap";
-    EXPECT_LT(result.Schedules, 1000000)
-        << "hit the schedule cap -- the space was sampled, not exhausted";
-
-    EXPECT_GT(proof.RevivalsObserved, 0);
-    EXPECT_GT(proof.RetiresObserved, 0);
-    EXPECT_GT(proof.RevivedWhileQueued, 0)
-        << "no schedule revived a node that was already claimed for reap";
-
-    printf("[  sched   ] atomic revival proof: %d runs, %d pruned, max depth %d, "
-           "%ld revivals (%ld while queued), %ld retires\n",
-        result.Schedules, result.Pruned, result.MaxDepth, proof.RevivalsObserved,
-        proof.RevivedWhileQueued, proof.RetiresObserved);
 }
 
 struct SpinGrantAudit

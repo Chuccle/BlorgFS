@@ -57,7 +57,6 @@ protected:
         UNICODE_STRING name = Path(L"\\media\\clip.bin");
         ASSERT_EQ(STATUS_SUCCESS,
             BlorgCreateFCB(&Fcb, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, kFileSize));
-        InitializeListHead(&Fcb->Links);
         Fcb->LastModifiedTime = kModifiedTime;
 
         Body.resize(kFileSize);
@@ -253,7 +252,6 @@ protected:
 
             ASSERT_EQ(STATUS_SUCCESS,
                 BlorgCreateFCB(&Other, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, size));
-            InitializeListHead(&Other->Links);
             Other->LastModifiedTime = kModifiedTime;
         }
 
@@ -663,7 +661,6 @@ TEST_F(DiskCacheTest, APartlyHeldReadEndingAtEndOfFileFetchesOnlyToIt)
 
     ASSERT_EQ(STATUS_SUCCESS,
         BlorgCreateFCB(&shortFile, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, size));
-    InitializeListHead(&shortFile->Links);
     shortFile->LastModifiedTime = kModifiedTime;
 
     Body.resize(size);
@@ -850,7 +847,6 @@ TEST_F(DiskCacheTest, FetchedBlocksPastTheFillBacklogAreDropped)
 
     ASSERT_EQ(STATUS_SUCCESS,
         BlorgCreateFCB(&large, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, (ULONG64)chunk * chunks));
-    InitializeListHead(&large->Links);
     large->LastModifiedTime = kModifiedTime;
 
     Body.resize((SIZE_T)chunk * chunks, 0x3C);
@@ -997,7 +993,6 @@ TEST_F(DiskCacheTest, AReadBeyondTheBlockLimitIsFetchedRatherThanServed)
 
     ASSERT_EQ(STATUS_SUCCESS,
         BlorgCreateFCB(&big, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, length));
-    InitializeListHead(&big->Links);
     big->LastModifiedTime = kModifiedTime;
 
     Body.resize(length, 0x5A);
@@ -1051,7 +1046,6 @@ TEST_F(DiskCacheTest, AReadWithMoreHolesThanFetchesMergesTheShortestGap)
 
     ASSERT_EQ(STATUS_SUCCESS,
         BlorgCreateFCB(&holes, (CSHORT)BLORGFS_FCB_SIGNATURE, &name, Volume, (ULONG64)blocks * kBlock));
-    InitializeListHead(&holes->Links);
     holes->LastModifiedTime = kModifiedTime;
 
     Body.assign((SIZE_T)blocks * kBlock, 0x6D);

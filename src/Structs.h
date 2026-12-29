@@ -279,19 +279,11 @@ typedef struct _COMMON_CONTEXT
     FSRTL_ADVANCED_FCB_HEADER Header;
     PNON_PAGED_NODE NonPaged;
 
-    LIST_ENTRY Links;
-
     LIST_ENTRY TableLink;
-
-    SINGLE_LIST_ENTRY ReapLink;
 
     UNICODE_STRING  FullPath;
 
     PDEVICE_OBJECT VolumeDeviceObject;
-
-    struct _DCB* ParentDcb;
-
-    struct _COMMON_CONTEXT* ChildNext;
 
     SHARE_ACCESS ShareAccess;
 
@@ -301,27 +293,22 @@ typedef struct _COMMON_CONTEXT
     ULONG64 LastAccessedTime;
     ULONG64 LastModifiedTime;
 
-    LONG OnReapList;
-
     ULONG TableBucketIndex;
+    UCHAR Reserved[4];
 } COMMON_CONTEXT, * PCOMMON_CONTEXT;
 
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, Header, NonPaged);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, NonPaged, Links);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, Links, TableLink);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, TableLink, ReapLink);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ReapLink, FullPath);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, NonPaged, TableLink);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, TableLink, FullPath);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, FullPath, VolumeDeviceObject);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, VolumeDeviceObject, ParentDcb);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ParentDcb, ChildNext);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ChildNext, ShareAccess);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, VolumeDeviceObject, ShareAccess);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, ShareAccess, RefCount);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, RefCount, CreationTime);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, CreationTime, LastAccessedTime);
 CHECK_PADDING_BETWEEN(COMMON_CONTEXT, LastAccessedTime, LastModifiedTime);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, LastModifiedTime, OnReapList);
-CHECK_PADDING_BETWEEN(COMMON_CONTEXT, OnReapList, TableBucketIndex);
-CHECK_PADDING_END(COMMON_CONTEXT, TableBucketIndex);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, LastModifiedTime, TableBucketIndex);
+CHECK_PADDING_BETWEEN(COMMON_CONTEXT, TableBucketIndex, Reserved);
+CHECK_PADDING_END(COMMON_CONTEXT, Reserved);
 
 typedef struct _READ_STREAM_TRACKER
 {
@@ -363,21 +350,17 @@ typedef struct _FCB BLORGFS_COMMON_CONTEXT_BASE
 } FCB, * PFCB;
 
 CHECK_PADDING_BETWEEN(FCB, Header, NonPaged);
-CHECK_PADDING_BETWEEN(FCB, NonPaged, Links);
-CHECK_PADDING_BETWEEN(FCB, Links, TableLink);
-CHECK_PADDING_BETWEEN(FCB, TableLink, ReapLink);
-CHECK_PADDING_BETWEEN(FCB, ReapLink, FullPath);
+CHECK_PADDING_BETWEEN(FCB, NonPaged, TableLink);
+CHECK_PADDING_BETWEEN(FCB, TableLink, FullPath);
 CHECK_PADDING_BETWEEN(FCB, FullPath, VolumeDeviceObject);
-CHECK_PADDING_BETWEEN(FCB, VolumeDeviceObject, ParentDcb);
-CHECK_PADDING_BETWEEN(FCB, ParentDcb, ChildNext);
-CHECK_PADDING_BETWEEN(FCB, ChildNext, ShareAccess);
+CHECK_PADDING_BETWEEN(FCB, VolumeDeviceObject, ShareAccess);
 CHECK_PADDING_BETWEEN(FCB, ShareAccess, RefCount);
 CHECK_PADDING_BETWEEN(FCB, RefCount, CreationTime);
 CHECK_PADDING_BETWEEN(FCB, CreationTime, LastAccessedTime);
 CHECK_PADDING_BETWEEN(FCB, LastAccessedTime, LastModifiedTime);
-CHECK_PADDING_BETWEEN(FCB, LastModifiedTime, OnReapList);
-CHECK_PADDING_BETWEEN(FCB, OnReapList, TableBucketIndex);
-CHECK_PADDING_BETWEEN(FCB, TableBucketIndex, FileLock);
+CHECK_PADDING_BETWEEN(FCB, LastModifiedTime, TableBucketIndex);
+CHECK_PADDING_BETWEEN(FCB, TableBucketIndex, Reserved);
+CHECK_PADDING_BETWEEN(FCB, Reserved, FileLock);
 CHECK_PADDING_BETWEEN(FCB, FileLock, MetaTicket);
 CHECK_PADDING_BETWEEN(FCB, MetaTicket, Streams);
 CHECK_PADDING_BETWEEN(FCB, Streams, ReadAheadFetchedBytes);
@@ -394,26 +377,20 @@ CHECK_PADDING_END(FCB, ClosedReaders);
 typedef struct _DCB BLORGFS_COMMON_CONTEXT_BASE
 {
     BLORGFS_COMMON_CONTEXT_MEMBER
-    LIST_ENTRY ChildrenList;
 } DCB, * PDCB;
 
 CHECK_PADDING_BETWEEN(DCB, Header, NonPaged);
-CHECK_PADDING_BETWEEN(DCB, NonPaged, Links);
-CHECK_PADDING_BETWEEN(DCB, Links, TableLink);
-CHECK_PADDING_BETWEEN(DCB, TableLink, ReapLink);
-CHECK_PADDING_BETWEEN(DCB, ReapLink, FullPath);
+CHECK_PADDING_BETWEEN(DCB, NonPaged, TableLink);
+CHECK_PADDING_BETWEEN(DCB, TableLink, FullPath);
 CHECK_PADDING_BETWEEN(DCB, FullPath, VolumeDeviceObject);
-CHECK_PADDING_BETWEEN(DCB, VolumeDeviceObject, ParentDcb);
-CHECK_PADDING_BETWEEN(DCB, ParentDcb, ChildNext);
-CHECK_PADDING_BETWEEN(DCB, ChildNext, ShareAccess);
+CHECK_PADDING_BETWEEN(DCB, VolumeDeviceObject, ShareAccess);
 CHECK_PADDING_BETWEEN(DCB, ShareAccess, RefCount);
 CHECK_PADDING_BETWEEN(DCB, RefCount, CreationTime);
 CHECK_PADDING_BETWEEN(DCB, CreationTime, LastAccessedTime);
 CHECK_PADDING_BETWEEN(DCB, LastAccessedTime, LastModifiedTime);
-CHECK_PADDING_BETWEEN(DCB, LastModifiedTime, OnReapList);
-CHECK_PADDING_BETWEEN(DCB, OnReapList, TableBucketIndex);
-CHECK_PADDING_BETWEEN(DCB, TableBucketIndex, ChildrenList);
-CHECK_PADDING_END(DCB, ChildrenList);
+CHECK_PADDING_BETWEEN(DCB, LastModifiedTime, TableBucketIndex);
+CHECK_PADDING_BETWEEN(DCB, TableBucketIndex, Reserved);
+CHECK_PADDING_END(DCB, Reserved);
 
 typedef struct _CCB
 {
@@ -460,7 +437,6 @@ NTSTATUS BlorgCreateDCB(_Outptr_result_nullonfailure_ DCB** Dcb, CSHORT NodeType
 _Success_(return >= 0)
 NTSTATUS BlorgCreateCCB(_Outptr_result_nullonfailure_ CCB** Ccb, const DEVICE_OBJECT* VolumeDeviceObject);
 VOID BlorgFreeFileContext(PVOID Context, const DEVICE_OBJECT* VolumeDeviceObject);
-VOID BlorgReapEmptyAncestorDcbs(PDCB Dcb, const DEVICE_OBJECT* VolumeDeviceObject);
 
 ULONG BlorgHashPath(const UNICODE_STRING* Path);
 
@@ -468,30 +444,20 @@ ULONG BlorgHashPath(const UNICODE_STRING* Path);
 
 ULONG64 BlorgFileIndex(ULONG64 Index, const UNICODE_STRING* Name);
 
-#define NODE_CHILD_BUCKET_BITS 12u
-#define NODE_CHILD_BUCKETS     (1u << NODE_CHILD_BUCKET_BITS)
-
-inline ULONG BlorgNodeChildBucket(const DCB* Parent, const UNICODE_STRING* Name)
-{
-    const ULONG parent = C_CAST(ULONG, C_CAST(ULONG_PTR, Parent) >> 4);
-
-    return ((BlorgHashPath(Name) ^ parent) * 0x9E3779B1u) >> (32u - NODE_CHILD_BUCKET_BITS);
-}
-
 _Success_(return)
 BOOLEAN BlorgSplitPath(const UNICODE_STRING* Path, _Out_opt_ PUNICODE_STRING Parent, _Out_opt_ PUNICODE_STRING Leaf);
 BOOLEAN BlorgAppendPathComponent(PUNICODE_STRING Path, const WCHAR* Name, SIZE_T NameLength);
-VOID BlorgDetachNode(PCOMMON_CONTEXT Node);
-PCOMMON_CONTEXT BlorgSearchByPath(const DCB* RootDcb, const UNICODE_STRING* Path);
-NTSTATUS BlorgInsertByPath(PDCB RootDcb, const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* DirEntryInfo, const DEVICE_OBJECT* VolumeDeviceObject, PCOMMON_CONTEXT* Out);
 
 VOID BlorgInitializeNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject);
 VOID BlorgDeleteNodeLookasides(PDEVICE_OBJECT VolumeDeviceObject);
 
-NTSTATUS BlorgNodeTableInit(PDEVICE_OBJECT VolumeDeviceObject);
-VOID BlorgNodeTableTeardown(VOID);
+#define NODE_TABLE_BUCKET_BITS 8u
+
+VOID BlorgNodeTableInit(VOID);
 PCOMMON_CONTEXT BlorgNodeTableLookup(const UNICODE_STRING* Path);
-VOID BlorgNodeTablePublish(PCOMMON_CONTEXT Node);
+
+_Success_(return >= 0)
+NTSTATUS BlorgNodeTableOpen(const UNICODE_STRING* Path, const DIRECTORY_ENTRY_METADATA* Meta, const PATH_CACHE_TICKET* Ticket, const DEVICE_OBJECT* VolumeDeviceObject, _Outptr_result_nullonfailure_ PCOMMON_CONTEXT* Node);
 VOID BlorgNodeDereference(PCOMMON_CONTEXT Node);
 
 typedef enum _PATH_CACHE_RESULT
