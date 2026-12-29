@@ -524,6 +524,8 @@ It proves as well that fast I/O is never left unquestioned over a lock, that a
 query never mixes two versions of a file, that a replaced file or folder is not
 opened against half of an update nor lost while its last handle closes, and that
 no watcher misses a loss of the change feed.
+A purge that closes the last file object Cc kept never frees the file being
+opened there either.
 `StatisticsSchedTest.cpp` proves that a slow fetch is never reported half
 written.
 `NodeTableSchedTest.cpp` proves that opens racing the last close share one node

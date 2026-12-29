@@ -1082,6 +1082,47 @@ TEST_F(FcbReopenTest, ADirectoryReplacedByAFileIsOpenedAsTheFileWhileAFileThatWa
     CloseOpener(&file);
 }
 
+TEST_F(FcbReopenTest, AFileWhosePurgeClosesTheLastHandleCcKeptIsStillThere)
+{
+    CreateOpener kept;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&kept));
+    ShimCallDriver(BlorgCleanup, Volume, &kept.CleanupIrp);
+
+    ASSERT_EQ(C_CAST(PCOMMON_CONTEXT, File), Kept.back());
+    Kept.pop_back();
+    BlorgNodeDereference(C_CAST(PCOMMON_CONTEXT, File));
+    ASSERT_EQ(1, File->RefCount);
+
+    struct CLOSE
+    {
+        PDEVICE_OBJECT Volume;
+        PIRP Irp;
+    } close = { Volume, &kept.CloseIrp };
+
+    ShimSetCachePageInRoutine([](PVOID context)
+    {
+        CLOSE* c = static_cast<CLOSE*>(context);
+
+        ShimSetCachePageInRoutine(nullptr, nullptr);
+        ShimCallDriver(BlorgClose, c->Volume, c->Irp);
+    }, &close);
+
+    volatile LONG freed = 0;
+    ShimWatchFree(File, &freed);
+    ServerChanged(5096, 7);
+
+    CreateOpener opener;
+    ASSERT_EQ(STATUS_SUCCESS, Open(&opener));
+    ASSERT_EQ(1, kept.CloseIrp.CompletionCount);
+    ASSERT_EQ(0, freed);
+    EXPECT_EQ(File, opener.FileObject.FsContext);
+    EXPECT_EQ(1, File->RefCount);
+    EXPECT_EQ(5096, File->Header.FileSize.QuadPart);
+
+    CloseOpener(&opener);
+    EXPECT_EQ(1, freed);
+}
+
 TEST_F(FcbReopenTest, ADirectoryRemovedOnTheServerIsNotFoundWhileAFileInItIsHeld)
 {
     CreateOpener file;
