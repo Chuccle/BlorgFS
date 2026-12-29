@@ -312,7 +312,6 @@ static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* File
             FsRtlExitFileSystem();
         }
 
-        ExFreePool(netCtx->Path.Buffer);
         ExFreePool(netCtx);
         BlorgCountCreate(Status);
         BlorgCompleteRequest(irp, Status, IO_DISK_INCREMENT);
@@ -333,7 +332,6 @@ static VOID CreateComplete(NTSTATUS Status, const DIRECTORY_ENTRY_METADATA* File
 
     FsRtlExitFileSystem();
 
-    ExFreePool(netCtx->Path.Buffer);
     ExFreePool(netCtx);
 }
 
@@ -422,21 +420,14 @@ static PATH_CACHE_RESULT CreateResolveCached(PUNICODE_STRING Path, PDIRECTORY_EN
 
 static NTSTATUS CreateIssueLookup(PIRP Irp, const UNICODE_STRING* Path)
 {
-    PCREATE_NET_CONTEXT netCtx = ExAllocatePoolZero(NonPagedPoolNx, sizeof(CREATE_NET_CONTEXT), 'CRET');
+    PCREATE_NET_CONTEXT netCtx = ExAllocatePoolZero(NonPagedPoolNx, sizeof(CREATE_NET_CONTEXT) + Path->Length, 'CRET');
 
     if (!netCtx)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    netCtx->Path.Buffer = ExAllocatePoolUninitialized(NonPagedPoolNx, Path->Length, 'CRET');
-
-    if (!netCtx->Path.Buffer)
-    {
-        ExFreePool(netCtx);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
+    netCtx->Path.Buffer = C_CAST(PWCH, netCtx + 1);
     RtlCopyMemory(netCtx->Path.Buffer, Path->Buffer, Path->Length);
     netCtx->Path.Length = Path->Length;
     netCtx->Path.MaximumLength = Path->Length;
@@ -447,7 +438,6 @@ static NTSTATUS CreateIssueLookup(PIRP Irp, const UNICODE_STRING* Path)
 
     if (STATUS_PENDING != result)
     {
-        ExFreePool(netCtx->Path.Buffer);
         ExFreePool(netCtx);
     }
 

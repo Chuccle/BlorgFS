@@ -297,27 +297,19 @@ static VOID DirCtrlRefreshComplete(NTSTATUS Status, PDIRECTORY_INFO DirInfo, PVO
         BlorgReleaseDirectoryInfo(DirInfo);
     }
 
-    ExFreePool(fetch->Path.Buffer);
     ExFreePool(fetch);
 }
 
 static VOID DirCtrlRefresh(const UNICODE_STRING* Dir)
 {
-    PDIRCTRL_FETCH fetch = ExAllocatePoolZero(NonPagedPoolNx, sizeof(DIRCTRL_FETCH), DIRCTRL_FETCH_TAG);
+    PDIRCTRL_FETCH fetch = ExAllocatePoolZero(NonPagedPoolNx, sizeof(DIRCTRL_FETCH) + Dir->Length, DIRCTRL_FETCH_TAG);
 
     if (!fetch)
     {
         return;
     }
 
-    fetch->Path.Buffer = ExAllocatePoolUninitialized(NonPagedPoolNx, Dir->Length, DIRCTRL_FETCH_TAG);
-
-    if (!fetch->Path.Buffer)
-    {
-        ExFreePool(fetch);
-        return;
-    }
-
+    fetch->Path.Buffer = C_CAST(PWCH, fetch + 1);
     RtlCopyMemory(fetch->Path.Buffer, Dir->Buffer, Dir->Length);
     fetch->Path.Length = Dir->Length;
     fetch->Path.MaximumLength = Dir->Length;
@@ -327,7 +319,6 @@ static VOID DirCtrlRefresh(const UNICODE_STRING* Dir)
 
     if (STATUS_PENDING != BlorgHttpGetDirectoryInfo(&fetch->Path, 0, DirCtrlRefreshComplete, fetch))
     {
-        ExFreePool(fetch->Path.Buffer);
         ExFreePool(fetch);
     }
 }

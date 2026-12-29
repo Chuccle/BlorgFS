@@ -154,6 +154,14 @@ $proofs = @(
         Break    = '(3 > length && L''.'' == Path->Buffer[start] && L''.'' == Path->Buffer[end - 1])', 'FALSE'
     }
     @{
+        Name     = 'CreateIssueLookup'
+        Source   = 'Create'
+        Function = 'CreateIssueLookupHarness'
+        Unwind   = 13
+        Covers   = 'the lookup of any path up to 12 characters'
+        Break    = 'sizeof(CREATE_NET_CONTEXT) + Path->Length', 'sizeof(CREATE_NET_CONTEXT)'
+    }
+    @{
         Name     = 'HttpRespellPath'
         Source   = 'Client'
         Function = 'HttpRespellPathHarness'
