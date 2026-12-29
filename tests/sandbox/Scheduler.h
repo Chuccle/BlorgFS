@@ -25,11 +25,6 @@ typedef struct _KM_SCHED_RESULT
 KM_SCHED_RESULT KmExploreInterleavings(
     KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context, int MaxSchedules);
 
-// A sample: it proves nothing.
-KM_SCHED_RESULT KmExploreInterleavingsSeeded(
-    KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context,
-    int MaxSchedules, unsigned int Seed);
-
 void KmSchedSetRaceDetection(int Enabled);
 long KmSchedRaceCount(void);
 
