@@ -46,9 +46,6 @@ static int Active = 0;
 
 static long AtomicYields = 0;
 
-static int RandomMode = 0;
-static unsigned __int64 RngState = 0;
-
 static int BlockedCount = 0;
 
 #define KM_RACE_SLOTS 16384
@@ -1213,16 +1210,6 @@ static void RefreshRunnable(void)
     Current = stepping;
 }
 
-static int RngNext(int Bound)
-{
-    RngState ^= RngState >> 12;
-    RngState ^= RngState << 25;
-    RngState ^= RngState >> 27;
-    const unsigned __int64 value = RngState * 2685821657736338717ull;
-
-    return (int)(value % (unsigned __int64)Bound);
-}
-
 static int ReduceFreshNode(const int* Runnable, int Count)
 {
     unsigned char runnableSet = 0;
@@ -1285,12 +1272,7 @@ static int ChooseValue(int Count)
 
     StepValues = 1;
 
-    if (RandomMode && !Abandoned)
-    {
-        return RngNext(Count);
-    }
-
-    if (Abandoned || Pruned || RandomMode)
+    if (Abandoned || Pruned)
     {
         return 0;
     }
@@ -1424,12 +1406,6 @@ static int ChooseNext(void)
         }
 
         snapshot |= (unsigned short)((ready ? 3u : (unsigned)Threads[i].State) << (2 * i));
-    }
-
-    if (RandomMode && !Abandoned && count > 0)
-    {
-        Depth++;
-        return runnable[RngNext(count)];
     }
 
     if (Abandoned)
@@ -1935,53 +1911,6 @@ KM_SCHED_RESULT KmExploreInterleavings(
     } while (NextSchedule());
 
     Active = 0;
-
-    result.Outcomes = OutcomeCount;
-    result.OutcomeDigest = OutcomeDigest;
-
-    return result;
-}
-
-KM_SCHED_RESULT KmExploreInterleavingsSeeded(
-    KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context,
-    int MaxSchedules, unsigned int Seed)
-{
-    KM_SCHED_RESULT result = { 0 };
-
-    EnsureFibers();
-
-    // Never zero: xorshift64* degenerates.
-    RngState = Seed
-        ? (((unsigned __int64)Seed << 32) | 0x2545F4914F6CDD1Dull)
-        : 0x9E3779B97F4A7C15ull;
-
-    RandomMode = 1;
-    RecordedDepth = 0;
-    ReplayedDepth = 0;
-    RacesReported = 0;
-    FootprintReported = 0;
-    ResetOutcomes();
-
-    Active = 1;
-
-    for (int i = 0; i < MaxSchedules; ++i)
-    {
-        RunOnce(Setup, Teardown, Context);
-
-        result.Schedules++;
-
-        if (Depth > result.MaxDepth)
-        {
-            result.MaxDepth = Depth;
-        }
-
-        result.Deadlocks += Deadlocked;
-        result.Truncated += Truncated;
-        result.Pruned += Pruned;
-    }
-
-    Active = 0;
-    RandomMode = 0;
 
     result.Outcomes = OutcomeCount;
     result.OutcomeDigest = OutcomeDigest;
