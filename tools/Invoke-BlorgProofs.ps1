@@ -186,6 +186,22 @@ $proofs = @(
         Break    = 'RtlZeroMemory(reply, minimum);', ''
     }
     @{
+        Name     = 'NodeTableOpen'
+        Source   = 'Structs'
+        Function = 'NodeTableOpenHarness'
+        Unwind   = 5
+        Covers   = 'any open of a path, with any two nodes in its bucket at each hold of the lock'
+        Break    = 'GET_NODE_TYPE(found) != GET_NODE_TYPE(Node)', 'FALSE'
+    }
+    @{
+        Name     = 'NodeTableReference'
+        Source   = 'Structs'
+        Function = 'NodeTableReferenceHarness'
+        Unwind   = 5
+        Covers   = 'any lookup and the close after it, with any two nodes in the bucket at each'
+        Break    = 'RemoveEntryList(&Node->TableLink);', ''
+    }
+    @{
         Name     = 'StatisticsReset'
         Source   = 'Statistics'
         Function = 'StatisticsResetHarness'
@@ -209,7 +225,7 @@ $client = $sandbox + @(
 )
 $defines = @{
     Tls = @(); TlsRecord = $sandbox; TlsHandshake = $sandbox; Registry = $sandbox; DirCtrl = $sandbox; Create = $sandbox
-    Client = $client; FileInfo = $sandbox; VolumeInfo = $sandbox; Statistics = $sandbox
+    Client = $client; FileInfo = $sandbox; VolumeInfo = $sandbox; Statistics = $sandbox; Structs = $sandbox
 }
 
 $cbmc = Get-Cbmc

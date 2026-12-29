@@ -559,6 +559,9 @@ size:
 - `Statistics.c`: a reset leaves nothing of the last window but the fetches in
   flight. However many threads share the outlier records, a query returns the
   newest ones, whole and in order.
+- `Structs.c`: whatever other threads did to a bucket of the node table since, an
+  open gets the one node of its path and kind with one reference more, and a
+  close frees the node only with the last one, once it is out of the table.
 
 Harnesses record a large copy instead of making it, because CBMC runs out of
 memory on one, and define every function they reach, because CBMC 6 fails a
