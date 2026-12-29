@@ -792,10 +792,8 @@ void AfterAnswerThread(void* Parameter)
     opener->CreateIrp.CompletionCount = 0;
 }
 
-void TwoAnswersSetup(void* Parameter)
+void TwoAnswersBuild(TwoAnswersProof* proof)
 {
-    TwoAnswersProof* proof = (TwoAnswersProof*)Parameter;
-
     DispatchBuild(&proof->Dispatch);
     memset(&((PFCB)proof->Dispatch.Node)->MetaTicket, 0, sizeof(PATH_CACHE_TICKET));
     proof->TookAfter = 0;
@@ -807,6 +805,13 @@ void TwoAnswersSetup(void* Parameter)
     proof->After.Meta.Size = kSizeAfter;
     BlorgPathCacheTakeTicket(&proof->After.Ticket);
     proof->After.Path = &proof->Dispatch.Path;
+}
+
+void TwoAnswersSetup(void* Parameter)
+{
+    TwoAnswersProof* proof = (TwoAnswersProof*)Parameter;
+
+    TwoAnswersBuild(proof);
 
     KmSchedSpawn(BeforeAnswerThread, proof);
     KmSchedSpawn(AfterAnswerThread, proof);
@@ -836,6 +841,90 @@ TEST_F(DispatchSchedTest, NoInterleavingOfTwoAnswersTakesAFileBackToTheEarlier)
     EXPECT_EQ(0, proof.Dispatch.Violations) << "the node's counts disagree with the opens that succeeded";
     EXPECT_GT(proof.BeforeApplied, 0) << "no schedule kept the earlier answer while its handle was open";
     EXPECT_GT(proof.AfterApplied, 0) << "no schedule ended with the later one";
+}
+
+struct PurgeCloseProof
+{
+    TwoAnswersProof Answers;
+    OpenerState Kept;
+
+    long Closed;
+    long NeverClosed;
+    long Apart;
+};
+
+void CloseKept(PVOID Context)
+{
+    PurgeCloseProof* proof = (PurgeCloseProof*)Context;
+
+    KmSchedNoteFootprint(&proof->Closed, sizeof(proof->Closed), 1);
+
+    if (0 == proof->Closed++)
+    {
+        ShimCallDriver(BlorgClose, proof->Answers.Dispatch.Volume, &proof->Kept.CloseIrp);
+    }
+}
+
+void PurgeCloseBeforeThread(void* Parameter)
+{
+    TwoAnswersProof* answers = &((PurgeCloseProof*)Parameter)->Answers;
+
+    AnswerOpen(answers, &answers->Dispatch.OpenerA, &answers->Before);
+}
+
+void PurgeCloseAfterThread(void* Parameter)
+{
+    TwoAnswersProof* answers = &((PurgeCloseProof*)Parameter)->Answers;
+
+    AnswerOpen(answers, &answers->Dispatch.OpenerB, &answers->After);
+}
+
+void PurgeCloseSetup(void* Parameter)
+{
+    PurgeCloseProof* proof = (PurgeCloseProof*)Parameter;
+    DispatchProof* dispatch = &proof->Answers.Dispatch;
+
+    TwoAnswersBuild(&proof->Answers);
+
+    BlorgPathCacheTakeTicket(&((PFCB)dispatch->Node)->MetaTicket);
+    PrepareOpener(&proof->Kept, dispatch);
+    ShimCallDriver(BlorgCreate, dispatch->Volume, &proof->Kept.CreateIrp);
+    ShimCallDriver(BlorgCleanup, dispatch->Volume, &proof->Kept.CleanupIrp);
+    memset(&((PFCB)dispatch->Node)->MetaTicket, 0, sizeof(PATH_CACHE_TICKET));
+    BlorgNodeDereference(dispatch->Node);
+
+    proof->Closed = 0;
+    ShimSetCachePageInRoutine(CloseKept, proof);
+
+    KmSchedSpawn(PurgeCloseBeforeThread, proof);
+    KmSchedSpawn(PurgeCloseAfterThread, proof);
+}
+
+void PurgeCloseTeardown(void* Parameter)
+{
+    PurgeCloseProof* proof = (PurgeCloseProof*)Parameter;
+    DispatchProof* dispatch = &proof->Answers.Dispatch;
+
+    ShimSetCachePageInRoutine(nullptr, nullptr);
+
+    proof->NeverClosed += (0 == proof->Closed);
+    proof->Apart += (dispatch->OpenerA.FileObject.FsContext != dispatch->OpenerB.FileObject.FsContext);
+    dispatch->Node = BlorgNodeTableLookup(&dispatch->Path);
+
+    DispatchProofTeardown(dispatch);
+}
+
+TEST_F(DispatchSchedTest, NoInterleavingFreesAFileWhosePurgeClosesTheLastHandleCcKept)
+{
+    static PurgeCloseProof proof;
+
+    proof = {};
+
+    ASSERT_NO_FATAL_FAILURE(Prove(PurgeCloseSetup, PurgeCloseTeardown, &proof));
+
+    EXPECT_EQ(0, proof.Apart) << "the two opens got a node each";
+    EXPECT_EQ(0, proof.Answers.Dispatch.Violations) << "the node's counts disagree with the opens that succeeded";
+    EXPECT_EQ(0, proof.NeverClosed) << "a schedule purged nothing";
 }
 
 const USHORT kFolderBytes = sizeof(L"\\media") - sizeof(WCHAR);
