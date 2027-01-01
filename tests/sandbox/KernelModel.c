@@ -1,9 +1,16 @@
 #include "KernelModel.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+
+#ifdef __SANITIZE_ADDRESS__
+#include <sanitizer/asan_interface.h>
+#else
+#define ASAN_POISON_MEMORY_REGION(Address, Size) ((void)(Address))
+#define ASAN_UNPOISON_MEMORY_REGION(Address, Size) ((void)(Address))
+#endif
 
 #define KM_PASSIVE_LEVEL  0
 #define KM_APC_LEVEL      1
@@ -27,14 +34,14 @@ typedef struct _KM_THREAD_STATE
 static volatile DWORD ThreadStateSlot = TLS_OUT_OF_INDEXES;
 static long ThreadStateSlotInit = 0;
 
-static KM_THREAD_STATE SchedThreadStates[KM_SCHED_MAX_THREADS + 1];
+static KM_THREAD_STATE SchedThreadStates[PLAIT_MAX_THREADS + 1];
 
 static KM_THREAD_STATE* KmThreadState(void)
 {
-    if (KmSchedActive())
+    if (PlaitActive())
     {
-        const int me = KmSchedSelfIndex();
-        return &SchedThreadStates[(me >= 0) ? me : KM_SCHED_MAX_THREADS];
+        const int me = PlaitSelf();
+        return &SchedThreadStates[(me >= 0) ? me : PLAIT_MAX_THREADS];
     }
 
     if (0 == InterlockedCompareExchange(&ThreadStateSlotInit, 1, 0))
@@ -74,9 +81,53 @@ KM_APC_STATE* KmApcState(void)
     return &KmThreadState()->Apc;
 }
 
-void KmResetPerThreadModelState(void)
+static void* RetiredHead = NULL;
+
+void KmHeapFree(void* Block)
+{
+    if (!Block || !PlaitActive())
+    {
+        free(Block);
+        return;
+    }
+
+    *(void**)Block = RetiredHead;
+    RetiredHead = Block;
+    ASAN_POISON_MEMORY_REGION(Block, _msize(Block));
+}
+
+void* KmAllocateNode(size_t Size)
+{
+    void* const node = calloc(1, Size);
+
+    PlaitNoteAllocation(node, Size);
+
+    return node;
+}
+
+void KmFreeNode(void* Node)
+{
+    PlaitNoteFree(Node);
+    KmHeapFree(Node);
+}
+
+unsigned long KmThreadId(void)
+{
+    return (PlaitSelf() >= 0) ? PlaitThreadId() : GetCurrentThreadId();
+}
+
+static void ResetRunState(void)
 {
     ZeroMemory(SchedThreadStates, sizeof(SchedThreadStates));
+
+    while (RetiredHead)
+    {
+        void* const block = RetiredHead;
+
+        ASAN_UNPOISON_MEMORY_REGION(block, _msize(block));
+        RetiredHead = *(void**)block;
+        free(block);
+    }
 }
 
 static KM_VIOLATION ExpectedViolation = KmViolationNone;
@@ -290,7 +341,7 @@ static int KmLockIdAt(const void* Lock)
 
 void KmInitializeLock(KM_LOCK* Lock, const char* Name)
 {
-    KmSchedNoteFootprint(Lock, 1, 1);
+    PlaitNoteFootprint(Lock, 1, 1);
 
     const int previousId = Lock->Initialized ? Lock->Id : 0;
 
@@ -448,7 +499,7 @@ void KmReleaseLockId(int Id)
         return;
     }
 
-    KmSchedNoteFootprint(&NextLockId, sizeof(NextLockId), 1);
+    PlaitNoteFootprint(&NextLockId, sizeof(NextLockId), 1);
 
     KmEnsureOrderCs();
     EnterCriticalSection(&OrderCs);
@@ -512,7 +563,7 @@ int KmRenewLockId(const void* Lock, int Id)
         Id = KmAllocateLockId();
     }
 
-    KmSchedNoteFootprint(&NextLockId, sizeof(NextLockId), 1);
+    PlaitNoteFootprint(&NextLockId, sizeof(NextLockId), 1);
 
     KmEnsureOrderCs();
     EnterCriticalSection(&OrderCs);
@@ -529,7 +580,7 @@ int KmRenewLockId(const void* Lock, int Id)
 
 int KmAllocateLockId(void)
 {
-    KmSchedNoteFootprint(&NextLockId, sizeof(NextLockId), 1);
+    PlaitNoteFootprint(&NextLockId, sizeof(NextLockId), 1);
 
     KmEnsureOrderCs();
     EnterCriticalSection(&OrderCs);
@@ -568,15 +619,15 @@ static void KmSpinLockClaim(void* Context)
 {
     KM_LOCK* lock = (KM_LOCK*)Context;
 
-    KmSchedNoteAcquire(lock);
+    PlaitNoteAcquire(lock);
 
     lock->SchedState = 1;
-    lock->OwnerThread = KmSchedThreadId();
+    lock->OwnerThread = KmThreadId();
 }
 
 static void KmSpinLockSharedClaim(void* Context)
 {
-    KmSchedNoteAcquire(Context);
+    PlaitNoteAcquire(Context);
 
     ((KM_LOCK*)Context)->SchedState++;
 }
@@ -587,12 +638,12 @@ static int LocksRetiredBy = -1;
 void KmRetireLocks(void)
 {
     LocksRetired = 1;
-    LocksRetiredBy = KmSchedSelfIndex();
+    LocksRetiredBy = PlaitSelf();
 }
 
 unsigned char KmAcquireLock(KM_LOCK* Lock)
 {
-    if (LocksRetired && KmSchedSelfIndex() >= 0 && KmSchedSelfIndex() != LocksRetiredBy)
+    if (LocksRetired && PlaitSelf() >= 0 && PlaitSelf() != LocksRetiredBy)
     {
         KmReportViolation(KmViolationLifetime, "%s taken after the teardown that waits for its last user returned", Lock->Name);
     }
@@ -606,7 +657,7 @@ unsigned char KmAcquireLock(KM_LOCK* Lock)
 
     KM_THREAD_STATE* state = KmThreadState();
 
-    if (Lock->OwnerThread == KmSchedThreadId())
+    if (Lock->OwnerThread == KmThreadId())
     {
         KmReportViolation(KmViolationLockRecursion,
             "recursive acquisition of spin lock '%s' -- self-deadlock", Lock->Name);
@@ -614,9 +665,9 @@ unsigned char KmAcquireLock(KM_LOCK* Lock)
 
     KmRecordOrder(Lock->Id);
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
-        KmSchedWaitUntilClaim(KmLockFreePredicate, Lock, KmSpinLockClaim, Lock, "spin lock");
+        PlaitWait(KmLockFreePredicate, Lock, KmSpinLockClaim, Lock, "spin lock");
     }
     else
     {
@@ -630,7 +681,7 @@ unsigned char KmAcquireLock(KM_LOCK* Lock)
         state->Irql = KM_DISPATCH_LEVEL;
     }
 
-    Lock->OwnerThread = KmSchedThreadId();
+    Lock->OwnerThread = KmThreadId();
     Lock->OwnerPreviousIrql = old;
 
     KmPushHeld(Lock->Id);
@@ -640,7 +691,7 @@ unsigned char KmAcquireLock(KM_LOCK* Lock)
 
 void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql)
 {
-    if (Lock->OwnerThread != KmSchedThreadId())
+    if (Lock->OwnerThread != KmThreadId())
     {
         KmReportViolation(KmViolationLockOwner,
             "spin lock '%s' released by a thread that does not hold it", Lock->Name);
@@ -654,11 +705,11 @@ void KmReleaseLock(KM_LOCK* Lock, unsigned char OldIrql)
     KM_THREAD_STATE* state = KmThreadState();
     state->Irql = OldIrql;
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
         Lock->SchedState = 0;
-        KmSchedNoteRelease(Lock);
-        KmSchedYield();
+        PlaitNoteRelease(Lock);
+        PlaitYield();
         return;
     }
 
@@ -671,9 +722,9 @@ void KmAcquireLockShared(KM_LOCK* Lock)
 
     KmRecordOrder(Lock->Id);
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
-        KmSchedWaitUntilClaim(KmLockSharablePredicate, Lock,
+        PlaitWait(KmLockSharablePredicate, Lock,
             KmSpinLockSharedClaim, Lock, "spin lock shared");
         KmPushHeld(Lock->Id);
         return;
@@ -688,7 +739,7 @@ void KmReleaseLockShared(KM_LOCK* Lock)
 {
     KmPopHeld(Lock->Id);
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
         if (Lock->SchedState <= 0)
         {
@@ -698,8 +749,8 @@ void KmReleaseLockShared(KM_LOCK* Lock)
         }
 
         Lock->SchedState--;
-        KmSchedNoteRelease(Lock);
-        KmSchedYield();
+        PlaitNoteRelease(Lock);
+        PlaitYield();
         return;
     }
 
@@ -761,7 +812,7 @@ BOOLEAN KmInsertQueueDpc(KM_DPC* Dpc, void* Arg1, void* Arg2)
 
     DpcQueueTail = Dpc;
 
-    KmSchedNoteFootprint((const void*)&DpcsPending, sizeof(DpcsPending), 1);
+    PlaitNoteFootprint((const void*)&DpcsPending, sizeof(DpcsPending), 1);
     InterlockedIncrement(&DpcsPending);
 
     LeaveCriticalSection(&DpcCs);
@@ -809,7 +860,7 @@ int KmDrainDpcs(void)
         state->Irql = saved;
         ran++;
 
-        KmSchedNoteFootprint((const void*)&DpcsPending, sizeof(DpcsPending), 1);
+        PlaitNoteFootprint((const void*)&DpcsPending, sizeof(DpcsPending), 1);
         InterlockedDecrement(&DpcsPending);
     }
 }
@@ -818,7 +869,7 @@ static int KmDpcsIdle(void* Context)
 {
     (void)Context;
 
-    KmSchedNoteFootprint((const void*)&DpcsPending, sizeof(DpcsPending), 0);
+    PlaitNoteFootprint((const void*)&DpcsPending, sizeof(DpcsPending), 0);
 
     return 0 == DpcsPending;
 }
@@ -832,9 +883,9 @@ void KmFlushDpcs(void)
 {
     KmRequireIrqlAtMost(KM_PASSIVE_LEVEL, "KeFlushQueuedDpcs");
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
-        KmSchedWaitUntilClaim(KmDpcsIdle, NULL, KmDpcsClaim, NULL, "queued DPCs to finish");
+        PlaitWait(KmDpcsIdle, NULL, KmDpcsClaim, NULL, "queued DPCs to finish");
         return;
     }
 
@@ -933,7 +984,7 @@ int KmAdvanceTime(long long Milliseconds)
     {
         KM_TIMER* timer = *link;
 
-        KmSchedNoteFootprint(timer, sizeof(*timer), 1);
+        PlaitNoteFootprint(timer, sizeof(*timer), 1);
 
         if (timer->DueTime <= VirtualNow)
         {
@@ -1024,8 +1075,15 @@ void KmAbsorbBaseline(void)
     }
 }
 
+static void OnSchedulerFailure(PLAIT_FAILURE Kind, const char* Message)
+{
+    KmReportViolation((PlaitUseAfterFree == Kind) ? KmViolationPool : KmViolationLifetime, "%s", Message);
+}
+
 void KmReset(void)
 {
+    PlaitSetFailureHandler(OnSchedulerFailure);
+    PlaitSetReplayHook(ResetRunState);
     KmResetClock();
     KmResetObjects();
     KmResetLockOrder();

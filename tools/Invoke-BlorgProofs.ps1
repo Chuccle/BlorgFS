@@ -235,7 +235,8 @@ $proofs = @(
     }
 )
 
-$sandbox = @('-DBLORGFS_SANDBOX_BUILD', '-DBLORGFS_KERNEL_BUILD', '-I', (Join-Path $repoRoot 'tests\sandbox'))
+$sandbox = @('-DBLORGFS_SANDBOX_BUILD', '-DBLORGFS_KERNEL_BUILD', '-I', (Join-Path $repoRoot 'tests\sandbox'),
+    '-I', (Join-Path $repoRoot 'third_party\plait\include'))
 $client = $sandbox + @(
     '-I', (Join-Path $repoRoot 'third_party\flatcc\include'), '-I', (Join-Path $repoRoot 'third_party\picohttpparser')
 )

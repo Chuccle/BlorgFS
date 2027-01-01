@@ -1,27 +1,27 @@
 ﻿#define BLORGFS_SHIM_INTERNAL
 
 #include "..\..\src\Driver.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 
 VOID CcInitializeCacheMap(PFILE_OBJECT F, PCC_FILE_SIZES S, BOOLEAN P, PCACHE_MANAGER_CALLBACKS C, PVOID Ctx)
 {
     (void)S; (void)P; (void)C; (void)Ctx;
     ShimMayRaise("CcInitializeCacheMap");
-    KmSchedNoteAccess(&F->PrivateCacheMap, 1);
+    PlaitNoteAccess(&F->PrivateCacheMap, 1);
     F->PrivateCacheMap = F;
 }
 
 BOOLEAN CcUninitializeCacheMap(PFILE_OBJECT F, PLARGE_INTEGER T, PVOID E)
 {
     (void)T; (void)E;
-    KmSchedNoteAccess(&F->PrivateCacheMap, 1);
+    PlaitNoteAccess(&F->PrivateCacheMap, 1);
     F->PrivateCacheMap = NULL;
     return TRUE;
 }
 
 static VOID CcUseCacheMap(PFILE_OBJECT F, const char* Api)
 {
-    KmSchedNoteAccess(&F->PrivateCacheMap, 0);
+    PlaitNoteAccess(&F->PrivateCacheMap, 0);
 
     if (!F->PrivateCacheMap)
     {
@@ -229,7 +229,7 @@ static VOID CcAsyncWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
     const CC_ASYNC_PENDED pended = *(CC_ASYNC_PENDED*)Context;
 
     IoFreeWorkItem(pended.WorkItem);
-    free(Context);
+    KmHeapFree(Context);
 
     CcUseCacheMap(pended.FileObject, "the cache manager finishing a CcAsyncCopyRead");
 
@@ -275,8 +275,8 @@ BOOLEAN CcAsyncCopyRead(PFILE_OBJECT F, PLARGE_INTEGER O, ULONG L, BOOLEAN W, PV
 
     IoQueueWorkItem(pended->WorkItem, CcAsyncWorker, DelayedWorkQueue, pended);
 
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(S, sizeof(*S), 0);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(S, sizeof(*S), 0);
 
     return TRUE;
 }
@@ -301,7 +301,7 @@ BOOLEAN FsRtlCopyRead(
 
     if (ExAcquireResourceSharedLite(resource, Wait))
     {
-        KmSchedNoteAccess(&FileObject->PrivateCacheMap, 0);
+        PlaitNoteAccess(&FileObject->PrivateCacheMap, 0);
 
         handled = (NULL != FileObject->PrivateCacheMap) &&
             (FastIoIsNotPossible != header->IsFastIoPossible) &&
@@ -341,7 +341,7 @@ NTSTATUS IoCheckShareAccess(ACCESS_MASK Desired, ULONG Share, PFILE_OBJECT FileO
         return STATUS_SUCCESS;
     }
 
-    KmSchedNoteAccess(ShareAccess, Update);
+    PlaitNoteAccess(ShareAccess, Update);
 
     if ((wantsRead && ShareAccess->SharedRead < ShareAccess->OpenCount) ||
         (wantsWrite && ShareAccess->SharedWrite < ShareAccess->OpenCount) ||
@@ -374,7 +374,7 @@ VOID IoRemoveShareAccess(PFILE_OBJECT FileObject, PSHARE_ACCESS ShareAccess)
         return;
     }
 
-    KmSchedNoteAccess(ShareAccess, 1);
+    PlaitNoteAccess(ShareAccess, 1);
 
     if (ShareAccess->OpenCount > 0)
     {
@@ -404,19 +404,19 @@ VOID ShimForceNextOplockHandleBreak(NTSTATUS Status)
 
 BOOLEAN ShimOplockParked(VOID)
 {
-    KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 0);
+    PlaitNoteFootprint(&OplockParked, sizeof(OplockParked), 0);
 
     return NULL != OplockParked.Irp;
 }
 
 VOID ShimAcknowledgeOplockBreak(VOID)
 {
-    KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
+    PlaitNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
 
     PIRP irp = OplockParked.Irp;
 
     OplockParked.Irp = NULL;
-    KmSchedNoteReceipt(irp);
+    PlaitNoteReceipt(irp);
     irp->IoStatus.Status = STATUS_SUCCESS;
     OplockParked.Complete(OplockParked.Context, irp);
 }
@@ -428,13 +428,13 @@ static NTSTATUS OplockAnswer(NTSTATUS Status, PIRP Irp, PVOID Context,
     {
         PostIrp(Context, Irp);
 
-        KmSchedNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
+        PlaitNoteFootprint(&OplockParked, sizeof(OplockParked), 1);
         OplockParked.Irp = Irp;
         OplockParked.Context = Context;
         OplockParked.Complete = Complete;
-        KmSchedNoteHandoff(Irp);
+        PlaitNoteHandoff(Irp);
 
-        KmSchedYield();
+        PlaitYield();
     }
 
     return Status;
@@ -444,7 +444,7 @@ NTSTATUS FsRtlCheckOplock(POPLOCK O, PIRP I, PVOID C, POPLOCK_WAIT_COMPLETE_ROUT
 {
     const NTSTATUS result = OplockAnswer(InterlockedExchange(&OplockForcedStatus, STATUS_SUCCESS), I, C, W, P);
 
-    KmSchedNoteFootprint(O, 1, 0);
+    PlaitNoteFootprint(O, 1, 0);
 
     return result;
 }
@@ -453,8 +453,8 @@ BOOLEAN FsRtlOplockIsFastIoPossible(POPLOCK O)
 {
     const BOOLEAN possible = !ShimOplockGranted();
 
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(O, 1, 1);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(O, 1, 1);
 
     return possible;
 }
@@ -484,8 +484,8 @@ VOID ShimRaiseNextNotify(VOID) { InterlockedExchange(&NotifyRaises, 1); }
 
 static VOID NotifyFinish(PLIST_ENTRY List, PVOID Context, BOOLEAN All)
 {
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(List, sizeof(*List), 1);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(List, sizeof(*List), 1);
 
     for (PLIST_ENTRY link = List->Flink; link != List;)
     {
@@ -496,7 +496,7 @@ static VOID NotifyFinish(PLIST_ENTRY List, PVOID Context, BOOLEAN All)
         if (All || Context == IoGetCurrentIrpStackLocation(irp)->FileObject->FsContext2)
         {
             RemoveEntryList(&irp->Tail.Overlay.ListEntry);
-            KmSchedNoteReceipt(irp);
+            PlaitNoteReceipt(irp);
             irp->IoStatus.Status = STATUS_NOTIFY_CLEANUP;
             irp->Completed = TRUE;
             irp->CompletionCount++;
@@ -521,10 +521,10 @@ VOID FsRtlNotifyFullChangeDirectory(
 
     IoMarkIrpPending(Irp);
 
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(L, sizeof(*L), 1);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(L, sizeof(*L), 1);
     InsertTailList(L, &Irp->Tail.Overlay.ListEntry);
-    KmSchedNoteHandoff(Irp);
+    PlaitNoteHandoff(Irp);
 }
 
 #define SHIM_NOTIFY_REPORTS_KEPT 64u
@@ -647,15 +647,15 @@ VOID IoReleaseVpbSpinLock(KIRQL Irql) { (void)Irql; }
 
 VOID ExConvertExclusiveToSharedLite(PERESOURCE R)
 {
-    if (!KmSchedActive())
+    if (!PlaitActive())
     {
         return;
     }
 
     R->ExclusiveOwner = 0;
     R->SchedState = 1;
-    KmSchedNoteRelease(R);
-    KmSchedYield();
+    PlaitNoteRelease(R);
+    PlaitYield();
 }
 
 VOID ObReferenceObject(PVOID O) { (void)O; }
@@ -691,7 +691,7 @@ NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG Access, POBJECT_ATTRIB
     ShimSystemThreadAttributes = ObjectAttributes ? ObjectAttributes->Attributes : 0;
     *ThreadHandle = NULL;
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
         KeInitializeEvent(&SystemThread.Exited, NotificationEvent, FALSE);
         SystemThread.Routine = StartRoutine;
@@ -699,7 +699,7 @@ NTSTATUS PsCreateSystemThread(PHANDLE ThreadHandle, ULONG Access, POBJECT_ATTRIB
         SystemThread.Referenced = FALSE;
         *ThreadHandle = (HANDLE)&SystemThread;
 
-        KmSchedSpawn(SystemThreadBody, NULL);
+        PlaitSpawn(SystemThreadBody, NULL);
     }
 
     return STATUS_SUCCESS;
@@ -709,7 +709,7 @@ NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus) { return ExitStatus; }
 
 BOOLEAN ShimSystemThreadReferenced(VOID)
 {
-    KmSchedNoteFootprint(&SystemThread.Referenced, 1, 0);
+    PlaitNoteFootprint(&SystemThread.Referenced, 1, 0);
 
     return SystemThread.Referenced;
 }
@@ -728,7 +728,7 @@ NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK Access, POBJECT_TY
 
     if ((HANDLE)&SystemThread == Handle)
     {
-        KmSchedNoteFootprint(&SystemThread.Referenced, 1, 1);
+        PlaitNoteFootprint(&SystemThread.Referenced, 1, 1);
         SystemThread.Referenced = TRUE;
     }
 

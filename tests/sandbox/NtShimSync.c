@@ -1,7 +1,7 @@
 #define BLORGFS_SHIM_INTERNAL
 
 #include "..\..\src\Driver.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 
 static void EnsurePushLockInitialized(PEX_PUSH_LOCK Lock)
 {
@@ -13,7 +13,7 @@ static void EnsurePushLockInitialized(PEX_PUSH_LOCK Lock)
 
 VOID ExInitializePushLock(PEX_PUSH_LOCK Lock)
 {
-    KmSchedNoteFootprint(Lock, 1, 1);
+    PlaitNoteFootprint(Lock, 1, 1);
 
     Lock->Id = KmRenewLockId(Lock, Lock->Initialized ? Lock->Id : 0);
 
@@ -42,10 +42,10 @@ static void PushLockExclusiveClaim(void* Context)
 {
     PEX_PUSH_LOCK lock = (PEX_PUSH_LOCK)Context;
 
-    KmSchedNoteAcquire(lock);
+    PlaitNoteAcquire(lock);
 
     lock->SchedState = -1;
-    lock->ExclusiveOwner = KmSchedThreadId();
+    lock->ExclusiveOwner = KmThreadId();
 }
 
 static void PushLockExclusiveClaimAfterWait(void* Context)
@@ -59,20 +59,20 @@ static void PushLockSharedClaim(void* Context)
 {
     PEX_PUSH_LOCK lock = (PEX_PUSH_LOCK)Context;
 
-    KmSchedNoteAcquire(lock);
+    PlaitNoteAcquire(lock);
 
     lock->SchedState++;
 }
 
 VOID ExAcquirePushLockExclusive(PEX_PUSH_LOCK Lock)
 {
-    KmSchedAtomicYield();
+    PlaitAtomicYield();
 
     EnsurePushLockInitialized(Lock);
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquirePushLockExclusive");
     ShimRequireApcsDisabled("ExAcquirePushLockExclusive");
 
-    if (Lock->ExclusiveOwner == KmSchedThreadId())
+    if (Lock->ExclusiveOwner == KmThreadId())
     {
         KmReportViolation(KmViolationLockRecursion,
             "recursive exclusive acquisition of a push lock -- self-deadlock");
@@ -81,9 +81,9 @@ VOID ExAcquirePushLockExclusive(PEX_PUSH_LOCK Lock)
 
     KmNoteLockAcquire(Lock->Id, "push-lock");
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
-        KmSchedNoteFootprint(Lock, 1, 1);
+        PlaitNoteFootprint(Lock, 1, 1);
 
         if (PushLockFreePredicate(Lock))
         {
@@ -93,19 +93,19 @@ VOID ExAcquirePushLockExclusive(PEX_PUSH_LOCK Lock)
 
         Lock->SchedExclusiveWaiters++;
 
-        KmSchedWaitUntilClaim(PushLockFreePredicate, Lock,
+        PlaitWait(PushLockFreePredicate, Lock,
             PushLockExclusiveClaimAfterWait, Lock, "push lock exclusive");
         return;
     }
 
     AcquireSRWLockExclusive(&Lock->Lock);
 
-    Lock->ExclusiveOwner = KmSchedThreadId();
+    Lock->ExclusiveOwner = KmThreadId();
 }
 
 VOID ExReleasePushLockExclusive(PEX_PUSH_LOCK Lock)
 {
-    if (Lock->ExclusiveOwner != KmSchedThreadId())
+    if (Lock->ExclusiveOwner != KmThreadId())
     {
         KmReportViolation(KmViolationLockOwner,
             "push lock released exclusive by a thread that does not hold it");
@@ -114,12 +114,12 @@ VOID ExReleasePushLockExclusive(PEX_PUSH_LOCK Lock)
 
     Lock->ExclusiveOwner = 0;
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
         Lock->SchedState = 0;
         KmNoteLockRelease(Lock->Id);
-        KmSchedNoteRelease(Lock);
-        KmSchedYield();
+        PlaitNoteRelease(Lock);
+        PlaitYield();
         return;
     }
 
@@ -136,9 +136,9 @@ VOID ExAcquirePushLockShared(PEX_PUSH_LOCK Lock)
 
     KmNoteLockAcquire(Lock->Id, "push-lock");
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
-        KmSchedWaitUntilClaim(PushLockSharablePredicate, Lock,
+        PlaitWait(PushLockSharablePredicate, Lock,
             PushLockSharedClaim, Lock, "push lock shared");
         return;
     }
@@ -148,7 +148,7 @@ VOID ExAcquirePushLockShared(PEX_PUSH_LOCK Lock)
 
 VOID ExReleasePushLockShared(PEX_PUSH_LOCK Lock)
 {
-    if (KmSchedActive())
+    if (PlaitActive())
     {
         if (Lock->SchedState <= 0)
         {
@@ -159,8 +159,8 @@ VOID ExReleasePushLockShared(PEX_PUSH_LOCK Lock)
 
         Lock->SchedState--;
         KmNoteLockRelease(Lock->Id);
-        KmSchedNoteRelease(Lock);
-        KmSchedYield();
+        PlaitNoteRelease(Lock);
+        PlaitYield();
         return;
     }
 
@@ -171,7 +171,7 @@ VOID ExReleasePushLockShared(PEX_PUSH_LOCK Lock)
 
 NTSTATUS ExInitializeResourceLite(PERESOURCE Resource)
 {
-    KmSchedNoteFootprint(Resource, 1, 1);
+    PlaitNoteFootprint(Resource, 1, 1);
 
     Resource->Id = KmRenewLockId(Resource, Resource->Initialized ? Resource->Id : 0);
 
@@ -206,10 +206,10 @@ static void EresourceExclusiveClaim(void* Context)
 {
     PERESOURCE resource = (PERESOURCE)Context;
 
-    KmSchedNoteAcquire(resource);
+    PlaitNoteAcquire(resource);
 
     resource->SchedState = -1;
-    resource->ExclusiveOwner = KmSchedThreadId();
+    resource->ExclusiveOwner = KmThreadId();
 }
 
 static void EresourceExclusiveClaimAfterWait(void* Context)
@@ -223,14 +223,14 @@ static void EresourceSharedClaim(void* Context)
 {
     PERESOURCE resource = (PERESOURCE)Context;
 
-    KmSchedNoteAcquire(resource);
+    PlaitNoteAcquire(resource);
 
     resource->SchedState++;
 }
 
 NTSTATUS ExDeleteResourceLite(PERESOURCE Resource)
 {
-    KmSchedNoteFootprint(Resource, 1, 1);
+    PlaitNoteFootprint(Resource, 1, 1);
 
     if (Resource->ExclusiveOwner != 0)
     {
@@ -247,17 +247,17 @@ NTSTATUS ExDeleteResourceLite(PERESOURCE Resource)
 
 BOOLEAN ExIsResourceAcquiredExclusiveLite(PERESOURCE Resource)
 {
-    return (BOOLEAN)(Resource->ExclusiveOwner == KmSchedThreadId());
+    return (BOOLEAN)(Resource->ExclusiveOwner == KmThreadId());
 }
 
 BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
 {
-    KmSchedAtomicYield();
+    PlaitAtomicYield();
 
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceExclusiveLite");
     ShimRequireApcsDisabled("ExAcquireResourceExclusiveLite");
 
-    if (Resource->ExclusiveOwner == KmSchedThreadId())
+    if (Resource->ExclusiveOwner == KmThreadId())
     {
         KmReportViolation(KmViolationLockRecursion,
             "recursive exclusive acquisition of an ERESOURCE in the model "
@@ -267,9 +267,9 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
         return TRUE;
     }
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
-        KmSchedNoteFootprint(Resource, 1, 1);
+        PlaitNoteFootprint(Resource, 1, 1);
 
         if (!Wait && !EresourceFreePredicate(Resource))
         {
@@ -286,11 +286,11 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
         {
             Resource->SchedExclusiveWaiters++;
 
-            KmSchedWaitUntilClaim(EresourceFreePredicate, Resource,
+            PlaitWait(EresourceFreePredicate, Resource,
                 EresourceExclusiveClaimAfterWait, Resource, "eresource exclusive");
         }
 
-        KmSchedAtomicYield();
+        PlaitAtomicYield();
 
         return TRUE;
     }
@@ -307,7 +307,7 @@ BOOLEAN ExAcquireResourceExclusiveLite(PERESOURCE Resource, BOOLEAN Wait)
         AcquireSRWLockExclusive(&Resource->Lock);
     }
 
-    Resource->ExclusiveOwner = KmSchedThreadId();
+    Resource->ExclusiveOwner = KmThreadId();
 
     return TRUE;
 }
@@ -317,16 +317,16 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
     KmRequireIrqlAtMost(APC_LEVEL, "ExAcquireResourceSharedLite");
     ShimRequireApcsDisabled("ExAcquireResourceSharedLite");
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
-        const KM_SCHED_PREDICATE sharable = KmHoldsLock(Resource->Id)
+        const PLAIT_PREDICATE sharable = KmHoldsLock(Resource->Id)
             ? EresourceSharablePredicate
             : EresourceSharableBehindWaitersPredicate;
 
         if (!Wait)
         {
-            KmSchedYield();
-            KmSchedNoteFootprint(Resource, 1, 0);
+            PlaitYield();
+            PlaitNoteFootprint(Resource, 1, 0);
 
             if (!sharable(Resource))
             {
@@ -338,7 +338,7 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
 
         if (Wait)
         {
-            KmSchedWaitUntilClaim(sharable, Resource,
+            PlaitWait(sharable, Resource,
                 EresourceSharedClaim, Resource, "eresource shared");
         }
         else
@@ -346,7 +346,7 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
             EresourceSharedClaim(Resource);
         }
 
-        KmSchedAtomicYield();
+        PlaitAtomicYield();
 
         return TRUE;
     }
@@ -368,14 +368,14 @@ BOOLEAN ExAcquireResourceSharedLite(PERESOURCE Resource, BOOLEAN Wait)
 
 VOID ExReleaseResourceLite(PERESOURCE Resource)
 {
-    const BOOLEAN wasExclusive = (Resource->ExclusiveOwner == KmSchedThreadId());
+    const BOOLEAN wasExclusive = (Resource->ExclusiveOwner == KmThreadId());
 
     if (wasExclusive)
     {
         Resource->ExclusiveOwner = 0;
     }
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
         if (!wasExclusive && Resource->SchedState <= 0)
         {
@@ -386,8 +386,8 @@ VOID ExReleaseResourceLite(PERESOURCE Resource)
 
         Resource->SchedState = wasExclusive ? 0 : Resource->SchedState - 1;
         KmNoteLockRelease(Resource->Id);
-        KmSchedNoteRelease(Resource);
-        KmSchedYield();
+        PlaitNoteRelease(Resource);
+        PlaitYield();
         return;
     }
 
@@ -543,9 +543,9 @@ NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE WaitMode, BOOLEAN Alertable, PLA
 
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeDelayExecutionThread");
 
-    if (0 <= KmSchedSelfIndex())
+    if (0 <= PlaitSelf())
     {
-        KmSchedDelay();
+        PlaitDelay();
         return STATUS_SUCCESS;
     }
 

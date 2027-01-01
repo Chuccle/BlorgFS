@@ -111,6 +111,25 @@ jobs:
         & tools\Invoke-BlorgChecks.ps1 -Tier Proof -SkipBuild -Configuration Release
         if ($LASTEXITCODE -ne 0) { throw "the Proof tier failed" }
 
+    - name: Check the backtracking search
+      id: backtrack
+      if: matrix.config == 'Release' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      timeout-minutes: 60
+      shell: pwsh
+      run: |
+        rustup toolchain install --no-self-update
+        if ($LASTEXITCODE -ne 0) { throw "rustup failed" }
+        & tools\Invoke-BlorgChecks.ps1 -Tier Proof -Backtrack -SkipBuild -Configuration Release
+        if ($LASTEXITCODE -ne 0) { throw "the backtracking search failed" }
+
+    - name: Upload the search tree
+      if: failure() && steps.backtrack.outcome == 'failure'
+      uses: actions/upload-artifact@v7
+      with:
+        name: search-tree
+        path: ${{ matrix.platform }}/${{ matrix.config }}/search-tree.txt
+        if-no-files-found: ignore
+
     - name: Collect Debug line coverage
       if: inputs.coverage && matrix.config == 'Debug'
       shell: pwsh

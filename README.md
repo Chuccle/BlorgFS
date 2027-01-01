@@ -21,7 +21,7 @@ tools/         tiered check runner, metric comparison, crash triage,
                entrypoint for packaging and the test guest
   guest/         what runs inside the Windows test guest
 deploy/        VM deploy pipeline (see AGENTS.md)
-third_party/   submodules: flatcc, picohttpparser, schemas, googletest,
+third_party/   submodules: flatcc, picohttpparser, schemas, googletest, plait,
                and server-rs (the backend this driver ships with)
 VERSION        the package version
 rust-toolchain.toml  the Rust toolchain that builds server-rs

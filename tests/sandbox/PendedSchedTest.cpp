@@ -2,7 +2,7 @@
 
 extern "C" {
 #include "SandboxSocket.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 }
 
 #include "DeviceKindScope.h"
@@ -72,14 +72,14 @@ struct PendedRead
 
     bool Waiting() const
     {
-        KmSchedNoteFootprint(&Fcb->NonPaged->ReadWaiting, sizeof(LIST_ENTRY), 0);
+        PlaitNoteFootprint(&Fcb->NonPaged->ReadWaiting, sizeof(LIST_ENTRY), 0);
 
         return !IsListEmpty(&Fcb->NonPaged->ReadWaiting);
     }
 
     bool Finished() const
     {
-        KmSchedNoteFootprint(&Irp, sizeof(Irp), 0);
+        PlaitNoteFootprint(&Irp, sizeof(Irp), 0);
 
         return 0 != Irp.CompletionCount;
     }
@@ -244,9 +244,9 @@ void TurnSetup(void* Parameter)
     SandboxSetPeerScript(kAnswers, RTL_NUMBER_OF(kAnswers));
     other->Issue();
 
-    KmSchedSpawn(TurnAheadThread, proof);
-    KmSchedSpawn(TurnWaitingThread, proof);
-    KmSchedSpawn(TurnAnswerThread, proof);
+    PlaitSpawn(TurnAheadThread, proof);
+    PlaitSpawn(TurnWaitingThread, proof);
+    PlaitSpawn(TurnAnswerThread, proof);
 }
 
 void TurnTeardown(void* Parameter)
@@ -310,8 +310,8 @@ void RefusedSetup(void* Parameter)
     ShimForceNextCcCopyReadMiss();
     ShimForceNextCcAsyncCopyRead(ShimCcAsyncRefuses, STATUS_SUCCESS);
 
-    KmSchedSpawn(RefusedReadThread, proof);
-    KmSchedSpawn(RefusedAnswerThread, proof);
+    PlaitSpawn(RefusedReadThread, proof);
+    PlaitSpawn(RefusedAnswerThread, proof);
 }
 
 void PendedTeardown(void* Parameter)
@@ -351,7 +351,7 @@ void ParkedHolderThread(void* Parameter)
 {
     (void)Parameter;
 
-    KmSchedWaitUntilClaim(ReadParked, nullptr, Nothing, nullptr, "a read to be parked");
+    PlaitWait(ReadParked, nullptr, Nothing, nullptr, "a read to be parked");
     ShimAcknowledgeOplockBreak();
 }
 
@@ -378,9 +378,9 @@ void ParkedSetup(void* Parameter)
     ShimForceNextCcCopyReadMiss();
     ShimForceNextCcAsyncCopyRead(ShimCcAsyncRefuses, STATUS_SUCCESS);
 
-    KmSchedSpawn(ParkedReadThread, proof);
-    KmSchedSpawn(ParkedHolderThread, proof);
-    KmSchedSpawn(ParkedAnswerThread, proof);
+    PlaitSpawn(ParkedReadThread, proof);
+    PlaitSpawn(ParkedHolderThread, proof);
+    PlaitSpawn(ParkedAnswerThread, proof);
 }
 
 TEST_F(PendedSchedTest, AReadParkedByAnOplockIsServedOnceHoweverSoonTheHolderAnswers)
@@ -458,8 +458,8 @@ void LinkSetup(void* Parameter)
     proof->ReadCount = 1;
     proof->Reads[0].Prepare(proof->Volume, proof->Files[0], true, LinkBuffer, sizeof(LinkBody), LinkBody);
 
-    KmSchedSpawn(LinkReadThread, proof);
-    KmSchedSpawn(LinkLookThread, proof);
+    PlaitSpawn(LinkReadThread, proof);
+    PlaitSpawn(LinkLookThread, proof);
 }
 
 void LinkTeardown(void* Parameter)

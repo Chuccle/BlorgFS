@@ -2,7 +2,7 @@
 
 extern "C" {
 #include "SandboxSocket.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 }
 
 struct Pump
@@ -33,7 +33,7 @@ struct Pump
     {
         for (;;)
         {
-            KmSchedWaitUntilClaim(Wake, this, Claim, this, "something to complete");
+            PlaitWait(Wake, this, Claim, this, "something to complete");
 
             if (!Pending())
             {

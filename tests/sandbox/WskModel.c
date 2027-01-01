@@ -106,22 +106,22 @@ static void WskModelCompletePending(WSK_MODEL_PENDING* Pending, NTSTATUS Status,
 
 static void WskModelQueuePending(WSK_MODEL_PENDING* Pending)
 {
-    KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
+    PlaitNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
-    KmSchedNoteHandoff(Pending);
+    PlaitNoteHandoff(Pending);
     Pending->Next = PendingHead;
     PendingHead = Pending;
 
     LeaveCriticalSection(&PendingCs);
 
-    KmSchedYield();
+    PlaitYield();
 }
 
 static WSK_MODEL_PENDING* WskModelTakePending(void)
 {
-    KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
+    PlaitNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
@@ -130,7 +130,7 @@ static WSK_MODEL_PENDING* WskModelTakePending(void)
     if (pending)
     {
         PendingHead = pending->Next;
-        KmSchedNoteReceipt(pending);
+        PlaitNoteReceipt(pending);
     }
 
     LeaveCriticalSection(&PendingCs);
@@ -159,7 +159,7 @@ int WskModelReleaseDeferred(VOID)
 
         WskModelCompletePending(pending, pending->Behaviour.Status, pending->Behaviour.Bytes);
 
-        free(pending);
+        KmFreeNode(pending);
         released++;
     }
 }
@@ -168,7 +168,7 @@ int WskModelDeferredCount(VOID)
 {
     int count = 0;
 
-    KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 0);
+    PlaitNoteFootprint(&PendingHead, sizeof(PendingHead), 0);
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
@@ -188,7 +188,7 @@ int WskModelPumpCancellations(VOID)
 
     for (;;)
     {
-        KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
+        PlaitNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
         EnsurePendingCs();
         EnterCriticalSection(&PendingCs);
 
@@ -201,7 +201,7 @@ int WskModelPumpCancellations(VOID)
             {
                 found = *link;
                 *link = found->Next;
-                KmSchedNoteReceipt(found);
+                PlaitNoteReceipt(found);
                 break;
             }
 
@@ -219,7 +219,7 @@ int WskModelPumpCancellations(VOID)
 
         WskModelCompletePending(found, STATUS_CANCELLED, 0);
 
-        free(found);
+        KmFreeNode(found);
         completed++;
     }
 }
@@ -232,7 +232,7 @@ static NTSTATUS WskModelIssue(
     const WSK_MODEL_BEHAVIOUR* Behaviour,
     BOOLEAN IsReceive)
 {
-    WSK_MODEL_PENDING* pending = (WSK_MODEL_PENDING*)calloc(1, sizeof(WSK_MODEL_PENDING));
+    WSK_MODEL_PENDING* pending = (WSK_MODEL_PENDING*)KmAllocateNode(sizeof(WSK_MODEL_PENDING));
 
     pending->Irp = Irp;
     pending->Mdl = Mdl;
@@ -246,7 +246,7 @@ static NTSTATUS WskModelIssue(
     if (WskModelInline == Behaviour->Completion)
     {
         WskModelCompletePending(pending, Behaviour->Status, Behaviour->Bytes);
-        free(pending);
+        KmFreeNode(pending);
         return STATUS_SUCCESS;
     }
 
@@ -314,7 +314,7 @@ static NTSTATUS WskModelCloseSocket(PWSK_SOCKET Socket, PIRP Irp)
     KmSetIrql(saved);
 
     KmObjectDestroyed(KmObjectSocket);
-    free(connection);
+    KmHeapFree(connection);
 
     return STATUS_SUCCESS;
 }
@@ -359,7 +359,7 @@ static NTSTATUS WskModelSocketConnect(
 
     if (WskModelNever == ConnectBehaviour.Completion)
     {
-        WSK_MODEL_PENDING* pending = (WSK_MODEL_PENDING*)calloc(1, sizeof(WSK_MODEL_PENDING));
+        WSK_MODEL_PENDING* pending = (WSK_MODEL_PENDING*)KmAllocateNode(sizeof(WSK_MODEL_PENDING));
         pending->Irp = Irp;
         pending->Behaviour = ConnectBehaviour;
         Irp->Outstanding = TRUE;
@@ -380,7 +380,7 @@ static NTSTATUS WskModelSocketConnect(
 
     if (WskModelDeferred == ConnectBehaviour.Completion)
     {
-        WSK_MODEL_PENDING* pending = (WSK_MODEL_PENDING*)calloc(1, sizeof(WSK_MODEL_PENDING));
+        WSK_MODEL_PENDING* pending = (WSK_MODEL_PENDING*)KmAllocateNode(sizeof(WSK_MODEL_PENDING));
         pending->Irp = Irp;
         pending->Behaviour = ConnectBehaviour;
         pending->Behaviour.Bytes = (SIZE_T)&connection->Socket;
@@ -484,7 +484,7 @@ VOID WskModelReset(VOID)
     while (PendingHead)
     {
         WSK_MODEL_PENDING* next = PendingHead->Next;
-        free(PendingHead);
+        KmFreeNode(PendingHead);
         PendingHead = next;
     }
 

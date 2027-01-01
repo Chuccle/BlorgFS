@@ -153,7 +153,14 @@ typedef struct _KM_APC_STATE
 
 KM_APC_STATE* KmApcState(void);
 
-void KmResetPerThreadModelState(void);
+unsigned long KmThreadId(void);
+
+// Memory freed during a run is kept until the next, so no address is used twice in one.
+void KmHeapFree(void* Block);
+
+// A node that one scheduled thread hands to another.
+void* KmAllocateNode(size_t Size);
+void KmFreeNode(void* Node);
 
 void KmReset(void);
 

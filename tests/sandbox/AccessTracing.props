@@ -7,7 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TraceAccesses)'=='true'">
-    <ClCompile Include="AccessTrace.c" />
+    <ClCompile Include="..\..\third_party\plait\src\trace.c" />
   </ItemGroup>
 
   <!-- ISO: otherwise Clang makes volatile accesses atomic, which are reported through other calls. -->

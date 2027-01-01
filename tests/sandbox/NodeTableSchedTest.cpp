@@ -2,7 +2,7 @@
 
 extern "C" {
 #include "..\..\src\Driver.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 }
 
 #include "OpenNode.h"
@@ -20,23 +20,23 @@ UNICODE_STRING MakePath(const wchar_t* text)
     return name;
 }
 
-static KM_SCHED_RESULT ExploreReduced(
-    KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context, int MaxSchedules)
+static PLAIT_RESULT ExploreReduced(
+    PLAIT_BODY Setup, PLAIT_BODY Teardown, void* Context, int MaxSchedules)
 {
-    KmSchedSetReduction(1);
+    PlaitSetReduction(1);
 
-    KM_SCHED_RESULT result = KmExploreInterleavings(Setup, Teardown, Context, MaxSchedules);
+    PLAIT_RESULT result = PlaitExplore(Setup, Teardown, Context, MaxSchedules);
 
-    KmSchedSetReduction(0);
+    PlaitSetReduction(0);
 
     return result;
 }
 
 static void ExpectReductionReachesFullOutcomes(
-    KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context,
-    const KM_SCHED_RESULT& Full)
+    PLAIT_BODY Setup, PLAIT_BODY Teardown, void* Context,
+    const PLAIT_RESULT& Full)
 {
-    const KM_SCHED_RESULT result = ExploreReduced(Setup, Teardown, Context, 1000000);
+    const PLAIT_RESULT result = ExploreReduced(Setup, Teardown, Context, 1000000);
 
     EXPECT_EQ(0, result.Deadlocks);
     EXPECT_LT(result.Schedules, 1000000) << "the reduced search hit its schedule cap";
@@ -99,10 +99,10 @@ void OpeningThread(void* Parameter)
     const int self = (int)(user - proof->Users);
     const PCOMMON_CONTEXT node = OpenKind(proof, user->Directory);
 
-    KmSchedYield();
-    KmSchedNoteFootprint(&user->Has, sizeof(user->Has), 1);
-    KmSchedNoteFootprint(&proof->Users[1 - self].Has, sizeof(user->Has), 0);
-    KmSchedNoteFootprint((const void*)&proof->HeldFreed, sizeof(proof->HeldFreed), 0);
+    PlaitYield();
+    PlaitNoteFootprint(&user->Has, sizeof(user->Has), 1);
+    PlaitNoteFootprint(&proof->Users[1 - self].Has, sizeof(user->Has), 0);
+    PlaitNoteFootprint((const void*)&proof->HeldFreed, sizeof(proof->HeldFreed), 0);
 
     const PCOMMON_CONTEXT other = proof->Users[1 - self].Has;
     const bool kept = (node == proof->Held && !proof->HeldFreed);
@@ -116,8 +116,8 @@ void OpeningThread(void* Parameter)
 
     (void)ReadNoFence((const volatile LONG*)node);
 
-    KmSchedYield();
-    KmSchedNoteFootprint(&user->Has, sizeof(user->Has), 1);
+    PlaitYield();
+    PlaitNoteFootprint(&user->Has, sizeof(user->Has), 1);
     user->Has = nullptr;
 
     BlorgNodeDereference(node);
@@ -133,13 +133,13 @@ void TableSetup(void* Parameter)
     proof->Held = OpenKind(proof, proof->HeldDirectory);
     ShimWatchFree(proof->Held, &proof->HeldFreed);
 
-    KmSchedSpawn(ClosingThread, proof);
+    PlaitSpawn(ClosingThread, proof);
 
     for (int i = 0; i < proof->UserCount; ++i)
     {
         proof->Users[i].Proof = proof;
         proof->Users[i].Has = nullptr;
-        KmSchedSpawn(OpeningThread, &proof->Users[i]);
+        PlaitSpawn(OpeningThread, &proof->Users[i]);
     }
 }
 
@@ -148,7 +148,7 @@ void TableTeardown(void* Parameter)
     TableProof* proof = (TableProof*)Parameter;
 
     ShimWatchFree(nullptr, nullptr);
-    KmSchedNoteOutcome(proof->Got);
+    PlaitNoteOutcome(proof->Got);
 
     proof->LeftBehind += (nullptr != BlorgNodeTableLookup(&proof->Path) || proof->PoolBefore != ShimPoolOutstanding());
 }
@@ -215,7 +215,7 @@ TEST_F(NodeTableSchedTest, ReductionReachesEveryOutcomeOfAnOpenAgainstTheLastClo
 {
     Proof.UserCount = 1;
 
-    const KM_SCHED_RESULT full = KmExploreInterleavings(TableSetup, TableTeardown, &Proof, 1000000);
+    const PLAIT_RESULT full = PlaitExplore(TableSetup, TableTeardown, &Proof, 1000000);
 
     ASSERT_EQ(0, full.Deadlocks);
     EXPECT_EQ(0, full.Truncated);
@@ -226,56 +226,6 @@ TEST_F(NodeTableSchedTest, ReductionReachesEveryOutcomeOfAnOpenAgainstTheLastClo
     ExpectReductionReachesFullOutcomes(TableSetup, TableTeardown, &Proof, full);
 }
 
-namespace {
-
-struct RaceControlProof
-{
-    long Value;
-};
-
-void RacyWriter(void* Parameter)
-{
-    RaceControlProof* proof = (RaceControlProof*)Parameter;
-
-    for (int i = 0; i < 3; ++i)
-    {
-        KmSchedNoteAccess(&proof->Value, 1);
-        proof->Value++;
-        KmSchedYield();
-    }
-}
-
-void RaceControlSetup(void* Parameter)
-{
-    KmSchedSpawn(RacyWriter, Parameter);
-    KmSchedSpawn(RacyWriter, Parameter);
-}
-
-void RaceControlTeardown(void* Parameter)
-{
-    (void)Parameter;
-}
-
-}
-
-TEST(SchedulerAudit, RaceDetectorFlagsUnsynchronizedAccess)
-{
-    RaceControlProof proof = {};
-    proof.Value = 0;
-
-    KmSchedSetRaceDetection(1);
-    KmExpectViolation(KmViolationLifetime);
-
-    KmExploreInterleavings(RaceControlSetup, RaceControlTeardown, &proof, 20);
-
-    KmSchedSetRaceDetection(0);
-
-    EXPECT_GT(KmSchedRaceCount(), 0)
-        << "the race detector never fired on a deliberately racy body";
-    EXPECT_EQ(KmViolationLifetime, KmTakeViolation())
-        << "the detector fired but the model did not record the violation";
-}
-
 void TracedWriter(void* Parameter)
 {
     BlorgTlsInitializeConnectionState((PTLS_CONNECTION_STATE)Parameter);
@@ -283,24 +233,33 @@ void TracedWriter(void* Parameter)
 
 void TracedSetup(void* Parameter)
 {
-    KmSchedSpawn(TracedWriter, Parameter);
-    KmSchedSpawn(TracedWriter, Parameter);
+    PlaitSpawn(TracedWriter, Parameter);
+    PlaitSpawn(TracedWriter, Parameter);
 }
 
 TEST_F(NodeTableSchedTest, TheCompilerReportsWhatTheDriverTouches)
 {
     static TLS_CONNECTION_STATE shared;
 
-    KmSchedSetRaceDetection(1);
+    PlaitSetRaceDetection(1);
     KmExpectViolation(KmViolationLifetime);
 
-    KmExploreInterleavings(TracedSetup, RaceControlTeardown, &shared, 1);
+    PlaitExplore(TracedSetup, nullptr, &shared, 1);
 
-    KmSchedSetRaceDetection(0);
+    PlaitSetRaceDetection(0);
 
-    EXPECT_GT(KmSchedRaceCount(), 0) << "build the proofs with /p:TraceAccesses=true";
+    EXPECT_GT(PlaitRaceCount(), 0) << "build the proofs with /p:TraceAccesses=true";
     KmTakeViolation();
 }
+
+class SchedulerAudit : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        ShimReset();
+    }
+};
 
 struct SpinGrantAudit
 {
@@ -332,11 +291,11 @@ void SpinGrantThread(void* Parameter)
         return;
     }
 
-    KmSchedYield();
+    PlaitYield();
 
     InterlockedDecrement(&audit->Holders);
 
-    if (audit->Lock.OwnerThread != KmSchedThreadId())
+    if (audit->Lock.OwnerThread != KmThreadId())
     {
         InterlockedIncrement(&audit->DoubleGrants);
         return;
@@ -352,18 +311,18 @@ void SpinGrantSetup(void* Parameter)
     audit->Holders = 0;
     KmInitializeLock(&audit->Lock, "spin-grant-audit");
 
-    KmSchedSpawn(SpinGrantThread, audit);
-    KmSchedSpawn(SpinGrantThread, audit);
+    PlaitSpawn(SpinGrantThread, audit);
+    PlaitSpawn(SpinGrantThread, audit);
 }
 
-TEST(SchedulerAudit, NoInterleavingDoubleGrantsTheSpinLock)
+TEST_F(SchedulerAudit, NoInterleavingDoubleGrantsTheSpinLock)
 {
     static SpinGrantAudit audit;
 
     audit.MaxHolders = 0;
     audit.DoubleGrants = 0;
 
-    KmExploreInterleavings(SpinGrantSetup, nullptr, &audit, 20000);
+    PlaitExplore(SpinGrantSetup, nullptr, &audit, 20000);
 
     EXPECT_EQ(0, ReadNoFence(&audit.DoubleGrants))
         << "an interleaving exists in which two threads held the spin lock "
@@ -397,16 +356,16 @@ void UnwindSetup(void* Parameter)
 
     ExInitializeResourceLite(&audit->Resource);
 
-    KmSchedSpawn(UnwindHolderAndVanish, audit);
-    KmSchedSpawn(UnwindWaiter, audit);
+    PlaitSpawn(UnwindHolderAndVanish, audit);
+    PlaitSpawn(UnwindWaiter, audit);
 }
 
-TEST(SchedulerAudit, DeadlockedScheduleUnwindsPromptly)
+TEST_F(SchedulerAudit, DeadlockedScheduleUnwindsPromptly)
 {
     static UnwindAudit audit;
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(UnwindSetup, nullptr, &audit, 8);
+    PLAIT_RESULT result =
+        PlaitExplore(UnwindSetup, nullptr, &audit, 8);
 
     EXPECT_GT(result.Deadlocks, 0)
         << "the engineered deadlock never happened -- the repro proves nothing";
@@ -435,27 +394,27 @@ void WorkItemFailureSetup(void* Parameter)
     audit->Items[1] = nullptr;
     ShimFailNextWorkItem();
 
-    KmSchedSpawn(WorkItemFailureAllocate, &audit->Items[0]);
-    KmSchedSpawn(WorkItemFailureAllocate, &audit->Items[1]);
+    PlaitSpawn(WorkItemFailureAllocate, &audit->Items[0]);
+    PlaitSpawn(WorkItemFailureAllocate, &audit->Items[1]);
 }
 
 void WorkItemFailureTeardown(void* Parameter)
 {
     WorkItemFailureAudit* audit = (WorkItemFailureAudit*)Parameter;
 
-    KmSchedNoteOutcome((nullptr == audit->Items[0]) | ((nullptr == audit->Items[1]) << 1));
+    PlaitNoteOutcome((nullptr == audit->Items[0]) | ((nullptr == audit->Items[1]) << 1));
 
     IoFreeWorkItem(audit->Items[0]);
     IoFreeWorkItem(audit->Items[1]);
 }
 
-TEST(SchedulerAudit, AnInjectedWorkItemFailureOrdersTheAllocators)
+TEST_F(SchedulerAudit, AnInjectedWorkItemFailureOrdersTheAllocators)
 {
     static WorkItemFailureAudit audit;
 
-    KM_SCHED_RESULT full =
-        KmExploreInterleavings(WorkItemFailureSetup, WorkItemFailureTeardown, &audit, 1000);
-    KM_SCHED_RESULT reduced =
+    PLAIT_RESULT full =
+        PlaitExplore(WorkItemFailureSetup, WorkItemFailureTeardown, &audit, 1000);
+    PLAIT_RESULT reduced =
         ExploreReduced(WorkItemFailureSetup, WorkItemFailureTeardown, &audit, 1000);
 
     EXPECT_EQ(2, full.Outcomes) << "each allocator should be the one that fails in some order";
@@ -481,7 +440,7 @@ static void LeakHolderAndVanish(void* Parameter)
 {
     LeakAudit* audit = (LeakAudit*)Parameter;
 
-    KmSchedWaitUntilClaim(LeakFreePredicate, audit, LeakTakeClaim, audit,
+    PlaitWait(LeakFreePredicate, audit, LeakTakeClaim, audit,
         "leak-audit grant");
 
     // Never released, on purpose.
@@ -493,24 +452,24 @@ static void LeakSetup(void* Parameter)
 
     audit->Grant = 0;
 
-    KmSchedSpawn(LeakHolderAndVanish, audit);
+    PlaitSpawn(LeakHolderAndVanish, audit);
 }
 
 static void LeakWaitingTeardown(void* Parameter)
 {
     LeakAudit* audit = (LeakAudit*)Parameter;
 
-    KmSchedWaitUntilClaim(LeakFreePredicate, audit, LeakTakeClaim, audit,
+    PlaitWait(LeakFreePredicate, audit, LeakTakeClaim, audit,
         "leak-audit teardown");
 }
 
-TEST(SchedulerAudit, TeardownWaitOnAReplayLeftHoldFailsLoudly)
+TEST_F(SchedulerAudit, TeardownWaitOnAReplayLeftHoldFailsLoudly)
 {
     static LeakAudit audit;
 
     KmExpectViolation(KmViolationLifetime);
 
-    KmExploreInterleavings(LeakSetup, LeakWaitingTeardown, &audit, 1);
+    PlaitExplore(LeakSetup, LeakWaitingTeardown, &audit, 1);
 
     EXPECT_EQ(KmViolationLifetime, KmTakeViolation())
         << "the unsatisfiable teardown wait neither failed loudly nor "
@@ -527,13 +486,13 @@ static void UnmatchedPushReleaseSetup(void* Parameter)
     ExReleasePushLockShared(&UnmatchedPushLock);
 }
 
-TEST(SchedulerAudit, UnmatchedSharedPushLockReleaseIsRejected)
+TEST_F(SchedulerAudit, UnmatchedSharedPushLockReleaseIsRejected)
 {
     ExInitializePushLock(&UnmatchedPushLock);
 
     KmExpectViolation(KmViolationLockOwner);
 
-    KmExploreInterleavings(UnmatchedPushReleaseSetup, nullptr, nullptr, 1);
+    PlaitExplore(UnmatchedPushReleaseSetup, nullptr, nullptr, 1);
 
     EXPECT_EQ(KmViolationLockOwner, KmTakeViolation())
         << "releasing a push lock shared without holding it went unreported";
@@ -549,13 +508,13 @@ static void UnmatchedResourceReleaseSetup(void* Parameter)
     ExReleaseResourceLite(&UnmatchedResource);
 }
 
-TEST(SchedulerAudit, UnmatchedSharedResourceReleaseIsRejected)
+TEST_F(SchedulerAudit, UnmatchedSharedResourceReleaseIsRejected)
 {
     ASSERT_EQ(STATUS_SUCCESS, ExInitializeResourceLite(&UnmatchedResource));
 
     KmExpectViolation(KmViolationLockOwner);
 
-    KmExploreInterleavings(UnmatchedResourceReleaseSetup, nullptr, nullptr, 1);
+    PlaitExplore(UnmatchedResourceReleaseSetup, nullptr, nullptr, 1);
 
     EXPECT_EQ(KmViolationLockOwner, KmTakeViolation())
         << "releasing a resource without holding it went unreported";
@@ -587,7 +546,7 @@ static void SharedReader(void* Parameter)
         seen = ReadNoFence(&audit->MaxHolders);
     }
 
-    KmSchedYield();
+    PlaitYield();
 
     InterlockedDecrement(&audit->Holders);
 
@@ -601,18 +560,18 @@ static void SharedReaderSetup(void* Parameter)
     audit->Holders = 0;
     KmInitializeLock(&audit->Lock, "shared-reader-audit");
 
-    KmSchedSpawn(SharedReader, audit);
-    KmSchedSpawn(SharedReader, audit);
+    PlaitSpawn(SharedReader, audit);
+    PlaitSpawn(SharedReader, audit);
 }
 
-TEST(SchedulerAudit, SharedAcquiresInterleaveCooperatively)
+TEST_F(SchedulerAudit, SharedAcquiresInterleaveCooperatively)
 {
     static SharedLockAudit audit;
 
     audit.MaxHolders = 0;
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(SharedReaderSetup, nullptr, &audit, 20000);
+    PLAIT_RESULT result =
+        PlaitExplore(SharedReaderSetup, nullptr, &audit, 20000);
 
     EXPECT_EQ(0, result.Deadlocks) << "a shared-only workload deadlocked";
     EXPECT_EQ(0, result.Truncated) << "the shared-reader space hit the depth cap";
@@ -650,7 +609,7 @@ static void GatedWorkerZero(void* Parameter)
 {
     DivergenceAudit* audit = (DivergenceAudit*)Parameter;
 
-    KmSchedWaitUntilClaim(GateForZeroIsOpen, audit, GrantAndProceed, audit,
+    PlaitWait(GateForZeroIsOpen, audit, GrantAndProceed, audit,
         "divergence gate zero");
 }
 
@@ -658,7 +617,7 @@ static void GatedWorkerOne(void* Parameter)
 {
     DivergenceAudit* audit = (DivergenceAudit*)Parameter;
 
-    KmSchedWaitUntilClaim(GateForOneIsOpen, audit, GrantAndProceed, audit,
+    PlaitWait(GateForOneIsOpen, audit, GrantAndProceed, audit,
         "divergence gate one");
 }
 
@@ -692,21 +651,21 @@ static void DivergenceSetup(void* Parameter)
     audit->GateForZero = 0;
     audit->GateForOne = 0;
 
-    KmSchedSpawn(GatedWorkerZero, audit);
-    KmSchedSpawn(GatedWorkerOne, audit);
-    KmSchedSpawn(MoverZero, audit);
-    KmSchedSpawn(MoverOne, audit);
+    PlaitSpawn(GatedWorkerZero, audit);
+    PlaitSpawn(GatedWorkerOne, audit);
+    PlaitSpawn(MoverZero, audit);
+    PlaitSpawn(MoverOne, audit);
 }
 
-TEST(SchedulerAudit, ReplayDivergenceInThreadStateIsCaught)
+TEST_F(SchedulerAudit, ReplayDivergenceInThreadStateIsCaught)
 {
     DivergenceAudit audit = {};
     DivergenceReplays = 0;
 
     KmExpectViolation(KmViolationLifetime);
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(DivergenceSetup, nullptr, &audit, 5000);
+    PLAIT_RESULT result =
+        PlaitExplore(DivergenceSetup, nullptr, &audit, 5000);
 
     EXPECT_EQ(KmViolationLifetime, KmTakeViolation())
         << "a body whose per-thread states changed across replays -- equal "
@@ -753,8 +712,8 @@ static void UnlockedReadSetup(void* Parameter)
     audit->SawLeft = -1;
     audit->SawRight = -1;
 
-    KmSchedSpawn(LeftDropper, audit);
-    KmSchedSpawn(RightDropper, audit);
+    PlaitSpawn(LeftDropper, audit);
+    PlaitSpawn(RightDropper, audit);
 }
 
 static void UnlockedReadTeardown(void* Parameter)
@@ -767,18 +726,18 @@ static void UnlockedReadTeardown(void* Parameter)
     }
 }
 
-TEST(SchedulerAudit, UnlockedReadsAreSchedulingPointsUnderAtomicYields)
+TEST_F(SchedulerAudit, UnlockedReadsAreSchedulingPointsUnderAtomicYields)
 {
     static UnlockedReadAudit audit;
 
     audit = {};
 
-    KmSchedSetAtomicYields(1);
+    PlaitSetAtomicYields(1);
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(UnlockedReadSetup, UnlockedReadTeardown, &audit, 20000);
+    PLAIT_RESULT result =
+        PlaitExplore(UnlockedReadSetup, UnlockedReadTeardown, &audit, 20000);
 
-    KmSchedSetAtomicYields(0);
+    PlaitSetAtomicYields(0);
 
     EXPECT_LT(result.Schedules, 20000)
         << "hit the schedule cap -- the space was sampled, not exhausted";
@@ -861,11 +820,11 @@ static void SharedAccessSetup(void* Parameter)
     audit->Value64 = 0;
     audit->Pointer = nullptr;
 
-    KmSchedSpawn(SharedAccessThread, audit);
-    KmSchedSpawn(SharedAccessThread, audit);
+    PlaitSpawn(SharedAccessThread, audit);
+    PlaitSpawn(SharedAccessThread, audit);
 }
 
-TEST(SchedulerAudit, EveryUnlockedSharedAccessIsASchedulingPoint)
+TEST_F(SchedulerAudit, EveryUnlockedSharedAccessIsASchedulingPoint)
 {
     static SharedAccessAudit audit;
 
@@ -883,20 +842,20 @@ TEST(SchedulerAudit, EveryUnlockedSharedAccessIsASchedulingPoint)
         SharedAccess::WriteRelease64,
     };
 
-    KmSchedSetAtomicYields(1);
+    PlaitSetAtomicYields(1);
 
     for (SharedAccess access : accesses)
     {
         audit.Access = access;
 
-        KM_SCHED_RESULT result =
-            KmExploreInterleavings(SharedAccessSetup, nullptr, &audit, 100);
+        PLAIT_RESULT result =
+            PlaitExplore(SharedAccessSetup, nullptr, &audit, 100);
 
         EXPECT_GT(result.Schedules, 2)
             << "access " << (int)access << " is not a scheduling point";
     }
 
-    KmSchedSetAtomicYields(0);
+    PlaitSetAtomicYields(0);
 }
 
 struct QueuedWriterAudit
@@ -913,7 +872,7 @@ static void RecursiveReader(void* Parameter)
     if (audit->UseResource)
     {
         ExAcquireResourceSharedLite(&audit->Resource, TRUE);
-        KmSchedYield();
+        PlaitYield();
         ExAcquireResourceSharedLite(&audit->Resource, TRUE);
         ExReleaseResourceLite(&audit->Resource);
         ExReleaseResourceLite(&audit->Resource);
@@ -921,7 +880,7 @@ static void RecursiveReader(void* Parameter)
     }
 
     ExAcquirePushLockShared(&audit->PushLock);
-    KmSchedYield();
+    PlaitYield();
     ExAcquirePushLockShared(&audit->PushLock);
     ExReleasePushLockShared(&audit->PushLock);
     ExReleasePushLockShared(&audit->PushLock);
@@ -949,31 +908,31 @@ static void QueuedWriterSetup(void* Parameter)
     ExInitializePushLock(&audit->PushLock);
     ExInitializeResourceLite(&audit->Resource);
 
-    KmSchedSpawn(RecursiveReader, audit);
-    KmSchedSpawn(QueuedWriter, audit);
+    PlaitSpawn(RecursiveReader, audit);
+    PlaitSpawn(QueuedWriter, audit);
 }
 
-TEST(SchedulerAudit, QueuedWriterHoldsBackANewPushLockReader)
+TEST_F(SchedulerAudit, QueuedWriterHoldsBackANewPushLockReader)
 {
     static QueuedWriterAudit audit;
 
     audit.UseResource = 0;
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(QueuedWriterSetup, nullptr, &audit, 1000);
+    PLAIT_RESULT result =
+        PlaitExplore(QueuedWriterSetup, nullptr, &audit, 1000);
 
     EXPECT_GT(result.Deadlocks, 0)
         << "a shared re-take overtook a queued writer -- the kernel blocks it";
 }
 
-TEST(SchedulerAudit, QueuedWriterDoesNotHoldBackAnEresourceOwner)
+TEST_F(SchedulerAudit, QueuedWriterDoesNotHoldBackAnEresourceOwner)
 {
     static QueuedWriterAudit audit;
 
     audit.UseResource = 1;
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(QueuedWriterSetup, nullptr, &audit, 1000);
+    PLAIT_RESULT result =
+        PlaitExplore(QueuedWriterSetup, nullptr, &audit, 1000);
 
     EXPECT_EQ(0, result.Deadlocks)
         << "a shared re-take by an owner waited behind a queued writer";
@@ -993,7 +952,7 @@ static void NoWaitHolder(void* Parameter)
     NoWaitAudit* audit = (NoWaitAudit*)Parameter;
 
     ExAcquireResourceExclusiveLite(&audit->Resource, TRUE);
-    KmSchedYield();
+    PlaitYield();
     ExReleaseResourceLite(&audit->Resource);
 }
 
@@ -1017,19 +976,19 @@ static void NoWaitSetup(void* Parameter)
 
     ExInitializeResourceLite(&audit->Resource);
 
-    KmSchedSpawn(NoWaitHolder, audit);
-    KmSchedSpawn(NoWaitTrier, audit);
+    PlaitSpawn(NoWaitHolder, audit);
+    PlaitSpawn(NoWaitTrier, audit);
 }
 
-TEST(SchedulerAudit, AcquireThatMayNotWaitFailsWhileHeld)
+TEST_F(SchedulerAudit, AcquireThatMayNotWaitFailsWhileHeld)
 {
     static NoWaitAudit audit;
 
     audit.Refused = 0;
     audit.Granted = 0;
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(NoWaitSetup, nullptr, &audit, 1000);
+    PLAIT_RESULT result =
+        PlaitExplore(NoWaitSetup, nullptr, &audit, 1000);
 
     EXPECT_EQ(0, result.Deadlocks);
     EXPECT_LT(result.Schedules, 1000)
@@ -1038,545 +997,21 @@ TEST(SchedulerAudit, AcquireThatMayNotWaitFailsWhileHeld)
     EXPECT_GT(audit.Granted, 0) << "no schedule granted the acquire while it was free";
 }
 
-struct LostUpdateAudit
-{
-    volatile long Counter;
-};
-
-static void UnlockedIncrementer(void* Parameter)
-{
-    LostUpdateAudit* audit = (LostUpdateAudit*)Parameter;
-
-    const long seen = ReadNoFence(&audit->Counter);
-    WriteRelease(&audit->Counter, seen + 1);
-}
-
-static void LostUpdateSetup(void* Parameter)
-{
-    LostUpdateAudit* audit = (LostUpdateAudit*)Parameter;
-
-    audit->Counter = 0;
-
-    KmSchedSpawn(UnlockedIncrementer, audit);
-    KmSchedSpawn(UnlockedIncrementer, audit);
-    KmSchedSpawn(UnlockedIncrementer, audit);
-}
-
-static void LostUpdateTeardown(void* Parameter)
-{
-    KmSchedNoteOutcome((unsigned __int64)((LostUpdateAudit*)Parameter)->Counter);
-}
-
-TEST(SchedulerAudit, ReductionReachesEveryOutcomeOfALostUpdate)
-{
-    static LostUpdateAudit audit;
-
-    KmSchedSetAtomicYields(1);
-
-    const KM_SCHED_RESULT full =
-        KmExploreInterleavings(LostUpdateSetup, LostUpdateTeardown, &audit, 100000);
-    const KM_SCHED_RESULT reduced =
-        ExploreReduced(LostUpdateSetup, LostUpdateTeardown, &audit, 100000);
-
-    KmSchedSetAtomicYields(0);
-
-    ASSERT_LT(full.Schedules, 100000) << "the full space was sampled, not exhausted";
-    EXPECT_EQ(3, full.Outcomes) << "three incrementers end on 1, 2 or 3";
-    EXPECT_EQ(full.Outcomes, reduced.Outcomes);
-    EXPECT_EQ(full.OutcomeDigest, reduced.OutcomeDigest)
-        << "the reduced exploration reached a different set of outcomes";
-    EXPECT_LT(reduced.Schedules, full.Schedules);
-}
-
-struct LitmusAudit
-{
-    KM_SCHED_BODY Left;
-    KM_SCHED_BODY Right;
-    volatile long X;
-    volatile long Y;
-    long Seen0;
-    long Seen1;
-    unsigned int SeenPairs;
-};
-
-static void LitmusSetup(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    audit->X = 0;
-    audit->Y = 0;
-    audit->Seen0 = 0;
-    audit->Seen1 = 0;
-
-    KmSchedSpawn(audit->Left, audit);
-    KmSchedSpawn(audit->Right, audit);
-}
-
-static void LitmusTeardown(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    KmSchedNoteOutcome((unsigned __int64)(audit->Seen0 | (audit->Seen1 << 4)));
-}
-
-static int LitmusOutcomes(KM_SCHED_BODY Left, KM_SCHED_BODY Right, int Weak)
-{
-    static LitmusAudit audit;
-
-    audit.Left = Left;
-    audit.Right = Right;
-
-    KmSchedSetAtomicYields(1);
-    KmSchedSetWeakMemory(Weak);
-
-    const KM_SCHED_RESULT full = KmExploreInterleavings(LitmusSetup, LitmusTeardown, &audit, 100000);
-    const KM_SCHED_RESULT reduced = ExploreReduced(LitmusSetup, LitmusTeardown, &audit, 100000);
-
-    KmSchedSetWeakMemory(0);
-    KmSchedSetAtomicYields(0);
-
-    EXPECT_LT(full.Schedules, 100000) << "the full space was sampled, not exhausted";
-    EXPECT_EQ(full.Outcomes, reduced.Outcomes);
-    EXPECT_EQ(full.OutcomeDigest, reduced.OutcomeDigest)
-        << "the reduced exploration reached a different set of outcomes";
-
-    return full.Outcomes;
-}
-
-static void IndependentLoadStoreX(void* Parameter)
-{
-    LitmusAudit* audit = C_CAST(LitmusAudit*, Parameter);
-    audit->Seen0 = KmSchedIndependentRelaxedLoadStore(&audit->Y, &audit->X, 1);
-}
-
-static void IndependentLoadStoreY(void* Parameter)
-{
-    LitmusAudit* audit = C_CAST(LitmusAudit*, Parameter);
-    audit->Seen1 = KmSchedIndependentRelaxedLoadStore(&audit->X, &audit->Y, 1);
-}
-
-static void LoadBufferingTeardown(void* Parameter)
-{
-    LitmusAudit* audit = C_CAST(LitmusAudit*, Parameter);
-    EXPECT_TRUE(0 == audit->Seen0 || 1 == audit->Seen0);
-    EXPECT_TRUE(0 == audit->Seen1 || 1 == audit->Seen1);
-    audit->SeenPairs |= 1u << (audit->Seen0 + 2 * audit->Seen1);
-    LitmusTeardown(Parameter);
-}
-
-static void LoadBufferingOutcomes(int Weak, unsigned int Expected)
-{
-    static LitmusAudit audit;
-    audit.Left = IndependentLoadStoreX;
-    audit.Right = IndependentLoadStoreY;
-    audit.SeenPairs = 0;
-    KmSchedSetAtomicYields(1);
-    KmSchedSetWeakMemory(Weak);
-    KmSchedSetReduction(0);
-    const KM_SCHED_RESULT full = KmExploreInterleavings(LitmusSetup, LoadBufferingTeardown,
-        &audit, 100000);
-    EXPECT_EQ(Expected, audit.SeenPairs);
-    audit.SeenPairs = 0;
-    const KM_SCHED_RESULT reduced = ExploreReduced(LitmusSetup, LoadBufferingTeardown,
-        &audit, 100000);
-    EXPECT_EQ(Expected, audit.SeenPairs);
-    EXPECT_LT(full.Schedules, 100000);
-    EXPECT_LT(reduced.Schedules, 100000);
-    EXPECT_EQ(0, full.Truncated + reduced.Truncated);
-    EXPECT_EQ(0, full.Deadlocks + reduced.Deadlocks);
-    EXPECT_EQ(full.Outcomes, reduced.Outcomes);
-    EXPECT_EQ(full.OutcomeDigest, reduced.OutcomeDigest);
-    KmSchedSetWeakMemory(0);
-    KmSchedSetAtomicYields(0);
-}
-
-TEST(SchedulerAudit, SequentialConsistencyKeepsIndependentLoadsBeforeStores)
-{
-    LoadBufferingOutcomes(0, 0x7);
-}
-
-TEST(SchedulerAudit, WeakMemoryReordersExplicitIndependentLoadStorePairs)
-{
-    LoadBufferingOutcomes(1, 0xF);
-}
-
-TEST(SchedulerAudit, IndependentPairsRejectNullAndOverlappingLocations)
-{
-    volatile long value = 0;
-    volatile long* overlap = C_CAST(volatile long*, C_CAST(volatile char*, &value) + 1);
-    volatile long* sources[] = {nullptr, &value, &value, &value};
-    volatile long* targets[] = {&value, nullptr, &value, overlap};
-    for (int i = 0; i < 4; ++i)
-    {
-        KmExpectViolation(KmViolationLifetime);
-        KmSchedIndependentRelaxedLoadStore(sources[i], targets[i], 1);
-        EXPECT_EQ(KmViolationLifetime, KmTakeViolation());
-        EXPECT_EQ(0, value);
-    }
-}
-
-static void OrderedLoadStoreX(void* Parameter)
-{
-    LitmusAudit* audit = C_CAST(LitmusAudit*, Parameter);
-    audit->Seen0 = KmSchedReadLong(&audit->Y, KM_ORDER_ACQUIRE);
-    KmSchedWriteLong(&audit->X, 1, KM_ORDER_RELEASE);
-}
-
-static void OrderedLoadStoreY(void* Parameter)
-{
-    LitmusAudit* audit = C_CAST(LitmusAudit*, Parameter);
-    audit->Seen1 = KmSchedReadLong(&audit->X, KM_ORDER_ACQUIRE);
-    KmSchedWriteLong(&audit->Y, 1, KM_ORDER_RELEASE);
-}
-
-TEST(SchedulerAudit, OrderedLoadStoreOperationsDoNotUseTheIndependentPairModel)
-{
-    EXPECT_EQ(3, LitmusOutcomes(OrderedLoadStoreX, OrderedLoadStoreY, 1));
-}
-
-static void StoreReleaseLoadY(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteRelease(&audit->X, 1);
-    audit->Seen0 = ReadNoFence(&audit->Y);
-}
-
-static void StoreReleaseLoadX(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteRelease(&audit->Y, 1);
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-TEST(SchedulerAudit, WeakMemoryLetsBothStoresBeBuffered)
-{
-    EXPECT_EQ(3, LitmusOutcomes(StoreReleaseLoadY, StoreReleaseLoadX, 0))
-        << "sequential consistency has one thread see the other's store";
-    EXPECT_EQ(4, LitmusOutcomes(StoreReleaseLoadY, StoreReleaseLoadX, 1))
-        << "neither thread saw the other's store in no schedule";
-}
-
-static void ExchangeLoadY(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    InterlockedExchange(&audit->X, 1);
-    audit->Seen0 = ReadNoFence(&audit->Y);
-}
-
-static void ExchangeLoadX(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    InterlockedExchange(&audit->Y, 1);
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-TEST(SchedulerAudit, WeakMemoryKeepsInterlockedStoresOrdered)
-{
-    EXPECT_EQ(3, LitmusOutcomes(ExchangeLoadY, ExchangeLoadX, 1))
-        << "the full fences of two interlocked operations let both loads miss";
-}
-
-static void ExchangeAcquireLoadY(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    InterlockedExchangeAcquire(&audit->X, 1);
-    audit->Seen0 = ReadNoFence(&audit->Y);
-}
-
-static void ExchangeAcquireLoadX(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    InterlockedExchangeAcquire(&audit->Y, 1);
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-TEST(SchedulerAudit, WeakMemoryLetsAcquireExchangesBeBuffered)
-{
-    EXPECT_EQ(4, LitmusOutcomes(ExchangeAcquireLoadY, ExchangeAcquireLoadX, 1))
-        << "an acquire exchange ordered the load after it as a full fence would";
-}
-
-static void StoreFenceLoadY(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteNoFence(&audit->X, 1);
-    KeMemoryBarrier();
-    audit->Seen0 = ReadNoFence(&audit->Y);
-}
-
-static void StoreFenceLoadX(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteNoFence(&audit->Y, 1);
-    KeMemoryBarrier();
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-TEST(SchedulerAudit, WeakMemoryKeepsFencedStoresOrdered)
-{
-    EXPECT_EQ(3, LitmusOutcomes(StoreFenceLoadY, StoreFenceLoadX, 1))
-        << "two full fences let both loads miss";
-}
-
-static void PublishDataThenFlag(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteRelease(&audit->X, 1);
-    WriteRelease(&audit->Y, 1);
-}
-
-static void StoreDataThenFlag(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteNoFence(&audit->X, 1);
-    WriteNoFence(&audit->Y, 1);
-}
-
-static void StoreDataFenceFlag(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteNoFence(&audit->X, 1);
-    KeMemoryBarrier();
-    WriteNoFence(&audit->Y, 1);
-}
-
-static void StoreDataReleaseFlag(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteNoFence(&audit->X, 1);
-    InterlockedIncrementRelease(&audit->Y);
-}
-
-static void StoreDataUnfencedFlag(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteNoFence(&audit->X, 1);
-    InterlockedIncrementNoFence(&audit->Y);
-}
-
-static void ReadFlagThenData(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    audit->Seen0 = ReadNoFence(&audit->Y);
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-static void AcquireFlagThenData(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    audit->Seen0 = ReadAcquire(&audit->Y);
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-static void ReadFlagFenceData(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    audit->Seen0 = ReadNoFence(&audit->Y);
-    KeMemoryBarrier();
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-static void OrAcquireFlagThenData(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    audit->Seen0 = InterlockedOrAcquire(&audit->Y, 0);
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-static void OrUnfencedFlagThenData(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    audit->Seen0 = InterlockedOrNoFence(&audit->Y, 0);
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-TEST(SchedulerAudit, WeakMemoryLetsAnUnfencedReaderSeeTheFlagBeforeTheData)
-{
-    EXPECT_EQ(4, LitmusOutcomes(PublishDataThenFlag, ReadFlagThenData, 1))
-        << "no schedule read the flag set and the data unset";
-    EXPECT_EQ(4, LitmusOutcomes(PublishDataThenFlag, OrUnfencedFlagThenData, 1))
-        << "an unfenced read-modify-write of the flag ordered the data read after it";
-}
-
-TEST(SchedulerAudit, WeakMemoryLetsAnUnfencedWriterPublishTheFlagBeforeTheData)
-{
-    EXPECT_EQ(4, LitmusOutcomes(StoreDataThenFlag, AcquireFlagThenData, 1))
-        << "an unfenced flag write released the data written before it";
-    EXPECT_EQ(4, LitmusOutcomes(StoreDataUnfencedFlag, AcquireFlagThenData, 1))
-        << "an unfenced read-modify-write of the flag released the data written before it";
-}
-
-TEST(SchedulerAudit, WeakMemoryKeepsAnAcquiringReaderAfterTheData)
-{
-    EXPECT_EQ(3, LitmusOutcomes(PublishDataThenFlag, AcquireFlagThenData, 1))
-        << "an acquire that read the flag still missed the data released before it";
-    EXPECT_EQ(3, LitmusOutcomes(PublishDataThenFlag, OrAcquireFlagThenData, 1))
-        << "an acquire read-modify-write of the flag still missed the data";
-    EXPECT_EQ(3, LitmusOutcomes(PublishDataThenFlag, ReadFlagFenceData, 1))
-        << "a full fence after reading the flag still missed the data";
-}
-
-TEST(SchedulerAudit, WeakMemoryKeepsAReleasingWriterBeforeTheFlag)
-{
-    EXPECT_EQ(3, LitmusOutcomes(StoreDataFenceFlag, AcquireFlagThenData, 1))
-        << "a full fence before writing the flag did not release the data";
-    EXPECT_EQ(3, LitmusOutcomes(StoreDataReleaseFlag, AcquireFlagThenData, 1))
-        << "a release read-modify-write of the flag did not release the data";
-}
-
-static void StoreOneThenTwo(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    WriteNoFence(&audit->X, 1);
-    WriteNoFence(&audit->X, 2);
-}
-
-static void ReadTwice(void* Parameter)
-{
-    LitmusAudit* audit = (LitmusAudit*)Parameter;
-
-    audit->Seen0 = ReadNoFence(&audit->X);
-    audit->Seen1 = ReadNoFence(&audit->X);
-}
-
-TEST(SchedulerAudit, WeakMemoryNeverReadsALocationBackwards)
-{
-    EXPECT_EQ(6, LitmusOutcomes(StoreOneThenTwo, ReadTwice, 1))
-        << "two reads of one location saw its writes out of order, or missed an order";
-}
-
-TEST(SchedulerAudit, ReductionStillFindsADeadlockThatNeedsOneOrder)
+TEST_F(SchedulerAudit, ReductionStillFindsADeadlockThatNeedsOneOrder)
 {
     static QueuedWriterAudit audit;
 
     audit.UseResource = 0;
 
-    const KM_SCHED_RESULT full =
-        KmExploreInterleavings(QueuedWriterSetup, nullptr, &audit, 1000);
-    const KM_SCHED_RESULT reduced =
+    const PLAIT_RESULT full =
+        PlaitExplore(QueuedWriterSetup, nullptr, &audit, 1000);
+    const PLAIT_RESULT reduced =
         ExploreReduced(QueuedWriterSetup, nullptr, &audit, 1000);
 
     ASSERT_GT(full.Deadlocks, 0);
     EXPECT_GT(reduced.Deadlocks, 0)
         << "the reduction skipped the only order in which a queued writer "
            "holds back a reader's re-take";
-}
-
-struct IndependentAudit
-{
-    volatile long Own[3];
-};
-
-static void OwnCounterWorker(void* Parameter)
-{
-    volatile long* own = (volatile long*)Parameter;
-
-    InterlockedIncrement(own);
-    InterlockedIncrement(own);
-    InterlockedIncrement(own);
-}
-
-static void IndependentSetup(void* Parameter)
-{
-    IndependentAudit* audit = (IndependentAudit*)Parameter;
-
-    for (int i = 0; i < 3; ++i)
-    {
-        audit->Own[i] = 0;
-        KmSchedSpawn(OwnCounterWorker, (void*)&audit->Own[i]);
-    }
-}
-
-static void IndependentTeardown(void* Parameter)
-{
-    IndependentAudit* audit = (IndependentAudit*)Parameter;
-
-    KmSchedNoteOutcome(((unsigned __int64)audit->Own[0] << 32) |
-        ((unsigned __int64)audit->Own[1] << 16) | (unsigned __int64)audit->Own[2]);
-}
-
-TEST(SchedulerAudit, ReductionRunsIndependentStepsInOneOrder)
-{
-    static IndependentAudit audit;
-
-    KmSchedSetAtomicYields(1);
-
-    const KM_SCHED_RESULT full =
-        KmExploreInterleavings(IndependentSetup, IndependentTeardown, &audit, 100000);
-    const KM_SCHED_RESULT reduced =
-        ExploreReduced(IndependentSetup, IndependentTeardown, &audit, 100000);
-
-    KmSchedSetAtomicYields(0);
-
-    ASSERT_LT(full.Schedules, 100000) << "the full space was sampled, not exhausted";
-    EXPECT_EQ(1, full.Outcomes);
-    EXPECT_EQ(full.OutcomeDigest, reduced.OutcomeDigest);
-
-    EXPECT_EQ(1, reduced.Schedules - reduced.Pruned)
-        << "the reduction explored more than one order of steps that commute";
-}
-
-struct UnrecordedWriteAudit
-{
-    long Flag;
-    volatile long Left;
-    volatile long Right;
-};
-
-static void FlagDependentReader(void* Parameter)
-{
-    UnrecordedWriteAudit* audit = (UnrecordedWriteAudit*)Parameter;
-
-    (void)ReadNoFence(audit->Flag ? &audit->Left : &audit->Right);
-}
-
-static void UnrecordedFlagWriter(void* Parameter)
-{
-    UnrecordedWriteAudit* audit = (UnrecordedWriteAudit*)Parameter;
-
-    audit->Flag = 1;
-    KmSchedYield();
-}
-
-static void UnrecordedWriteSetup(void* Parameter)
-{
-    UnrecordedWriteAudit* audit = (UnrecordedWriteAudit*)Parameter;
-
-    audit->Flag = 0;
-
-    KmSchedSpawn(FlagDependentReader, audit);
-    KmSchedSpawn(UnrecordedFlagWriter, audit);
-}
-
-TEST(SchedulerAudit, ReductionReportsAnUnrecordedSharedWrite)
-{
-    static UnrecordedWriteAudit audit;
-
-    KmExpectViolation(KmViolationLifetime);
-
-    ExploreReduced(UnrecordedWriteSetup, nullptr, &audit, 1000);
-
-    EXPECT_EQ(KmViolationLifetime, KmTakeViolation())
-        << "a step whose footprint changed under an unrecorded write went unreported";
 }
 
 struct FreedBlockAudit
@@ -1600,17 +1035,17 @@ static void FreedBlockSetup(void* Parameter)
 
     audit->Block = (volatile long*)ExAllocatePoolUninitialized(NonPagedPoolNx, sizeof(long), 'tduA');
 
-    KmSchedSpawn(BlockFreer, audit);
-    KmSchedSpawn(BlockReader, audit);
+    PlaitSpawn(BlockFreer, audit);
+    PlaitSpawn(BlockReader, audit);
 }
 
-TEST(SchedulerAudit, ReadOfAFreedPoolBlockIsReported)
+TEST_F(SchedulerAudit, ReadOfAFreedPoolBlockIsReported)
 {
     static FreedBlockAudit audit;
 
     KmExpectViolation(KmViolationPool);
 
-    KmExploreInterleavings(FreedBlockSetup, nullptr, &audit, 1000);
+    PlaitExplore(FreedBlockSetup, nullptr, &audit, 1000);
 
     EXPECT_EQ(KmViolationPool, KmTakeViolation())
         << "a read of a freed pool block went unreported";

@@ -64,13 +64,13 @@
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <BasicRuntimeChecks>Default</BasicRuntimeChecks>
       <PreprocessorDefinitions>BLORGFS_SANDBOX_BUILD;BLORGFS_KERNEL_BUILD;PADDING_CHECKS;_CRT_SECURE_NO_WARNINGS;_WINSOCK_DEPRECATED_NO_WARNINGS;GTEST_HAS_PTHREAD=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(MSBuildThisFileDirectory)..\..\src;$(MSBuildThisFileDirectory)..\..;$(MSBuildThisFileDirectory);$(MSBuildThisFileDirectory)..\..\third_party\flatcc\include;$(MSBuildThisFileDirectory)..\..\third_party\picohttpparser;$(MSBuildThisFileDirectory)..\..\third_party\googletest\googletest\include;$(MSBuildThisFileDirectory)..\..\third_party\googletest\googletest;$(MSBuildThisFileDirectory)..\..\third_party\googletest\googlemock\include;$(MSBuildThisFileDirectory)..\..\third_party\googletest\googlemock;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory);$(MSBuildThisFileDirectory)..\..\third_party\plait\include;$(MSBuildThisFileDirectory)..\..\src;$(MSBuildThisFileDirectory)..\..;$(MSBuildThisFileDirectory);$(MSBuildThisFileDirectory)..\..\third_party\flatcc\include;$(MSBuildThisFileDirectory)..\..\third_party\picohttpparser;$(MSBuildThisFileDirectory)..\..\third_party\googletest\googletest\include;$(MSBuildThisFileDirectory)..\..\third_party\googletest\googletest;$(MSBuildThisFileDirectory)..\..\third_party\googletest\googlemock\include;$(MSBuildThisFileDirectory)..\..\third_party\googletest\googlemock;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <DisableSpecificWarnings>4100;4189;4244;4267;4996;4127</DisableSpecificWarnings>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>bcrypt.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>bcrypt.lib;dbghelp.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -111,7 +111,12 @@
     <ClCompile Include="NtShim.c" />
     <ClCompile Include="NtShimSync.c" />
     <!-- ISO rules, where volatile orders nothing. -->
-    <ClCompile Include="Scheduler.c">
+    <ClCompile Include="..\..\third_party\plait\src\plait.c">
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalOptions>/volatile:iso %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <ClCompile Include="..\..\third_party\plait\src\platform_windows.c">
       <LanguageStandard_C>stdc11</LanguageStandard_C>
       <ConformanceMode>true</ConformanceMode>
       <AdditionalOptions>/volatile:iso %(AdditionalOptions)</AdditionalOptions>

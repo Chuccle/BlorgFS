@@ -13,3 +13,6 @@
 [submodule "third_party/server-rs"]
 	path = third_party/server-rs
 	url = https://github.com/Chuccle/server-rs.git
+[submodule "third_party/plait"]
+	path = third_party/plait
+	url = https://github.com/Chuccle/plait.git
