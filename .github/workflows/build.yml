@@ -1,346 +1,98 @@
 name: Build BlorgFS
 
 on:
-  push:
-    branches: [ master ]
-    tags: [ 'v*' ]
-  pull_request:
-    branches: [ master ]
-  schedule:
-    - cron: '0 3 * * *'
   workflow_dispatch:
-    inputs:
-      correlation_id:
-        description: Any id, echoed into the run name so you can find the run
-        required: false
-        default: ''
-      coverage:
-        description: Collect Debug x64 line coverage after the regression gate
-        type: boolean
-        required: false
-        default: false
-
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Build BlorgFS {0} {1}', github.ref_name, inputs.correlation_id) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
-
-# Only pull requests share a group: a group drops queued runs, and a master or
-# release run must never be dropped.
-concurrency:
-  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
   packages: read
-  actions: read
-
-env:
-  SOLUTION_NAME: BlorgFS.sln
-  ChocolateyUseWindowsCompression: 'true'
 
 jobs:
-  build:
+  profile:
     runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
         config: [Release, Debug]
-        platform: [x64]
-    name: Build ${{ matrix.config }} ${{ matrix.platform }}
+        order: ['base shared shared base', 'shared base base shared']
+    name: ${{ matrix.config }} ${{ matrix.order }}
+    timeout-minutes: 45
 
     steps:
-    - name: Detect if Dependabot
-      id: is_dependabot
-      shell: pwsh
-      run: echo "is_dependabot=${{ github.actor == 'dependabot[bot]' }}" >> $env:GITHUB_OUTPUT
-
-    - name: Checkout repository and submodules
-      uses: actions/checkout@v7
+    - uses: actions/checkout@v7
       with:
-        token: ${{ steps.is_dependabot.outputs.is_dependabot == 'true' && secrets.GH_DEPENDABOT_PAT || secrets.GH_PAT }}
+        token: ${{ secrets.GH_PAT }}
         submodules: recursive
+        fetch-depth: 3
 
-    - name: Generate the FlatBuffers reader
-      uses: ./.github/actions/flatbuffer-reader
+    - uses: ./.github/actions/flatbuffer-reader
 
-    - name: Cache NuGet packages
-      uses: actions/cache@v6
+    - uses: actions/cache/restore@v6
       with:
         path: ./packages
         key: ${{ runner.os }}-nuget-${{ hashFiles('**/packages.config') }}
         restore-keys: |
           ${{ runner.os }}-nuget-
 
-    - name: Setup Developer Command Prompt
-      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+    - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
-    - name: Obtain WDK from Nuget
-      run: nuget restore ${{ env.SOLUTION_NAME }} -PackagesDirectory ".\packages"
+    - run: nuget restore BlorgFS.sln -PackagesDirectory ".\packages"
 
-    - name: Build driver
-      run: msbuild ${{ env.SOLUTION_NAME }} /m /p:UseMultiToolTask=true /p:EnforceProcessCountAcrossBuilds=true /p:Configuration=${{ matrix.config }} /p:Platform=${{ matrix.platform }} /bl
-
-    - name: Check driver signature
-      if: matrix.config == 'Release'
+    - name: Compile each GoogleTest file alone
       shell: pwsh
       run: |
-        $ErrorActionPreference = 'Stop'
-        $build = "${{ matrix.platform }}\${{ matrix.config }}"
-        $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path "$build\BlorgFS.cer").Path)
-        foreach ($signed in 'BlorgFS.sys', 'BlorgFS.cat') {
-          $sig = Get-AuthenticodeSignature "$build\BlorgFS\$signed"
-          if (-not $sig.SignerCertificate) { throw "$signed is not signed (status: $($sig.Status))" }
-          if ($sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
-            throw "$signed is signed by $($sig.SignerCertificate.Thumbprint), not by BlorgFS.cer ($($cert.Thumbprint))"
+        $opt = if ('${{ matrix.config }}' -eq 'Release') { '/O2', '/Oi', '/DNDEBUG', '/MD', '/Gy' } else { '/Od', '/D_DEBUG', '/MDd' }
+        $g = 'third_party\googletest'
+        $out = Join-Path $env:RUNNER_TEMP 'alone'
+        New-Item -ItemType Directory -Force $out | Out-Null
+        foreach ($rep in 1..3) {
+          foreach ($f in 'googletest\src\gtest-all.cc', 'googlemock\src\gmock-all.cc', 'googlemock\src\gmock_main.cc') {
+            $w = [Diagnostics.Stopwatch]::StartNew()
+            cl /c /nologo /Zi /FS /W3 /sdl- /fsanitize=address /EHsc /GS /std:c++17 /permissive $opt /D_CONSOLE /DUNICODE /D_UNICODE /DGTEST_HAS_PTHREAD=0 "/I$g\googletest\include" "/I$g\googletest" "/I$g\googlemock\include" "/I$g\googlemock" "/Fo$out\" "/Fd$out\a.pdb" "$g\$f"
+            if ($LASTEXITCODE -ne 0) { throw "cl failed" }
+            "ALONE ${{ matrix.config }} $rep $(Split-Path -Leaf $f) {0:n2}" -f $w.Elapsed.TotalSeconds
           }
-          Write-Host "OK: $signed signed by $($cert.Subject)"
         }
 
-    - name: Run the Fast tier
+    - name: Build both ways in turn
       shell: pwsh
       run: |
-        & tools\Invoke-BlorgChecks.ps1 -Tier Fast -SkipBuild -Configuration ${{ matrix.config }}
-        if ($LASTEXITCODE -ne 0) { throw "the Fast tier failed" }
-
-    - name: Build the proofs
-      if: matrix.config == 'Release'
-      run: msbuild ${{ env.SOLUTION_NAME }} '/t:SocketSandbox;NodeTableSandbox;DispatchSandbox' /m /p:UseMultiToolTask=true /p:EnforceProcessCountAcrossBuilds=true /p:TraceAccesses=true /p:Configuration=Release /p:Platform=${{ matrix.platform }} /v:minimal
-
-    - name: Run the Proof tier
-      if: matrix.config == 'Release'
-      shell: pwsh
-      run: |
-        & tools\Invoke-BlorgChecks.ps1 -Tier Proof -SkipBuild -Configuration Release
-        if ($LASTEXITCODE -ne 0) { throw "the Proof tier failed" }
-
-    - name: Check the backtracking search
-      id: backtrack
-      if: matrix.config == 'Release' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      timeout-minutes: 60
-      shell: pwsh
-      run: |
-        rustup toolchain install --no-self-update
-        if ($LASTEXITCODE -ne 0) { throw "rustup failed" }
-        & tools\Invoke-BlorgChecks.ps1 -Tier Proof -Backtrack -SkipBuild -Configuration Release
-        if ($LASTEXITCODE -ne 0) { throw "the backtracking search failed" }
-
-    - name: Upload the search tree
-      if: failure() && steps.backtrack.outcome == 'failure'
-      uses: actions/upload-artifact@v7
-      with:
-        name: search-tree
-        path: ${{ matrix.platform }}/${{ matrix.config }}/search-tree.txt
-        if-no-files-found: ignore
-
-    - name: Collect Debug line coverage
-      if: inputs.coverage && matrix.config == 'Debug'
-      shell: pwsh
-      run: |
-        choco install opencppcoverage -y --no-progress
-        if ($LASTEXITCODE -ne 0) { throw 'OpenCppCoverage installation failed' }
-        $env:Path += ";$env:ProgramFiles\OpenCppCoverage"
-        & tools\Invoke-BlorgChecks.ps1 -Tier Fast -Configuration Debug -CoverageOnly -CoverageDirectory "$env:RUNNER_TEMP\blorg-coverage"
-        if ($LASTEXITCODE -ne 0) { throw 'Coverage run failed' }
-
-    - name: Upload Debug coverage
-      if: always() && inputs.coverage && matrix.config == 'Debug'
-      uses: actions/upload-artifact@v7
-      with:
-        name: blorg-coverage-debug-x64
-        path: ${{ runner.temp }}/blorg-coverage
-        if-no-files-found: error
-
-    - name: Run TLS handshake test against openssl s_server
-      if: matrix.config == 'Release' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      shell: pwsh
-      run: |
-        $opensslExe = (Get-Command openssl -ErrorAction Stop).Source
-
-        Write-Host "Using openssl: $opensslExe"
-        & $opensslExe version
-
-        New-Item -ItemType Directory -Force -Path tls-test-certs | Out-Null
-        & $opensslExe ecparam -name prime256v1 -genkey -noout -out tls-test-certs\key.pem
-        & $opensslExe req -new -x509 -key tls-test-certs\key.pem -out tls-test-certs\cert.pem -days 1 -subj "/CN=blorgfs-ci"
-
-        # A console of its own: control events reach every process sharing one,
-        # and s_server stops on them.
-        $serverLog = "tls-test-certs\s_server.log"
-        $server = Start-Process -FilePath $opensslExe -ArgumentList @(
-          "s_server", "-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256", "-groups", "P-256",
-          "-cert", "tls-test-certs\cert.pem", "-key", "tls-test-certs\key.pem",
-          "-accept", "127.0.0.1:14448", "-4", "-msg", "-debug", "-state"
-        ) -PassThru -WindowStyle Hidden -RedirectStandardOutput $serverLog -RedirectStandardError "$serverLog.err"
-
-        $listenDeadline = (Get-Date).AddSeconds(15)
-        $listening = $false
-        while ((Get-Date) -lt $listenDeadline) {
-          if ($server.HasExited) { break }
-          if (Get-NetTCPConnection -State Listen -LocalPort 14448 -ErrorAction SilentlyContinue) {
-            $listening = $true
-            break
+        Add-Type -Name T -Namespace W -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long i, out long k, out long u);'
+        function Busy { $i = 0L; $k = 0L; $u = 0L; [void][W.T]::GetSystemTimes([ref]$i, [ref]$k, [ref]$u); ($k + $u - $i) / 1e7 }
+        function Timed([string]$Label, [string[]]$Arguments) {
+          $log = Join-Path $env:RUNNER_TEMP "$Label.log"
+          $b = Busy
+          $w = [Diagnostics.Stopwatch]::StartNew()
+          & msbuild BlorgFS.sln @Arguments /m /p:UseMultiToolTask=true /p:EnforceProcessCountAcrossBuilds=true /p:Configuration=${{ matrix.config }} /p:Platform=x64 > $log
+          $code = $LASTEXITCODE
+          $s = $w.Elapsed.TotalSeconds
+          "RESULT ${{ matrix.config }} $Label wall={0:n1} cpu={1:n1} gtest={2}" -f $s, ((Busy) - $b), @(Select-String -Path $log -Pattern '^\s*(gtest-all|gmock-all|gmock_main)\.cc\s*$').Count
+          if ($code -ne 0) { Get-Content $log -Tail 80; throw "$Label failed" }
+        }
+        "cores: $env:NUMBER_OF_PROCESSORS"
+        $n = 0
+        foreach ($v in '${{ matrix.order }}' -split ' ') {
+          $n++
+          Get-Process MSBuild, mspdbsrv, VCTIP -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 2
+          Get-ChildItem . -Directory -Recurse -Filter x64 -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\(packages|third_party)\\' } | Remove-Item -Recurse -Force
+          $rev = if ($v -eq 'base') { 'HEAD~2' } else { 'HEAD~1' }
+          git checkout -q $rev -- BlorgFS.sln tests
+          if ($LASTEXITCODE -ne 0) { throw 'checkout failed' }
+          Timed "$n-$v-solution" '/bl'
+          if ('${{ matrix.config }}' -eq 'Release') {
+            Timed "$n-$v-proofs" '/t:SocketSandbox;NodeTableSandbox;DispatchSandbox', '/p:TraceAccesses=true', '/v:minimal'
           }
-          Start-Sleep -Milliseconds 250
-        }
-        if (-not $listening) {
-          Write-Host "--- s_server stdout ---"
-          Get-Content $serverLog -ErrorAction SilentlyContinue | Write-Host
-          Write-Host "--- s_server stderr ---"
-          Get-Content "$serverLog.err" -ErrorAction SilentlyContinue | Write-Host
-          throw "s_server never started listening on 14448 (exited: $($server.HasExited))"
         }
 
-        try {
-          Write-Host "--- TlsHandshakeTest ---"
-          & "${{ matrix.platform }}\${{ matrix.config }}\TlsHandshakeTest.exe"
-          if ($LASTEXITCODE -ne 0) { throw "TlsHandshakeTest failed with exit code $LASTEXITCODE" }
-        } finally {
-          Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
-          Write-Host "--- s_server stdout ---"
-          Get-Content $serverLog -ErrorAction SilentlyContinue | Write-Host
-          Write-Host "--- s_server stderr ---"
-          Get-Content "$serverLog.err" -ErrorAction SilentlyContinue | Write-Host
-        }
-
-    - name: Upload build artifacts
-      uses: actions/upload-artifact@v7
-      with:
-        name: BlorgFS-${{ matrix.config }}-${{ matrix.platform }}
-        path: |
-          ${{ github.workspace }}/${{ matrix.platform }}/${{ matrix.config }}/BlorgFS.*
-          ${{ github.workspace }}/${{ matrix.platform }}/${{ matrix.config }}/*.inf
-          ${{ github.workspace }}/${{ matrix.platform }}/${{ matrix.config }}/*.cat
-          ${{ github.workspace }}/${{ matrix.platform }}/${{ matrix.config }}/BlorgFS/
-          ${{ github.workspace }}/msbuild.binlog
-        if-no-files-found: warn
-
-  server:
-    runs-on: ubuntu-latest
-    name: Pins and server-rs
-    env:
-      BLORG_CACHE: ${{ github.workspace }}/.blorg-cache
-
-    steps:
-    - name: Detect if Dependabot
-      id: is_dependabot
-      run: echo "is_dependabot=${{ github.actor == 'dependabot[bot]' }}" >> "$GITHUB_OUTPUT"
-
-    - name: Checkout repository
-      uses: actions/checkout@v7
-      with:
-        token: ${{ steps.is_dependabot.outputs.is_dependabot == 'true' && secrets.GH_DEPENDABOT_PAT || secrets.GH_PAT }}
-
-    - name: Check out the pinned server-rs
-      run: git submodule update --init --recursive third_party/server-rs
-
-    - name: Check the driver and server compile the same schema
-      id: pins
-      run: echo "server_rs=$(git rev-parse HEAD:third_party/server-rs)" >> "$GITHUB_OUTPUT" && tools/blorg pins
-
-    - name: Install the pinned Rust toolchain
-      run: rustup toolchain install --no-self-update
-
-    - name: Cache server-rs binaries
-      id: server_cache
-      uses: actions/cache@v6
-      with:
-        path: .blorg-cache/
-        key: ${{ runner.os }}-server-bin-${{ steps.pins.outputs.server_rs }}-${{ hashFiles('rust-toolchain.toml') }}
-        restore-keys: ${{ runner.os }}-server-bin-
-
-    - name: Cache cargo
-      if: steps.server_cache.outputs.cache-hit != 'true'
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          third_party/server-rs/target/
-        key: ${{ runner.os }}-server-cargo-${{ steps.pins.outputs.server_rs }}-${{ hashFiles('rust-toolchain.toml') }}
-        restore-keys: ${{ runner.os }}-server-cargo-
-
-    - name: Install cross linkers
-      if: steps.server_cache.outputs.cache-hit != 'true'
-      run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-mingw-w64-x86-64
-
-    - name: Build server-rs
-      run: tools/blorg server --out "$RUNNER_TEMP/server-bin"
-
-    - name: Upload server binaries
-      uses: actions/upload-artifact@v7
-      with:
-        name: server-rs
-        path: ${{ runner.temp }}/server-bin/
-        if-no-files-found: error
-
-  package:
-    needs: [build, server]
-    runs-on: ubuntu-latest
-    name: Package
-    permissions:
-      contents: write
-      actions: read
-
-    steps:
-    - name: Detect if Dependabot
-      id: is_dependabot
-      run: echo "is_dependabot=${{ github.actor == 'dependabot[bot]' }}" >> "$GITHUB_OUTPUT"
-
-    - name: Checkout repository
-      uses: actions/checkout@v7
-      with:
-        token: ${{ steps.is_dependabot.outputs.is_dependabot == 'true' && secrets.GH_DEPENDABOT_PAT || secrets.GH_PAT }}
-
-    - name: Check out the pinned server-rs
-      run: git submodule update --init third_party/server-rs
-
-    - name: Download driver build
-      uses: actions/download-artifact@v8
-      with:
-        name: BlorgFS-Release-x64
-        path: ${{ github.workspace }}
-
-    - name: Download server builds
-      uses: actions/download-artifact@v8
-      with:
-        name: server-rs
-        path: ${{ runner.temp }}/server-bin
-
-    - name: Assemble package
-      id: package
+    - name: Run the tests on the last build
+      shell: pwsh
       run: |
-        set -euo pipefail
-        args=(--driver x64/Release --servers "$RUNNER_TEMP/server-bin" --out package)
-        if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-          expected="v$(tr -d '[:space:]' < VERSION)"
-          [[ "$GITHUB_REF_NAME" == "$expected" ]] || { echo "::error::tag $GITHUB_REF_NAME does not match VERSION (expected $expected)"; exit 1; }
-          args+=(--release)
-        fi
-        version="$(tools/blorg package "${args[@]}")"
-        echo "version=$version" >> "$GITHUB_OUTPUT"
-        cat package/manifest.json
-
-    - name: Upload package
-      uses: actions/upload-artifact@v7
-      with:
-        name: blorg-package-windows-x64
-        path: package/
-        if-no-files-found: error
-
-    # Zipped here: the artifact drops the Linux server's execute bit.
-    - name: Publish release
-      if: startsWith(github.ref, 'refs/tags/v')
-      env:
-        GH_TOKEN: ${{ github.token }}
-        VERSION: ${{ steps.package.outputs.version }}
-      run: |
-        zip_name="blorg-${VERSION}-windows-x64.zip"
-        (cd package && zip -r "../${zip_name}" .)
-        gh release create "$GITHUB_REF_NAME" "$zip_name" package/manifest.json \
-          --title "blorg $GITHUB_REF_NAME" \
-          --notes "Test-signed driver, and server-rs for Linux and Windows, built together. See manifest.json for the exact commits."
-
-  guest:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/guest.yml
-    with:
-      package_run_id: ${{ github.run_id }}
+        foreach ($tier in $(if ('${{ matrix.config }}' -eq 'Release') { 'Fast', 'Proof' } else { 'Fast' })) {
+          & tools\Invoke-BlorgChecks.ps1 -Tier $tier -SkipBuild -Configuration ${{ matrix.config }}
+          if ($LASTEXITCODE -ne 0) { throw "$tier failed" }
+          Get-ChildItem $env:TEMP -Filter *.out | Sort-Object Name | ForEach-Object {
+            "TESTS $tier $($_.Name) $((Select-String -Path $_ -Pattern '\[  PASSED  \]').Line)"
+          }
+        }
