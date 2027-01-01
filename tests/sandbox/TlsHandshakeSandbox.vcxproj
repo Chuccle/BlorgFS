@@ -111,9 +111,6 @@
     <ClCompile Include="..\..\src\TlsHandshake.c" />
     <ClCompile Include="..\..\src\Structs.c" />
     <ClCompile Include="..\..\src\DiskCacheIndex.c" />
-    <ClCompile Include="..\..\third_party\googletest\googletest\src\gtest-all.cc" />
-    <ClCompile Include="..\..\third_party\googletest\googlemock\src\gmock-all.cc" />
-    <ClCompile Include="..\..\third_party\googletest\googlemock\src\gmock_main.cc" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="KernelModel.h" />
@@ -121,6 +118,11 @@
     <ClInclude Include="FsRtlShim.h" />
     <ClInclude Include="WskModel.h" />
     <ClInclude Include="SandboxPrelude.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="GoogleTest.vcxproj">
+      <Project>{1D8F3C62-5B7E-4A90-93C4-E6A07B2D51F8}</Project>
+    </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" />

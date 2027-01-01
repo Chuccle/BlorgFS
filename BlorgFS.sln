@@ -25,6 +25,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "DispatchSandbox", "tests\sa
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "TlsHandshakeSandbox", "tests\sandbox\TlsHandshakeSandbox.vcxproj", "{826B2913-CB05-42FC-920F-AC15D58C47AF}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "GoogleTest", "tests\sandbox\GoogleTest.vcxproj", "{1D8F3C62-5B7E-4A90-93C4-E6A07B2D51F8}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|ARM64 = Debug|ARM64
@@ -111,6 +113,12 @@ Global
 		{826B2913-CB05-42FC-920F-AC15D58C47AF}.Release|ARM64.Build.0 = Release|x64
 		{826B2913-CB05-42FC-920F-AC15D58C47AF}.Release|x64.ActiveCfg = Release|x64
 		{826B2913-CB05-42FC-920F-AC15D58C47AF}.Release|x64.Build.0 = Release|x64
+		{1D8F3C62-5B7E-4A90-93C4-E6A07B2D51F8}.Debug|ARM64.ActiveCfg = Debug|x64
+		{1D8F3C62-5B7E-4A90-93C4-E6A07B2D51F8}.Debug|x64.ActiveCfg = Debug|x64
+		{1D8F3C62-5B7E-4A90-93C4-E6A07B2D51F8}.Debug|x64.Build.0 = Debug|x64
+		{1D8F3C62-5B7E-4A90-93C4-E6A07B2D51F8}.Release|ARM64.ActiveCfg = Release|x64
+		{1D8F3C62-5B7E-4A90-93C4-E6A07B2D51F8}.Release|x64.ActiveCfg = Release|x64
+		{1D8F3C62-5B7E-4A90-93C4-E6A07B2D51F8}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
