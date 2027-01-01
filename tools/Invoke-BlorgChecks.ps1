@@ -48,6 +48,11 @@
     Run the tier's tests against the binaries already built. For CI, whose
     solution build has just produced them.
 
+.PARAMETER Backtrack
+    Search the interleaving proofs with PLAIT_BACKTRACK=1 instead, then
+    check that the search kept the rules Plait's own proofs assume of it.
+    Leaves out the fuzz corpus. Requires -Tier Proof, and Rust.
+
 .PARAMETER CoverageOnly
     Run the Fast test set under OpenCppCoverage against the Debug x64
     binaries already built, together with the socket and dispatch
@@ -98,6 +103,7 @@ param(
     [string]$BaselineDirectory,
     [switch]$UpdateBaseline,
     [switch]$SkipBuild,
+    [switch]$Backtrack,
     [switch]$CoverageOnly,
     [string]$CoverageDirectory
 )
@@ -106,6 +112,10 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $BaselineDirectory) { $BaselineDirectory = Join-Path $PSScriptRoot 'baselines' }
+
+if ($Backtrack -and $Tier -ne 'Proof') {
+    throw '-Backtrack requires -Tier Proof'
+}
 
 if ($CoverageOnly) {
     if ($Tier -ne 'Fast' -or $Configuration -ne 'Debug' -or -not $CoverageDirectory) {
@@ -294,7 +304,44 @@ if ($runsTests) {
     $ok = (Invoke-TestExe 'TlsHandshakeSandbox.exe' 'test:kernel-tlshandshake' 300 '' 'build:TlsHandshakeSandbox') -and $ok
 }
 
-if ($runsProofs) {
+if ($runsProofs -and $Backtrack) {
+    Write-Host "==> Proof tier (backtracking)" -ForegroundColor Cyan
+
+    # Every program adds to the one file, so they run one at a time.
+    $tree = Join-Path $repoRoot "x64\$Configuration\search-tree.txt"
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $tree) | Out-Null
+    if (Test-Path $tree) { Remove-Item $tree }
+
+    $env:PLAIT_BACKTRACK = '1'
+    $env:PLAIT_TREE = $tree
+    $proved = $true
+
+    try {
+        foreach ($p in 'Socket', 'Dispatch', 'NodeTable') {
+            $proved = (Invoke-TestExe "${p}SandboxTraced.exe" "backtrack:$($p.ToLower())" 600 '--gtest_filter=*SchedTest.*' "build:${p}SandboxTraced") -and $proved
+        }
+    } finally {
+        Remove-Item Env:PLAIT_BACKTRACK, Env:PLAIT_TREE
+    }
+
+    if ($ok -and $proved) {
+        # It shares no code with the explorer whose runs it reads.
+        $manifest = Join-Path $repoRoot 'third_party\plait\tools\check_tree\Cargo.toml'
+        & cargo run --quiet --release --locked --manifest-path $manifest -- $tree | Out-Host
+
+        if ($LASTEXITCODE -eq 0) {
+            Add-Result 'backtrack:search-rules' 'PASS'
+        } else {
+            Add-Result 'backtrack:search-rules' 'FAIL' "exit ${LASTEXITCODE}; the runs are in $tree"
+            $ok = $false
+        }
+    } else {
+        Add-Result 'backtrack:search-rules' 'SKIP' 'a proof or a build failed'
+        $ok = $false
+    }
+}
+
+if ($runsProofs -and -not $Backtrack) {
     Write-Host "==> Proof tier (exhaustive)" -ForegroundColor Cyan
 
     $ok = (Invoke-TestExe 'SocketSandboxTraced.exe'   'proof:socket'    300  '' 'build:SocketSandboxTraced') -and $ok

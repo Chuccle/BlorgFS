@@ -463,6 +463,8 @@ there; `SchedulerAudit` tests the kernel model on it. A failure it reports
 reaches the model through `KmReset`, so a test that explores resets first.
 CI gates on the default search. `PLAIT_BACKTRACK=1` takes about a quarter of
 the runs, for local use: it can miss an access that was not noted.
+Daily and on demand CI runs it too (`-Tier Proof -Backtrack`), and Plait's
+`tools/check_tree` checks that it kept the rules Plait's proofs assume.
 
 A proof explores one switch point per lock operation unless
 `PlaitSetAtomicYields` makes one of every interlocked and unlocked access
@@ -654,7 +656,7 @@ Four workflows, split by what a failure should cost you.
 
 | Workflow | Runs on | What it does |
 |---|---|---|
-| `build.yml` | push and PR to master, `v*` tags, 03:00 UTC daily, on demand | Both configurations, the Fast and Proof tiers, the package. The merge gate. Daily and on demand, also the handshake against `openssl s_server` and the package in the Windows test guest. |
+| `build.yml` | push and PR to master, `v*` tags, 03:00 UTC daily, on demand | Both configurations, the Fast and Proof tiers, the package. The merge gate. Daily and on demand, also the backtracking search, the handshake against `openssl s_server` and the package in the Windows test guest. |
 | `guest.yml` | called by `build.yml`, or on demand | The Windows test guest; see [The guest in CI](#the-guest-in-ci). |
 | `verify.yml` | 03:00 UTC daily, or on demand | CBMC proofs. |
 | `codeql.yml` | push and PR to master, Saturdays 23:41 UTC, on demand | CodeQL on the driver alone, with GitHub's security queries and the pinned Microsoft driver packs. Master's rules need its result. |
