@@ -648,27 +648,21 @@ Four workflows, split by what a failure should cost you.
 | `build.yml` | push and PR to master, `v*` tags, 03:00 UTC daily, on demand | Both configurations, the Fast and Proof tiers, the package. The merge gate. Daily and on demand, also the handshake against `openssl s_server` and the package in the Windows test guest. |
 | `guest.yml` | called by `build.yml`, or on demand | The Windows test guest; see [The guest in CI](#the-guest-in-ci). |
 | `verify.yml` | 03:00 UTC daily, or on demand | CBMC proofs. |
-| `codeql.yml` | Saturdays 23:41 UTC, on demand, and on any PR touching its own config | CodeQL with the pinned Microsoft driver query packs. |
+| `codeql.yml` | push and PR to master, Saturdays 23:41 UTC, on demand | CodeQL on the driver alone, with GitHub's security queries and the pinned Microsoft driver packs. Master's rules need its result. |
 
-The daily and weekly runs are deliberately not gates: a CBMC regression or
-a new CodeQL finding is worth waking up to, not worth blocking a merge that
-PREfast and the Fast and Proof tiers already cleared. The guest and the live
-handshake depend on a real system's timing and state, so they are not gates
-either. A push, a PR and a release tag skip them: dispatch `build.yml` on the
-commit first when a change or a release needs them.
+The daily runs are deliberately not gates: a CBMC regression is worth waking
+up to, not worth blocking a merge that PREfast and the Fast and Proof tiers
+already cleared. The guest and the live handshake depend on a real system's
+timing and state, so they are not gates either. A push, a PR and a release tag
+skip them: dispatch `build.yml` on the commit first when a change or a release
+needs them.
 
 The three that compile the driver's sources take the flatcc build and the
 generated reader from one composite action,
 `.github/actions/flatbuffer-reader`.
 
-`codeql.yml`'s third trigger is the one worth understanding. Scheduled
-workflows only ever run on the default branch, so a change to what CodeQL
-analyses -- above all a query-pack pin in `.github/codeql/codeql-config.yml`
--- could otherwise only be merged unrun, and would first show up as a
-changed finding set the following Saturday. A PR touching that config or
-the workflow runs the analysis it is changing. `workflow_dispatch` covers
-the rest: re-scanning after a pack bump or a batch of fixes, without a
-seven-day wait.
+CodeQL builds only the driver project: building the test projects as well took
+twelve times as long, and their results were thrown away.
 
 `windows-drivers` runs Microsoft's recommended suite. Don't filter it by the
 `security` tag: its IRQL, dispatch, annotation and pending-IRP queries are
@@ -681,7 +675,7 @@ Both packs are pinned on purpose. A pack release must not silently change
 what a scheduled run reports -- but a pin that is never reviewed is lost
 coverage, and the windows-drivers pack is the one carrying the
 driver-specific IRQL and annotation queries. Bump it deliberately, let the
-PR trigger run it, and re-triage: previous false-positive verdicts do not
+pull request run it, and re-triage: previous false-positive verdicts do not
 carry across a pack version.
 
 ## Package and test guest
