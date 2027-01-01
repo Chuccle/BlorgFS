@@ -64,7 +64,7 @@ GitHub Actions covers the rest: `build.yml` gates every push and PR to
 `master` at the Fast and Proof tiers and builds the package. Nightly and on
 demand it also tests the package in a Windows guest (`guest.yml`) and the TLS
 handshake against a live `openssl`. `verify.yml` runs the CBMC proofs nightly,
-and `codeql.yml` runs weekly (and on PRs touching its own config) with the
+and `codeql.yml` runs on every push and PR to `master` and weekly, with the
 pinned Microsoft driver query packs.
 
 ## Package and test guest
