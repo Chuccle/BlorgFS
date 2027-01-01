@@ -58,7 +58,7 @@ static VOID SocketStateForget(PKSOCKET Socket)
         {
             SANDBOX_SOCKET_STATE* dead = *link;
             *link = dead->Next;
-            free(dead);
+            KmHeapFree(dead);
             return;
         }
 
@@ -142,7 +142,7 @@ VOID SandboxSocketsReset(VOID)
     while (DeferredHead)
     {
         SANDBOX_DEFERRED* next = DeferredHead->Next;
-        free(DeferredHead);
+        KmFreeNode(DeferredHead);
         DeferredHead = next;
     }
 
@@ -151,22 +151,22 @@ VOID SandboxSocketsReset(VOID)
     while (ParkedHead)
     {
         SANDBOX_PARKED* next = ParkedHead->Next;
-        free(ParkedHead);
+        KmFreeNode(ParkedHead);
         ParkedHead = next;
     }
 
     while (AcquireDeferredHead)
     {
         SANDBOX_ACQUIRE_DEFERRED* next = AcquireDeferredHead->Next;
-        free(AcquireDeferredHead);
+        KmFreeNode(AcquireDeferredHead);
         AcquireDeferredHead = next;
     }
 
     if (PooledSocket)
     {
-        free(SocketState(PooledSocket)->Peer);
+        KmHeapFree(SocketState(PooledSocket)->Peer);
         SocketStateForget(PooledSocket);
-        free(PooledSocket);
+        KmHeapFree(PooledSocket);
         PooledSocket = NULL;
     }
 }
@@ -178,7 +178,7 @@ static VOID NoteSocketModelStep(VOID)
 
 static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NTSTATUS Status, SIZE_T Bytes)
 {
-    SANDBOX_DEFERRED* node = (SANDBOX_DEFERRED*)calloc(1, sizeof(SANDBOX_DEFERRED));
+    SANDBOX_DEFERRED* node = (SANDBOX_DEFERRED*)KmAllocateNode(sizeof(SANDBOX_DEFERRED));
 
     node->Routine = Routine;
     node->Context = Context;
@@ -217,7 +217,7 @@ VOID SandboxDrainAcquires(VOID)
         ShimLeaveBareThread(outer);
 
         KmSetIrql(saved);
-        free(node);
+        KmFreeNode(node);
     }
 }
 
@@ -248,7 +248,7 @@ VOID SandboxCompleteOne(VOID)
     ShimLeaveBareThread(outer);
 
     KmSetIrql(saved);
-    free(node);
+    KmFreeNode(node);
 }
 
 BOOLEAN SandboxCompletionsPending(VOID)
@@ -394,7 +394,7 @@ static NTSTATUS SandboxReceiveCommon(
 
     if (STATUS_PENDING == status)
     {
-        SANDBOX_PARKED* parked = (SANDBOX_PARKED*)calloc(1, sizeof(SANDBOX_PARKED));
+        SANDBOX_PARKED* parked = (SANDBOX_PARKED*)KmAllocateNode(sizeof(SANDBOX_PARKED));
 
         parked->Socket = Socket;
         parked->Destination = Destination;
@@ -444,7 +444,7 @@ VOID SandboxResumeStalled(VOID)
         SocketState(parked->Socket)->Peer->Stalled = FALSE;
         SandboxReceiveCommon(parked->Socket, parked->Destination, parked->Length, parked->Flags, parked->Routine, parked->Context);
 
-        free(parked);
+        KmFreeNode(parked);
         parked = next;
     }
 }
@@ -510,7 +510,7 @@ static PKSOCKET SandboxCreateSocket(void)
 
     if (!SocketState(socket)->Peer)
     {
-        free(socket);
+        KmHeapFree(socket);
         return NULL;
     }
 
@@ -529,9 +529,9 @@ static VOID SandboxDestroySocket(PKSOCKET Socket)
     BlorgTlsFreeRecvBuffer(Socket);
     BlorgTlsDestroyConnectionState(&Socket->Tls);
 
-    free(SocketState(Socket)->Peer);
+    KmHeapFree(SocketState(Socket)->Peer);
     SocketStateForget(Socket);
-    free(Socket);
+    KmHeapFree(Socket);
 
 }
 

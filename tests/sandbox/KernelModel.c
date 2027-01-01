@@ -5,6 +5,13 @@
 #include <stdlib.h>
 #include <stdarg.h>
 
+#ifdef __SANITIZE_ADDRESS__
+#include <sanitizer/asan_interface.h>
+#else
+#define ASAN_POISON_MEMORY_REGION(Address, Size) ((void)(Address))
+#define ASAN_UNPOISON_MEMORY_REGION(Address, Size) ((void)(Address))
+#endif
+
 #define KM_PASSIVE_LEVEL  0
 #define KM_APC_LEVEL      1
 #define KM_DISPATCH_LEVEL 2
@@ -74,9 +81,48 @@ KM_APC_STATE* KmApcState(void)
     return &KmThreadState()->Apc;
 }
 
-void KmResetPerThreadModelState(void)
+static void* RetiredHead = NULL;
+
+void KmHeapFree(void* Block)
+{
+    if (!Block || !KmSchedActive())
+    {
+        free(Block);
+        return;
+    }
+
+    *(void**)Block = RetiredHead;
+    RetiredHead = Block;
+    ASAN_POISON_MEMORY_REGION(Block, _msize(Block));
+}
+
+void* KmAllocateNode(size_t Size)
+{
+    void* const node = calloc(1, Size);
+
+    KmSchedNoteAllocation(node, Size);
+
+    return node;
+}
+
+void KmFreeNode(void* Node)
+{
+    KmSchedNoteFree(Node);
+    KmHeapFree(Node);
+}
+
+void KmResetRunState(void)
 {
     ZeroMemory(SchedThreadStates, sizeof(SchedThreadStates));
+
+    while (RetiredHead)
+    {
+        void* const block = RetiredHead;
+
+        ASAN_UNPOISON_MEMORY_REGION(block, _msize(block));
+        RetiredHead = *(void**)block;
+        free(block);
+    }
 }
 
 static KM_VIOLATION ExpectedViolation = KmViolationNone;

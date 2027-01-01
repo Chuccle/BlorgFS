@@ -129,6 +129,7 @@ static VOID NoteHeapFree(PVOID Block, SIZE_T Size)
 {
     KmSchedNoteFootprint((const void*)&ShimHeapToken, sizeof(ShimHeapToken), 1);
     KmSchedNoteFootprint(Block, Size, 1);
+    KmSchedNoteFree(Block);
 }
 
 VOID ShimWatchFree(PVOID Block, volatile LONG* Flag)
@@ -260,7 +261,7 @@ static void QuarantineOrFree(SHIM_POOL_HEADER* Header)
 
     if (evicted)
     {
-        free(evicted);
+        KmHeapFree(evicted);
     }
 }
 
@@ -276,7 +277,6 @@ VOID ExFreePool(PVOID P)
     SHIM_POOL_HEADER* header = ((SHIM_POOL_HEADER*)P) - 1;
 
     NoteHeapFree(header, sizeof(*header) + header->Size + sizeof(ULONG64));
-    KmSchedNoteFree(header);
 
     if (SHIM_POOL_GUARD != header->FrontGuard)
     {
@@ -630,7 +630,7 @@ VOID IoFreeMdl(PMDL Mdl)
 
     KmObjectDestroyed(KmObjectMdl);
     NoteHeapFree(Mdl, sizeof(*Mdl));
-    free(Mdl);
+    KmHeapFree(Mdl);
 }
 
 static const char* volatile RaisingApi = NULL;
@@ -757,7 +757,7 @@ VOID IoFreeIrp(PIRP Irp)
     KmObjectDestroyed(KmObjectIrp);
 
     NoteHeapFree(Irp, sizeof(IRP) + sizeof(IO_STACK_LOCATION));
-    free(Irp);
+    KmHeapFree(Irp);
 }
 
 VOID IoSetCompletionRoutine(PIRP Irp, PIO_COMPLETION_ROUTINE Routine, PVOID Context, BOOLEAN Success, BOOLEAN Error, BOOLEAN Cancel)
@@ -1114,7 +1114,7 @@ VOID IoFreeWorkItem(PIO_WORKITEM IoWorkItem)
 
     KmObjectDestroyed(KmObjectWorkItem);
     NoteHeapFree(IoWorkItem, sizeof(*IoWorkItem));
-    free(IoWorkItem);
+    KmHeapFree(IoWorkItem);
 }
 
 // The kernel does not dedupe: queueing one twice corrupts its list.

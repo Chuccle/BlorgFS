@@ -1757,7 +1757,7 @@ void KmSchedSpawn(KM_SCHED_BODY Routine, void* Context)
 
 static void RunOnce(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
 {
-    KmResetPerThreadModelState();
+    KmResetRunState();
 
     ThreadCount = 0;
     BlockedCount = 0;

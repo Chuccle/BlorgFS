@@ -229,7 +229,7 @@ static VOID CcAsyncWorker(PDEVICE_OBJECT DeviceObject, PVOID Context)
     const CC_ASYNC_PENDED pended = *(CC_ASYNC_PENDED*)Context;
 
     IoFreeWorkItem(pended.WorkItem);
-    free(Context);
+    KmHeapFree(Context);
 
     CcUseCacheMap(pended.FileObject, "the cache manager finishing a CcAsyncCopyRead");
 
