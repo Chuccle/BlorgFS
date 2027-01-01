@@ -53,7 +53,7 @@ jobs:
       run: echo "is_dependabot=${{ github.actor == 'dependabot[bot]' }}" >> $env:GITHUB_OUTPUT
 
     - name: Checkout repository and submodules
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         token: ${{ steps.is_dependabot.outputs.is_dependabot == 'true' && secrets.GH_DEPENDABOT_PAT || secrets.GH_PAT }}
         submodules: recursive
@@ -205,7 +205,7 @@ jobs:
       run: echo "is_dependabot=${{ github.actor == 'dependabot[bot]' }}" >> "$GITHUB_OUTPUT"
 
     - name: Checkout repository
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         token: ${{ steps.is_dependabot.outputs.is_dependabot == 'true' && secrets.GH_DEPENDABOT_PAT || secrets.GH_PAT }}
 
@@ -267,7 +267,7 @@ jobs:
       run: echo "is_dependabot=${{ github.actor == 'dependabot[bot]' }}" >> "$GITHUB_OUTPUT"
 
     - name: Checkout repository
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         token: ${{ steps.is_dependabot.outputs.is_dependabot == 'true' && secrets.GH_DEPENDABOT_PAT || secrets.GH_PAT }}
 
