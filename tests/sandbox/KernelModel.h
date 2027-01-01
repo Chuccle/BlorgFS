@@ -153,7 +153,7 @@ typedef struct _KM_APC_STATE
 
 KM_APC_STATE* KmApcState(void);
 
-void KmResetRunState(void);
+unsigned long KmThreadId(void);
 
 // Memory freed during a run is kept until the next, so no address is used twice in one.
 void KmHeapFree(void* Block);

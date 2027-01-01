@@ -4,7 +4,7 @@
 
 extern "C" {
 #include "KernelModel.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 }
 
 struct Gone
@@ -14,7 +14,7 @@ struct Gone
 
     void MarkReturned()
     {
-        KmSchedNoteAccess(&Marked, 1);
+        PlaitNoteAccess(&Marked, 1);
         Marked = 1;
     }
 
@@ -26,32 +26,22 @@ struct Gone
 
     void Use()
     {
-        KmSchedNoteAccess(&Marked, 0);
+        PlaitNoteAccess(&Marked, 0);
         UsedAfter += Marked;
     }
 };
 
-inline void Prove(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
+inline void Prove(PLAIT_BODY Setup, PLAIT_BODY Teardown, void* Context)
 {
     const int cap = 2000000;
 
-    KmSchedSetAtomicYields(1);
-    KmSchedSetWeakMemory(1);
-    KmSchedSetReduction(1);
-    KmSchedSetRaceDetection(1);
-
-    const KM_SCHED_RESULT result = KmExploreInterleavings(Setup, Teardown, Context, cap);
-    const long races = KmSchedRaceCount();
-
-    KmSchedSetRaceDetection(0);
-    KmSchedSetReduction(0);
-    KmSchedSetWeakMemory(0);
-    KmSchedSetAtomicYields(0);
+    const PLAIT_RESULT result = PlaitProve(Setup, Teardown, Context, cap);
 
     ASSERT_EQ(0, result.Deadlocks);
     EXPECT_EQ(0, result.Truncated) << "a schedule hit the depth cap";
     EXPECT_LT(result.Schedules, cap) << "hit the schedule cap -- sampled, not exhausted";
-    EXPECT_EQ(0, races);
+    EXPECT_EQ(0, result.Races);
+    EXPECT_TRUE(result.Proved);
 
     printf("[  sched   ] %d interleavings, max depth %d\n", result.Schedules, result.MaxDepth);
 }

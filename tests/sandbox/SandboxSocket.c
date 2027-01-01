@@ -173,7 +173,7 @@ VOID SandboxSocketsReset(VOID)
 
 static VOID NoteSocketModelStep(VOID)
 {
-    KmSchedNoteFootprint(&DeferredHead, sizeof(DeferredHead), 1);
+    PlaitNoteFootprint(&DeferredHead, sizeof(DeferredHead), 1);
 }
 
 static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NTSTATUS Status, SIZE_T Bytes)
@@ -184,7 +184,7 @@ static VOID QueueDeferred(PKSOCKET_COMPLETION_ROUTINE Routine, PVOID Context, NT
     node->Context = Context;
     node->Status = Status;
     node->Bytes = Bytes;
-    KmSchedNoteHandoff(node);
+    PlaitNoteHandoff(node);
 
     if (DeferredTail)
     {
@@ -207,7 +207,7 @@ VOID SandboxDrainAcquires(VOID)
         NoteSocketModelStep();
         SANDBOX_ACQUIRE_DEFERRED* node = AcquireDeferredHead;
         AcquireDeferredHead = node->Next;
-        KmSchedNoteReceipt(node);
+        PlaitNoteReceipt(node);
 
         KIRQL saved = KmGetIrql();
         KmSetIrql(DISPATCH_LEVEL);
@@ -233,7 +233,7 @@ VOID SandboxCompleteOne(VOID)
 
     SANDBOX_DEFERRED* node = DeferredHead;
     DeferredHead = node->Next;
-    KmSchedNoteReceipt(node);
+    PlaitNoteReceipt(node);
 
     if (!DeferredHead)
     {
@@ -537,9 +537,9 @@ static VOID SandboxDestroySocket(PKSOCKET Socket)
 
 static VOID NotePoolUnderItsLock(VOID)
 {
-    KmSchedNoteAcquire(&PooledSocket);
-    KmSchedNoteAccess(&PooledSocket, 1);
-    KmSchedNoteRelease(&PooledSocket);
+    PlaitNoteAcquire(&PooledSocket);
+    PlaitNoteAccess(&PooledSocket, 1);
+    PlaitNoteRelease(&PooledSocket);
 }
 
 NTSTATUS BlorgAcquireReusableWskSocketAsync(
@@ -651,7 +651,7 @@ VOID BlorgDrainWskSocketPrewarm(VOID) {}
 
 void BlorgCleanupWskClient(void)
 {
-    KmSchedNoteAccess(&PooledSocket, 1);
+    PlaitNoteAccess(&PooledSocket, 1);
 
     if (PooledSocket)
     {

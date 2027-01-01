@@ -1,7 +1,7 @@
 #define BLORGFS_SHIM_INTERNAL
 
 #include "..\..\src\Driver.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +58,7 @@ PDEVICE_OBJECT StructsModelCreateVolume(VOID)
 
     ModelDevice = (MODEL_DEVICE_OBJECT*)calloc(1, sizeof(MODEL_DEVICE_OBJECT));
 
-    KmSchedNoteAllocation(ModelDevice, sizeof(MODEL_DEVICE_OBJECT));
+    PlaitNoteAllocation(ModelDevice, sizeof(MODEL_DEVICE_OBJECT));
 
     ModelDevice->Object.DeviceExtension = &ModelDevice->Extension;
 
@@ -102,19 +102,19 @@ VOID ShimRefuseNextOplockRequest(VOID)
 
 BOOLEAN ShimOplockGranted(VOID)
 {
-    KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 0);
+    PlaitNoteFootprint(&OplockGranted, sizeof(OplockGranted), 0);
 
     return NULL != OplockGranted;
 }
 
 VOID ShimBreakGrantedOplock(VOID)
 {
-    KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 1);
+    PlaitNoteFootprint(&OplockGranted, sizeof(OplockGranted), 1);
 
     PIRP irp = OplockGranted;
 
     OplockGranted = NULL;
-    KmSchedNoteReceipt(irp);
+    PlaitNoteReceipt(irp);
     irp->IoStatus.Status = STATUS_SUCCESS;
     irp->IoStatus.Information = 0;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
@@ -127,7 +127,7 @@ NTSTATUS FsRtlOplockFsctrl(POPLOCK Oplock, PIRP Irp, ULONG OpenCount)
 
     if (InterlockedExchange(&OplockRefused, 0))
     {
-        KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+        PlaitNoteFootprint(Irp, sizeof(*Irp), 1);
         Irp->IoStatus.Status = STATUS_OPLOCK_NOT_GRANTED;
         Irp->Completed = TRUE;
         Irp->CompletionCount++;
@@ -136,11 +136,11 @@ NTSTATUS FsRtlOplockFsctrl(POPLOCK Oplock, PIRP Irp, ULONG OpenCount)
 
     IoMarkIrpPending(Irp);
 
-    KmSchedNoteFootprint(&OplockGranted, sizeof(OplockGranted), 1);
+    PlaitNoteFootprint(&OplockGranted, sizeof(OplockGranted), 1);
     OplockGranted = Irp;
-    KmSchedNoteHandoff(Irp);
+    PlaitNoteHandoff(Irp);
 
-    KmSchedYield();
+    PlaitYield();
 
     return STATUS_PENDING;
 }

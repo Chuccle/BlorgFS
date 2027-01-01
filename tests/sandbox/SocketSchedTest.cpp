@@ -3,7 +3,7 @@
 extern "C" {
 #include "..\..\src\Driver.h"
 #include "..\..\src\Socket.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 #include "WskModel.h"
 
 VOID SandboxResetHandshakes(VOID);
@@ -131,8 +131,8 @@ void WatchdogSetup(void* Parameter)
 
     InterlockedIncrement(&proof->Issued);
 
-    KmSchedSpawn(ExpiryThread, proof);
-    KmSchedSpawn(CompletionThread, proof);
+    PlaitSpawn(ExpiryThread, proof);
+    PlaitSpawn(CompletionThread, proof);
 }
 
 void WatchdogTeardown(void* Parameter)
@@ -178,12 +178,12 @@ TEST_F(SocketSchedTest, NoInterleavingFreesTheContextTwice)
     proof = {};
     Proof = &proof;
 
-    KmSchedSetAtomicYields(1);
+    PlaitSetAtomicYields(1);
 
-    KM_SCHED_RESULT result =
-        KmExploreInterleavings(WatchdogSetup, WatchdogTeardown, &proof, 20000);
+    PLAIT_RESULT result =
+        PlaitExplore(WatchdogSetup, WatchdogTeardown, &proof, 20000);
 
-    KmSchedSetAtomicYields(0);
+    PlaitSetAtomicYields(0);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
 
@@ -221,7 +221,7 @@ void EndTransfer(NTSTATUS Status, ULONG_PTR BytesTransferred, PVOID Context)
     (void)Status;
     (void)BytesTransferred;
 
-    KmSchedNoteHandoff(Context);
+    PlaitNoteHandoff(Context);
     InterlockedIncrement(&((EndProof*)Context)->Ended);
 }
 
@@ -231,7 +231,7 @@ void EndAcquire(NTSTATUS Status, PKSOCKET Socket, BOOLEAN Reused, PVOID Context)
     (void)Reused;
 
     ((EndProof*)Context)->Socket = Socket;
-    KmSchedNoteHandoff(Context);
+    PlaitNoteHandoff(Context);
     InterlockedIncrement(&((EndProof*)Context)->Ended);
 }
 
@@ -239,7 +239,7 @@ int OperationEnded(void* Parameter)
 {
     const EndProof* proof = (const EndProof*)Parameter;
 
-    KmSchedNoteFootprint(&proof->Ended, sizeof(LONG), 0);
+    PlaitNoteFootprint(&proof->Ended, sizeof(LONG), 0);
 
     return 0 != proof->Ended;
 }
@@ -269,8 +269,8 @@ void EndUnloadThread(void* Parameter)
 {
     EndProof* proof = (EndProof*)Parameter;
 
-    KmSchedWaitUntilClaim(OperationEnded, proof, NothingToClaim, nullptr, "the operation to end");
-    KmSchedNoteReceipt(proof);
+    PlaitWait(OperationEnded, proof, NothingToClaim, nullptr, "the operation to end");
+    PlaitNoteReceipt(proof);
 
     BlorgCloseWskSocketAsync(proof->Socket);
     BlorgCleanupWskClient();
@@ -308,9 +308,9 @@ void EndSetup(void* Parameter)
         BlorgReceiveWskAsync(proof->Socket, proof->Buffer, sizeof(proof->Buffer), 0, EndTransfer, proof);
     }
 
-    KmSchedSpawn(EndExpiryThread, proof);
-    KmSchedSpawn(EndCompletionThread, proof);
-    KmSchedSpawn(EndUnloadThread, proof);
+    PlaitSpawn(EndExpiryThread, proof);
+    PlaitSpawn(EndCompletionThread, proof);
+    PlaitSpawn(EndUnloadThread, proof);
 }
 
 void EndTeardown(void* Parameter)
@@ -368,7 +368,7 @@ int PrewarmStopped(void* Parameter)
 {
     const PrewarmProof* proof = ((const PrewarmProof::Server*)Parameter)->Proof;
 
-    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 0);
+    PlaitNoteFootprint(&proof->Stopped, sizeof(long), 0);
 
     return 0 != proof->Stopped;
 }
@@ -377,7 +377,7 @@ int ConnectToAnswer(void* Parameter)
 {
     const PrewarmProof::Server* server = (const PrewarmProof::Server*)Parameter;
 
-    KmSchedNoteFootprint(&server->Proof->Answered, sizeof(ULONG), 0);
+    PlaitNoteFootprint(&server->Proof->Answered, sizeof(ULONG), 0);
 
     return PrewarmStopped(Parameter) || server->Proof->Answered == server->Proof->Steps ||
         (WskModelDeferredCount() > 0 && WskModelConnects() >= server->Connect);
@@ -392,14 +392,14 @@ void PrewarmTransportThread(void* Parameter)
 {
     PrewarmProof::Server* server = (PrewarmProof::Server*)Parameter;
 
-    KmSchedWaitUntilClaim(ConnectToAnswer, server, NothingToClaim, nullptr, "a connect to answer");
+    PlaitWait(ConnectToAnswer, server, NothingToClaim, nullptr, "a connect to answer");
 
     if (WskModelDeferredCount() > 0)
     {
         server->Proof->Driver.Use();
         const int answered = WskModelReleaseDeferred();
 
-        KmSchedNoteFootprint(&server->Proof->Answered, sizeof(ULONG), 1);
+        PlaitNoteFootprint(&server->Proof->Answered, sizeof(ULONG), 1);
         server->Proof->Answered += answered;
     }
 }
@@ -408,7 +408,7 @@ void PrewarmWorkerThread(void* Parameter)
 {
     PrewarmProof::Server* server = (PrewarmProof::Server*)Parameter;
 
-    KmSchedWaitUntilClaim(WorkToRun, server, NothingToClaim, nullptr, "a work item to run");
+    PlaitWait(WorkToRun, server, NothingToClaim, nullptr, "a work item to run");
 
     if (ShimPendingWorkItems() > 0)
     {
@@ -427,7 +427,7 @@ void PrewarmUnloadThread(void* Parameter)
 
     proof->Outstanding += WskModelDeferredCount() + (long)ShimPendingWorkItems();
 
-    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 1);
+    PlaitNoteFootprint(&proof->Stopped, sizeof(long), 1);
     proof->Stopped = 1;
 }
 
@@ -467,15 +467,15 @@ void PrewarmSetup(void* Parameter)
     }
     else
     {
-        KmSchedSpawn(PrewarmFillThread, proof);
+        PlaitSpawn(PrewarmFillThread, proof);
     }
 
-    KmSchedSpawn(PrewarmTransportThread, &proof->Servers[0]);
-    KmSchedSpawn(proof->CompleteAtPassive ? PrewarmTransportThread : PrewarmWorkerThread, &proof->Servers[1]);
+    PlaitSpawn(PrewarmTransportThread, &proof->Servers[0]);
+    PlaitSpawn(proof->CompleteAtPassive ? PrewarmTransportThread : PrewarmWorkerThread, &proof->Servers[1]);
 
     if (proof->Unload)
     {
-        KmSchedSpawn(PrewarmUnloadThread, proof);
+        PlaitSpawn(PrewarmUnloadThread, proof);
     }
 }
 
@@ -588,7 +588,7 @@ void PoolSetup(void* Parameter)
 
     for (PoolProof::User& user : proof->Users)
     {
-        KmSchedSpawn(PoolUserThread, &user);
+        PlaitSpawn(PoolUserThread, &user);
     }
 }
 

@@ -4,7 +4,7 @@ extern "C" {
 #include "..\..\src\Driver.h"
 #include "..\..\src\Socket.h"
 #include "..\..\src\TlsRecord.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 
 VOID SandboxFailNextHandshakesWith(ULONG Count, NTSTATUS Status);
 VOID SandboxResetHandshakes(VOID);

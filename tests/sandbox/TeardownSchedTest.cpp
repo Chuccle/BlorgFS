@@ -2,7 +2,7 @@
 
 extern "C" {
 #include "SandboxSocket.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 }
 
 #include "DeviceKindScope.h"
@@ -52,13 +52,13 @@ void DrainAnswered(NTSTATUS Status, PCHANGE_BATCH Batch, PVOID Context)
     DrainProof* proof = (DrainProof*)Context;
 
     proof->Driver.Use();
-    KmSchedNoteFootprint(&proof->Outstanding, sizeof(long), 1);
+    PlaitNoteFootprint(&proof->Outstanding, sizeof(long), 1);
     proof->Outstanding--;
 }
 
 void DrainIssue(DrainProof* proof)
 {
-    KmSchedNoteFootprint(&proof->Outstanding, sizeof(long), 1);
+    PlaitNoteFootprint(&proof->Outstanding, sizeof(long), 1);
     proof->Outstanding++;
 
     if (STATUS_PENDING == BlorgHttpGetChanges(0, 0, DrainAnswered, proof))
@@ -67,7 +67,7 @@ void DrainIssue(DrainProof* proof)
         return;
     }
 
-    KmSchedNoteFootprint(&proof->Outstanding, sizeof(long), 1);
+    PlaitNoteFootprint(&proof->Outstanding, sizeof(long), 1);
     proof->Outstanding--;
     proof->Refused++;
 }
@@ -78,7 +78,7 @@ void DrainIssueThread(void* Parameter)
 
     DrainIssue(proof);
 
-    KmSchedNoteFootprint(&proof->Outstanding, sizeof(long), 1);
+    PlaitNoteFootprint(&proof->Outstanding, sizeof(long), 1);
     proof->Issuing = 0;
 }
 
@@ -86,7 +86,7 @@ int DrainFinished(void* Parameter)
 {
     const DrainProof* proof = (const DrainProof*)Parameter;
 
-    KmSchedNoteFootprint(&proof->Outstanding, sizeof(long), 0);
+    PlaitNoteFootprint(&proof->Outstanding, sizeof(long), 0);
 
     return !proof->Issuing && 0 == proof->Outstanding;
 }
@@ -95,7 +95,7 @@ int DrainIssued(void* Parameter)
 {
     const DrainProof* proof = (const DrainProof*)Parameter;
 
-    KmSchedNoteFootprint(&proof->Outstanding, sizeof(long), 0);
+    PlaitNoteFootprint(&proof->Outstanding, sizeof(long), 0);
 
     return !proof->Issuing;
 }
@@ -116,7 +116,7 @@ void DrainUnloadThread(void* Parameter)
     proof->LeftAllocated += (ShimPoolOutstanding() != proof->Allocated);
     BlorgCleanupWskClient();
 
-    KmSchedWaitUntilClaim(DrainIssued, Parameter, Nothing, Parameter, "the refused caller to leave");
+    PlaitWait(DrainIssued, Parameter, Nothing, Parameter, "the refused caller to leave");
     KmRetireLocks();
 }
 
@@ -135,9 +135,9 @@ void DrainSetup(void* Parameter)
     proof->Issuing = 1;
     DrainIssue(proof);
 
-    KmSchedSpawn(DrainUnloadThread, proof);
-    KmSchedSpawn(DrainIssueThread, proof);
-    KmSchedSpawn(DrainAnswerThread, proof);
+    PlaitSpawn(DrainUnloadThread, proof);
+    PlaitSpawn(DrainIssueThread, proof);
+    PlaitSpawn(DrainAnswerThread, proof);
 }
 
 void DrainTeardown(void* Parameter)
@@ -185,7 +185,7 @@ int FeedMayAnswer(void* Parameter)
 {
     const FeedProof* proof = (const FeedProof*)Parameter;
 
-    KmSchedNoteFootprint(&proof->Polls, sizeof(long), 0);
+    PlaitNoteFootprint(&proof->Polls, sizeof(long), 0);
 
     return 0 == proof->Polls || ShimSystemThreadReferenced();
 }
@@ -194,7 +194,7 @@ int FeedFinished(void* Parameter)
 {
     const FeedProof* proof = (const FeedProof*)Parameter;
 
-    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 0);
+    PlaitNoteFootprint(&proof->Stopped, sizeof(long), 0);
 
     return 0 != proof->Stopped;
 }
@@ -204,7 +204,7 @@ void FeedServe(void* Parameter)
     FeedProof* proof = (FeedProof*)Parameter;
 
     proof->Driver.Use();
-    KmSchedNoteFootprint(&proof->Polls, sizeof(long), 1);
+    PlaitNoteFootprint(&proof->Polls, sizeof(long), 1);
     proof->Polls++;
 }
 
@@ -222,7 +222,7 @@ void FeedStopThread(void* Parameter)
     BlorgChangeFeedStop();
     proof->Driver.Mark();
 
-    KmSchedNoteFootprint(&proof->Stopped, sizeof(long), 1);
+    PlaitNoteFootprint(&proof->Stopped, sizeof(long), 1);
     proof->Stopped = 1;
     proof->LeftLive += global.ChangeFeedLive;
 }
@@ -244,8 +244,8 @@ void FeedSetup(void* Parameter)
     global.ChangeFeed = TRUE;
     BlorgChangeFeedStart(proof->Volume);
 
-    KmSchedSpawn(FeedStopThread, proof);
-    KmSchedSpawn(FeedServerThread, proof);
+    PlaitSpawn(FeedStopThread, proof);
+    PlaitSpawn(FeedServerThread, proof);
 }
 
 void FeedTeardown(void* Parameter)
@@ -340,7 +340,7 @@ void CacheFillThread(void* Parameter)
 
     CacheAdmit(proof, kBlock, 2 * kBlock);
 
-    KmSchedNoteFootprint(&proof->Filling, sizeof(long), 1);
+    PlaitNoteFootprint(&proof->Filling, sizeof(long), 1);
     proof->Filling = 0;
 }
 
@@ -348,7 +348,7 @@ int CacheFillFinished(void* Parameter)
 {
     const CacheProof* proof = (const CacheProof*)Parameter;
 
-    KmSchedNoteFootprint(&proof->Filling, sizeof(long), 0);
+    PlaitNoteFootprint(&proof->Filling, sizeof(long), 0);
 
     return !proof->Filling;
 }
@@ -401,18 +401,18 @@ void CacheSetup(void* Parameter)
     proof->Irp.MdlAddress = IoAllocateMdl(CacheBuffer, kBlock, FALSE, FALSE, nullptr);
     proof->Filling = 1;
 
-    KmSchedSpawn(CacheUnloadThread, proof);
+    PlaitSpawn(CacheUnloadThread, proof);
 
     if (proof->Reads)
     {
-        KmSchedSpawn(CacheReadThread, proof);
+        PlaitSpawn(CacheReadThread, proof);
         return;
     }
 
     DiskCacheModelHold(TRUE);
 
-    KmSchedSpawn(CacheFillThread, proof);
-    KmSchedSpawn(CacheWorkerThread, proof);
+    PlaitSpawn(CacheFillThread, proof);
+    PlaitSpawn(CacheWorkerThread, proof);
 }
 
 void CacheTeardown(void* Parameter)
@@ -483,8 +483,8 @@ void AbandonSetup(void* Parameter)
 
     ShimFailNextWorkItem();
 
-    KmSchedSpawn(AbandonFirstThread, proof);
-    KmSchedSpawn(AbandonSecondThread, proof);
+    PlaitSpawn(AbandonFirstThread, proof);
+    PlaitSpawn(AbandonSecondThread, proof);
 }
 
 void AbandonTeardown(void* Parameter)
@@ -539,7 +539,7 @@ void PartsCompleted(PIRP Irp, NTSTATUS Status, ULONG Valid, ULONG Fetches, BOOLE
 
     (void)Irp;
 
-    KmSchedNoteFootprint(&proof->Completions, sizeof(long), 1);
+    PlaitNoteFootprint(&proof->Completions, sizeof(long), 1);
     proof->Completions++;
     proof->Early += (2 != DiskCacheModelIrps(IRP_MJ_READ) || 0 != DiskCacheModelHeld());
     proof->WrongOutcomes += (2 * kBlock != Valid || 0 != Fetches || proof->Fails != (FALSE != Refetch) || proof->Fails == NT_SUCCESS(Status));
@@ -567,7 +567,7 @@ int PartsHeld(void* Parameter)
 
 void PartsCompleteThread(void* Parameter)
 {
-    KmSchedWaitUntilClaim(PartsHeld, Parameter, Nothing, Parameter, "a part to complete");
+    PlaitWait(PartsHeld, Parameter, Nothing, Parameter, "a part to complete");
     DiskCacheModelCompleteOne();
 }
 
@@ -599,9 +599,9 @@ void PartsSetup(void* Parameter)
         DiskCacheModelFailNext(IRP_MJ_READ, STATUS_DEVICE_REMOVED);
     }
 
-    KmSchedSpawn(PartsReadThread, proof);
-    KmSchedSpawn(PartsCompleteThread, proof);
-    KmSchedSpawn(PartsCompleteThread, proof);
+    PlaitSpawn(PartsReadThread, proof);
+    PlaitSpawn(PartsCompleteThread, proof);
+    PlaitSpawn(PartsCompleteThread, proof);
 }
 
 void PartsTeardown(void* Parameter)
@@ -657,7 +657,7 @@ void PinRead(PinProof* proof, const DISK_CACHE_KEY* Key, long Expected)
         return;
     }
 
-    KmSchedNoteAccess(&proof->Store, 0);
+    PlaitNoteAccess(&proof->Store, 0);
     proof->Wrong += (Expected != proof->Store);
 
     BlorgDiskCacheIndexUnpin(&proof->Index, &slot, 1, TRUE);
@@ -689,7 +689,7 @@ void PinFillThread(void* Parameter)
         return;
     }
 
-    KmSchedNoteAccess(&proof->Store, 1);
+    PlaitNoteAccess(&proof->Store, 1);
     proof->Store = 2;
 
     BlorgDiskCacheIndexCommit(&proof->Index, slot, TRUE);
@@ -716,9 +716,9 @@ void PinSetup(void* Parameter)
     BlorgDiskCacheIndexReserve(&proof->Index, &proof->B, &slot);
     proof->Store = 1;
 
-    KmSchedSpawn(PinReadAThread, proof);
-    KmSchedSpawn(proof->ReadsB ? PinReadBThread : PinReadAThread, proof);
-    KmSchedSpawn(PinFillThread, proof);
+    PlaitSpawn(PinReadAThread, proof);
+    PlaitSpawn(proof->ReadsB ? PinReadBThread : PinReadAThread, proof);
+    PlaitSpawn(PinFillThread, proof);
 }
 
 void PinTeardown(void* Parameter)

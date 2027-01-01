@@ -8,7 +8,7 @@
 
 extern "C" {
 #include "SandboxSocket.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 }
 
 #include "DeviceKindScope.h"
@@ -305,7 +305,7 @@ protected:
         PFCB fcb = proof->Fixture->Fcb;
         ExAcquireResourceExclusiveLite(fcb->Header.PagingIoResource, TRUE);
         fcb->Header.FileSize.QuadPart = 2 * kBlock;
-        KmSchedYield();
+        PlaitYield();
         fcb->LastModifiedTime = kModifiedTime + 10000000;
         ExReleaseResourceLite(fcb->Header.PagingIoResource);
     }
@@ -325,8 +325,8 @@ protected:
         proof->Fixture->Fcb->LastModifiedTime = kModifiedTime;
         BlorgStatisticsReset();
         proof->Fixture->Answer(kBlock, 3 * kBlock);
-        KmSchedSpawn(SnapshotWriter, Context);
-        KmSchedSpawn(SnapshotReader, Context);
+        PlaitSpawn(SnapshotWriter, Context);
+        PlaitSpawn(SnapshotReader, Context);
     }
 
     static void SnapshotTeardown(void* Context)
@@ -972,8 +972,8 @@ TEST_F(DiskCacheTest, PagingResourceKeepsTrimAndCacheKeyInOneVersion)
     Hold(kBlock, kBlock, 2 * kBlock, kModifiedTime + 10000000);
     SnapshotProof proof = {};
     proof.Fixture = this;
-    KmSchedSetAtomicYields(0);
-    const KM_SCHED_RESULT result = KmExploreInterleavings(SnapshotSetup, SnapshotTeardown,
+    PlaitSetAtomicYields(0);
+    const PLAIT_RESULT result = PlaitExplore(SnapshotSetup, SnapshotTeardown,
         &proof, 50000);
     EXPECT_LT(result.Schedules, 50000);
     EXPECT_EQ(0, result.Truncated);

@@ -29,12 +29,12 @@ static VOID ZeroCounters(PVOID Destination, SIZE_T Length)
     }
 }
 
-int KmSchedOrderAt(int Order, const char* File, int Line)
+int PlaitOrderAt(int Order, const char* File, int Line)
 {
     return Order;
 }
 
-long KmSchedReadLong(long volatile* Source, int Order)
+int32_t PlaitRead32(volatile int32_t* Source, int Order)
 {
     return *Source;
 }

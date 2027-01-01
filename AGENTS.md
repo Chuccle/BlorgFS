@@ -457,8 +457,15 @@ test directory.
 
 ### Interleaving proofs
 
+The explorer is Plait (`third_party/plait`), and its README says what a proof
+by it means and what it does not see. Tests of the explorer itself belong
+there; `SchedulerAudit` tests the kernel model on it. A failure it reports
+reaches the model through `KmReset`, so a test that explores resets first.
+CI gates on the default search. `PLAIT_BACKTRACK=1` takes about a quarter of
+the runs, for local use: it can miss an access that was not noted.
+
 A proof explores one switch point per lock operation unless
-`KmSchedSetAtomicYields` makes one of every interlocked and unlocked access
+`PlaitSetAtomicYields` makes one of every interlocked and unlocked access
 too. A new proof should go through `Prove` in `SchedProof.h`, which sets it
 with weak memory, the reduction and race detection. At lock granularity a
 value read just before a lock is taken exclusive and one read just after it
@@ -480,12 +487,15 @@ compiles the driver's files in it and reports every read and write they make,
 so a new field needs nothing said about it. What is still said by hand:
 
 - A model or a test that touches memory the driver shares notes it
-  (`KmSchedNoteAccess`), as those are not compiled that way.
+  (`PlaitNoteAccess`), as those are not compiled that way.
 - A model's queue notes what it hands from one thread to another
-  (`KmSchedNoteHandoff`, `KmSchedNoteReceipt`), as the kernel's own queue would
+  (`PlaitNoteHandoff`, `PlaitNoteReceipt`), as the kernel's own queue would
   order the two.
+- A model allocates what it hands over with `KmAllocateNode`, and frees any
+  memory with `KmFreeNode` or `KmHeapFree`, which keep it until the run ends.
+  Otherwise two objects can share an address in one run and not in the next.
 - A field the driver shares without a lock on purpose is allowed in the proof's
-  Setup (`KmSchedAllowRaces`; `UnlockedReadState.h` for what reads share).
+  Setup (`PlaitAllowRaces`; `UnlockedReadState.h` for what reads share).
 
 The traced programs also fail when the driver touches paged pool at
 `DISPATCH_LEVEL` (`ShimRequireResident`), so they run every test, not only the
@@ -580,20 +590,19 @@ must fail.
 
 ### Load buffering
 
-Weak memory (`KmSchedSetWeakMemory`) never returns a write not yet made,
+Weak memory (`PlaitSetWeakMemory`) never returns a write not yet made,
 so it does not reorder a thread's relaxed read with its later write.
-`KmSchedIndependentRelaxedLoadStore` is a read and a write the caller
+`PlaitIndependentReadWrite32` is a read and a write the caller
 declares independent; under weak memory the explorer also runs the write
-first, which is the load-buffering outcome ARM64 allows. The
-`SchedulerAudit` load-buffering tests pin its outcome sets with and
-without the reduction. No driver code goes through it.
+first, which is the load-buffering outcome ARM64 allows. No driver code goes
+through it.
 
 ### Ordering mutants
 
 Every access or fence a driver file asks for with an ordering stronger
-than relaxed is a site (`KmSchedOrderAt`, `KmSchedFenceAt`, through the
-`NtShim.h` macros). `KM_ORDER_SITES=1` prints each site a run reaches, and
-`KM_ORDER_MUTANT=n` weakens site n to relaxed, or drops it if it is a
+than relaxed is a site (`PlaitOrderAt`, `PlaitFenceAt`, through the
+`NtShim.h` macros). `PLAIT_ORDER_SITES=1` prints each site a run reaches, and
+`PLAIT_ORDER_MUTANT=n` weakens site n to relaxed, or drops it if it is a
 fence. Run both by hand on the proof of any code that orders itself with an
 atomic rather than a lock: a site the proof still passes without is either
 not needed or not reached. CI does not run them, since the code it did that
@@ -948,10 +957,10 @@ needs `bcdedit /set kasan on` in the guest and a reboot.
 
 Note `-fsanitize=thread` is **unsupported** for `x86_64-pc-windows-msvc`;
 there is no TSan on this platform. Interleaving coverage comes from the
-systematic scheduler instead (`tests\sandbox\Scheduler.h`).
+systematic scheduler instead (`third_party\plait`).
 
 The scheduler's lock contract is **claim-under-the-baton**: a primitive waits
-via `KmSchedWaitUntilClaim`, and its claim callback runs while the caller still
+via `PlaitWait`, and its claim callback runs while the caller still
 holds the baton, immediately after the predicate that justified it. Claiming
 anywhere else reopens a TOCTOU window between check and claim -- the spin-lock
 double-grant and the ERESOURCE double-hold were both exactly that window.

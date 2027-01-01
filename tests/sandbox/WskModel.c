@@ -106,22 +106,22 @@ static void WskModelCompletePending(WSK_MODEL_PENDING* Pending, NTSTATUS Status,
 
 static void WskModelQueuePending(WSK_MODEL_PENDING* Pending)
 {
-    KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
+    PlaitNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
-    KmSchedNoteHandoff(Pending);
+    PlaitNoteHandoff(Pending);
     Pending->Next = PendingHead;
     PendingHead = Pending;
 
     LeaveCriticalSection(&PendingCs);
 
-    KmSchedYield();
+    PlaitYield();
 }
 
 static WSK_MODEL_PENDING* WskModelTakePending(void)
 {
-    KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
+    PlaitNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
@@ -130,7 +130,7 @@ static WSK_MODEL_PENDING* WskModelTakePending(void)
     if (pending)
     {
         PendingHead = pending->Next;
-        KmSchedNoteReceipt(pending);
+        PlaitNoteReceipt(pending);
     }
 
     LeaveCriticalSection(&PendingCs);
@@ -168,7 +168,7 @@ int WskModelDeferredCount(VOID)
 {
     int count = 0;
 
-    KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 0);
+    PlaitNoteFootprint(&PendingHead, sizeof(PendingHead), 0);
     EnsurePendingCs();
     EnterCriticalSection(&PendingCs);
 
@@ -188,7 +188,7 @@ int WskModelPumpCancellations(VOID)
 
     for (;;)
     {
-        KmSchedNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
+        PlaitNoteFootprint(&PendingHead, sizeof(PendingHead), 1);
         EnsurePendingCs();
         EnterCriticalSection(&PendingCs);
 
@@ -201,7 +201,7 @@ int WskModelPumpCancellations(VOID)
             {
                 found = *link;
                 *link = found->Next;
-                KmSchedNoteReceipt(found);
+                PlaitNoteReceipt(found);
                 break;
             }
 

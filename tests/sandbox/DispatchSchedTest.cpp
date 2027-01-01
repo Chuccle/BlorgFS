@@ -2,7 +2,7 @@
 
 extern "C" {
 #include "..\..\src\Driver.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 
 NTSTATUS BlorgVolumeCreate(PIRP Irp, PIO_STACK_LOCATION IrpSp, PDEVICE_OBJECT VolumeDeviceObject);
 }
@@ -154,8 +154,8 @@ void DispatchProofSetup(void* Parameter)
 
     DispatchBuild(proof);
 
-    KmSchedSpawn(OpenerThreadA, proof);
-    KmSchedSpawn(OpenerThreadB, proof);
+    PlaitSpawn(OpenerThreadA, proof);
+    PlaitSpawn(OpenerThreadB, proof);
 }
 
 void DispatchProofTeardown(void* Parameter)
@@ -268,7 +268,7 @@ void VolumeOpenSetup(void* Parameter)
     for (OpenerState* opener : { &proof->OpenerA, &proof->OpenerB })
     {
         opener->FileObject.FileName.Length = 0;
-        KmSchedSpawn(VolumeOpenerThread, opener);
+        PlaitSpawn(VolumeOpenerThread, opener);
     }
 }
 
@@ -318,13 +318,13 @@ void OplockHolderThread(void* Parameter)
 {
     ParkedOpenProof* proof = (ParkedOpenProof*)Parameter;
 
-    KmSchedWaitUntilClaim(OpenParked, nullptr, NothingToClaim, nullptr, "an open to be parked");
+    PlaitWait(OpenParked, nullptr, NothingToClaim, nullptr, "an open to be parked");
 
     BlorgNodeDereference(proof->Dispatch.Node);
     ShimAcknowledgeOplockBreak();
     ShimDrainWorkItems();
 
-    KmSchedNoteFootprint((const void*)&proof->Dispatch.OpenerA.Ran, sizeof(long), 0);
+    PlaitNoteFootprint((const void*)&proof->Dispatch.OpenerA.Ran, sizeof(long), 0);
     proof->AnsweredFirst += (0 == proof->Dispatch.OpenerA.Ran);
 }
 
@@ -342,8 +342,8 @@ void ParkedOpenSetup(void* Parameter)
     ShimWatchFree(proof->Dispatch.Node, &proof->NodeFreed);
     ShimForceNextOplockCheck(STATUS_PENDING);
 
-    KmSchedSpawn(OpenerThreadA, &proof->Dispatch);
-    KmSchedSpawn(OplockHolderThread, proof);
+    PlaitSpawn(OpenerThreadA, &proof->Dispatch);
+    PlaitSpawn(OplockHolderThread, proof);
 }
 
 void ParkedOpenTeardown(void* Parameter)
@@ -413,11 +413,11 @@ void OplockBreakerThread(void* Parameter)
 {
     OplockRequestProof* proof = (OplockRequestProof*)Parameter;
 
-    KmSchedWaitUntilClaim(OplockGranted, nullptr, NothingToClaim, nullptr, "an oplock to be granted");
+    PlaitWait(OplockGranted, nullptr, NothingToClaim, nullptr, "an oplock to be granted");
 
     ShimBreakGrantedOplock();
 
-    KmSchedNoteFootprint((const void*)&proof->Returned, sizeof(proof->Returned), 0);
+    PlaitNoteFootprint((const void*)&proof->Returned, sizeof(proof->Returned), 0);
     proof->BrokenFirst += (0 == proof->Returned);
 }
 
@@ -450,11 +450,11 @@ void OplockRequestSetup(void* Parameter)
     }
     else
     {
-        KmSchedSpawn(OplockBreakerThread, proof);
+        PlaitSpawn(OplockBreakerThread, proof);
     }
 
-    KmSchedSpawn(OplockRequestThread, proof);
-    KmSchedSpawn(OpenerThreadB, &proof->Dispatch);
+    PlaitSpawn(OplockRequestThread, proof);
+    PlaitSpawn(OpenerThreadB, &proof->Dispatch);
 }
 
 void OplockRequestTeardown(void* Parameter)
@@ -512,7 +512,7 @@ UCHAR FastIoFlag(const FastIoProof* proof)
 {
     const PFCB fcb = (PFCB)proof->Request.Dispatch.OpenerA.FileObject.FsContext;
 
-    KmSchedNoteFootprint(&fcb->Header.Oplock, 1, 0);
+    PlaitNoteFootprint(&fcb->Header.Oplock, 1, 0);
 
     return fcb->Header.IsFastIoPossible;
 }
@@ -550,8 +550,8 @@ void FastIoSetup(void* Parameter)
     proof->Read.Flags = IRP_NOCACHE;
     proof->Read.StackLocation = &proof->ReadStack;
 
-    KmSchedSpawn(FastIoRequestThread, proof);
-    KmSchedSpawn(FastIoReadThread, proof);
+    PlaitSpawn(FastIoRequestThread, proof);
+    PlaitSpawn(FastIoReadThread, proof);
 }
 
 void FastIoTeardown(void* Parameter)
@@ -657,9 +657,9 @@ void LockSetup(void* Parameter)
     proof->Read.Flags = IRP_NOCACHE;
     proof->Read.StackLocation = &proof->ReadStack;
 
-    KmSchedSpawn(LockThread, proof);
-    KmSchedSpawn(UnlockThread, proof);
-    KmSchedSpawn(LockReadThread, proof);
+    PlaitSpawn(LockThread, proof);
+    PlaitSpawn(UnlockThread, proof);
+    PlaitSpawn(LockReadThread, proof);
 }
 
 void LockTeardown(void* Parameter)
@@ -703,8 +703,8 @@ void UnwaitingOpenSetup(void* Parameter)
 
     ShimForceNextOplockCheck(STATUS_OPLOCK_BREAK_IN_PROGRESS);
 
-    KmSchedSpawn(OpenerThreadA, &proof->Dispatch);
-    KmSchedSpawn(OpenerThreadB, &proof->Dispatch);
+    PlaitSpawn(OpenerThreadA, &proof->Dispatch);
+    PlaitSpawn(OpenerThreadB, &proof->Dispatch);
 }
 
 void UnwaitingOpenTeardown(void* Parameter)
@@ -813,8 +813,8 @@ void TwoAnswersSetup(void* Parameter)
 
     TwoAnswersBuild(proof);
 
-    KmSchedSpawn(BeforeAnswerThread, proof);
-    KmSchedSpawn(AfterAnswerThread, proof);
+    PlaitSpawn(BeforeAnswerThread, proof);
+    PlaitSpawn(AfterAnswerThread, proof);
 }
 
 void TwoAnswersTeardown(void* Parameter)
@@ -857,7 +857,7 @@ void CloseKept(PVOID Context)
 {
     PurgeCloseProof* proof = (PurgeCloseProof*)Context;
 
-    KmSchedNoteFootprint(&proof->Closed, sizeof(proof->Closed), 1);
+    PlaitNoteFootprint(&proof->Closed, sizeof(proof->Closed), 1);
 
     if (0 == proof->Closed++)
     {
@@ -896,8 +896,8 @@ void PurgeCloseSetup(void* Parameter)
     proof->Closed = 0;
     ShimSetCachePageInRoutine(CloseKept, proof);
 
-    KmSchedSpawn(PurgeCloseBeforeThread, proof);
-    KmSchedSpawn(PurgeCloseAfterThread, proof);
+    PlaitSpawn(PurgeCloseBeforeThread, proof);
+    PlaitSpawn(PurgeCloseAfterThread, proof);
 }
 
 void PurgeCloseTeardown(void* Parameter)
@@ -975,8 +975,8 @@ void ReopenSetup(void* Parameter)
     answers->After.Meta.Size = kSizeAfter;
     BlorgPathCacheInsertExists(&dispatch->Path, &answers->After.Meta, TicketNow());
 
-    KmSchedSpawn(ReopenCloseThread, proof);
-    KmSchedSpawn(ReopenOpenThread, proof);
+    PlaitSpawn(ReopenCloseThread, proof);
+    PlaitSpawn(ReopenOpenThread, proof);
 }
 
 void ReopenTeardown(void* Parameter)
@@ -1035,7 +1035,7 @@ void FolderAnswerThread(void* Parameter)
     FsRtlExitFileSystem();
     AnswerOpen(&proof->Answers, &proof->Answers.Dispatch.OpenerA, &proof->Answers.After);
 
-    KmSchedNoteFootprint((const void*)&proof->Closed, sizeof(proof->Closed), 0);
+    PlaitNoteFootprint((const void*)&proof->Closed, sizeof(proof->Closed), 0);
     proof->HeldPast += (0 == proof->Closed);
     proof->LetGoFirst += (0 != proof->Closed);
 }
@@ -1084,15 +1084,15 @@ void FolderSetup(void* Parameter)
     if (proof->Replaced)
     {
         ShimCallDriver(BlorgCreate, dispatch->Volume, &dispatch->OpenerB.CreateIrp);
-        KmSchedSpawn(FolderCloseThread, proof);
+        PlaitSpawn(FolderCloseThread, proof);
     }
     else
     {
         proof->Folder = OpenNode(&folder, &meta, dispatch->Volume);
-        KmSchedSpawn(FolderOpenThread, proof);
+        PlaitSpawn(FolderOpenThread, proof);
     }
 
-    KmSchedSpawn(FolderAnswerThread, proof);
+    PlaitSpawn(FolderAnswerThread, proof);
 }
 
 void FolderTeardown(void* Parameter)
@@ -1199,8 +1199,8 @@ void SizeQuerySetup(void* Parameter)
     proof->Irp.StackLocation = &proof->Stack;
     proof->Irp.AssociatedIrp.SystemBuffer = &proof->Info;
 
-    KmSchedSpawn(SizeQueryThread, proof);
-    KmSchedSpawn(SizeAnswerThread, proof);
+    PlaitSpawn(SizeQueryThread, proof);
+    PlaitSpawn(SizeAnswerThread, proof);
 }
 
 void SizeQueryTeardown(void* Parameter)
@@ -1283,8 +1283,8 @@ void FaultSetup(void* Parameter)
     proof->Irp.StackLocation = &proof->Stack;
     proof->Irp.Flags = IRP_PAGING_IO | IRP_NOCACHE;
 
-    KmSchedSpawn(FaultThread, proof);
-    KmSchedSpawn(FaultOpenThread, proof);
+    PlaitSpawn(FaultThread, proof);
+    PlaitSpawn(FaultOpenThread, proof);
 }
 
 void FaultTeardown(void* Parameter)
@@ -1388,15 +1388,15 @@ void DirCtrlProofSetup(void* Parameter)
     BlorgPathCachePublishListing(&proof->Dcb->FullPath, listing, TicketNow());
     BlorgReleaseDirectoryInfo(listing);
 
-    KmSchedAllowRaces(&proof->Ccb->Flags, sizeof(proof->Ccb->Flags), 0);
-    KmSchedAllowRaces(&proof->Ccb->SearchPattern, sizeof(proof->Ccb->SearchPattern), 0);
-    KmSchedAllowRaces(&proof->Ccb->CurrentIndex, sizeof(proof->Ccb->CurrentIndex), 1);
+    PlaitAllowRaces(&proof->Ccb->Flags, sizeof(proof->Ccb->Flags), 0);
+    PlaitAllowRaces(&proof->Ccb->SearchPattern, sizeof(proof->Ccb->SearchPattern), 0);
+    PlaitAllowRaces(&proof->Ccb->CurrentIndex, sizeof(proof->Ccb->CurrentIndex), 1);
 
     PrepareQuery(&proof->First, proof, 0);
     PrepareQuery(&proof->Restart, proof, SL_RESTART_SCAN);
 
-    KmSchedSpawn(FirstQueryThread, proof);
-    KmSchedSpawn(RestartScanThread, proof);
+    PlaitSpawn(FirstQueryThread, proof);
+    PlaitSpawn(RestartScanThread, proof);
 }
 
 void DirCtrlProofTeardown(void* Parameter)
@@ -1481,8 +1481,8 @@ void WatchSetup(void* Parameter)
     proof->Batch->Epoch = 7;
     proof->Batch->Reset = TRUE;
 
-    KmSchedSpawn(WatchThread, proof);
-    KmSchedSpawn(FeedReturnsThread, proof);
+    PlaitSpawn(WatchThread, proof);
+    PlaitSpawn(FeedReturnsThread, proof);
 }
 
 void WatchTeardown(void* Parameter)

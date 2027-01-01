@@ -71,12 +71,12 @@ void OutlierResetThread(void* Parameter)
 // miss an update.
 void OutlierSetup(void* Parameter)
 {
-    KmSchedAllowRaces(BlorgStatisticsTable, (size_t)BlorgStatisticsProcessorCount * BlorgStatisticsEntryStride, 1);
+    PlaitAllowRaces(BlorgStatisticsTable, (size_t)BlorgStatisticsProcessorCount * BlorgStatisticsEntryStride, 1);
     BlorgStatisticsReset();
 
-    KmSchedSpawn(OutlierFirstThread, Parameter);
-    KmSchedSpawn(OutlierQueryThread, Parameter);
-    KmSchedSpawn(((const OutlierProof*)Parameter)->Resets ? OutlierResetThread : OutlierSecondThread, Parameter);
+    PlaitSpawn(OutlierFirstThread, Parameter);
+    PlaitSpawn(OutlierQueryThread, Parameter);
+    PlaitSpawn(((const OutlierProof*)Parameter)->Resets ? OutlierResetThread : OutlierSecondThread, Parameter);
 }
 
 void OutlierTeardown(void* Parameter)

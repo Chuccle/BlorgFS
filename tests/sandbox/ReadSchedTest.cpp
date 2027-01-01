@@ -2,7 +2,7 @@
 
 extern "C" {
 #include "SandboxSocket.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 }
 
 #include "DeviceKindScope.h"
@@ -105,8 +105,8 @@ void FairSetup(void* Parameter)
     memset(proof->Reads, 0, sizeof(proof->Reads));
     IssueReadAhead(proof, &proof->Reads[0]);
 
-    KmSchedSpawn(ReadAheadThread, proof);
-    KmSchedSpawn(AnswerThread, proof);
+    PlaitSpawn(ReadAheadThread, proof);
+    PlaitSpawn(AnswerThread, proof);
 }
 
 void FairTeardown(void* Parameter)
@@ -314,19 +314,19 @@ void CloseSetup(void* Parameter)
     }
     else
     {
-        KmSchedSpawn(CloseReadThread, proof);
+        PlaitSpawn(CloseReadThread, proof);
     }
 
     if (CloseAsyncTwo == proof->Kind)
     {
-        KmSchedSpawn(CloseSecondThread, proof);
+        PlaitSpawn(CloseSecondThread, proof);
     }
 
-    KmSchedSpawn(CloseCleanupThread, proof);
+    PlaitSpawn(CloseCleanupThread, proof);
 
     if (ClosePosted == proof->Kind || CloseAsync == proof->Kind || CloseAsyncTwo == proof->Kind)
     {
-        KmSchedSpawn(CloseWorkerThread, proof);
+        PlaitSpawn(CloseWorkerThread, proof);
     }
 }
 

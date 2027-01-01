@@ -3,7 +3,7 @@
 #include "..\..\src\Driver.h"
 
 #include "KernelModel.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 
 #include <stdarg.h>
 #include <stdlib.h>
@@ -121,15 +121,15 @@ static volatile LONG ShimHeapToken = 0;
 
 static VOID NoteHeapAllocation(PVOID Block, SIZE_T Size)
 {
-    KmSchedNoteFootprint((const void*)&ShimHeapToken, sizeof(ShimHeapToken), 1);
-    KmSchedNoteAllocation(Block, Size);
+    PlaitNoteFootprint((const void*)&ShimHeapToken, sizeof(ShimHeapToken), 1);
+    PlaitNoteAllocation(Block, Size);
 }
 
 static VOID NoteHeapFree(PVOID Block, SIZE_T Size)
 {
-    KmSchedNoteFootprint((const void*)&ShimHeapToken, sizeof(ShimHeapToken), 1);
-    KmSchedNoteFootprint(Block, Size, 1);
-    KmSchedNoteFree(Block);
+    PlaitNoteFootprint((const void*)&ShimHeapToken, sizeof(ShimHeapToken), 1);
+    PlaitNoteFootprint(Block, Size, 1);
+    PlaitNoteFree(Block);
 }
 
 VOID ShimWatchFree(PVOID Block, volatile LONG* Flag)
@@ -142,7 +142,7 @@ static VOID NoteFree(PVOID Block)
 {
     if (Block && Block == WatchedBlock && WatchedFlag)
     {
-        KmSchedNoteFootprint((const void*)WatchedFlag, sizeof(*WatchedFlag), 1);
+        PlaitNoteFootprint((const void*)WatchedFlag, sizeof(*WatchedFlag), 1);
         InterlockedExchange((LONG*)WatchedFlag, 1);
     }
 }
@@ -324,7 +324,7 @@ VOID ExInitializeNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside, PVOID All
 
 VOID ExDeleteNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside)
 {
-    KmSchedNoteFootprint(&Lookaside->Outstanding, sizeof(Lookaside->Outstanding), 0);
+    PlaitNoteFootprint(&Lookaside->Outstanding, sizeof(Lookaside->Outstanding), 0);
 
     if (Lookaside->Outstanding != 0)
     {
@@ -340,7 +340,7 @@ PVOID ExAllocateFromNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside)
 
     if (entry)
     {
-        KmSchedNoteFootprint(&Lookaside->Outstanding, sizeof(Lookaside->Outstanding), 1);
+        PlaitNoteFootprint(&Lookaside->Outstanding, sizeof(Lookaside->Outstanding), 1);
         InterlockedIncrement(&Lookaside->Outstanding);
     }
 
@@ -349,7 +349,7 @@ PVOID ExAllocateFromNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside)
 
 VOID ExFreeToNPagedLookasideList(PNPAGED_LOOKASIDE_LIST Lookaside, PVOID Entry)
 {
-    KmSchedNoteFootprint(&Lookaside->Outstanding, sizeof(Lookaside->Outstanding), 1);
+    PlaitNoteFootprint(&Lookaside->Outstanding, sizeof(Lookaside->Outstanding), 1);
     InterlockedDecrement(&Lookaside->Outstanding);
     ExFreePool(Entry);
 }
@@ -391,16 +391,16 @@ VOID KeInitializeTimer(PKTIMER Timer)
 
 BOOLEAN KeSetTimer(PKTIMER Timer, LARGE_INTEGER DueTime, PKDPC Dpc)
 {
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(Timer, sizeof(*Timer), 1);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(Timer, sizeof(*Timer), 1);
 
     return KmSetTimer((KM_TIMER*)Timer, DueTime.QuadPart, (KM_DPC*)Dpc);
 }
 
 BOOLEAN KeCancelTimer(PKTIMER Timer)
 {
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(Timer, sizeof(*Timer), 1);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(Timer, sizeof(*Timer), 1);
 
     return KmCancelTimer((KM_TIMER*)Timer);
 }
@@ -436,21 +436,21 @@ LONG KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait)
     (void)Increment;
     (void)Wait;
 
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(Event, 1, 1);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(Event, 1, 1);
 
     const LONG previous = Event->Signalled;
     Event->Signalled = 1;
 
-    KmSchedNoteRelease(Event);
+    PlaitNoteRelease(Event);
 
     return previous;
 }
 
 VOID KeClearEvent(PKEVENT Event)
 {
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(Event, 1, 1);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(Event, 1, 1);
 
     Event->Signalled = 0;
 }
@@ -464,7 +464,7 @@ static void EventClaim(void* Context)
 {
     PKEVENT event = (PKEVENT)Context;
 
-    KmSchedNoteAcquire(event);
+    PlaitNoteAcquire(event);
 
     if (event->AutoReset)
     {
@@ -482,17 +482,17 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MOD
 
     KmRequireIrqlAtMost(PASSIVE_LEVEL, "KeWaitForSingleObject");
 
-    if (KmSchedActive())
+    if (PlaitActive())
     {
         if (!Timeout)
         {
-            KmSchedWaitUntilClaim(EventSignalledPredicate, event, EventClaim, event, "event");
-            KmSchedYield();
+            PlaitWait(EventSignalledPredicate, event, EventClaim, event, "event");
+            PlaitYield();
             return STATUS_SUCCESS;
         }
 
-        KmSchedYield();
-        KmSchedNoteFootprint(event, 1, 1);
+        PlaitYield();
+        PlaitNoteFootprint(event, 1, 1);
 
         if (!event->Signalled)
         {
@@ -500,7 +500,7 @@ NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON Reason, KPROCESSOR_MOD
         }
 
         EventClaim(event);
-        KmSchedYield();
+        PlaitYield();
         return STATUS_SUCCESS;
     }
 
@@ -832,7 +832,7 @@ VOID IoCompleteRequest(PIRP Irp, CCHAR PriorityBoost)
 
     if (Irp->Dispatched)
     {
-        KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+        PlaitNoteFootprint(Irp, sizeof(*Irp), 1);
 
         memset(&Irp->StackLocation->FileObject, 0xDD, sizeof(Irp->StackLocation->FileObject));
         memset(&Irp->StackLocation->DeviceObject, 0xDD, sizeof(Irp->StackLocation->DeviceObject));
@@ -884,8 +884,8 @@ NTSTATUS ShimCallDriver(PDRIVER_DISPATCH Dispatch, PDEVICE_OBJECT DeviceObject, 
 
 BOOLEAN IoCancelIrp(PIRP Irp)
 {
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(Irp, sizeof(*Irp), 1);
 
     if (Irp->Freed)
     {
@@ -1012,6 +1012,7 @@ VOID ShimReset(VOID)
     ShimSuppressCrashDialogs();
 
     KmReset();
+    PlaitSetAccessHook(ShimRequireResident);
     ShimPoolFailAt(-1);
     ShimWatchFree(NULL, NULL);
     InterlockedExchange(&MdlMappingFailPending, 0);
@@ -1051,13 +1052,13 @@ static void EnsureWorkItemCs(void)
 
 VOID ShimFailNextWorkItem(VOID)
 {
-    KmSchedNoteFootprint((const void*)&WorkItemFailPending, sizeof(WorkItemFailPending), 1);
+    PlaitNoteFootprint((const void*)&WorkItemFailPending, sizeof(WorkItemFailPending), 1);
     InterlockedExchange(&WorkItemFailPending, 1);
 }
 
 PIO_WORKITEM IoAllocateWorkItem(PDEVICE_OBJECT DeviceObject)
 {
-    KmSchedNoteFootprint((const void*)&WorkItemFailPending, sizeof(WorkItemFailPending), 1);
+    PlaitNoteFootprint((const void*)&WorkItemFailPending, sizeof(WorkItemFailPending), 1);
 
     if (InterlockedExchange(&WorkItemFailPending, 0))
     {
@@ -1122,8 +1123,8 @@ VOID IoQueueWorkItem(PIO_WORKITEM IoWorkItem, PIO_WORKITEM_ROUTINE Routine, WORK
 {
     (void)QueueType;
 
-    KmSchedNoteFootprint((const void*)&WorkItemHead, sizeof(WorkItemHead), 1);
-    KmSchedNoteFootprint(IoWorkItem, sizeof(*IoWorkItem), 1);
+    PlaitNoteFootprint((const void*)&WorkItemHead, sizeof(WorkItemHead), 1);
+    PlaitNoteFootprint(IoWorkItem, sizeof(*IoWorkItem), 1);
 
     EnsureWorkItemCs();
     EnterCriticalSection(&WorkItemCs);
@@ -1155,12 +1156,12 @@ VOID IoQueueWorkItem(PIO_WORKITEM IoWorkItem, PIO_WORKITEM_ROUTINE Routine, WORK
 
     LeaveCriticalSection(&WorkItemCs);
 
-    KmSchedNoteHandoff(IoWorkItem);
+    PlaitNoteHandoff(IoWorkItem);
 }
 
 ULONG ShimPendingWorkItems(VOID)
 {
-    KmSchedNoteFootprint((const void*)&WorkItemHead, sizeof(WorkItemHead), 0);
+    PlaitNoteFootprint((const void*)&WorkItemHead, sizeof(WorkItemHead), 0);
 
     EnsureWorkItemCs();
     EnterCriticalSection(&WorkItemCs);
@@ -1183,7 +1184,7 @@ ULONG ShimDrainWorkItems(VOID)
 
     for (;;)
     {
-        KmSchedNoteFootprint((const void*)&WorkItemHead, sizeof(WorkItemHead), 1);
+        PlaitNoteFootprint((const void*)&WorkItemHead, sizeof(WorkItemHead), 1);
 
         EnsureWorkItemCs();
         EnterCriticalSection(&WorkItemCs);
@@ -1192,8 +1193,8 @@ ULONG ShimDrainWorkItems(VOID)
 
         if (item)
         {
-            KmSchedNoteReceipt(item);
-            KmSchedNoteFootprint(item, sizeof(*item), 1);
+            PlaitNoteReceipt(item);
+            PlaitNoteFootprint(item, sizeof(*item), 1);
 
             WorkItemHead = item->Next;
 
@@ -1360,8 +1361,8 @@ POBJECT_TYPE* PsThreadType = &PsThreadTypeObject;
 static OBJECT_TYPE* IoFileObjectTypeObject = (OBJECT_TYPE*)&IoFileObjectTypeObject;
 POBJECT_TYPE* IoFileObjectType = &IoFileObjectTypeObject;
 
-ULONG KeGetCurrentProcessorIndex(VOID) { return (ULONG)(KmSchedSelfIndex() + 1); }
-ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return KM_SCHED_MAX_THREADS + 1; }
+ULONG KeGetCurrentProcessorIndex(VOID) { return (ULONG)(PlaitSelf() + 1); }
+ULONG KeQueryMaximumProcessorCountEx(USHORT G) { (void)G; return PLAIT_MAX_THREADS + 1; }
 
 static volatile LONG64 PerformanceTicks = 0;
 
@@ -1396,7 +1397,7 @@ VOID ShimAdvanceInterruptTime(ULONG64 Ticks100ns)
 
 PETHREAD PsGetCurrentThread(VOID)
 {
-    return (PETHREAD)(ULONG_PTR)KmSchedThreadId();
+    return (PETHREAD)(ULONG_PTR)KmThreadId();
 }
 
 PEPROCESS PsGetCurrentProcess(VOID)
@@ -1416,8 +1417,8 @@ VOID IoSetTopLevelIrp(PIRP Irp)
 
 static BOOLEAN FileLockConflicts(PFILE_LOCK FileLock, PFILE_OBJECT FileObject, LONGLONG Start, LONGLONG End, BOOLEAN ForLock)
 {
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(FileLock, sizeof(*FileLock), 0);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(FileLock, sizeof(*FileLock), 0);
 
     for (ULONG i = 0; i < FileLock->Count; ++i)
     {
@@ -1456,7 +1457,7 @@ NTSTATUS FsRtlProcessFileLock(PFILE_LOCK FileLock, PIRP Irp, PVOID Context)
         if (!FileLockConflicts(FileLock, irpSp->FileObject, start, end, exclusive) &&
             FileLock->Count < RTL_NUMBER_OF(FileLock->Held))
         {
-            KmSchedNoteFootprint(FileLock, sizeof(*FileLock), 1);
+            PlaitNoteFootprint(FileLock, sizeof(*FileLock), 1);
             FileLock->Held[FileLock->Count].Owner = irpSp->FileObject;
             FileLock->Held[FileLock->Count].Start = start;
             FileLock->Held[FileLock->Count].End = end;
@@ -1468,8 +1469,8 @@ NTSTATUS FsRtlProcessFileLock(PFILE_LOCK FileLock, PIRP Irp, PVOID Context)
     }
     else
     {
-        KmSchedAtomicYield();
-        KmSchedNoteFootprint(FileLock, sizeof(*FileLock), 1);
+        PlaitAtomicYield();
+        PlaitNoteFootprint(FileLock, sizeof(*FileLock), 1);
 
         for (ULONG i = 0; i < FileLock->Count; ++i)
         {
@@ -1482,7 +1483,7 @@ NTSTATUS FsRtlProcessFileLock(PFILE_LOCK FileLock, PIRP Irp, PVOID Context)
         }
     }
 
-    KmSchedNoteFootprint(Irp, sizeof(*Irp), 1);
+    PlaitNoteFootprint(Irp, sizeof(*Irp), 1);
     Irp->IoStatus.Status = status;
     Irp->Completed = TRUE;
     Irp->CompletionCount++;
@@ -1494,8 +1495,8 @@ BOOLEAN FsRtlFastUnlockAll(PFILE_LOCK FileLock, PFILE_OBJECT FileObject, PEPROCE
 {
     (void)Process; (void)Context;
 
-    KmSchedAtomicYield();
-    KmSchedNoteFootprint(FileLock, sizeof(*FileLock), 1);
+    PlaitAtomicYield();
+    PlaitNoteFootprint(FileLock, sizeof(*FileLock), 1);
 
     for (ULONG i = FileLock->Count; i > 0; --i)
     {

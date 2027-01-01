@@ -2,7 +2,7 @@
 
 extern "C" {
 #include "..\..\src\Driver.h"
-#include "Scheduler.h"
+#include "plait/plait.h"
 }
 
 #include "ListingBuilder.h"
@@ -80,9 +80,9 @@ void PathCacheProofSetup(void* Parameter)
 
     BlorgPathCacheInsertExists(&proof->Invalidated, &proof->Meta, TicketNow());
 
-    KmSchedSpawn(InsertThread, proof);
-    KmSchedSpawn(InvalidateThread, proof);
-    KmSchedSpawn(LookupThread, proof);
+    PlaitSpawn(InsertThread, proof);
+    PlaitSpawn(InvalidateThread, proof);
+    PlaitSpawn(LookupThread, proof);
 }
 
 void PathCacheProofTeardown(void* Parameter)
@@ -92,17 +92,17 @@ void PathCacheProofTeardown(void* Parameter)
     BlorgPathCacheCleanup();
 }
 
-KM_SCHED_RESULT ExploreAtomic(KM_SCHED_BODY Setup, KM_SCHED_BODY Teardown, void* Context)
+PLAIT_RESULT ExploreAtomic(PLAIT_BODY Setup, PLAIT_BODY Teardown, void* Context)
 {
-    KmSchedSetAtomicYields(1);
-    KmSchedSetWeakMemory(1);
-    KmSchedSetReduction(1);
+    PlaitSetAtomicYields(1);
+    PlaitSetWeakMemory(1);
+    PlaitSetReduction(1);
 
-    KM_SCHED_RESULT result = KmExploreInterleavings(Setup, Teardown, Context, 100000);
+    PLAIT_RESULT result = PlaitExplore(Setup, Teardown, Context, 100000);
 
-    KmSchedSetReduction(0);
-    KmSchedSetWeakMemory(0);
-    KmSchedSetAtomicYields(0);
+    PlaitSetReduction(0);
+    PlaitSetWeakMemory(0);
+    PlaitSetAtomicYields(0);
 
     return result;
 }
@@ -122,7 +122,7 @@ TEST_F(PathCacheSchedTest, NoInterleavingOfCrossShardOpsCorruptsState)
 
     proof = {};
 
-    KM_SCHED_RESULT result =
+    PLAIT_RESULT result =
         ExploreAtomic(PathCacheProofSetup, PathCacheProofTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
@@ -208,8 +208,8 @@ void TicketProofSetup(void* Parameter)
     proof->Meta.Size = 1000;
     proof->Listing = BuildSyntheticListing(1, 0);
 
-    KmSchedSpawn(TicketReaderThread, proof);
-    KmSchedSpawn(TicketInvalidateThread, proof);
+    PlaitSpawn(TicketReaderThread, proof);
+    PlaitSpawn(TicketInvalidateThread, proof);
 }
 
 void TicketProofTeardown(void* Parameter)
@@ -246,7 +246,7 @@ static void ExpectNoOvertakenResultKept(BOOLEAN WholeDirectory)
     proof = {};
     proof.WholeDirectory = WholeDirectory;
 
-    KM_SCHED_RESULT result =
+    PLAIT_RESULT result =
         ExploreAtomic(TicketProofSetup, TicketProofTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
@@ -319,8 +319,8 @@ void RefreshClaimSetup(void* Parameter)
 
     ShimAdvanceInterruptTime(5ULL * 10ULL * 1000ULL * 1000ULL);
 
-    KmSchedSpawn(RefreshClaimThread, proof);
-    KmSchedSpawn(RefreshClaimThread, proof);
+    PlaitSpawn(RefreshClaimThread, proof);
+    PlaitSpawn(RefreshClaimThread, proof);
 }
 
 void RefreshClaimTeardown(void* Parameter)
@@ -341,7 +341,7 @@ TEST_F(PathCacheSchedTest, ConcurrentStaleLookupsOweExactlyOneRefresh)
 
     proof = {};
 
-    KM_SCHED_RESULT result =
+    PLAIT_RESULT result =
         ExploreAtomic(RefreshClaimSetup, RefreshClaimTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
@@ -427,8 +427,8 @@ void StampSetup(void* Parameter)
         BlorgPathCacheInsertExists(&proof->Path, &meta, &read);
     }
 
-    KmSchedSpawn(StampLookupThread, proof);
-    KmSchedSpawn(StampInvalidateThread, proof);
+    PlaitSpawn(StampLookupThread, proof);
+    PlaitSpawn(StampInvalidateThread, proof);
 }
 
 void StampTeardown(void* Parameter)
@@ -450,7 +450,7 @@ static void ExpectNoOvertakenStampCurrent(bool FromListing)
     proof = {};
     proof.FromListing = FromListing;
 
-    KM_SCHED_RESULT result =
+    PLAIT_RESULT result =
         ExploreAtomic(StampSetup, StampTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
@@ -541,8 +541,8 @@ void RelistSetup(void* Parameter)
 
     proof->Listing = BuildSyntheticListingNamed(L"file0.bin", L"dir0");
 
-    KmSchedSpawn(RelistOpenThread, proof);
-    KmSchedSpawn(RelistPublishThread, proof);
+    PlaitSpawn(RelistOpenThread, proof);
+    PlaitSpawn(RelistPublishThread, proof);
 }
 
 TEST_F(PathCacheSchedTest, NoInterleavingOfANewListingLetsAnEarlierAnswerThrough)
@@ -600,8 +600,8 @@ void FeedStampSetup(void* Parameter)
     BlorgPathCacheTakeTicket(&proof->Ticket);
     ShimAdvanceInterruptTime(5ULL * 10 * 1000 * 1000);
 
-    KmSchedSpawn(FeedStampJudgeThread, proof);
-    KmSchedSpawn(FeedStampLiveThread, proof);
+    PlaitSpawn(FeedStampJudgeThread, proof);
+    PlaitSpawn(FeedStampLiveThread, proof);
 }
 
 void FeedStampTeardown(void* Parameter)
@@ -667,8 +667,8 @@ void ListingBudgetSetup(void* Parameter)
     proof->Listing = BuildSyntheticListing(1, 0);
     proof->Listing->Bytes = 20 * 1024 * 1024;
 
-    KmSchedSpawn(ListingBudgetFirstThread, proof);
-    KmSchedSpawn(ListingBudgetSecondThread, proof);
+    PlaitSpawn(ListingBudgetFirstThread, proof);
+    PlaitSpawn(ListingBudgetSecondThread, proof);
 }
 
 void ListingBudgetTeardown(void* Parameter)
@@ -707,7 +707,7 @@ TEST_F(PathCacheSchedTest, NoInterleavingOfPublishesInTwoBucketsOverrunsTheListi
     proof.Second.Length = (USHORT)(wcslen(proof.SecondBuffer) * sizeof(wchar_t));
     proof.Second.MaximumLength = proof.Second.Length;
 
-    KM_SCHED_RESULT result =
+    PLAIT_RESULT result =
         ExploreAtomic(ListingBudgetSetup, ListingBudgetTeardown, &proof);
 
     ASSERT_EQ(0, result.Deadlocks) << "a schedule deadlocked;";
