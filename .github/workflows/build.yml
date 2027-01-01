@@ -62,7 +62,7 @@ jobs:
       uses: ./.github/actions/flatbuffer-reader
 
     - name: Cache NuGet packages
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: ./packages
         key: ${{ runner.os }}-nuget-${{ hashFiles('**/packages.config') }}
@@ -221,7 +221,7 @@ jobs:
 
     - name: Cache server-rs binaries
       id: server_cache
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: .blorg-cache/
         key: ${{ runner.os }}-server-bin-${{ steps.pins.outputs.server_rs }}-${{ hashFiles('rust-toolchain.toml') }}
@@ -229,7 +229,7 @@ jobs:
 
     - name: Cache cargo
       if: steps.server_cache.outputs.cache-hit != 'true'
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry/index/
