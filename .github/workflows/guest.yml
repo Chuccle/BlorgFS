@@ -70,7 +70,7 @@ jobs:
 
     - name: Restore the golden image
       id: image
-      uses: actions/cache/restore@v5
+      uses: actions/cache/restore@v6
       with:
         path: ${{ env.GUEST_HOME }}/image
         key: blorgfs-guest-image-${{ env.IMAGE_KEY }}
@@ -82,7 +82,7 @@ jobs:
 
     - name: Save the golden image
       if: steps.image.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v5
+      uses: actions/cache/save@v6
       with:
         path: ${{ env.GUEST_HOME }}/image
         key: ${{ steps.image.outputs.cache-primary-key }}
