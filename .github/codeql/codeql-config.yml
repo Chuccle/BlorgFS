@@ -1,24 +1,9 @@
 name: "BlorgFS CodeQL"
 
+queries:
+  - uses: security-extended
+
 packs:
   - microsoft/windows-drivers@1.10.0
-  - microsoft/cpp-queries@0.0.5
-query-filters:
-- include:
-    kind:
-      - problem
-      - path-problem
-    tags contain:
-      - security
-- include:
-    kind: alert-suppression
-- exclude:
-    tags: exclude-from-incremental
-- exclude:
-    query path: /external/examples/filters/
-
-- exclude:
-    id:
-      - cpp/commented-out-code
-      - cpp/poorly-documented-function
-      - cpp/long-switch
+  - "microsoft/cpp-queries@0.0.5:Microsoft/Likely Bugs"
+  - microsoft/cpp-queries@0.0.5:Microsoft/Security
