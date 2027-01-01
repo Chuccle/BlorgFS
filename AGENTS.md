@@ -670,6 +670,13 @@ the workflow runs the analysis it is changing. `workflow_dispatch` covers
 the rest: re-scanning after a pack bump or a batch of fixes, without a
 seven-day wait.
 
+`windows-drivers` runs Microsoft's recommended suite. Don't filter it by the
+`security` tag: its IRQL, dispatch, annotation and pending-IRP queries are
+tagged `correctness`, and such a filter drops them without a word. That suite
+needs `cpp-queries` installed, but the whole of `cpp-queries` also runs
+experimental and unrated queries, the source of most false alarms here. So only
+its Microsoft-written directories are named.
+
 Both packs are pinned on purpose. A pack release must not silently change
 what a scheduled run reports -- but a pin that is never reviewed is lost
 coverage, and the windows-drivers pack is the one carrying the
